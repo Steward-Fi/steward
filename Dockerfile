@@ -277,6 +277,10 @@ COPY --from=build /app/packages/vault       packages/vault
 COPY --from=build /app/packages/venue-hyperliquid packages/venue-hyperliquid
 COPY --from=build /app/packages/venue-polymarket packages/venue-polymarket
 COPY --from=build /app/packages/webhooks    packages/webhooks
+# migrate.ts asserts the bundled example plugin ledger at runtime
+# (assertBundledPluginLedgerIntegrity reads plugin-example/drizzle/meta/_journal.json),
+# so the migration files must ship even though the package itself is not built.
+COPY packages/plugin-example/drizzle packages/plugin-example/drizzle
 
 # Create workspace symlinks manually — bun 1.3 doesn't auto-link workspace packages
 RUN mkdir -p node_modules/@stwd && \
