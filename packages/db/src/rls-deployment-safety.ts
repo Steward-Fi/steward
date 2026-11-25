@@ -26,6 +26,7 @@ const APP_EXECUTABLE_FUNCTIONS = [
   "steward_bootstrap.ensure_system_tenant()",
   "steward_bootstrap.session_subject(uuid,text)",
   "steward_bootstrap.tenant_api_key_subject(text)",
+  "steward_bootstrap.tenant_set_user_deactivation(text,uuid,uuid,boolean)",
   "steward_bootstrap.user_token_revocation_subject(uuid)",
 ] as const;
 
@@ -854,8 +855,24 @@ export async function assertRlsDeploymentSafety(
       ORDER BY identity
     `),
   );
+  // Mirrors rls-activate.sql: the app role keeps read-only access to the core
+  // and plugin migration ledgers so /ready can verify migration state.
+  const migrationLedgerRows = rowsOf<{ identity: string }>(
+    await db.execute(sql`
+      SELECT namespace.nspname || '.' || relation.relname AS identity
+      FROM pg_class relation JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+      WHERE namespace.nspname = 'drizzle' AND relation.relkind IN ('r', 'p')
+        AND (
+          relation.relname = '__drizzle_migrations'
+          OR relation.relname LIKE '__drizzle_migrations_plugin\\_%' ESCAPE '\\'
+        )
+      ORDER BY identity
+    `),
+  );
   const expectedAppNamedAcls = [
     "schema:public:USAGE:false",
+    ...(migrationLedgerRows.length > 0 ? ["schema:drizzle:USAGE:false"] : []),
+    ...migrationLedgerRows.map((ledger) => `relation:${ledger.identity}:SELECT:false`),
     "schema:steward_bootstrap:USAGE:false",
     "schema:steward_rls:USAGE:false",
     ...expectedRelations.flatMap((relation) => {

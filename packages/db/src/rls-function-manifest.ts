@@ -378,7 +378,7 @@ export const EXPECTED_RLS_FUNCTION_DEFINITIONS: readonly RlsFunctionDefinition[]
     true,
     "search_path=pg_catalog",
     "bootstrap",
-    "779adf8d604810e3639865a46ee1aa70",
+    "72408d59b70e2d790b290c6339b70492",
     true,
     false,
   ],
