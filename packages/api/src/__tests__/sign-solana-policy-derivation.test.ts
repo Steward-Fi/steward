@@ -191,8 +191,16 @@ describe("sign-solana — blind signing fallback", () => {
     const end = vaultSource.indexOf('vaultRoutes.post("/:agentId/sign-solana"', start);
     const helper = vaultSource.slice(start, end);
     expect(helper).toContain("Broadcast Solana signing requests");
-    expect(helper).toContain("completedResult = { txId, ...result }");
-    expect(helper).toContain("returning completed result to prevent duplicate retry");
+    const completedMarker = helper.indexOf("completedResult = {");
+    const retryFence = helper.indexOf("returning completed result to prevent duplicate retry");
+    expect(completedMarker).toBeGreaterThanOrEqual(0);
+    expect(helper.slice(completedMarker, completedMarker + 200)).toContain(
+      "signature: result.signature",
+    );
+    expect(helper.slice(completedMarker, completedMarker + 200)).toContain(
+      "broadcast: result.broadcast",
+    );
+    expect(retryFence).toBeGreaterThan(completedMarker);
   });
 });
 
