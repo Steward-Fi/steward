@@ -507,7 +507,7 @@ afterAll(async () => {
 });
 
 describe("agent deletion upstream credential boundary", () => {
-  it("keeps the tenant intact when precommit external revocation fails", async () => {
+  it("commits tenant deletion with durable revocation outbox when post-commit external revocation fails", async () => {
     const tenantId = `revocation-failure-${crypto.randomUUID()}`;
     const agentId = `revocation-failure-agent-${crypto.randomUUID()}`;
     await getDb()
@@ -529,14 +529,27 @@ describe("agent deletion upstream credential boundary", () => {
     };
     try {
       const response = await platformTenantDelete(tenantId);
-      expect(response.status).toBeGreaterThanOrEqual(500);
-      expect(await getDb().select().from(tenants).where(eq(tenants.id, tenantId))).toHaveLength(1);
-      expect(await getDb().select().from(agents).where(eq(agents.id, agentId))).toHaveLength(1);
+      expect(response.status).toBe(200);
+      expect(await getDb().select().from(tenants).where(eq(tenants.id, tenantId))).toHaveLength(0);
+      expect(await getDb().select().from(agents).where(eq(agents.id, agentId))).toHaveLength(0);
+      const events = await getDb()
+        .select({ action: auditEvents.action, metadata: auditEvents.metadata })
+        .from(auditEvents)
+        .where(eq(auditEvents.tenantId, tenantId));
+      // The durable tenant.delete outbox event commits atomically; completion is
+      // deferred while external revocation fails so the retry sweep picks it up.
+      expect(events).toContainEqual({
+        action: "tenant.delete",
+        metadata: expect.objectContaining({
+          agentTokenRevocationTargets: 1,
+          userTokenRevocationTargets: 0,
+          agentIds: [agentId],
+          userIds: [],
+          revocationJobId: expect.any(String),
+        }),
+      });
       expect(
-        await getDb()
-          .select()
-          .from(auditEvents)
-          .where(and(eq(auditEvents.tenantId, tenantId), eq(auditEvents.action, "tenant.delete"))),
+        events.filter((event) => event.action === "tenant.delete.token_revocation_completed"),
       ).toHaveLength(0);
     } finally {
       revocationStore.revokeAgentTokens = originalRevokeAgentTokens;
@@ -895,9 +908,12 @@ describe("agent deletion upstream credential boundary", () => {
       .where(eq(auditEvents.tenantId, tenantId));
     expect(deletionEvents).toContainEqual({
       action: "tenant.delete",
-      metadata: {
+      metadata: expect.objectContaining({
         agentTokenRevocationTargets: 2,
         userTokenRevocationTargets: 0,
+        agentIds: expect.arrayContaining([activeAgentId, terminalAgentId]),
+        userIds: [],
+        revocationJobId: expect.any(String),
         capabilityCleanup: {
           activeGrantsRetired: 1,
           terminalGrantsRemoved: 1,
@@ -905,14 +921,17 @@ describe("agent deletion upstream credential boundary", () => {
           rateLimitBucketsRemoved: 2,
           invocationEvidenceRetained: 1,
         },
-      },
+      }),
     });
     expect(deletionEvents).toContainEqual({
       action: "tenant.delete.token_revocation_completed",
-      metadata: {
-        agentRevocationCutoffsEstablished: 2,
-        userRevocationCutoffsEstablished: 0,
-      },
+      metadata: expect.objectContaining({
+        targetTenantId: tenantId,
+        revocationJobId: expect.any(String),
+        agentTokenRevocationTargets: 2,
+        userTokenRevocationTargets: 0,
+        failures: 0,
+      }),
     });
     await getDb().delete(capabilityInvocations).where(eq(capabilityInvocations.id, invocationId));
   });

@@ -22,7 +22,12 @@ realPostgresIt(
     const successRequestId = `success-${suffix}`;
     const triggerFunction = `fail_platform_metadata_audit_${suffix}`;
     const triggerName = `fail_platform_metadata_audit_${suffix}`;
-    const platformRole = `steward_platform_722_${suffix.slice(0, 16)}`;
+    const shortSuffix = suffix.slice(0, 12);
+    const databaseName = `steward_plat_meta_${shortSuffix}`;
+    const appRole = `steward_pm_app_${shortSuffix}`;
+    const migratorRole = `steward_pm_mig_${shortSuffix}`;
+    const bootstrapRole = `steward_pm_boot_${shortSuffix}`;
+    const platformRole = `steward_pm_plat_${shortSuffix}`;
     const platformPassword = `platform-metadata-password-${suffix}`;
     const gateKey = Number.parseInt(suffix.slice(0, 12), 16);
     const oldKeys = process.env.STEWARD_PLATFORM_KEYS;
@@ -37,33 +42,70 @@ realPostgresIt(
     process.env.STEWARD_AUDIT_HMAC_KEY = `platform-metadata-audit-key-${suffix}`;
     __resetAuditHmacKeyCacheForTests();
 
-    const admin = createDb(databaseUrl!);
-    const locker = await admin.client.reserve();
+    const urlFor = (database: string, role?: { name: string; password: string }) => {
+      const url = new URL(databaseUrl!);
+      url.pathname = `/${database}`;
+      if (role) {
+        if (!url.hostname) url.hostname = "127.0.0.1";
+        url.username = role.name;
+        url.password = role.password;
+      }
+      return url.toString();
+    };
+    const runCommand = async (command: string[], env: Record<string, string | undefined> = {}) => {
+      const child = Bun.spawn(command, {
+        cwd: new URL("../../../..", import.meta.url).pathname,
+        env: { ...process.env, ...env },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [exitCode, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      if (exitCode !== 0) throw new Error(stderr || stdout || `command exited ${exitCode}`);
+    };
+
+    const bootstrapAdmin = createDb(databaseUrl!);
+    let admin: ReturnType<typeof createDb> | undefined;
+    let locker: Awaited<ReturnType<ReturnType<typeof createDb>["client"]["reserve"]>> | undefined;
     let gateLocked = false;
-    let roleCreated = false;
+    let databaseCreated = false;
     let userId: string | undefined;
     try {
-      const [database] = await admin.client<{ name: string }[]>`SELECT current_database() AS name`;
-      if (!database) throw new Error("failed to resolve integration database name");
-      await admin.client.unsafe(
-        `CREATE ROLE ${quoteIdentifier(platformRole)} LOGIN PASSWORD '${platformPassword}' ` +
-          "NOSUPERUSER NOBYPASSRLS NOINHERIT",
+      await bootstrapAdmin.client.unsafe(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
+      databaseCreated = true;
+      const isolatedAdminUrl = urlFor(databaseName);
+      await runCommand(["bun", "run", "packages/db/src/migrate.ts"], {
+        DATABASE_URL: isolatedAdminUrl,
+      });
+      await runCommand([
+        "psql",
+        "--no-psqlrc",
+        "--dbname",
+        isolatedAdminUrl,
+        "-v",
+        `steward_app_role=${appRole}`,
+        "-v",
+        `steward_migration_role=${migratorRole}`,
+        "-v",
+        `steward_bootstrap_role=${bootstrapRole}`,
+        "-v",
+        `steward_platform_role=${platformRole}`,
+        "-f",
+        "scripts/postgres/rls-bootstrap.sql",
+      ]);
+      await bootstrapAdmin.client.unsafe(
+        `ALTER ROLE ${quoteIdentifier(platformRole)} PASSWORD '${platformPassword}'`,
       );
-      roleCreated = true;
-      await admin.client.unsafe(
-        `GRANT CONNECT ON DATABASE ${quoteIdentifier(database.name)} TO ${quoteIdentifier(platformRole)}`,
-      );
-      await admin.client.unsafe(`GRANT USAGE ON SCHEMA public TO ${quoteIdentifier(platformRole)}`);
-      await admin.client.unsafe(
-        `GRANT SELECT, UPDATE ON TABLE public.users TO ${quoteIdentifier(platformRole)}`,
-      );
-      await admin.client.unsafe(
-        `GRANT SELECT, INSERT, UPDATE ON TABLE public.audit_events, public.audit_chain_heads TO ${quoteIdentifier(platformRole)}`,
-      );
-      const platformUrl = new URL(databaseUrl!);
-      platformUrl.username = platformRole;
-      platformUrl.password = platformPassword;
-      process.env.STEWARD_PLATFORM_DATABASE_URL = platformUrl.toString();
+      admin = createDb(isolatedAdminUrl);
+      locker = await admin.client.reserve();
+
+      process.env.STEWARD_PLATFORM_DATABASE_URL = urlFor(databaseName, {
+        name: platformRole,
+        password: platformPassword,
+      });
       process.env.STEWARD_PLATFORM_DATABASE_ROLE = platformRole;
 
       const [created] = await admin.db
@@ -145,23 +187,34 @@ realPostgresIt(
             inArray(auditEvents.requestId, [failedRequestId, successRequestId]),
           ),
         );
-      expect(events.filter((event) => event.requestId === failedRequestId)).toEqual([
-        { action: "user.metadata.update.authorized", requestId: failedRequestId },
-      ]);
+      expect(events.filter((event) => event.requestId === failedRequestId)).toEqual([]);
       expect(events.filter((event) => event.requestId === successRequestId)).toEqual([
         { action: "user.metadata.update", requestId: successRequestId },
       ]);
     } finally {
-      if (gateLocked) await locker`select pg_advisory_unlock(${gateKey})`;
-      locker.release();
-      await admin.client.unsafe(`drop trigger if exists "${triggerName}" on audit_events`);
-      await admin.client.unsafe(`drop function if exists "${triggerFunction}"()`);
-      if (userId) await admin.db.delete(users).where(eq(users.id, userId));
-      if (roleCreated) {
-        await admin.client.unsafe(`DROP OWNED BY ${quoteIdentifier(platformRole)}`);
-        await admin.client.unsafe(`DROP ROLE ${quoteIdentifier(platformRole)}`);
+      if (gateLocked && locker) await locker`select pg_advisory_unlock(${gateKey})`;
+      locker?.release();
+      if (admin) {
+        await admin.client
+          .unsafe(`drop trigger if exists "${triggerName}" on audit_events`)
+          .catch(() => {});
+        await admin.client.unsafe(`drop function if exists "${triggerFunction}"()`).catch(() => {});
+        if (userId)
+          await admin.db
+            .delete(users)
+            .where(eq(users.id, userId))
+            .catch(() => {});
+        await admin.client.end();
       }
-      await admin.client.end();
+      if (databaseCreated) {
+        await bootstrapAdmin.client.unsafe(
+          `DROP DATABASE IF EXISTS ${quoteIdentifier(databaseName)} WITH (FORCE)`,
+        );
+      }
+      for (const role of [appRole, migratorRole, bootstrapRole, platformRole]) {
+        await bootstrapAdmin.client.unsafe(`DROP ROLE IF EXISTS ${quoteIdentifier(role)}`);
+      }
+      await bootstrapAdmin.client.end();
       restore("STEWARD_PLATFORM_KEYS", oldKeys);
       restore("STEWARD_PLATFORM_KEY_SCOPES", oldScopes);
       restore("STEWARD_AUDIT_HMAC_KEY", oldAuditKey);

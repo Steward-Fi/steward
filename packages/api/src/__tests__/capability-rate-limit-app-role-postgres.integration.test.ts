@@ -28,9 +28,13 @@ function urlFor(database: string, role?: { name: string; password: string }): st
 }
 
 async function runCommand(command: string[], env: Record<string, string | undefined> = {}) {
+  const mergedEnv: Record<string, string | undefined> = { ...process.env, ...env };
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) delete mergedEnv[key];
+  }
   const child = Bun.spawn(command, {
     cwd: new URL("../../../../", import.meta.url).pathname,
-    env: { ...process.env, ...env },
+    env: mergedEnv,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -128,7 +132,9 @@ describePostgres("capability rate limit through the restricted production app ro
       STEWARD_JWT_SECRET: `capability-rate-jwt-${suffix}-0123456789abcdef`,
       JWT_SECRET: `capability-rate-jwt-${suffix}-0123456789abcdef`,
       STEWARD_AUDIT_HMAC_KEY: "ab".repeat(32),
+      REDIS_URL: undefined,
       STEWARD_REDIS_REQUIRED: "false",
+      STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT: "true",
       STEWARD_ALLOW_INSECURE_DB: "true",
     };
     const output = await runCommand(

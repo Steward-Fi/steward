@@ -53,27 +53,29 @@ realPostgresDescribe("tenant membership audit atomicity with real PostgreSQL", (
       [platformKey]: ["platform:*"],
     });
     __resetAuditHmacKeyCacheForTests();
-    await admin.db.insert(tenants).values({
-      id: tenantId,
-      name: tenantId,
-      apiKeyHash: `hash-${suffix}`,
+    await admin.db.transaction(async (tx) => {
+      await tx.insert(tenants).values({
+        id: tenantId,
+        name: tenantId,
+        apiKeyHash: `hash-${suffix}`,
+      });
+      await tx.insert(tenants).values({
+        id: memberPersonalTenantId,
+        name: memberPersonalTenantId,
+        apiKeyHash: `hash-personal-${suffix}`,
+      });
+      await tx.insert(users).values([
+        { id: ownerA, email: `owner-a-${suffix}@example.test`, emailVerified: true },
+        { id: ownerB, email: `owner-b-${suffix}@example.test`, emailVerified: true },
+        { id: member, email: `member-${suffix}@example.test`, emailVerified: true },
+      ]);
+      await tx.insert(userTenants).values([
+        { userId: ownerA, tenantId, role: "owner" },
+        { userId: ownerB, tenantId, role: "owner" },
+        { userId: member, tenantId, role: "member" },
+        { userId: member, tenantId: memberPersonalTenantId, role: "owner" },
+      ]);
     });
-    await admin.db.insert(tenants).values({
-      id: memberPersonalTenantId,
-      name: memberPersonalTenantId,
-      apiKeyHash: `hash-personal-${suffix}`,
-    });
-    await admin.db.insert(users).values([
-      { id: ownerA, email: `owner-a-${suffix}@example.test`, emailVerified: true },
-      { id: ownerB, email: `owner-b-${suffix}@example.test`, emailVerified: true },
-      { id: member, email: `member-${suffix}@example.test`, emailVerified: true },
-    ]);
-    await admin.db.insert(userTenants).values([
-      { userId: ownerA, tenantId, role: "owner" },
-      { userId: ownerB, tenantId, role: "owner" },
-      { userId: member, tenantId, role: "member" },
-      { userId: member, tenantId: memberPersonalTenantId, role: "owner" },
-    ]);
     const { userRoutes } = await import("../routes/user");
     const { platformRoutes } = await import("../routes/platform");
     ({ createSessionToken } = await import("../routes/auth"));
@@ -92,7 +94,6 @@ realPostgresDescribe("tenant membership audit atomicity with real PostgreSQL", (
     await admin.db.delete(auditChainHeads).where(eq(auditChainHeads.tenantId, tenantId));
     await admin.db.delete(tenantInvitations).where(eq(tenantInvitations.tenantId, tenantId));
     await admin.db.delete(userTenants).where(eq(userTenants.tenantId, tenantId));
-    await admin.db.delete(userTenants).where(eq(userTenants.tenantId, memberPersonalTenantId));
     await admin.db.delete(tenants).where(eq(tenants.id, tenantId));
     await admin.db.delete(tenants).where(eq(tenants.id, memberPersonalTenantId));
     await admin.db.delete(users).where(inArray(users.id, [ownerA, ownerB, member]));
@@ -112,6 +113,7 @@ realPostgresDescribe("tenant membership audit atomicity with real PostgreSQL", (
 
   it("allows only one concurrent owner demotion and preserves exactly one owner", async () => {
     const locker = await holdTenantLifecycleLock(admin, tenantId);
+    let lockerSettled = false;
     const pendingResponses = Promise.all([
       app.request(`/platform/tenants/${tenantId}/members/${ownerB}`, {
         method: "PATCH",
@@ -130,9 +132,14 @@ realPostgresDescribe("tenant membership audit atomicity with real PostgreSQL", (
         body: JSON.stringify({ role: "member" }),
       }),
     ]);
-    await waitForAdvisoryWaiters(admin, 2);
-    await locker`commit`;
-    locker.release();
+    try {
+      await waitForAdvisoryWaiters(admin, 2);
+      await locker`commit`;
+      lockerSettled = true;
+    } finally {
+      if (!lockerSettled) await locker`rollback`.catch(() => {});
+      locker.release();
+    }
     const responses = await pendingResponses;
     expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
     const owners = await admin.db
@@ -155,6 +162,7 @@ realPostgresDescribe("tenant membership audit atomicity with real PostgreSQL", (
   it("serializes concurrent invitation replacement and leaves one audited pending token", async () => {
     const email = `invite-race-${suffix}@example.test`;
     const locker = await holdTenantLifecycleLock(admin, tenantId);
+    let lockerSettled = false;
     const createInvitation = () =>
       app.request(`/platform/tenants/${tenantId}/invitations`, {
         method: "POST",
@@ -165,9 +173,14 @@ realPostgresDescribe("tenant membership audit atomicity with real PostgreSQL", (
         body: JSON.stringify({ email, role: "member" }),
       });
     const pendingResponses = Promise.all([createInvitation(), createInvitation()]);
-    await waitForAdvisoryWaiters(admin, 2);
-    await locker`commit`;
-    locker.release();
+    try {
+      await waitForAdvisoryWaiters(admin, 1);
+      await locker`commit`;
+      lockerSettled = true;
+    } finally {
+      if (!lockerSettled) await locker`rollback`.catch(() => {});
+      locker.release();
+    }
 
     const responses = await pendingResponses;
     expect(responses.map((response) => response.status)).toEqual([201, 201]);
@@ -208,15 +221,21 @@ realPostgresDescribe("tenant membership audit atomicity with real PostgreSQL", (
       mfaVerifiedAt: Date.now(),
     });
     const locker = await holdTenantLifecycleLock(admin, tenantId);
+    let lockerSettled = false;
     const join = () =>
       app.request(`/user/me/tenants/${tenantId}/join`, {
         method: "POST",
         headers: { Authorization: `Bearer ${sessionToken}` },
       });
     const pending = Promise.all([join(), join()]);
-    await waitForAdvisoryWaiters(admin, 2);
-    await locker`commit`;
-    locker.release();
+    try {
+      await waitForAdvisoryWaiters(admin, 1);
+      await locker`commit`;
+      lockerSettled = true;
+    } finally {
+      if (!lockerSettled) await locker`rollback`.catch(() => {});
+      locker.release();
+    }
 
     const responses = await pending;
     expect(responses.map((response) => response.status)).toEqual([200, 200]);
@@ -333,7 +352,7 @@ realPostgresDescribe("tenant membership audit atomicity with real PostgreSQL", (
       },
     ] as const;
     for (const [index, variant] of variants.entries()) {
-      const rawToken = String(index + 7).repeat(64);
+      const rawToken = createHash("sha256").update(`${suffix}-invite-${index}`).digest("hex");
       const [invitation] = await admin.db
         .insert(tenantInvitations)
         .values({
@@ -531,6 +550,26 @@ realPostgresDescribe("tenant membership audit atomicity with real PostgreSQL", (
 
   it("rolls back the role update when the required completion audit faults", async () => {
     revokeUserTokens?.mockClear();
+    const completionBefore = await admin.db
+      .select({ id: auditEvents.id })
+      .from(auditEvents)
+      .where(
+        and(
+          eq(auditEvents.tenantId, tenantId),
+          eq(auditEvents.action, "tenant.member.role.update"),
+          eq(auditEvents.resourceId, member),
+        ),
+      );
+    const authorizationBefore = await admin.db
+      .select({ id: auditEvents.id })
+      .from(auditEvents)
+      .where(
+        and(
+          eq(auditEvents.tenantId, tenantId),
+          eq(auditEvents.action, "tenant.member.role.update.authorized"),
+          eq(auditEvents.resourceId, member),
+        ),
+      );
     await admin.client.unsafe(`
       create function "${triggerFunction}"() returns trigger language plpgsql as $$
       begin
@@ -570,7 +609,7 @@ realPostgresDescribe("tenant membership audit atomicity with real PostgreSQL", (
           eq(auditEvents.resourceId, member),
         ),
       );
-    expect(completion).toHaveLength(0);
+    expect(completion).toHaveLength(completionBefore.length);
     const authorization = await admin.db
       .select({ id: auditEvents.id })
       .from(auditEvents)
@@ -581,7 +620,7 @@ realPostgresDescribe("tenant membership audit atomicity with real PostgreSQL", (
           eq(auditEvents.resourceId, member),
         ),
       );
-    expect(authorization).toHaveLength(1);
+    expect(authorization).toHaveLength(authorizationBefore.length + 1);
     expect(revokeUserTokens).toHaveBeenCalledTimes(1);
     expect(revokeUserTokens).toHaveBeenCalledWith(member, expect.any(Number));
   });

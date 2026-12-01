@@ -60,16 +60,16 @@ describe("global wallet routes", () => {
       .returning({ id: users.id });
     userId = user.id;
 
-    await getDb()
-      .insert(tenants)
-      .values({ id: `personal-${userId}`, name: "Personal", apiKeyHash: "personal-hash" });
-    await getDb()
-      .insert(userTenants)
-      .values({
+    await getDb().transaction(async (tx) => {
+      await tx
+        .insert(tenants)
+        .values({ id: `personal-${userId}`, name: "Personal", apiKeyHash: "personal-hash" });
+      await tx.insert(userTenants).values({
         userId,
         tenantId: `personal-${userId}`,
         role: "owner",
       });
+    });
     const vault = new Vault({
       masterPassword: process.env.STEWARD_MASTER_PASSWORD,
       rpcUrl: "https://sepolia.base.org",

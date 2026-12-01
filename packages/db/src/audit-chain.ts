@@ -465,7 +465,10 @@ export async function appendAuditEvent(ev: AuditEventInput): Promise<void> {
  * operations (auth, signing, policy mutations).
  */
 export async function writeAuditEvent(ev: AuditEventInput): Promise<void> {
-  return withTenantAuditQueue(ev.tenantId, () => appendAuditEvent(ev));
+  if (isPGLiteRuntime()) {
+    return withTenantAuditQueue(ev.tenantId, () => appendAuditEvent(ev));
+  }
+  return appendAuditEvent(ev);
 }
 
 /**
@@ -595,5 +598,8 @@ export async function withTenantAuditedTransactionOnDb<T>(
     throw new Error("withTenantAuditedTransaction: exhausted retries");
   };
 
-  return withTenantAuditQueue(tenantId, execute, deadlineAt);
+  if (isPGLiteRuntime()) {
+    return withTenantAuditQueue(tenantId, execute, deadlineAt);
+  }
+  return execute();
 }

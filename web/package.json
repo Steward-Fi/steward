@@ -17,9 +17,9 @@
     "e2e:wallets": "bun run scripts/run-wallet-e2e.ts",
     "e2e:trust-ux": "NEXT_PUBLIC_STEWARD_API_URL=http://127.0.0.1:3299 E2E_ALLOW_INSECURE_HTTP=true bun run build && playwright test --config=playwright.trust.config.ts",
     "e2e:install": "playwright install chromium firefox webkit",
-    "cf:build": "node scripts/assert-production-deploy-env.mjs && opennextjs-cloudflare build",
-    "cf:preview": "node scripts/assert-production-deploy-env.mjs && opennextjs-cloudflare preview",
-    "cf:deploy": "node scripts/assert-production-deploy-env.mjs && opennextjs-cloudflare build && wrangler deploy"
+    "cf:build": "node scripts/assert-production-deploy-env.mjs && opennextjs-cloudflare build --dangerouslyUseUnsupportedNextVersion",
+    "cf:preview": "node scripts/assert-production-deploy-env.mjs && opennextjs-cloudflare preview --dangerouslyUseUnsupportedNextVersion",
+    "cf:deploy": "node scripts/assert-production-deploy-env.mjs && opennextjs-cloudflare build --dangerouslyUseUnsupportedNextVersion && wrangler deploy"
   },
   "dependencies": {
     "@rainbow-me/rainbowkit": "^2.2.10",

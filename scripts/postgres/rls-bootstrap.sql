@@ -679,6 +679,10 @@ SELECT format(
   'ALTER FUNCTION steward_bootstrap.platform_user_identity(uuid) OWNER TO %I',
   :'steward_bootstrap_role'
 ) WHERE to_regprocedure('steward_bootstrap.platform_user_identity(uuid)') IS NOT NULL \gexec
+SELECT format(
+  'ALTER FUNCTION steward_bootstrap.tenant_set_user_deactivation(text,uuid,uuid,boolean) OWNER TO %I',
+  :'steward_bootstrap_role'
+) WHERE to_regprocedure('steward_bootstrap.tenant_set_user_deactivation(text,uuid,uuid,boolean)') IS NOT NULL \gexec
 SELECT format('ALTER FUNCTION steward_bootstrap.platform_delete_user(uuid) OWNER TO %I', :'steward_bootstrap_role') \gexec
 SELECT format(
   'ALTER FUNCTION steward_bootstrap.platform_personal_tenant_delete(text,boolean) OWNER TO %I',

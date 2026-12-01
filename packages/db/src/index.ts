@@ -33,6 +33,7 @@ export {
   DATABASE_DEADLINE_EXCEEDED_MESSAGE,
   DatabaseDeadlineExceededError,
   getDatabaseDriver,
+  getDatabaseIdentity,
   getDatabaseUrl,
   getDb,
   getSql,

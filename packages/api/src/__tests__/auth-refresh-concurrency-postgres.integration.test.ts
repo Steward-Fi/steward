@@ -128,11 +128,11 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
       await sql`delete from audit_events where tenant_id = ${tenantId}`;
       await sql`delete from audit_chain_heads where tenant_id = ${tenantId}`;
     }
-    if (userIds.size > 0) {
-      await sql`delete from users where id in ${sql([...userIds])}`;
-    }
     for (const tenantId of tenantIds) {
       await sql`delete from tenants where id = ${tenantId}`;
+    }
+    if (userIds.size > 0) {
+      await sql`delete from users where id in ${sql([...userIds])}`;
     }
     for (const userId of userIds) {
       await redis.del(
@@ -160,22 +160,24 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     tenantIds.add(sourceTenantId);
     tenantIds.add(targetTenantId);
     refreshHashes.add(hash);
-    await sql`
-      insert into tenants(id, name, api_key_hash) values
-        (${sourceTenantId}, ${sourceTenantId}, ${`key-${sourceTenantId}`}),
-        (${targetTenantId}, ${targetTenantId}, ${`key-${targetTenantId}`})
-    `;
-    await sql`
-      insert into users(id, email) values
-        (${userId}::uuid, ${`${label}-${suffix}@example.test`}),
-        (${adminId}::uuid, ${`admin-${label}-${suffix}@example.test`})
-    `;
-    await sql`
-      insert into user_tenants(user_id, tenant_id, role) values
-        (${userId}::uuid, ${sourceTenantId}, 'owner'),
-        (${userId}::uuid, ${targetTenantId}, 'member'),
-        (${adminId}::uuid, ${targetTenantId}, 'owner')
-    `;
+    await sql.begin(async (tx) => {
+      await tx`
+        insert into tenants(id, name, api_key_hash) values
+          (${sourceTenantId}, ${sourceTenantId}, ${`key-${sourceTenantId}`}),
+          (${targetTenantId}, ${targetTenantId}, ${`key-${targetTenantId}`})
+      `;
+      await tx`
+        insert into users(id, email) values
+          (${userId}::uuid, ${`${label}-${suffix}@example.test`}),
+          (${adminId}::uuid, ${`admin-${label}-${suffix}@example.test`})
+      `;
+      await tx`
+        insert into user_tenants(user_id, tenant_id, role) values
+          (${userId}::uuid, ${sourceTenantId}, 'owner'),
+          (${userId}::uuid, ${targetTenantId}, 'member'),
+          (${adminId}::uuid, ${targetTenantId}, 'owner')
+      `;
+    });
     await sql`
       insert into refresh_tokens(id, user_id, tenant_id, token_hash, expires_at, created_at)
       values (

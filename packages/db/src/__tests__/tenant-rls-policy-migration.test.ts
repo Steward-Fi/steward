@@ -77,15 +77,18 @@ describe("0111 tenant RLS policy installation", () => {
       "ensure_system_tenant",
       "platform_delete_user",
       "platform_personal_tenant_delete",
+      "platform_provision_user",
       "platform_revoke_user_refresh_tokens",
       "platform_set_user_deactivation",
       "platform_stats",
       "platform_tenants",
+      "platform_user_identity",
       "platform_user_tenant_ids",
       "retention_delete_deactivated_users",
       "session_subject",
       "tenant_api_key_subject",
       "tenant_ids_for_internal_job",
+      "tenant_set_user_deactivation",
       "user_token_revocation_subject",
     ]);
     expect(functions.rows.every((row) => row.prosecdef)).toBe(true);

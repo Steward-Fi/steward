@@ -41,22 +41,20 @@ describe("pregenerated wallet claim durable lifecycle", () => {
     __resetAuditHmacKeyCacheForTests();
     const { db, client } = await createPGLiteDb("memory://");
     setPGLiteOverride(db, async () => client.close());
-    await getDb()
-      .insert(tenants)
-      .values([
+    await getDb().transaction(async (tx) => {
+      await tx.insert(tenants).values([
         { id: SOURCE_TENANT, name: SOURCE_TENANT, apiKeyHash: "source-hash" },
         { id: PERSONAL_TENANT, name: PERSONAL_TENANT, apiKeyHash: "personal-hash" },
       ]);
-    await getDb()
-      .insert(users)
-      .values({
+      await tx.insert(users).values({
         id: USER_ID,
         email: `${USER_ID}@example.test`,
         emailVerified: true,
       });
-    await getDb()
-      .insert(userTenants)
-      .values({ userId: USER_ID, tenantId: PERSONAL_TENANT, role: "owner" });
+      await tx
+        .insert(userTenants)
+        .values({ userId: USER_ID, tenantId: PERSONAL_TENANT, role: "owner" });
+    });
     const vault = getConfiguredVault();
     await vault.createAgent(
       SOURCE_TENANT,
@@ -256,33 +254,29 @@ describe("pregenerated wallet claim durable lifecycle", () => {
     const sourceAgentId = `claim-race-source-${Date.now()}`;
     const claimantIds = [crypto.randomUUID(), crypto.randomUUID()];
     const claimantTenants = claimantIds.map((id) => `personal-${id}`);
-    await getDb()
-      .insert(tenants)
-      .values(
+    await getDb().transaction(async (tx) => {
+      await tx.insert(tenants).values(
         claimantTenants.map((id, index) => ({
           id,
           name: id,
           apiKeyHash: `claimant-${index}`,
         })),
       );
-    await getDb()
-      .insert(users)
-      .values(
+      await tx.insert(users).values(
         claimantIds.map((id, index) => ({
           id,
           email: `claimant-${index}-${id}@example.test`,
           emailVerified: true,
         })),
       );
-    await getDb()
-      .insert(userTenants)
-      .values(
+      await tx.insert(userTenants).values(
         claimantIds.map((userId, index) => ({
           userId,
           tenantId: claimantTenants[index]!,
           role: "owner",
         })),
       );
+    });
     const vault = getConfiguredVault();
     await vault.createAgent(
       SOURCE_TENANT,

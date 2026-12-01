@@ -47,13 +47,14 @@ describe("deactivated user retention", () => {
       .returning({ id: users.id });
     const [oldOwner] = await db
       .insert(users)
-      .values({ email: "old-owner-deactivated@example.test", deactivatedAt: oldDate })
+      .values({ email: "old-owner-deactivated@example.test" })
       .returning({ id: users.id });
     await db.insert(userTenants).values([
       { userId: oldMember.id, tenantId: TENANT_ID, role: "member" },
       { userId: freshMember.id, tenantId: TENANT_ID, role: "member" },
       { userId: oldOwner.id, tenantId: TENANT_ID, role: "owner" },
     ]);
+    await db.update(users).set({ deactivatedAt: oldDate }).where(eq(users.id, oldOwner.id));
     await db.insert(refreshTokens).values({
       id: "old-deactivated-refresh-token",
       userId: oldMember.id,

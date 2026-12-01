@@ -32,6 +32,7 @@ import {
   encryptedChainKeys,
   encryptedKeys,
   getDb,
+  hasTenantTransactionDatabase,
   intents,
   isPersistedPolicyType,
   policies,
@@ -2305,6 +2306,28 @@ platform.delete("/tenants/:id", async (c) => {
 
   const db = getDb();
 
+  // When running inside the route's outer tenant transaction, acquire the
+  // deletion fence and tenant/agent row locks BEFORE withTenantAuditedTransaction
+  // acquires steward_audit_<tenantId>. Concurrent execution paths (such as
+  // Monero relay finalization) hold a share lock on agents while acquiring
+  // steward_audit_<tenantId>; taking agents first prevents an AB-BA deadlock.
+  if (hasTenantTransactionDatabase({ tenantId, db })) {
+    await db.execute(sql`SELECT public.steward_lock_tenant_deletion(${tenantId})`);
+    const [existingOuter] = await db
+      .select({ id: tenants.id })
+      .from(tenants)
+      .where(eq(tenants.id, tenantId))
+      .for("update");
+    if (!existingOuter) {
+      return c.json<ApiResponse>({ ok: false, error: "Tenant not found" }, 404);
+    }
+    await db
+      .select({ id: agents.id })
+      .from(agents)
+      .where(eq(agents.tenantId, tenantId))
+      .for("update");
+  }
+
   const result = await withTenantAuditedTransaction(
     tenantId,
     async (txRaw, appendRequiredAudit) => {
@@ -4412,6 +4435,7 @@ platform.delete("/users/:userId/accounts/:provider/:providerAccountId", async (c
     await withPlatformLinkedAccountTransaction(
       PLATFORM_AUDIT_TENANT_ID,
       async (tx, appendRequiredAudit) => {
+        await lockPlatformUserAccount(tx, userId);
         await lockUserSession(tx, userId);
         await lockLinkedAccountIdentity(tx, provider, providerAccountId);
         const [user] = await tx.select().from(users).where(eq(users.id, userId));
@@ -4596,6 +4620,9 @@ platform.post("/users/:userId/accounts/:provider/:providerAccountId/transfer", a
     updated = await withPlatformLinkedAccountTransaction(
       PLATFORM_AUDIT_TENANT_ID,
       async (tx, appendRequiredAudit) => {
+        for (const lockedUserId of [...new Set([fromUserId, toUserId])].sort()) {
+          await lockPlatformUserAccount(tx, lockedUserId);
+        }
         await lockUserSessions(tx, [fromUserId, toUserId]);
         await lockLinkedAccountIdentity(tx, provider, providerAccountId);
         const [lockedFromUser] = await tx.select().from(users).where(eq(users.id, fromUserId));
@@ -5574,33 +5601,21 @@ platform.patch("/tenants/:id/members/:userId", async (c) => {
     );
   }
 
-  let currentMember: { role: string } | undefined;
-  try {
-    currentMember = await db.transaction(async (tx) => {
-      await lockPlatformUserAccount(tx, userId);
-      await lockUserSession(tx, userId);
-      await lockTenantOwnerLifecycle(tx, tenantId);
-      const [current] = await tx
-        .select({ role: userTenants.role })
-        .from(userTenants)
-        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
-      if (!current) return undefined;
-      if (current.role === "owner" && role !== "owner") {
-        if ((await activeTenantOwnerCount(tx, tenantId, userId)) < 1) {
-          throw new Error("Cannot downgrade the sole tenant owner");
-        }
-      }
-      return current;
-    });
-  } catch (err) {
-    if (err instanceof Error && err.message === "Cannot downgrade the sole tenant owner") {
-      return c.json<ApiResponse>({ ok: false, error: err.message }, 409);
-    }
-    throw err;
-  }
+  const [currentMember] = await db
+    .select({ role: userTenants.role })
+    .from(userTenants)
+    .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
 
   if (!currentMember) {
     return c.json<ApiResponse>({ ok: false, error: "Member not found in tenant" }, 404);
+  }
+  if (currentMember.role === "owner" && role !== "owner") {
+    if ((await activeTenantOwnerCount(db, tenantId, userId)) < 1) {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Cannot downgrade the sole tenant owner" },
+        409,
+      );
+    }
   }
 
   await writeAuditEvent({
