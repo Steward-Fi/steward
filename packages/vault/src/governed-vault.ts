@@ -56,10 +56,21 @@ export interface GovernedSolanaNativeSignOptions extends SignTransactionOptions 
   }) => Promise<void>;
 }
 
+export interface GovernedSolanaParsedSwapEffect {
+  programId: string;
+  inputMint: string;
+  outputMint: string;
+  inputAmount: string;
+  minimumOutput: string;
+  slippageBps: number;
+  venues: string[];
+}
+
 export interface GovernedSolanaParsedEffects {
   movesNativeSol: boolean;
   programIds: string[];
   tokenTransfers: Array<{ mint?: string; destination: string; amount: string }>;
+  swaps?: GovernedSolanaParsedSwapEffect[];
 }
 
 export type GovernedSolanaParsedSignRequest = Omit<
