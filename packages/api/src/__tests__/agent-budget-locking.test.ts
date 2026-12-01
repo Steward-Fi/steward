@@ -395,7 +395,7 @@ realServices("provider agent budget namespace serialization (PostgreSQL + Redis)
     });
     expect(await createPublicAction(agentCreate, `create-next-${suffix}`)).toMatchObject({
       kind: "policy_denied",
-      code: "AGENT_BUDGET_EXHAUSTED",
+      code: "PROVIDER_AGENT_BUDGET_EXHAUSTED",
       httpStatus: 403,
     });
   }, 60_000);
@@ -482,7 +482,7 @@ realServices("provider agent budget namespace serialization (PostgreSQL + Redis)
     });
     expect(await createPublicAction(agentUpdate, `update-next-${suffix}`)).toMatchObject({
       kind: "policy_denied",
-      code: "AGENT_BUDGET_EXHAUSTED",
+      code: "PROVIDER_AGENT_BUDGET_EXHAUSTED",
     });
 
     const disabling = await heldPublicAction(agentUpdate, `disable-first-${suffix}`);
@@ -500,7 +500,7 @@ realServices("provider agent budget namespace serialization (PostgreSQL + Redis)
     disabling.release();
     expect(await disabling.outcome).toMatchObject({
       kind: "policy_denied",
-      code: "AGENT_BUDGET_EXHAUSTED",
+      code: "PROVIDER_AGENT_BUDGET_EXHAUSTED",
     });
     expect(await mutationResult(disable)).toMatchObject({
       ok: true,
@@ -526,7 +526,7 @@ realServices("provider agent budget namespace serialization (PostgreSQL + Redis)
     });
     expect(await createPublicAction(agentUpdate, `reenabled-next-${suffix}`)).toMatchObject({
       kind: "policy_denied",
-      code: "AGENT_BUDGET_EXHAUSTED",
+      code: "PROVIDER_AGENT_BUDGET_EXHAUSTED",
     });
   }, 60_000);
 

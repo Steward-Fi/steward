@@ -172,7 +172,6 @@ async function wipe() {
   await db.delete(secrets);
   await db.delete(workspaces);
   await db.delete(userTenants);
-  await db.delete(users);
   await db.delete(tenants);
 }
 
@@ -186,10 +185,13 @@ async function wipe() {
 async function seedX() {
   const db = getDb();
   await db.insert(tenants).values([{ id: X.TENANT, name: "X", apiKeyHash: "hx" }]);
-  await db.insert(users).values([
-    { id: X.GRANTOR, email: "gx@t.test" },
-    { id: X.APPROVER, email: "approverx@t.test" },
-  ]);
+  await db
+    .insert(users)
+    .values([
+      { id: X.GRANTOR, email: "gx@t.test" },
+      { id: X.APPROVER, email: "approverx@t.test" },
+    ])
+    .onConflictDoNothing();
   await db.insert(userTenants).values([{ userId: X.APPROVER, tenantId: X.TENANT, role: "member" }]);
   await db
     .insert(agents)

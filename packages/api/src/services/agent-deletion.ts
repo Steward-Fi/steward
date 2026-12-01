@@ -75,6 +75,30 @@ export async function deleteAgentAuthority(
     // taking the agent row first can deadlock with a writer that already owns
     // the advisory lock and is waiting to validate the agent parent.
     await tx.execute(sql`SELECT public.steward_lock_tenant_deletion(${tenantId})`);
+    const [existingAgent] = await tx
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+      .limit(1);
+    if (!existingAgent) return "missing";
+
+    // Check committed executing-intent fences before acquiring FOR UPDATE on
+    // the parent agent row. An active autonomous intent executor may hold a
+    // FOR KEY SHARE lock on agents while an external RPC is in flight; failing
+    // closed immediately avoids deadlocking deletion behind network I/O.
+    const [activeIntentExecution] = await tx
+      .select({ id: intents.id })
+      .from(intents)
+      .where(
+        and(
+          eq(intents.tenantId, tenantId),
+          eq(intents.agentId, agentId),
+          eq(intents.status, "executing"),
+        ),
+      )
+      .limit(1);
+    if (activeIntentExecution) return "blocked_by_unresolved_execution";
+
     const [lockedAgent] = await tx
       .select({ id: agents.id })
       .from(agents)

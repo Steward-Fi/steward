@@ -32,9 +32,9 @@ describe("auth and audit hardening", () => {
     expect(
       authSource.indexOf("STEWARD_ENABLE_PROD_TEST_ACCOUNT_TOKEN", routeStart),
     ).toBeGreaterThan(routeStart);
-    expect(authSource.indexOf('process.env.NODE_ENV === "production"', routeStart)).toBeGreaterThan(
-      routeStart,
-    );
+    expect(
+      authSource.indexOf('runtimeEnvironmentValue("NODE_ENV") === "production"', routeStart),
+    ).toBeGreaterThan(routeStart);
   });
 
   it("revokes access tokens as well as refresh tokens on sign-out everywhere", () => {

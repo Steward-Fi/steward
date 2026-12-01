@@ -20,10 +20,15 @@ try {
   });
   console.log(JSON.stringify({ ok: true }));
 } catch (error) {
-  const code =
-    typeof error === "object" && error !== null && "code" in error
-      ? String((error as { code?: unknown }).code ?? "unknown")
-      : "unknown";
+  const errObj =
+    typeof error === "object" && error !== null
+      ? (error as { code?: unknown; cause?: unknown })
+      : null;
+  const causeObj =
+    typeof errObj?.cause === "object" && errObj.cause !== null
+      ? (errObj.cause as { code?: unknown })
+      : null;
+  const code = String(errObj?.code ?? causeObj?.code ?? "unknown");
   console.log(JSON.stringify({ ok: false, code }));
 } finally {
   await database.client.end();

@@ -54,6 +54,7 @@ const originalRouteEnv = {
   network: process.env.STEWARD_MONERO_NETWORK,
   platformKeys: process.env.STEWARD_PLATFORM_KEYS,
   platformScopes: process.env.STEWARD_PLATFORM_KEY_SCOPES,
+  redisUrl: process.env.REDIS_URL,
 };
 process.env.STEWARD_JWT_SECRET ??= "monero-real-pg-jwt";
 process.env.STEWARD_MASTER_PASSWORD ??= "monero-real-pg-master";
@@ -617,6 +618,7 @@ describePostgres("mounted Monero recovery boundary (real Postgres)", () => {
   }
 
   beforeAll(async () => {
+    delete process.env.REDIS_URL;
     process.env.STEWARD_JWT_SECRET = `monero-route-jwt-${suffix}`;
     process.env.STEWARD_MASTER_PASSWORD = `monero-route-master-${suffix}`;
     process.env.STEWARD_AUDIT_HMAC_KEY = `monero-route-audit-${suffix}`;
@@ -708,6 +710,7 @@ describePostgres("mounted Monero recovery boundary (real Postgres)", () => {
     restore("STEWARD_MONERO_NETWORK", originalRouteEnv.network);
     restore("STEWARD_PLATFORM_KEYS", originalRouteEnv.platformKeys);
     restore("STEWARD_PLATFORM_KEY_SCOPES", originalRouteEnv.platformScopes);
+    restore("REDIS_URL", originalRouteEnv.redisUrl);
   });
 
   test("keeps only the independent checkpoint when its authenticated outer transaction rolls back", async () => {
@@ -986,46 +989,63 @@ describePostgres("mounted Monero recovery boundary (real Postgres)", () => {
       .set({ status: "failed" })
       .where(eq(transactions.agentId, agentId));
     const tuple = await mountedAgentTuple();
-    const revocationEntered = deferred<void>();
-    const releaseRevocation = deferred<void>();
     const baseline = rpc.relayCount();
+    const gateIdentity = `monero-delete-first-gate-${suffix}`;
+    const gateFunction = `monero_delete_first_gate_${suffix}`;
+    const gateTrigger = `monero_delete_first_gate_${suffix}`;
+    const gateClient = postgres(databaseUrl!, { max: 1 });
+    const gateReady = deferred<void>();
+    const releaseGate = deferred<void>();
     const originalRevokeAgentTokens = revocationStore.revokeAgentTokens.bind(revocationStore);
     const originalRevokeUserTokens = revocationStore.revokeUserTokens.bind(revocationStore);
-    revocationStore.revokeAgentTokens = async () => {
-      revocationEntered.resolve();
-      await releaseRevocation.promise;
-      return Date.now();
-    };
+    revocationStore.revokeAgentTokens = async () => Date.now();
     revocationStore.revokeUserTokens = async () => Date.now();
-    const deletionRequest = deleteTenant();
+    await admin.unsafe(`
+      create function ${gateFunction}() returns trigger language plpgsql as $$
+      begin
+        if new.tenant_id = '${tenantId}' and new.action = 'tenant.delete.authorized' then
+          perform pg_advisory_xact_lock(hashtextextended('${gateIdentity}', 0));
+        end if;
+        return new;
+      end
+      $$;
+      create trigger ${gateTrigger}
+      before insert on audit_events
+      for each row execute function ${gateFunction}()
+    `);
+    const gateHolder = gateClient.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(hashtextextended(${gateIdentity}, 0))`;
+      gateReady.resolve();
+      await releaseGate.promise;
+    });
+    let deletionRequest: Promise<Response> | undefined;
     let transferRequest: Promise<Response> | undefined;
     try {
-      await Promise.race([
-        revocationEntered.promise,
-        deletionRequest.then(async (response) => {
-          throw new Error(
-            `delete-first completed before revocation: ${response.status} ${await response.clone().text()}`,
-          );
-        }),
-      ]);
-      transferRequest = transfer(`tenant-delete-delete-first-${suffix}`);
+      await waitForOwnedSignal(gateReady.promise, gateHolder, "delete-first audit gate");
+      deletionRequest = deleteTenant();
       const blockerPid = await waitForMountedAdvisoryHolder(`steward_tenant_delete_${tenantId}`);
+      await waitForMountedAdvisoryPair(gateIdentity);
+      transferRequest = transfer(`tenant-delete-delete-first-${suffix}`);
       const waiterPid = await waitForMountedAdvisoryHolder(agentId);
       expect(waiterPid).not.toBe(blockerPid);
       await waitForMountedTupleWaiter(tuple, waiterPid, blockerPid);
       expect(rpc.relayCount()).toBe(baseline);
 
-      releaseRevocation.resolve();
+      releaseGate.resolve();
       expect((await deletionRequest).status).toBe(200);
       expect((await transferRequest).status).toBeGreaterThanOrEqual(400);
       expect(rpc.relayCount()).toBe(baseline);
       expect(await getDb().select().from(tenants).where(eq(tenants.id, tenantId))).toHaveLength(0);
     } finally {
-      releaseRevocation.resolve();
+      releaseGate.resolve();
       await Promise.allSettled([
-        deletionRequest,
+        gateHolder,
+        deletionRequest ?? Promise.resolve(new Response()),
         transferRequest ?? Promise.resolve(new Response()),
       ]);
+      await admin.unsafe(`drop trigger if exists ${gateTrigger} on audit_events`);
+      await admin.unsafe(`drop function if exists ${gateFunction}()`);
+      await gateClient.end();
       revocationStore.revokeAgentTokens = originalRevokeAgentTokens;
       revocationStore.revokeUserTokens = originalRevokeUserTokens;
     }

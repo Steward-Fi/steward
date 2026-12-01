@@ -19,7 +19,6 @@ import {
   secrets,
   tenants,
   transactions,
-  users,
   userTenants,
   workspaces,
 } from "@stwd/db";
@@ -117,9 +116,8 @@ export async function wipeCase(): Promise<void> {
   await db.delete(transactions).where(eq(transactions.agentId, F.AGENT));
   await db.delete(agents).where(eq(agents.id, F.AGENT));
   await db.delete(userTenants).where(inArray(userTenants.tenantId, fixtureTenantIds));
-  await db
-    .delete(users)
-    .where(inArray(users.id, [F.GRANTOR, F.APPROVER, F.APPROVER_2, F.APPROVER_3, F.AGENT_OWNER]));
+  // Migration 0123 permanently retires deleted user identities; keep the
+  // fixture authority actors stable across resets.
   await db.delete(tenants).where(inArray(tenants.id, fixtureTenantIds));
   await db.execute(
     sql`DELETE FROM audit_events WHERE tenant_id IN (${sql.join(

@@ -812,6 +812,98 @@ BEGIN
       AS 'BEGIN PERFORM set_config(''steward.lifecycle_wrapper'', ''v1'', true); RETURN QUERY SELECT * FROM public.steward_platform_delete_user_v2(p_user_id); PERFORM set_config(''steward.lifecycle_wrapper'', '''', true); END'
     $ddl$;
     EXECUTE $ddl$
+      CREATE OR REPLACE FUNCTION steward_bootstrap.platform_provision_user(
+        p_email text,
+        p_email_verified boolean,
+        p_name text,
+        p_custom_metadata jsonb
+      )
+      RETURNS TABLE (user_id uuid, is_new boolean)
+      LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog
+      AS 'BEGIN
+  RETURN QUERY SELECT * FROM public.steward_platform_provision_user_v1(
+    p_email, p_email_verified, p_name, p_custom_metadata
+  );
+END'
+    $ddl$;
+    EXECUTE $ddl$
+      CREATE OR REPLACE FUNCTION steward_bootstrap.platform_user_identity(p_user_id uuid)
+      RETURNS jsonb
+      LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog
+      AS 'SELECT public.steward_platform_user_identity_v1(p_user_id)'
+    $ddl$;
+    EXECUTE $ddl$
+      CREATE OR REPLACE FUNCTION steward_bootstrap.tenant_set_user_deactivation(
+        p_tenant_id text,
+        p_actor_id uuid,
+        p_user_id uuid,
+        p_deactivated boolean
+      )
+      RETURNS TABLE (user_id uuid, deactivated_at timestamptz, tokens_revoked_before bigint)
+      LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog
+      AS 'DECLARE
+  actor_role text;
+  target_role text;
+  other_tenant_count bigint;
+  other_active_owner_count bigint;
+  authoritative_issued_before bigint;
+BEGIN
+  IF NULLIF(current_setting(''steward.tenant_id'', true), '''') IS DISTINCT FROM p_tenant_id
+     OR NULLIF(current_setting(''steward.user_id'', true), '''') IS DISTINCT FROM p_actor_id::text
+     OR p_tenant_id ~* ''^(default|platform|system|personal-|eth:|solana:|t-)'' THEN
+    RAISE EXCEPTION ''tenant lifecycle authority denied'' USING ERRCODE = ''42501'';
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended(''platform_user_account_'' || p_user_id::text, 0));
+  PERFORM pg_advisory_xact_lock(hashtextextended(''tenant_owner_lifecycle_'' || p_tenant_id, 0));
+  SELECT membership.role INTO actor_role
+  FROM public.user_tenants membership
+  JOIN public.users actor ON actor.id = membership.user_id
+  WHERE membership.tenant_id = p_tenant_id
+    AND membership.user_id = p_actor_id
+    AND actor.deactivated_at IS NULL;
+  IF actor_role IS NULL OR actor_role NOT IN (''owner'', ''admin'') THEN
+    RAISE EXCEPTION ''tenant admin access required'' USING ERRCODE = ''42501'';
+  END IF;
+  SELECT membership.role INTO target_role
+  FROM public.user_tenants membership
+  WHERE membership.tenant_id = p_tenant_id AND membership.user_id = p_user_id;
+  IF target_role IS NULL THEN
+    RAISE EXCEPTION ''user not found in tenant'' USING ERRCODE = ''P0002'';
+  END IF;
+  SELECT count(*) INTO other_tenant_count
+  FROM public.user_tenants membership
+  WHERE membership.user_id = p_user_id
+    AND membership.tenant_id <> p_tenant_id
+    AND membership.tenant_id <> ''personal-'' || p_user_id::text;
+  IF other_tenant_count > 0 THEN
+    RAISE EXCEPTION ''tenant dashboard lifecycle changes are limited to users without other tenant memberships''
+      USING ERRCODE = ''23514'';
+  END IF;
+  IF p_deactivated AND target_role = ''owner'' THEN
+    SELECT count(*) INTO other_active_owner_count
+    FROM public.user_tenants membership
+    JOIN public.users owner_user ON owner_user.id = membership.user_id
+    WHERE membership.tenant_id = p_tenant_id
+      AND membership.role = ''owner''
+      AND membership.user_id <> p_user_id
+      AND owner_user.deactivated_at IS NULL;
+    IF other_active_owner_count < 1 THEN
+      RAISE EXCEPTION ''cannot deactivate the sole owner'' USING ERRCODE = ''23514'';
+    END IF;
+  END IF;
+  authoritative_issued_before := floor(extract(epoch FROM clock_timestamp()))::bigint + 1;
+  RETURN QUERY
+  UPDATE public.users target
+  SET deactivated_at = CASE WHEN p_deactivated THEN now() ELSE NULL END,
+      tokens_revoked_before = GREATEST(
+        target.tokens_revoked_before, authoritative_issued_before
+      ),
+      updated_at = now()
+  WHERE target.id = p_user_id
+  RETURNING target.id, target.deactivated_at, target.tokens_revoked_before;
+END'
+    $ddl$;
+    EXECUTE $ddl$
       CREATE OR REPLACE FUNCTION steward_bootstrap.platform_personal_tenant_delete(
         p_tenant_id text, p_execute boolean DEFAULT false
       )
@@ -971,6 +1063,7 @@ CREATE OR REPLACE FUNCTION public.steward_guard_personal_membership_write()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   reserved_kind text;
+  is_default_guest_promotion boolean;
 BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('platform_user_account_' || NEW.user_id::text, 0)
@@ -978,8 +1071,21 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('tenant_owner_lifecycle_' || NEW.tenant_id, 0)
   );
+  is_default_guest_promotion := (
+    TG_OP = 'UPDATE'
+    AND lower(OLD.tenant_id) = 'default'
+    AND NEW.tenant_id = OLD.tenant_id
+    AND NEW.user_id = OLD.user_id
+    AND OLD.role = 'guest'
+    AND NEW.role = 'member'
+    AND EXISTS (
+      SELECT 1 FROM public.users u
+      WHERE u.id = NEW.user_id AND u.is_guest = false AND u.deactivated_at IS NULL
+    )
+  );
   IF TG_OP = 'UPDATE'
     AND public.steward_is_reserved_tenant_id(OLD.tenant_id)
+    AND NOT is_default_guest_promotion
     AND (
     NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
     OR NEW.user_id IS DISTINCT FROM OLD.user_id
@@ -994,7 +1100,7 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'Inactive user cannot own a tenant' USING ERRCODE = '23514';
   END IF;
-  IF reserved_kind = 'fixed' AND NOT COALESCE((
+  IF reserved_kind = 'fixed' AND NOT is_default_guest_promotion AND NOT COALESCE((
     lower(NEW.tenant_id) = 'default'
     AND NEW.role IN ('member', 'guest')
     AND NEW.user_id::text = NULLIF(current_setting('steward.user_id', true), '')

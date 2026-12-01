@@ -105,13 +105,16 @@ export async function seedFixture(
     { id: F.TENANT, name: "Appr", apiKeyHash: "h" },
     { id: F.TENANT_B, name: "B", apiKeyHash: "h2" },
   ]);
-  await db.insert(users).values([
-    { id: F.GRANTOR, email: "g@t.test" },
-    { id: F.APPROVER, email: "approver@t.test" },
-    { id: F.APPROVER_2, email: "approver2@t.test" },
-    { id: F.APPROVER_3, email: "approver3@t.test" },
-    { id: F.AGENT_OWNER, email: "owner@t.test" },
-  ]);
+  await db
+    .insert(users)
+    .values([
+      { id: F.GRANTOR, email: "g@t.test" },
+      { id: F.APPROVER, email: "approver@t.test" },
+      { id: F.APPROVER_2, email: "approver2@t.test" },
+      { id: F.APPROVER_3, email: "approver3@t.test" },
+      { id: F.AGENT_OWNER, email: "owner@t.test" },
+    ])
+    .onConflictDoNothing();
   await db.insert(userTenants).values([
     { userId: F.APPROVER, tenantId: F.TENANT, role: "member" },
     { userId: F.APPROVER_2, tenantId: F.TENANT, role: "admin" },

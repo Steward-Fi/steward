@@ -42,22 +42,22 @@ describe("user wallet creation webhooks", () => {
       await client.close();
     });
 
-    await getDb().insert(users).values({
-      id: USER_ID,
-      walletAddress: USER_ADDRESS,
-      walletChain: "ethereum",
-    });
-    await getDb()
-      .insert(tenants)
-      .values({
+    await getDb().transaction(async (tx) => {
+      await tx.insert(users).values({
+        id: USER_ID,
+        walletAddress: USER_ADDRESS,
+        walletChain: "ethereum",
+      });
+      await tx.insert(tenants).values({
         id: PERSONAL_TENANT_ID,
         name: "User Wallet Personal Tenant",
         apiKeyHash: `hash-${PERSONAL_TENANT_ID}`,
       });
-    await getDb().insert(userTenants).values({
-      userId: USER_ID,
-      tenantId: PERSONAL_TENANT_ID,
-      role: "owner",
+      await tx.insert(userTenants).values({
+        userId: USER_ID,
+        tenantId: PERSONAL_TENANT_ID,
+        role: "owner",
+      });
     });
 
     ({ createSessionToken } = await import("../routes/auth"));
