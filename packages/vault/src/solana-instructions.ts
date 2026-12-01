@@ -5,6 +5,12 @@ import {
   type VersionedMessage,
   VersionedTransaction,
 } from "@solana/web3.js";
+import {
+  decodeJupiterSwapInstruction,
+  JUPITER_V6_PROGRAM_ID,
+  ORCA_WHIRLPOOL_PROGRAM_ID,
+  WRAPPED_SOL_MINT,
+} from "./solana-jupiter";
 
 /**
  * Solana instruction-level transaction parser.
@@ -53,7 +59,7 @@ export const ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTN
 /** Compute Budget program (no value movement; safe to recognise but carries no policy fields). */
 export const COMPUTE_BUDGET_PROGRAM_ID = "ComputeBudget111111111111111111111111111111";
 /** Memo program v2 (no value movement). */
-export const MEMO_PROGRAM_ID = "MemoSq4gq4ko9d4Cu9d4mGmFEKQ8L7sBoP7HfHGv5";
+export const MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 
 const SPL_TOKEN_PROGRAM_IDS = new Set<string>([TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]);
 const COMPUTE_BUDGET_MAX_UNIT_LIMIT = 1_400_000;
@@ -79,13 +85,18 @@ export type SolanaInstructionType =
   | "spl-token:MintTo"
   | "spl-token:MintToChecked"
   | "spl-token:CloseAccount"
+  | "spl-token:SyncNative"
   | "spl-token:InitializeAccount3"
   // Recognised but value-neutral
   | "compute-budget:SetComputeUnitLimit"
   | "compute-budget:SetComputeUnitPrice"
   | "compute-budget"
   | "memo"
-  | "associated-token-account:Create";
+  | "associated-token-account:Create"
+  | "associated-token-account:CreateIdempotent"
+  // Jupiter v6 swaps (verified Whirlpool legs)
+  | "jupiter:RouteV2"
+  | "jupiter:SharedAccountsRouteV2";
 
 /**
  * A single decoded instruction. `fields` is a flat, JSON-serialisable bag of the
@@ -120,6 +131,45 @@ export interface TokenTransferSummary {
   programId: string;
 }
 
+export interface ParsedSwapSummary {
+  /** Swap router program ID (e.g. Jupiter v6). */
+  programId: string;
+  /** Decoded swap instruction variant. */
+  instructionType: "jupiter:RouteV2" | "jupiter:SharedAccountsRouteV2";
+  /** Verified owner / transfer authority pubkey. */
+  owner: string;
+  /** Input token mint address. */
+  inputMint: string;
+  /** Output token mint address. */
+  outputMint: string;
+  /** Source token account debited by the swap. */
+  sourceTokenAccount: string;
+  /** Destination token account credited by the swap. */
+  destinationTokenAccount: string;
+  /** Exact input base units (decimal string). */
+  inputAmount: string;
+  /** Quoted output base units before slippage (decimal string). */
+  quotedOutput: string;
+  /** Integer-ceiling minimum output floor (decimal string). */
+  minimumOutput: string;
+  /** Slippage tolerance in basis points. */
+  slippageBps: number;
+  /** Number of verified route legs. */
+  legCount: number;
+  /** Verified AMM venues executed by the swap. */
+  venues: string[];
+}
+
+export interface ParseSolanaTransactionOptions {
+  /**
+   * Trusted server-resolved Address Lookup Table account arrays keyed by
+   * base58 table address. Callers MUST load these from verified RPC state and
+   * NEVER from untrusted request bodies. When omitted, any v0 lookup-table
+   * account reference fails closed as unparsed.
+   */
+  lookupTables?: Readonly<Record<string, readonly string[]>>;
+}
+
 export interface ParsedTransactionSummary {
   /** True when EVERY instruction decoded confidently. Callers must require this. */
   fullyParsed: boolean;
@@ -141,6 +191,8 @@ export interface ParsedTransactionSummary {
   lamportRecipients: string[];
   /** All SPL token transfers (Transfer + TransferChecked). */
   tokenTransfers: TokenTransferSummary[];
+  /** Verified DEX swap instructions (e.g. Jupiter route_v2). */
+  swaps: ParsedSwapSummary[];
   /** Reasons for any unparsed instructions (for diagnostics / audit). */
   unparsedReasons: string[];
 }
@@ -276,15 +328,98 @@ function getStaticAccountKeys(message: VersionedMessage): PublicKey[] {
   return legacyKeys ?? [];
 }
 
+interface AddressTableLookupLike {
+  accountKey: PublicKey;
+  writableIndexes: number[];
+  readonlyIndexes: number[];
+}
+
+function getAddressTableLookups(message: VersionedMessage): AddressTableLookupLike[] {
+  const lookups = (message as { addressTableLookups?: AddressTableLookupLike[] })
+    .addressTableLookups;
+  return Array.isArray(lookups) ? lookups : [];
+}
+
 function numLookupAccounts(message: VersionedMessage): number {
-  const lookups = (
-    message as { addressTableLookups?: { writableIndexes: number[]; readonlyIndexes: number[] }[] }
-  ).addressTableLookups;
-  if (!Array.isArray(lookups)) return 0;
-  return lookups.reduce(
+  return getAddressTableLookups(message).reduce(
     (acc, l) => acc + (l.writableIndexes?.length ?? 0) + (l.readonlyIndexes?.length ?? 0),
     0,
   );
+}
+
+/**
+ * Extract the distinct base58 Address Lookup Table addresses referenced by a
+ * serialized Solana transaction. Returns an empty array for legacy messages
+ * or v0 messages with no address table lookups.
+ */
+export function extractSolanaLookupTableAddresses(serialized: string): string[] {
+  const { message } = deserializeSolanaMessage(serialized);
+  const lookups = getAddressTableLookups(message);
+  if (lookups.length === 0) return [];
+  return Array.from(new Set(lookups.map((lookup) => lookup.accountKey.toBase58())));
+}
+
+function resolveAccountKeysWithLookups(
+  message: VersionedMessage,
+  lookupTables?: Readonly<Record<string, readonly string[]>>,
+): { accountKeys: PublicKey[]; lookupError?: string } {
+  const staticKeys = getStaticAccountKeys(message);
+  const lookups = getAddressTableLookups(message);
+  if (lookups.length === 0 || !lookupTables) {
+    return { accountKeys: staticKeys };
+  }
+
+  const writableKeys: PublicKey[] = [];
+  const readonlyKeys: PublicKey[] = [];
+
+  for (const lookup of lookups) {
+    const tableAddress = lookup.accountKey.toBase58();
+    const entries = lookupTables[tableAddress];
+    if (!Array.isArray(entries)) {
+      return {
+        accountKeys: staticKeys,
+        lookupError: `missing resolved address lookup table ${tableAddress}`,
+      };
+    }
+
+    for (const idx of lookup.writableIndexes ?? []) {
+      const addr = entries[idx];
+      if (typeof addr !== "string") {
+        return {
+          accountKeys: staticKeys,
+          lookupError: `address lookup table ${tableAddress} writable index ${idx} out of range`,
+        };
+      }
+      try {
+        writableKeys.push(new PublicKey(addr));
+      } catch {
+        return {
+          accountKeys: staticKeys,
+          lookupError: `address lookup table ${tableAddress} contains invalid pubkey at index ${idx}`,
+        };
+      }
+    }
+
+    for (const idx of lookup.readonlyIndexes ?? []) {
+      const addr = entries[idx];
+      if (typeof addr !== "string") {
+        return {
+          accountKeys: staticKeys,
+          lookupError: `address lookup table ${tableAddress} readonly index ${idx} out of range`,
+        };
+      }
+      try {
+        readonlyKeys.push(new PublicKey(addr));
+      } catch {
+        return {
+          accountKeys: staticKeys,
+          lookupError: `address lookup table ${tableAddress} contains invalid pubkey at index ${idx}`,
+        };
+      }
+    }
+  }
+
+  return { accountKeys: [...staticKeys, ...writableKeys, ...readonlyKeys] };
 }
 
 const POLICY_SUPPORTED_INSTRUCTION_TYPES = new Set<SolanaInstructionType>([
@@ -292,20 +427,51 @@ const POLICY_SUPPORTED_INSTRUCTION_TYPES = new Set<SolanaInstructionType>([
   "system:CreateAccount",
   "spl-token:Transfer",
   "spl-token:TransferChecked",
+  "spl-token:SyncNative",
   "compute-budget:SetComputeUnitLimit",
   "compute-budget:SetComputeUnitPrice",
   "compute-budget",
   "memo",
+  "associated-token-account:CreateIdempotent",
+  "jupiter:RouteV2",
+  "jupiter:SharedAccountsRouteV2",
 ]);
 
-function failClosedPolicyReason(instructionType: SolanaInstructionType | undefined): string | null {
-  if (!instructionType || POLICY_SUPPORTED_INSTRUCTION_TYPES.has(instructionType)) return null;
+function failClosedPolicyReason(
+  ix: ParsedInstruction,
+  context: { feePayer?: string; hasQualifiedSwap: boolean },
+): string | null {
+  const { instructionType } = ix;
+  if (!instructionType) return null;
+  if (instructionType === "spl-token:CloseAccount") {
+    // Allow closing a temporary wrapped-SOL ATA ONLY as part of a verified swap
+    // when rent/balance refunds strictly back to the vault wallet itself.
+    if (
+      context.hasQualifiedSwap &&
+      context.feePayer !== undefined &&
+      ix.fields.owner === context.feePayer &&
+      ix.fields.destination === context.feePayer
+    ) {
+      return null;
+    }
+    return `${instructionType} is decoded but not supported by the Solana policy envelope; refusing to sign without blind-signing opt-in`;
+  }
+  if (instructionType === "associated-token-account:CreateIdempotent") {
+    if (context.feePayer !== undefined && ix.fields.owner === context.feePayer) {
+      return null;
+    }
+    return `${instructionType} for a non-fee-payer owner is not supported by the Solana policy envelope; refusing to sign without blind-signing opt-in`;
+  }
+  if (POLICY_SUPPORTED_INSTRUCTION_TYPES.has(instructionType)) return null;
   return `${instructionType} is decoded but not supported by the Solana policy envelope; refusing to sign without blind-signing opt-in`;
 }
 
-function markUnsupportedPolicyInstruction(ix: ParsedInstruction): ParsedInstruction {
+function markUnsupportedPolicyInstruction(
+  ix: ParsedInstruction,
+  context: { feePayer?: string; hasQualifiedSwap: boolean },
+): ParsedInstruction {
   if (ix.unparsed) return ix;
-  const reason = failClosedPolicyReason(ix.instructionType);
+  const reason = failClosedPolicyReason(ix, context);
   return reason ? { ...ix, unparsed: true, reason } : ix;
 }
 
@@ -597,6 +763,7 @@ const TOKEN_IX = {
   ApproveChecked: 13,
   MintToChecked: 14,
   BurnChecked: 15,
+  SyncNative: 17,
   InitializeAccount3: 18,
 } as const;
 
@@ -762,6 +929,17 @@ function decodeTokenInstruction(
         },
       });
     }
+    case TOKEN_IX.SyncNative: {
+      // u8 disc (17), no payload. accounts: [account]
+      if (data.length !== 1) return unparsed("token SyncNative unexpected data length");
+      if (accounts.length < 1) return unparsed("token SyncNative missing account");
+      return base({
+        instructionType: "spl-token:SyncNative",
+        fields: {
+          account: accounts[0].toBase58(),
+        },
+      });
+    }
     case TOKEN_IX.InitializeAccount3: {
       // u8 disc + pubkey owner (32 bytes). accounts: [account, mint]
       if (data.length < 33) return unparsed("token InitializeAccount3 data too short");
@@ -781,6 +959,55 @@ function decodeTokenInstruction(
   }
 }
 
+function decodeAssociatedTokenInstruction(
+  index: number,
+  data: Uint8Array,
+  accounts: PublicKey[],
+): ParsedInstruction {
+  const unparsed = (reason: string): ParsedInstruction => ({
+    programId: ASSOCIATED_TOKEN_PROGRAM_ID,
+    index,
+    unparsed: true,
+    reason,
+    fields: {},
+  });
+
+  if (data.length !== 1 || data[0] !== 1) {
+    return unparsed("only associated-token-account CreateIdempotent (0x01) is supported");
+  }
+  if (accounts.length < 6) {
+    return unparsed("associated-token-account CreateIdempotent missing accounts");
+  }
+  const [payer, ata, owner, mint, systemProgram, tokenProgram] = accounts;
+  if (systemProgram.toBase58() !== SYSTEM_PROGRAM_ID) {
+    return unparsed("associated-token-account CreateIdempotent invalid system program");
+  }
+  if (!SPL_TOKEN_PROGRAM_IDS.has(tokenProgram.toBase58())) {
+    return unparsed("associated-token-account CreateIdempotent invalid token program");
+  }
+  const [expectedAta] = PublicKey.findProgramAddressSync(
+    [owner.toBuffer(), tokenProgram.toBuffer(), mint.toBuffer()],
+    new PublicKey(ASSOCIATED_TOKEN_PROGRAM_ID),
+  );
+  if (expectedAta.toBase58() !== ata.toBase58()) {
+    return unparsed("associated-token-account CreateIdempotent PDA mismatch");
+  }
+
+  return {
+    programId: ASSOCIATED_TOKEN_PROGRAM_ID,
+    index,
+    instructionType: "associated-token-account:CreateIdempotent",
+    unparsed: false,
+    fields: {
+      payer: payer.toBase58(),
+      ata: ata.toBase58(),
+      owner: owner.toBase58(),
+      mint: mint.toBase58(),
+      tokenProgram: tokenProgram.toBase58(),
+    },
+  };
+}
+
 // ─── Top-level parse ─────────────────────────────────────────────────────────
 
 /**
@@ -790,31 +1017,39 @@ function decodeTokenInstruction(
  * cannot be deserialized into a transaction at all (which callers must also treat
  * as fail-closed).
  */
-export function parseSolanaTransaction(serialized: string): ParsedTransactionSummary {
+export function parseSolanaTransaction(
+  serialized: string,
+  options?: ParseSolanaTransactionOptions,
+): ParsedTransactionSummary {
   const { message, version } = deserializeSolanaMessage(serialized);
-  const accountKeys = getStaticAccountKeys(message);
+  const { accountKeys, lookupError } = resolveAccountKeysWithLookups(
+    message,
+    options?.lookupTables,
+  );
+  const feePayer = accountKeys.length > 0 ? accountKeys[0].toBase58() : undefined;
   const instructions = normalizeInstructions(message);
   const lookupCount = numLookupAccounts(message);
 
   const parsed: ParsedInstruction[] = instructions.map((ix, index) => {
-    // Resolve program id from static keys; lookup-table program ids are not
-    // resolvable here, so treat as undecodable.
+    // Resolve program id from resolved keys; missing lookup tables remain
+    // fail-closed.
     if (ix.programIdIndex < 0 || ix.programIdIndex >= accountKeys.length) {
       return {
         programId: "<unknown>",
         index,
         unparsed: true,
         reason:
-          lookupCount > 0
+          lookupError ??
+          (lookupCount > 0
             ? "program id resolves through an address lookup table and cannot be verified"
-            : "program id index out of range",
+            : "program id index out of range"),
         fields: {},
       };
     }
     const programId = accountKeys[ix.programIdIndex].toBase58();
 
-    // Resolve instruction account pubkeys from static keys. If any index points
-    // into lookup-table space, we cannot verify it — fail closed.
+    // Resolve instruction account pubkeys. If any index points into an
+    // unresolved lookup-table space, fail closed.
     const accounts: PublicKey[] = [];
     let outOfRange = false;
     for (const accIdx of ix.accountKeyIndexes) {
@@ -830,9 +1065,10 @@ export function parseSolanaTransaction(serialized: string): ParsedTransactionSum
         index,
         unparsed: true,
         reason:
-          lookupCount > 0
+          lookupError ??
+          (lookupCount > 0
             ? "instruction references an address-lookup-table account that cannot be verified"
-            : "instruction account index out of range",
+            : "instruction account index out of range"),
         fields: {},
       };
     }
@@ -843,11 +1079,17 @@ export function parseSolanaTransaction(serialized: string): ParsedTransactionSum
     if (SPL_TOKEN_PROGRAM_IDS.has(programId)) {
       return decodeTokenInstruction(programId, index, ix.data, accounts);
     }
+    if (programId === ASSOCIATED_TOKEN_PROGRAM_ID) {
+      return decodeAssociatedTokenInstruction(index, ix.data, accounts);
+    }
     if (programId === COMPUTE_BUDGET_PROGRAM_ID) {
       return decodeComputeBudgetInstruction(index, ix.data);
     }
     if (programId === MEMO_PROGRAM_ID) {
       return { programId, index, instructionType: "memo", unparsed: false, fields: {} };
+    }
+    if (programId === JUPITER_V6_PROGRAM_ID) {
+      return decodeJupiterSwapInstruction(index, ix.data, accounts, feePayer);
     }
 
     // Unknown program id → NEVER safe. Fail closed.
@@ -860,7 +1102,35 @@ export function parseSolanaTransaction(serialized: string): ParsedTransactionSum
     };
   });
 
-  return summarize(parsed.map(markUnsupportedPolicyInstruction), version, accountKeys);
+  const swapInstructions = parsed.filter(
+    (ix) =>
+      !ix.unparsed &&
+      (ix.instructionType === "jupiter:RouteV2" ||
+        ix.instructionType === "jupiter:SharedAccountsRouteV2"),
+  );
+  const hasSingleQualifiedSwap = swapInstructions.length === 1;
+
+  // Fail closed if a single transaction attempts to stack multiple swap instructions.
+  const swapValidated = parsed.map((ix) => {
+    if (
+      swapInstructions.length > 1 &&
+      !ix.unparsed &&
+      (ix.instructionType === "jupiter:RouteV2" ||
+        ix.instructionType === "jupiter:SharedAccountsRouteV2")
+    ) {
+      return {
+        ...ix,
+        unparsed: true,
+        reason: "multiple Jupiter swap instructions in a single transaction are unsupported",
+      };
+    }
+    return markUnsupportedPolicyInstruction(ix, {
+      feePayer,
+      hasQualifiedSwap: hasSingleQualifiedSwap,
+    });
+  });
+
+  return summarize(swapValidated, version, accountKeys);
 }
 
 function summarize(
@@ -871,6 +1141,7 @@ function summarize(
   let totalLamports = 0n;
   const lamportRecipients: string[] = [];
   const tokenTransfers: TokenTransferSummary[] = [];
+  const swaps: ParsedSwapSummary[] = [];
   const unparsedReasons: string[] = [];
 
   for (const ix of instructions) {
@@ -906,16 +1177,67 @@ function summarize(
         programId: ix.programId,
       });
     }
+    if (
+      ix.instructionType === "jupiter:RouteV2" ||
+      ix.instructionType === "jupiter:SharedAccountsRouteV2"
+    ) {
+      const venuesRaw = typeof ix.fields.venues === "string" ? ix.fields.venues : "";
+      swaps.push({
+        programId: ix.programId,
+        instructionType: ix.instructionType,
+        owner: String(ix.fields.owner),
+        inputMint: String(ix.fields.inputMint),
+        outputMint: String(ix.fields.outputMint),
+        sourceTokenAccount: String(ix.fields.sourceTokenAccount),
+        destinationTokenAccount: String(ix.fields.destinationTokenAccount),
+        inputAmount: String(ix.fields.inputAmount),
+        quotedOutput: String(ix.fields.quotedOutput),
+        minimumOutput: String(ix.fields.minimumOutput),
+        slippageBps: Number(ix.fields.slippageBps),
+        legCount: Number(ix.fields.legCount),
+        venues: venuesRaw ? venuesRaw.split(",") : [],
+      });
+    }
+  }
+
+  // Enforce strict SOL-wrapping accounting whenever a swap is present:
+  // - If a WSOL-input swap has a native System transfer, it may only fund the
+  //   swap's source WSOL token account for the exact swap input amount.
+  // - A non-WSOL swap must not hide unrelated native SOL transfers or extra
+  //   standalone SPL transfers in the same transaction.
+  if (swaps.length === 1 && unparsedReasons.length === 0) {
+    const swap = swaps[0];
+    if (tokenTransfers.length > 0) {
+      unparsedReasons.push(
+        "unexpected standalone SPL token transfer combined with Jupiter swap instruction",
+      );
+    } else if (swap.inputMint === WRAPPED_SOL_MINT) {
+      const hasNonSourceRecipient = lamportRecipients.some(
+        (recipient) => recipient !== swap.sourceTokenAccount,
+      );
+      if (hasNonSourceRecipient) {
+        unparsedReasons.push(
+          "native SOL transfer inside Jupiter WSOL swap targets an account other than the swap source ATA",
+        );
+      } else if (totalLamports > 0n && totalLamports !== BigInt(swap.inputAmount)) {
+        unparsedReasons.push(
+          `wrapped SOL transfer (${totalLamports.toString()}) does not match Jupiter swap inputAmount (${swap.inputAmount})`,
+        );
+      }
+    } else if (totalLamports > 0n) {
+      unparsedReasons.push("unexpected native SOL transfer combined with non-WSOL Jupiter swap");
+    }
   }
 
   return {
-    fullyParsed: instructions.every((ix) => !ix.unparsed),
+    fullyParsed: instructions.every((ix) => !ix.unparsed) && unparsedReasons.length === 0,
     version,
     feePayer: accountKeys.length > 0 ? accountKeys[0].toBase58() : undefined,
     instructions,
     totalLamports: totalLamports.toString(),
     lamportRecipients,
     tokenTransfers,
+    swaps,
     unparsedReasons,
   };
 }
@@ -925,6 +1247,7 @@ function summarize(
 export interface DerivedSolanaPolicyFields {
   /**
    * Authoritative primary recipient for policy evaluation:
+   * - verified Jupiter swap → Jupiter v6 program ID
    * - native SOL transfer → the SOL recipient
    * - otherwise, the first token transfer destination
    * - otherwise undefined (e.g. pure close/burn) — caller decides.
@@ -932,13 +1255,14 @@ export interface DerivedSolanaPolicyFields {
   to?: string;
   /**
    * Authoritative value (uint string):
+   * - verified Jupiter swap → exact input base units
    * - native SOL transfers → total lamports
    * - token-only transactions → total token base-units of the (single) mint
    */
   value: string;
   /** True when this transaction moves native SOL. */
   movesNativeSol: boolean;
-  /** Distinct mints touched by token transfers. */
+  /** Distinct mints touched by token transfers and verified swaps. */
   mints: string[];
   /** All program ids referenced (for allowed-program style policy). */
   programIds: string[];
@@ -950,20 +1274,41 @@ export interface DerivedSolanaPolicyFields {
  * Collapse a parsed transaction into the single (to, value) envelope the policy
  * engine evaluates, plus the auxiliary fields a Solana-aware policy needs.
  *
- * Precedence: native SOL movement defines (to, value). If there is no native SOL
- * movement but there are token transfers, the first token transfer's destination
- * and the summed token amount define the envelope. This keeps spending-limit /
- * approved-address policies meaningful for the dominant economic effect.
+ * Precedence: verified swap defines (to=JUP6, value=inputAmount). Otherwise,
+ * native SOL movement defines (to, value). If there is no native SOL movement
+ * but there are token transfers, the first token transfer's destination and the
+ * summed token amount define the envelope.
  */
 export function deriveSolanaPolicyFields(
   summary: ParsedTransactionSummary,
 ): DerivedSolanaPolicyFields {
-  const programIds = Array.from(new Set(summary.instructions.map((ix) => ix.programId)));
-  const mints = Array.from(
-    new Set(
-      summary.tokenTransfers.map((t) => t.mint).filter((m): m is string => typeof m === "string"),
-    ),
+  const programIds = Array.from(
+    new Set([
+      ...summary.instructions.map((ix) => ix.programId),
+      ...(summary.swaps.length > 0 ? [ORCA_WHIRLPOOL_PROGRAM_ID] : []),
+    ]),
   );
+  const mints = Array.from(
+    new Set([
+      ...summary.tokenTransfers
+        .map((t) => t.mint)
+        .filter((m): m is string => typeof m === "string"),
+      ...summary.swaps.flatMap((swap) => [swap.inputMint, swap.outputMint]),
+    ]),
+  );
+
+  if (summary.swaps.length === 1) {
+    const swap = summary.swaps[0];
+    return {
+      to: swap.programId,
+      value: swap.inputAmount,
+      movesNativeSol: swap.inputMint === WRAPPED_SOL_MINT,
+      mints,
+      programIds,
+      fullyParsed: summary.fullyParsed,
+      summary,
+    };
+  }
 
   const movesNativeSol = summary.lamportRecipients.length > 0 || summary.totalLamports !== "0";
 
