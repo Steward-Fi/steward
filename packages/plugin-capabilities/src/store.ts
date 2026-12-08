@@ -646,8 +646,8 @@ export class GrantExistsError extends Error {
 
 /** true if `expiresAt` is set and at/before `now` (expired). null = never. */
 export function isExpired(expiresAt: Date | string | null, now: Date): boolean {
-  if (!expiresAt) return false;
+  if (expiresAt === null) return false;
   const t = expiresAt instanceof Date ? expiresAt.getTime() : Date.parse(expiresAt);
-  if (!Number.isFinite(t)) return false;
+  if (!Number.isFinite(t)) return true;
   return t <= now.getTime();
 }
