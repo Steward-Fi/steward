@@ -84,6 +84,7 @@ import {
 import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import {
   applyUserWalletDefaults,
+  buildUserWalletDefaultPolicies,
   generateMnemonic,
   getUserWallet,
   isValidMnemonic,
@@ -91,7 +92,6 @@ import {
   provisionRecoverableUserWallet,
   provisionUserWallet,
   restoreRecoverableUserWallet,
-  USER_WALLET_DEFAULT_POLICIES,
   Vault,
 } from "@stwd/vault";
 import bs58 from "bs58";
@@ -106,6 +106,7 @@ import {
 import {
   continueWithTenantDatabase,
   priceOracle,
+  redactRpcMessage,
   sanitizeErrorMessage,
   setNoStoreHeaders,
   verifySessionToken,
@@ -3969,13 +3970,15 @@ user.get("/me/account", async (c) => {
       getMonthlySpend(wallet.id),
       activeVault.getBalance(personalTenant, wallet.id, chainId).catch((error: unknown) => ({
         unavailable: true as const,
-        reason: error instanceof Error ? error.message : "Balance unavailable",
+        reason: redactRpcMessage(error instanceof Error ? error.message : "Balance unavailable"),
       })),
       activeVault
         .getTokenBalances(personalTenant, wallet.id, chainId, customTokens)
         .catch((error) => ({
           unavailable: true as const,
-          reason: error instanceof Error ? error.message : "Token balances unavailable",
+          reason: redactRpcMessage(
+            error instanceof Error ? error.message : "Token balances unavailable",
+          ),
         })),
       readTenantGasSponsorshipConfig(personalTenant),
     ]);
@@ -4545,7 +4548,7 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
         if (!adoptedAgent) throw new Error("Claim target authority no longer matches lifecycle");
         await tx.delete(policies).where(eq(policies.agentId, targetAgentId));
         await tx.insert(policies).values(
-          USER_WALLET_DEFAULT_POLICIES.map((policy) => ({
+          buildUserWalletDefaultPolicies().map((policy) => ({
             id:
               walletIndex.value === 0
                 ? `${policy.id}-${userId}`
@@ -5632,7 +5635,7 @@ user.post("/me/wallet/sign", async (c) => {
   const storedPolicies = await db.select().from(policies).where(eq(policies.agentId, agentId));
 
   const policySet: PolicyRule[] =
-    storedPolicies.length > 0 ? storedPolicies.map(toPolicyRule) : USER_WALLET_DEFAULT_POLICIES;
+    storedPolicies.length > 0 ? storedPolicies.map(toPolicyRule) : buildUserWalletDefaultPolicies();
 
   let completedResult: { txId: string; txHash: string } | undefined;
 
@@ -5841,7 +5844,7 @@ user.get("/me/wallet/policies", async (c) => {
     // No wallet yet — return the defaults so the user can preview them
     return c.json<ApiResponse<PolicyRule[]>>({
       ok: true,
-      data: USER_WALLET_DEFAULT_POLICIES,
+      data: buildUserWalletDefaultPolicies(),
     });
   }
 
@@ -5849,7 +5852,7 @@ user.get("/me/wallet/policies", async (c) => {
   const storedPolicies = await db.select().from(policies).where(eq(policies.agentId, wallet.id));
 
   const activePolicies: PolicyRule[] =
-    storedPolicies.length > 0 ? storedPolicies.map(toPolicyRule) : USER_WALLET_DEFAULT_POLICIES;
+    storedPolicies.length > 0 ? storedPolicies.map(toPolicyRule) : buildUserWalletDefaultPolicies();
 
   return c.json<ApiResponse<PolicyRule[]>>({ ok: true, data: activePolicies });
 });

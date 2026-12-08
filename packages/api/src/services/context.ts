@@ -58,7 +58,7 @@ import type { Vault } from "@stwd/vault";
 import { WebhookDispatcher } from "@stwd/webhooks";
 import { and, eq, gte, sql } from "drizzle-orm";
 import type { Context, Next } from "hono";
-import { sanitizePublicError } from "./public-error";
+import { redactPublicRpcText, sanitizePublicError } from "./public-error";
 import { getConfiguredVault } from "./vault-factory";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -292,7 +292,25 @@ export function sanitizeErrorMessage(error: unknown): string {
   return sanitizePublicError(error);
 }
 
-export { PublicApiError } from "./public-error";
+export {
+  PublicApiError,
+  publicChainRpcNotConfiguredMessage,
+} from "./public-error";
+
+/**
+ * Redact every RPC endpoint the active vault may use (RPC_URL,
+ * STEWARD_EVM_RPC_URL_<chainId>, built-in defaults) plus any remaining URL by
+ * pattern. If the vault cannot be resolved, pattern-only redaction still runs.
+ */
+export function redactRpcMessage(text: string): string {
+  let urls: string[] = [];
+  try {
+    urls = vault.configuredRpcUrls();
+  } catch {
+    urls = [];
+  }
+  return redactPublicRpcText(text, urls);
+}
 export { extractRpcErrorMessage, isRpcError } from "./rpc-error";
 
 // ─── Environment ──────────────────────────────────────────────────────────────

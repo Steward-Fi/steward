@@ -26,6 +26,7 @@ import {
   policies,
   policyEngine,
   priceOracle,
+  redactRpcMessage,
   requireTenantLevel,
   safeJsonParse,
   sanitizeErrorMessage,
@@ -821,7 +822,7 @@ async function executeRpcIntent(row: typeof intents.$inferSelect) {
     };
   } catch (error) {
     throw new IntentExecutionError(
-      error instanceof Error ? error.message : "RPC intent execution failed",
+      redactRpcMessage(error instanceof Error ? error.message : "RPC intent execution failed"),
       502,
     );
   }
