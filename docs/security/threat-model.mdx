@@ -431,9 +431,25 @@ cannot be fixed today, and the removal condition.
   Removal condition: upstream publishes a fixed `image-size`; then bump the
   transitive pin and delete the `--ignore` flags in
   `.github/workflows/pr.yml`.
+- **zod 3.x (3.22.4 / 3.25.76) — GHSA-mrhx-c7xc-m3w5 (CVE-2023-54404,
+  uncontrolled memory growth in `$ZodArray` validation).** All first-party
+  workspace packages and Zod v4-compatible dependencies are pinned to patched
+  `zod >= 4.6.7`. Only three upstream Zod-v3-only dependencies
+  (`@synthetixio/synpress-*` dev E2E tooling, `@reown/appkit-wallet`, and
+  `@coinbase/cdp-sdk`) retain nested `zod@3.x` because Zod v3 is EOL with no
+  fixed 3.x release (`3.25.76` is final) and forcing Zod v4 into those packages
+  breaks their v3 API (e.g., `z.function().returns()`). The advisory itself
+  targets Zod v4's `$ZodArray` `handleArrayResult` path, which is patched across
+  the workspace. Removal condition: upstream `@synthetixio/synpress-*`,
+  `@reown/appkit-wallet`, and `@coinbase/cdp-sdk` migrate to Zod v4 (>= 4.6.6),
+  or GHSA-mrhx-c7xc-m3w5 narrows its affected range to `>= 4.0.0 < 4.6.6`; then
+  delete `--ignore CVE-2023-54404 --ignore GHSA-mrhx-c7xc-m3w5` from
+  `.github/workflows/pr.yml`.
 
 ## Changelog
 
 - 2026-04-24 — Initial version.
 - 2026-08-09 — Added Known accepted CVEs section (image-size, no fix
   available).
+- 2026-10-18 — Added Zod v3 EOL transitive exception for GHSA-mrhx-c7xc-m3w5
+  (all Zod v4 packages upgraded to >= 4.6.7).

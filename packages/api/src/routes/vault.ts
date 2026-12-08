@@ -2611,6 +2611,94 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
   }
 
   return withAgentSpendLock(agentId, async () => {
+    const idempotencyKey = c.req.header("Idempotency-Key");
+    if (isEvmSignRequest && idempotencyKey && executionPayloadDigest) {
+      const [priorAuthorization] = await db
+        .select({
+          requestId: executionAuthorizationNonces.requestId,
+          payloadDigest: executionAuthorizationNonces.payloadDigest,
+        })
+        .from(executionAuthorizationNonces)
+        .where(
+          and(
+            eq(executionAuthorizationNonces.tenantId, tenantId),
+            eq(executionAuthorizationNonces.agentId, agentId),
+            eq(executionAuthorizationNonces.idempotencyKey, idempotencyKey),
+          ),
+        )
+        .orderBy(desc(executionAuthorizationNonces.issuedAt))
+        .limit(1);
+      if (priorAuthorization) {
+        if (priorAuthorization.payloadDigest !== executionPayloadDigest) {
+          return c.json<ApiResponse>(
+            { ok: false, error: "Idempotency-Key was already used for a different transaction" },
+            409,
+          );
+        }
+        const [priorTransaction] = await db
+          .select({ status: transactions.status, txHash: transactions.txHash })
+          .from(transactions)
+          .where(
+            and(
+              eq(transactions.id, priorAuthorization.requestId),
+              eq(transactions.agentId, agentId),
+            ),
+          );
+        if (priorTransaction?.status === "outcome_unknown" && priorTransaction.txHash) {
+          if (
+            !(await completeNonSolanaAccountingEffects({
+              tenantId,
+              agentId,
+              txId: priorAuthorization.requestId,
+            }))
+          ) {
+            return accountingEffectsPendingResponse(
+              c,
+              priorAuthorization.requestId,
+              priorTransaction.status,
+            );
+          }
+          const response = externalBroadcastOutcomeUnknownResponse(
+            c,
+            new ExternalBroadcastOutcomeUnknownError(priorTransaction.txHash),
+            priorAuthorization.requestId,
+          );
+          if (!response) throw new Error("invariant: outcome_unknown response was not constructed");
+          return response;
+        }
+        if (
+          priorTransaction?.txHash &&
+          (priorTransaction.status === "broadcast" || priorTransaction.status === "confirmed")
+        ) {
+          if (
+            !(await completeNonSolanaAccountingEffects({
+              tenantId,
+              agentId,
+              txId: priorAuthorization.requestId,
+            }))
+          ) {
+            return accountingEffectsPendingResponse(
+              c,
+              priorAuthorization.requestId,
+              priorTransaction.status,
+            );
+          }
+          return c.json<ApiResponse<{ txId: string; txHash: string }>>({
+            ok: true,
+            data: { txId: priorAuthorization.requestId, txHash: priorTransaction.txHash },
+          });
+        }
+        return c.json<ApiResponse>(
+          {
+            ok: false,
+            error: "Transaction execution is already recorded; inspect its status before retrying",
+            data: { txId: priorAuthorization.requestId, status: priorTransaction?.status },
+          },
+          409,
+        );
+      }
+    }
+
     const stats = await getTransactionStats(agentId, signRequest.chainId);
 
     // Authoritative cumulative aggregates (Redis-sourced) for any aggregation
@@ -2749,94 +2837,6 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
         },
         403,
       );
-    }
-
-    const idempotencyKey = c.req.header("Idempotency-Key");
-    if (isEvmSignRequest && idempotencyKey && executionPayloadDigest) {
-      const [priorAuthorization] = await db
-        .select({
-          requestId: executionAuthorizationNonces.requestId,
-          payloadDigest: executionAuthorizationNonces.payloadDigest,
-        })
-        .from(executionAuthorizationNonces)
-        .where(
-          and(
-            eq(executionAuthorizationNonces.tenantId, tenantId),
-            eq(executionAuthorizationNonces.agentId, agentId),
-            eq(executionAuthorizationNonces.idempotencyKey, idempotencyKey),
-          ),
-        )
-        .orderBy(desc(executionAuthorizationNonces.issuedAt))
-        .limit(1);
-      if (priorAuthorization) {
-        if (priorAuthorization.payloadDigest !== executionPayloadDigest) {
-          return c.json<ApiResponse>(
-            { ok: false, error: "Idempotency-Key was already used for a different transaction" },
-            409,
-          );
-        }
-        const [priorTransaction] = await db
-          .select({ status: transactions.status, txHash: transactions.txHash })
-          .from(transactions)
-          .where(
-            and(
-              eq(transactions.id, priorAuthorization.requestId),
-              eq(transactions.agentId, agentId),
-            ),
-          );
-        if (priorTransaction?.status === "outcome_unknown" && priorTransaction.txHash) {
-          if (
-            !(await completeNonSolanaAccountingEffects({
-              tenantId,
-              agentId,
-              txId: priorAuthorization.requestId,
-            }))
-          ) {
-            return accountingEffectsPendingResponse(
-              c,
-              priorAuthorization.requestId,
-              priorTransaction.status,
-            );
-          }
-          const response = externalBroadcastOutcomeUnknownResponse(
-            c,
-            new ExternalBroadcastOutcomeUnknownError(priorTransaction.txHash),
-            priorAuthorization.requestId,
-          );
-          if (!response) throw new Error("invariant: outcome_unknown response was not constructed");
-          return response;
-        }
-        if (
-          priorTransaction?.txHash &&
-          (priorTransaction.status === "broadcast" || priorTransaction.status === "confirmed")
-        ) {
-          if (
-            !(await completeNonSolanaAccountingEffects({
-              tenantId,
-              agentId,
-              txId: priorAuthorization.requestId,
-            }))
-          ) {
-            return accountingEffectsPendingResponse(
-              c,
-              priorAuthorization.requestId,
-              priorTransaction.status,
-            );
-          }
-          return c.json<ApiResponse<{ txId: string; txHash: string }>>({
-            ok: true,
-            data: { txId: priorAuthorization.requestId, txHash: priorTransaction.txHash },
-          });
-        }
-        return c.json<ApiResponse>(
-          {
-            ok: false,
-            error: "Transaction execution is already recorded; inspect its status before retrying",
-            data: { txId: priorAuthorization.requestId, status: priorTransaction?.status },
-          },
-          409,
-        );
-      }
     }
 
     const solanaNativeBinding = !isEvmSignRequest
@@ -4267,19 +4267,30 @@ vaultRoutes.post("/:agentId/actions/transfer", async (c) => {
           occurredAt: new Date(),
           shouldAccount: transfer.broadcast,
         });
-        await db.insert(transactions).values({
-          id: actionId,
-          agentId,
-          status: "approved",
-          toAddress: signRequest.to,
-          value: signRequest.value,
-          data: signRequest.data,
-          chainId: signRequest.chainId,
-          actionType: "transfer",
-          actionPayload: storedTransferActionPayload,
-          policyResults: evaluation.results,
-        });
-        transferActionStaged = true;
+        if (sponsoredTransferStaged) {
+          await db
+            .update(transactions)
+            .set({
+              status: "approved",
+              actionPayload: storedTransferActionPayload,
+              policyResults: evaluation.results,
+            })
+            .where(and(eq(transactions.id, actionId), eq(transactions.agentId, agentId)));
+        } else {
+          await db.insert(transactions).values({
+            id: actionId,
+            agentId,
+            status: "approved",
+            toAddress: signRequest.to,
+            value: signRequest.value,
+            data: signRequest.data,
+            chainId: signRequest.chainId,
+            actionType: "transfer",
+            actionPayload: storedTransferActionPayload,
+            policyResults: evaluation.results,
+          });
+          transferActionStaged = true;
+        }
       }
       let result: string;
       let solanaArtifactEvidence:

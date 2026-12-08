@@ -45,7 +45,6 @@ async function wipeAndSeed() {
     secrets,
     tenants,
     userTenants,
-    users,
     workspaces,
   } = await import("@stwd/db");
   const db = getDb();
@@ -62,7 +61,6 @@ async function wipeAndSeed() {
     secrets,
     workspaces,
     userTenants,
-    users,
     tenants,
   ]) {
     await db.delete(t);

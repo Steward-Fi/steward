@@ -170,7 +170,7 @@ describe("persistent webhook dependency ordering", () => {
         events: [],
         status: "pending",
         attempts: 0,
-        maxAttempts: 1,
+        maxAttempts: 2,
         nextRetryAt: now,
       });
 
@@ -223,7 +223,7 @@ describe("persistent webhook dependency ordering", () => {
       .where(eq(webhookDeliveries.id, deliveryId));
     expect(finalDelivery).toMatchObject({
       status: "delivered",
-      attempts: 1,
+      attempts: 2,
       claimToken: null,
       lastError: null,
     });

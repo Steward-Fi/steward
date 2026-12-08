@@ -929,8 +929,7 @@ describe("vault EVM execution gateway", () => {
         })
         .where(eq(policies.id, `${EXTERNAL_AGENT_ID}-approved-addresses`));
       routeVault.externalKeyCustodyProvider = priorProvider;
-      if (ORIGINAL_REDIS_URL === undefined) delete process.env.REDIS_URL;
-      else process.env.REDIS_URL = ORIGINAL_REDIS_URL;
+      delete process.env.REDIS_URL;
     }
   });
 

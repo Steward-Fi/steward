@@ -257,6 +257,7 @@ describe("vault Monero transfer + balance routes", () => {
   let walletAddress = "";
 
   beforeAll(async () => {
+    delete process.env.REDIS_URL;
     process.env.STEWARD_PGLITE_MEMORY = "true";
     process.env.STEWARD_MASTER_PASSWORD = "vault-monero-master-password";
     process.env.STEWARD_AUDIT_HMAC_KEY ??= "a".repeat(64);

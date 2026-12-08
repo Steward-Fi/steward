@@ -24,6 +24,7 @@ import {
   auditCheckpoints,
   getDb,
   waitUntilRequestDatabaseTask,
+  withDeletionAuditedTransaction,
   withTenantAuditedTransaction,
   withTenantAuditQueue,
   writeAuditEvent,
@@ -91,6 +92,7 @@ export type { AppendRequiredAudit, AuditEventInput };
 export {
   appendAuditEvent,
   appendAuditEventWithinTx,
+  withDeletionAuditedTransaction,
   withTenantAuditedTransaction,
   withTenantAuditQueue,
   writeAuditEvent,

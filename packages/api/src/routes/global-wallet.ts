@@ -538,14 +538,18 @@ async function writeGlobalWalletAudit(
     metadata?: Record<string, unknown>;
   },
 ) {
+  const sessionTenantId = c.get("userSession").tenantId ?? input.tenantId;
   await writeAuditEvent({
-    tenantId: input.tenantId,
+    tenantId: sessionTenantId,
     actorType: "user",
     actorId: c.get("userId"),
     action: input.action,
     resourceType: "global_wallet_consent",
     resourceId: input.resourceId ?? null,
-    metadata: input.metadata,
+    metadata:
+      sessionTenantId !== input.tenantId
+        ? { ...input.metadata, appTenantId: input.tenantId }
+        : input.metadata,
     ipAddress: c.req.header("x-forwarded-for") ?? null,
     userAgent: c.req.header("user-agent") ?? null,
     requestId: c.get("requestId") ?? null,

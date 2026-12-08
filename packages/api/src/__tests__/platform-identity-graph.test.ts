@@ -126,25 +126,21 @@ describe("platform global identity graph routes", () => {
       ])
       .returning({ id: users.id });
     const tenantId = `personal-${owner.id}`;
-    await getDb()
-      .insert(tenants)
-      .values({
+    await getDb().transaction(async (tx) => {
+      await tx.insert(tenants).values({
         id: tenantId,
         name: `Malformed personal ${extraRole}`,
         apiKeyHash: `malformed-personal-${extraRole}-hash`,
       });
+      await tx.insert(userTenants).values({ userId: owner.id, tenantId, role: "owner" });
+    });
     // Reproduce a row shape that could predate 0114. New writes are covered by
     // a separate invariant test and cannot create this state.
     await getDb().execute(
       sql.raw("ALTER TABLE user_tenants DISABLE TRIGGER user_tenants_personal_authority_guard"),
     );
     try {
-      await getDb()
-        .insert(userTenants)
-        .values([
-          { userId: owner.id, tenantId, role: "owner" },
-          { userId: extraUser.id, tenantId, role: extraRole },
-        ]);
+      await getDb().insert(userTenants).values({ userId: extraUser.id, tenantId, role: extraRole });
     } finally {
       await getDb().execute(
         sql.raw("ALTER TABLE user_tenants ENABLE TRIGGER user_tenants_personal_authority_guard"),
@@ -1175,7 +1171,7 @@ describe("platform global identity graph routes", () => {
     expect(reactivateBody.data.deactivatedAt).toBeNull();
   });
 
-  it("rolls back authorization and mutation when the mounted revoker fails, then retries", async () => {
+  it("commits authoritative database revocation even when the mounted Redis revoker fails", async () => {
     const faultUserId = await createLifecycleFaultUser("platform-revoker-fault");
     const originalRevoke = revocationStore.revokeUserTokens.bind(revocationStore);
     let attempts = 0;
@@ -1186,23 +1182,19 @@ describe("platform global identity graph routes", () => {
     };
 
     try {
-      const failed = await deactivateUser(faultUserId);
-      expect(failed.status).toBe(500);
-      expect(await lifecycleDatabaseState(faultUserId)).toEqual({
-        audits: [],
-        tokens: [{ id: "platform-revoker-fault-refresh-token" }],
-        user: { deactivatedAt: null },
-      });
-      expect(await revocationStore.getUserRevokedBefore(faultUserId)).toBeNull();
-
-      const retried = await deactivateUser(faultUserId);
-      expect(retried.status).toBe(200);
+      const response = await deactivateUser(faultUserId);
+      expect(response.status).toBe(200);
       expect(await lifecycleDatabaseState(faultUserId)).toEqual({
         audits: ["user.deactivate.authorized", "user.deactivate"],
         tokens: [],
         user: { deactivatedAt: expect.any(Date) },
       });
-      expect(await revocationStore.getUserRevokedBefore(faultUserId)).not.toBeNull();
+      const [dbCutoff] = await getDb()
+        .select({ tokensRevokedBefore: users.tokensRevokedBefore })
+        .from(users)
+        .where(eq(users.id, faultUserId));
+      expect(dbCutoff?.tokensRevokedBefore).toBeGreaterThan(-1);
+      expect(attempts).toBe(1);
     } finally {
       revocationStore.revokeUserTokens = originalRevoke;
     }
@@ -1212,7 +1204,7 @@ describe("platform global identity graph routes", () => {
     { deferred: false, label: "completion audit", name: "platform_completion_audit_fault" },
     { deferred: true, label: "commit", name: "platform_commit_fault" },
   ]) {
-    it(`rolls back database state on ${fault.label} failure, preserves safe revocation, and retries`, async () => {
+    it(`rolls back database state on ${fault.label} failure and commits cleanly on retry`, async () => {
       const faultUserId = await createLifecycleFaultUser(fault.name);
       await installOneShotCompletionAuditFailure(fault.name, fault.deferred);
       try {
@@ -1223,8 +1215,11 @@ describe("platform global identity graph routes", () => {
           tokens: [{ id: `${fault.name}-refresh-token` }],
           user: { deactivatedAt: null },
         });
-        const firstCutoff = await revocationStore.getUserRevokedBefore(faultUserId);
-        expect(firstCutoff).not.toBeNull();
+        const [rolledBack] = await getDb()
+          .select({ tokensRevokedBefore: users.tokensRevokedBefore })
+          .from(users)
+          .where(eq(users.id, faultUserId));
+        expect(rolledBack?.tokensRevokedBefore).toBe(-1);
 
         const retried = await deactivateUser(faultUserId);
         expect(retried.status).toBe(200);
@@ -1235,7 +1230,11 @@ describe("platform global identity graph routes", () => {
         });
         const retryCutoff = await revocationStore.getUserRevokedBefore(faultUserId);
         expect(retryCutoff).not.toBeNull();
-        expect(retryCutoff as number).toBeGreaterThanOrEqual(firstCutoff as number);
+        const [committed] = await getDb()
+          .select({ tokensRevokedBefore: users.tokensRevokedBefore })
+          .from(users)
+          .where(eq(users.id, faultUserId));
+        expect(committed?.tokensRevokedBefore).toBeGreaterThan(-1);
       } finally {
         await removeCompletionAuditFailure(fault.name);
       }
