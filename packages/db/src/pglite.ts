@@ -11,8 +11,9 @@
  *   - STEWARD_PGLITE_MEMORY  → if "true", use in-memory (no persistence)
  */
 
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, readdir, readFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
@@ -107,6 +108,44 @@ async function runPGLiteMigrations(client: PGlite): Promise<void> {
   }
 }
 
+/** Cache only the freshly migrated fixture, never a caller's database. */
+async function createTestClient(): Promise<PGlite> {
+  const dir =
+    process.env.STEWARD_PGLITE_SNAPSHOT_DIR ?? join(homedir(), ".cache", "steward", "pglite-tests");
+  const migrations = new URL("../drizzle/", import.meta.url);
+  const files = (await readdir(migrations)).filter((file) => file.endsWith(".sql")).sort();
+  const pkg = JSON.parse(
+    await readFile(new URL(import.meta.resolve("@electric-sql/pglite/package.json")), "utf8"),
+  );
+  const hash = createHash("sha256").update(pkg.version);
+  for (const file of [...files, "meta/_journal.json"]) {
+    hash
+      .update(file)
+      .update("\0")
+      .update(await readFile(new URL(file, migrations)))
+      .update("\0");
+  }
+  const path = join(dir, `${hash.digest("hex")}.tar`);
+  if (existsSync(path)) {
+    const loadDataDir = new Blob([new Uint8Array(await readFile(path))]);
+    return new PGlite({ dataDir: "memory://", loadDataDir });
+  }
+  const client = new PGlite("memory://");
+  try {
+    await runPGLiteMigrations(client);
+    await client.exec("CHECKPOINT");
+    const snapshot = await client.dumpDataDir("none");
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${path}.${randomUUID()}.tmp`;
+    await writeFile(tmp, new Uint8Array(await snapshot.arrayBuffer()), { flag: "wx", mode: 0o600 });
+    await rename(tmp, path);
+    return client;
+  } catch (error) {
+    await client.close();
+    throw error;
+  }
+}
+
 /**
  * Create a PGLite-backed Drizzle instance.
  *
@@ -116,7 +155,7 @@ export async function createPGLiteDb(dataDir?: string): Promise<{ client: PGlite
   const useMemory = process.env.STEWARD_PGLITE_MEMORY === "true";
 
   let connectionTarget: string;
-  if (useMemory) {
+  if (useMemory || dataDir === "memory://") {
     connectionTarget = "memory://";
   } else {
     const dir = dataDir ?? getDataDir();
@@ -140,7 +179,12 @@ export async function createPGLiteDb(dataDir?: string): Promise<{ client: PGlite
   }
 
   console.log(`[pglite] Initializing PGLite at: ${connectionTarget}`);
-  const client = new PGlite(connectionTarget);
+  const client =
+    connectionTarget === "memory://" &&
+    process.env.NODE_ENV === "test" &&
+    process.env.STEWARD_PGLITE_SNAPSHOT !== "0"
+      ? await createTestClient()
+      : new PGlite(connectionTarget);
 
   // Run migrations
   await runPGLiteMigrations(client);

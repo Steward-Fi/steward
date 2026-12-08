@@ -1077,6 +1077,7 @@ export class Vault {
       .insert(transactions)
       .values({
         id: txId,
+        executionRef: request.executionRef,
         agentId: request.agentId,
         status: shouldBroadcast ? (options.status ?? "signed") : "signed",
         toAddress: request.to,

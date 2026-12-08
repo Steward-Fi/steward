@@ -105,6 +105,7 @@ import {
   toTxRecord,
   transactions,
   vault,
+  withAuthenticatedTenantDatabase,
   withIndependentAuthenticatedTenantDatabase,
 } from "../services/context";
 import {
@@ -2479,6 +2480,15 @@ async function nativeTransferGasAccountingGuard(
 
 // ─── Sign transaction (EVM) ───────────────────────────────────────────────────
 
+function validExecutionRef(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 128 &&
+    /^[A-Za-z0-9]/.test(value) &&
+    !/[^A-Za-z0-9_.:@-]/.test(value)
+  );
+}
+
 vaultRoutes.post("/:agentId/sign", async (c) => {
   if (!requireAgentAccess(c)) {
     return c.json<ApiResponse>(
@@ -2507,6 +2517,9 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
   }
 
+  if (request.executionRef !== undefined && !validExecutionRef(request.executionRef)) {
+    return c.json<ApiResponse>({ ok: false, error: "Invalid executionRef" }, 400);
+  }
   if (!isNonEmptyString(request.to)) {
     return c.json<ApiResponse>({ ok: false, error: "'to' address is required" }, 400);
   }
@@ -2547,6 +2560,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
     if (gasGuard) return gasGuard;
   }
   const signRequest: SignRequest = {
+    executionRef: request.executionRef,
     tenantId,
     agentId,
     to: request.to,
@@ -2640,6 +2654,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
       if (evaluation.requiresManualApproval) {
         await db.transaction(async (tx) => {
           await tx.insert(transactions).values({
+            executionRef: request.executionRef,
             id: txId,
             agentId,
             status: "pending",
@@ -2706,6 +2721,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
       }
 
       await db.insert(transactions).values({
+        executionRef: request.executionRef,
         id: txId,
         agentId,
         status: "rejected",
@@ -2776,7 +2792,11 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
           );
         }
         const [priorTransaction] = await db
-          .select({ status: transactions.status, txHash: transactions.txHash })
+          .select({
+            status: transactions.status,
+            txHash: transactions.txHash,
+            executionRef: transactions.executionRef,
+          })
           .from(transactions)
           .where(
             and(
@@ -2784,6 +2804,12 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
               eq(transactions.agentId, agentId),
             ),
           );
+        if (priorTransaction && priorTransaction.executionRef !== (request.executionRef ?? null)) {
+          return c.json<ApiResponse>(
+            { ok: false, error: "Idempotency-Key reference mismatch" },
+            409,
+          );
+        }
         if (priorTransaction?.status === "outcome_unknown" && priorTransaction.txHash) {
           if (
             !(await completeNonSolanaAccountingEffects({
@@ -2912,6 +2938,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
       });
       if (solanaNativeBinding) {
         const staged = await stageSolanaRecoveryAnchor({
+          executionRef: request.executionRef,
           agentId,
           transaction: signRequest.data,
           chainId: resolvedChainId,
@@ -2962,6 +2989,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
                 // row is the durable recovery anchor if the provider returns a
                 // hash and Vault.recordSignedTransaction subsequently fails.
                 await db.insert(transactions).values({
+                  executionRef: request.executionRef,
                   id: txId,
                   agentId,
                   status: "approved",
@@ -4681,6 +4709,42 @@ vaultRoutes.post("/:agentId/actions/transfer", async (c) => {
       );
     }
   });
+});
+
+vaultRoutes.get("/:agentId/actions/by-ref/:ref", async (c) => {
+  const missing = () => c.json<ApiResponse>({ ok: false, error: "Wallet action not found" }, 404);
+  if (!requireAgentAccess(c)) return missing();
+  const ref = c.req.param("ref");
+  if (!validExecutionRef(ref))
+    return c.json<ApiResponse>({ ok: false, error: "Invalid executionRef" }, 400);
+  const tenantId = c.get("tenantId");
+  const userId = c.get("userId");
+  return withAuthenticatedTenantDatabase(
+    tenantId,
+    "vault-action-lookup",
+    userId ?? tenantId,
+    async () => {
+      const [row] = await db
+        .select({
+          txId: transactions.id,
+          executionRef: transactions.executionRef,
+          status: transactions.status,
+          txHash: transactions.txHash,
+        })
+        .from(transactions)
+        .innerJoin(agents, eq(agents.id, transactions.agentId))
+        .where(
+          and(
+            eq(agents.tenantId, tenantId),
+            eq(transactions.agentId, c.req.param("agentId")),
+            eq(transactions.executionRef, ref),
+          ),
+        )
+        .limit(1);
+      return row ? c.json<ApiResponse>({ ok: true, data: row }) : missing();
+    },
+    userId,
+  );
 });
 
 vaultRoutes.get("/:agentId/actions/:actionId", async (c) => {
@@ -10485,6 +10549,7 @@ function solanaTransferReplayResponse(
 }
 
 async function stageSolanaRecoveryAnchor(input: {
+  executionRef?: string;
   tenantId?: string;
   agentId: string;
   transaction?: string;
@@ -10538,6 +10603,7 @@ async function stageSolanaRecoveryAnchor(input: {
     .insert(transactions)
     .values({
       id: input.binding.txId,
+      executionRef: input.executionRef,
       agentId: input.agentId,
       status: "approved",
       toAddress: input.toAddress,
@@ -10573,6 +10639,7 @@ async function stageSolanaRecoveryAnchor(input: {
   const metadata = readSolanaRecoveryMetadata(existing?.actionPayload);
   if (
     !existing ||
+    existing.executionRef !== (input.executionRef ?? null) ||
     existing.agentId !== input.agentId ||
     (metadata.recoveryType ?? metadata.type) !== "solana_transaction" ||
     (metadata.recoveryActionType ??

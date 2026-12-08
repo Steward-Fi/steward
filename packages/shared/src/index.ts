@@ -603,6 +603,8 @@ export type TxStatus =
   | "retired";
 
 export interface SignRequest {
+  /** Optional caller reference scoped to this agent. */
+  executionRef?: string;
   agentId: string;
   tenantId: string;
   to: string;
