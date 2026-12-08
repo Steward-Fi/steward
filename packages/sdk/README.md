@@ -423,6 +423,37 @@ interface PolicyResult {
 
 ---
 
+## Server-Side Token Verification
+
+Services that accept Steward bearer tokens should verify them locally with the
+fail-closed verifier. It pins one algorithm (`HS256` or `RS256`), rejects
+`none` and algorithm confusion, ignores header-supplied keys, requires exact
+`iss` / `aud`, a live `exp`, and a `tenant_id` (optionally pinned), and treats
+any JWKS fetch or parse error as a denial.
+
+```ts
+import { createStewardJwtVerifier, extractBearerToken } from "@stwd/sdk";
+
+const issuer = `https://steward.example.internal/tenants/${tenantId}`;
+const verifier = createStewardJwtVerifier({
+  algorithm: "RS256",
+  issuer,
+  audience: "my-api",
+  tenantId,
+  jwksUrl: `${issuer}/.well-known/jwks.json`,
+});
+
+const token = extractBearerToken(request.headers.get("authorization"));
+const result = token ? await verifier.verifyResult(token) : null;
+if (!result?.ok) return new Response("unauthorized", { status: 401 });
+const { tenantId: verifiedTenant, subject, claims } = result.token;
+```
+
+Pass a static `jwks` alongside `jwksUrl` to keep a retiring or pre-published
+key trusted during an overlapping rotation. See
+`docs/runbooks/institutional-self-hosting.md` for the full contract and the
+rotation procedure.
+
 ## Error Handling
 
 All methods throw `StewardApiError` on failure.
