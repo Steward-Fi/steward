@@ -108,7 +108,13 @@ describe("Eliza plugin proxy request signing", () => {
     await configuredService().callGovernedApi({
       url: "https://api.example.com/items",
       method: "POST",
-      headers: { Host: "fixture.invalid", Authorization: "fixture", "X-Steward-Fixture": "fixture", "Idempotency-Key": "fixture", Accept: "text/plain" },
+      headers: {
+        Host: "fixture.invalid",
+        Authorization: "fixture",
+        "X-Steward-Fixture": "fixture",
+        "Idempotency-Key": "fixture",
+        Accept: "text/plain",
+      },
     });
     const headers = lastProxyRequest!.headers;
     expect(headers.has("x-steward-fixture")).toBe(false);
