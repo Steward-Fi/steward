@@ -221,6 +221,7 @@ jobs:
           - packages/seed
           - packages/venue-hyperliquid
           - packages/venue-polymarket
+          - packages/invariants
           - scripts/__tests__
           # packages/eliza-plugin is intentionally absent: its test script is
           # `vitest run`, not `bun test` — see the unit-eliza-plugin job.
