@@ -1,3 +1,4 @@
+import { type AssetTransfers, valueAssetTransfers } from "./asset-usd";
 import { ed25519 } from "@noble/curves/ed25519";
 import { keccak_256 } from "@noble/hashes/sha3";
 import { sha256 } from "@noble/hashes/sha256";
@@ -292,6 +293,8 @@ export interface EvaluatorContext {
   additionalUsdSpentThisWeekMicros?: bigint;
   /** Optional price oracle for USD-based policy evaluation */
   priceOracle?: PriceOracle;
+  /** From parsed transaction bytes, never from client policy hints. */
+  solanaAssets?: AssetTransfers;
   /** Optional reputation score for reputation-based policies */
   reputationScore?: number;
   /**
@@ -738,7 +741,8 @@ async function evaluateSpendingLimit(
       };
     }
     const chainId = ctx.request.chainId;
-    const txUsd = await ctx.priceOracle.weiToUsd(ctx.request.value, chainId);
+    const oracle = ctx.priceOracle;
+    const txUsd = ctx.solanaAssets ? await valueAssetTransfers(ctx.solanaAssets, (raw, mint) => oracle.weiToUsd(raw, chainId, mint)) : await oracle.weiToUsd(ctx.request.value, chainId);
 
     if (txUsd === null || !Number.isFinite(txUsd) || txUsd < 0) {
       return {
@@ -969,7 +973,8 @@ async function evaluateAutoApprove(rule: PolicyRule, ctx: EvaluatorContext): Pro
       };
     }
     const chainId = ctx.request.chainId;
-    const txUsd = await ctx.priceOracle.weiToUsd(ctx.request.value, chainId);
+    const oracle = ctx.priceOracle;
+    const txUsd = ctx.solanaAssets ? await valueAssetTransfers(ctx.solanaAssets, (raw, mint) => oracle.weiToUsd(raw, chainId, mint)) : await oracle.weiToUsd(ctx.request.value, chainId);
 
     if (txUsd === null) {
       return {

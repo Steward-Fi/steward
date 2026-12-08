@@ -4035,6 +4035,7 @@ vaultRoutes.post("/:agentId/actions/transfer", async (c) => {
         }
       : await policyEngine.evaluate(policySet, {
           request: signRequest,
+          solanaAssets: isSolanaTokenTransfer && signRequest.data ? parseSolanaTransaction(signRequest.data) : undefined,
           recentTxCount1h: stats.recentTxCount1h,
           recentTxCount24h: stats.recentTxCount24h,
           spentToday: stats.spentToday,
@@ -11740,6 +11741,7 @@ vaultRoutes.post("/:agentId/sign-solana", async (c) => {
 
     const evaluation = await policyEngine.evaluate(policySet, {
       request: signRequest,
+      solanaAssets: derived.summary,
       recentTxCount1h: stats.recentTxCount1h,
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
