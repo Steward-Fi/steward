@@ -578,15 +578,26 @@ export async function invokeCapabilityThroughProxy(
 
   let reservation: string | null = null;
   try {
-    reservation = await store.reserveInvocation(tenantId, agentId, cap.id, (count) =>
-      composeCapabilityIntentDecision(capRules, { ...evaluatorCtx, capabilityInvokeCount1h: count }).effect === "allow",
+    reservation = await store.reserveInvocation(
+      tenantId,
+      agentId,
+      cap.id,
+      (count) =>
+        composeCapabilityIntentDecision(capRules, {
+          ...evaluatorCtx,
+          capabilityInvokeCount1h: count,
+        }).effect === "allow",
     );
   } catch {
     // An unavailable reservation must never authorize dispatch.
   }
   if (!reservation) {
     return recordAndJson(store, {
-      tenantId, agentId, capabilityId: cap.id, decision: "deny", status: 403,
+      tenantId,
+      agentId,
+      capabilityId: cap.id,
+      decision: "deny",
+      status: 403,
       payload: { ok: false, error: "capability reservation denied" },
     });
   }

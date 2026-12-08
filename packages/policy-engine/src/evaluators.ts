@@ -1,4 +1,3 @@
-import { type AssetTransfers, valueAssetTransfers } from "./asset-usd";
 import { ed25519 } from "@noble/curves/ed25519";
 import { keccak_256 } from "@noble/hashes/sha3";
 import { sha256 } from "@noble/hashes/sha256";
@@ -24,6 +23,7 @@ import {
   type TypedDataMessageCondition,
   toCaip2,
 } from "@stwd/shared";
+import { type AssetTransfers, valueAssetTransfers } from "./asset-usd";
 import { type AggregationLookup, evaluateAggregation } from "./evaluators/aggregation";
 import { evaluateLeverageCap } from "./evaluators/leverage-cap";
 import { evaluateReputationScaling } from "./evaluators/reputation-scaling";
@@ -742,7 +742,11 @@ async function evaluateSpendingLimit(
     }
     const chainId = ctx.request.chainId;
     const oracle = ctx.priceOracle;
-    const txUsd = ctx.solanaAssets ? await valueAssetTransfers(ctx.solanaAssets, (raw, mint) => oracle.weiToUsd(raw, chainId, mint)) : await oracle.weiToUsd(ctx.request.value, chainId);
+    const txUsd = ctx.solanaAssets
+      ? await valueAssetTransfers(ctx.solanaAssets, (raw, mint) =>
+          oracle.weiToUsd(raw, chainId, mint),
+        )
+      : await oracle.weiToUsd(ctx.request.value, chainId);
 
     if (txUsd === null || !Number.isFinite(txUsd) || txUsd < 0) {
       return {
@@ -974,7 +978,11 @@ async function evaluateAutoApprove(rule: PolicyRule, ctx: EvaluatorContext): Pro
     }
     const chainId = ctx.request.chainId;
     const oracle = ctx.priceOracle;
-    const txUsd = ctx.solanaAssets ? await valueAssetTransfers(ctx.solanaAssets, (raw, mint) => oracle.weiToUsd(raw, chainId, mint)) : await oracle.weiToUsd(ctx.request.value, chainId);
+    const txUsd = ctx.solanaAssets
+      ? await valueAssetTransfers(ctx.solanaAssets, (raw, mint) =>
+          oracle.weiToUsd(raw, chainId, mint),
+        )
+      : await oracle.weiToUsd(ctx.request.value, chainId);
 
     if (txUsd === null) {
       return {

@@ -467,14 +467,18 @@ export class CapabilityStore {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
       const count = await new CapabilityStore(tx).countInvocations1h(agentId, capabilityId);
       if (!allows(count)) return null;
-      const [row] = await tx.insert(capabilityInvocations)
-        .values({ tenantId, agentId, capabilityId, decision: "reserved" }).returning();
+      const [row] = await tx
+        .insert(capabilityInvocations)
+        .values({ tenantId, agentId, capabilityId, decision: "reserved" })
+        .returning();
       return row.id as string;
     });
   }
 
   async finishInvocation(id: string, decision: "allow" | "error"): Promise<void> {
-    await this.db.update(capabilityInvocations).set({ decision })
+    await this.db
+      .update(capabilityInvocations)
+      .set({ decision })
       .where(and(eq(capabilityInvocations.id, id), eq(capabilityInvocations.decision, "reserved")));
   }
 

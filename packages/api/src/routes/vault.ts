@@ -4035,7 +4035,10 @@ vaultRoutes.post("/:agentId/actions/transfer", async (c) => {
         }
       : await policyEngine.evaluate(policySet, {
           request: signRequest,
-          solanaAssets: isSolanaTokenTransfer && signRequest.data ? parseSolanaTransaction(signRequest.data) : undefined,
+          solanaAssets:
+            isSolanaTokenTransfer && signRequest.data
+              ? parseSolanaTransaction(signRequest.data)
+              : undefined,
           recentTxCount1h: stats.recentTxCount1h,
           recentTxCount24h: stats.recentTxCount24h,
           spentToday: stats.spentToday,

@@ -72,9 +72,8 @@ beforeAll(async () => {
     const url =
       typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     if (!url.startsWith(PROXY_URL)) return realFetch(input as RequestInfo, init);
-    const path = url.slice(PROXY_URL.length) || "/";
     lastProxyRequest = new Request(url, init);
-    return proxyApp.request(path, init as RequestInit);
+    return proxyApp.request(url, init as RequestInit);
   }) as typeof fetch;
 }, PGLITE_SETUP_TIMEOUT_MS);
 
@@ -99,7 +98,7 @@ describe("Eliza plugin proxy request signing", () => {
 
     expect(result.status).toBe(200);
     expect(lastProxyRequest).not.toBeNull();
-    expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+    expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
     expect(lastProxyRequest?.headers.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
     expect(lastProxyRequest?.headers.get("idempotency-key")).toMatch(/^[0-9a-f-]{36}$/);
   });
@@ -164,7 +163,7 @@ describe("Eliza plugin proxy request signing", () => {
       });
 
       expect(result.status).toBe(200);
-      expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+      expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
       expect(lastProxyRequest?.headers.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
     } finally {
       process.env.STEWARD_PROXY_REQUIRE_REQUEST_SIGNATURE = "true";

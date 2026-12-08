@@ -134,7 +134,8 @@ async function hmacSha256Hex(secret: string, canonical: string): Promise<string>
 function extractSignature(header: string | undefined): string | null {
   if (!header) return null;
   const trimmed = header.trim();
-  const legacy = trimmed.startsWith("v1=") && process.env.STEWARD_PROXY_ACCEPT_SIGNATURE_V1 === "true";
+  const legacy =
+    trimmed.startsWith("v1=") && process.env.STEWARD_PROXY_ACCEPT_SIGNATURE_V1 === "true";
   if (!trimmed.startsWith(SIGNATURE_PREFIX) && !legacy) return null;
   const signature = trimmed.slice(SIGNATURE_PREFIX.length).trim();
   return /^[0-9a-f]{64}$/i.test(signature) ? signature.toLowerCase() : null;

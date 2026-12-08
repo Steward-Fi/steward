@@ -118,7 +118,7 @@ describe("StewardProxyClient.fetch headers", () => {
     });
     await client.fetch("/proxy/broker.example.com/api/items?limit=10", { method: "GET" });
     expect(calls[0].headers.get("idempotency-key")).toMatch(/^[0-9a-f-]{36}$/);
-    expect(calls[0].headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+    expect(calls[0].headers.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
   });
 
   test("preserves caller-supplied replay key on signed HEAD", async () => {
@@ -136,7 +136,7 @@ describe("StewardProxyClient.fetch headers", () => {
       headers: { "idempotency-key": "caller-safe-request-key" },
     });
     expect(calls[0].headers.get("idempotency-key")).toBe("caller-safe-request-key");
-    expect(calls[0].headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+    expect(calls[0].headers.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
   });
 
   test("preserves a caller-supplied Idempotency-Key", async () => {
@@ -165,7 +165,7 @@ describe("StewardProxyClient.fetch headers", () => {
       fetch,
     });
     await client.fetch("/openai/v1/chat/completions", { method: "POST", body: "{}" });
-    expect(calls[0].headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+    expect(calls[0].headers.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
     expect(calls[0].headers.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
   });
 

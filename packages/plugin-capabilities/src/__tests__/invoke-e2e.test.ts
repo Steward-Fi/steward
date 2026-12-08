@@ -175,8 +175,7 @@ beforeAll(async () => {
     const url =
       typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     if (url.startsWith(PROXY_URL) && proxyApp) {
-      const path = url.slice(PROXY_URL.length) || "/";
-      return proxyApp.request(path, init as RequestInit);
+      return proxyApp.request(url, init as RequestInit);
     }
     return realFetch(input as RequestInfo, init);
   }) as typeof fetch;
@@ -478,11 +477,15 @@ describe("invoke e2e: full arc through the real proxy", () => {
     await seedCapability();
     currentPolicySet = [capRule("r1", "allow", { maxCallsPerHour: 2 })];
     const app = buildInvokeApp();
-    const results = await Promise.all(Array.from({ length: 6 }, () =>
-      app.request("/capabilities/github.pr.comment/invoke", {
-        method: "POST", headers: { "content-type": "application/json" }, body: "{}",
-      }),
-    ));
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        app.request("/capabilities/github.pr.comment/invoke", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        }),
+      ),
+    );
     expect(results.filter((r) => r.status === 201)).toHaveLength(2);
     expect(results.filter((r) => r.status === 403)).toHaveLength(4);
     expect(proxyRateLimitChecks).toBe(2);
