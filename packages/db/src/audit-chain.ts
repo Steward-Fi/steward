@@ -509,6 +509,15 @@ export async function withTenantAuditedTransaction<T>(
   return withTenantAuditedTransactionOnDb(db, tenantId, fn);
 }
 
+/** Deletions must acquire their lifecycle fence and parent rows before the audit
+ * chain. Defer the chain lock until the first required append on this same tx. */
+export function withDeletionAuditedTransaction<T>(
+  tenantId: string,
+  fn: (tx: unknown, appendRequiredAudit: AppendRequiredAudit) => Promise<T>,
+): Promise<T> {
+  return withTenantAuditedTransactionOnDb(getDb(), tenantId, fn, undefined, true);
+}
+
 /** Deadline-aware form used by bounded credential-lease lifecycles. The
  * supplied handle is dedicated to that lifecycle, so all reads and audited
  * mutations share one driver cancellation boundary. */
@@ -517,6 +526,7 @@ export async function withTenantAuditedTransactionOnDb<T>(
   tenantId: string,
   fn: (tx: unknown, appendRequiredAudit: AppendRequiredAudit) => Promise<T>,
   deadlineAt?: number,
+  deferChainLock = false,
 ): Promise<T> {
   const assertRemaining = () => {
     if (deadlineAt !== undefined && deadlineAt - Date.now() < 1_000) {
@@ -525,7 +535,9 @@ export async function withTenantAuditedTransactionOnDb<T>(
   };
 
   const runOnTransaction = async (tx: AuditTxLike, auditTx: AuditTxLike = tx) => {
-    if (!isPGLiteRuntime()) {
+    let chainLocked = false;
+    const lockChain = async () => {
+      if (chainLocked || isPGLiteRuntime()) return;
       if (deadlineAt !== undefined) {
         const remaining = Math.max(1, deadlineAt - Date.now());
         await tx.execute(sql.raw(`SET LOCAL statement_timeout = '${remaining}ms'`));
@@ -537,7 +549,9 @@ export async function withTenantAuditedTransactionOnDb<T>(
       await tx.execute(
         sql`SELECT pg_advisory_xact_lock(hashtextextended(${`steward_audit_${tenantId}`}, 0))`,
       );
-    }
+      chainLocked = true;
+    };
+    if (!deferChainLock) await lockChain();
     const committedEvents: AuditEventInput[] = [];
     const appendRequiredAudit: AppendRequiredAudit = async (event) => {
       if (event.tenantId !== tenantId) {
@@ -545,6 +559,7 @@ export async function withTenantAuditedTransactionOnDb<T>(
           "withTenantAuditedTransaction: audit event tenant does not match transaction tenant",
         );
       }
+      await lockChain();
       await appendAuditEventWithinTx(auditTx, event);
       committedEvents.push(event);
     };

@@ -16,6 +16,7 @@ export {
   appendAuditEvent,
   appendAuditEventWithinTx,
   redactWebhookSecrets,
+  withDeletionAuditedTransaction,
   withTenantAuditedTransaction,
   withTenantAuditedTransactionOnDb,
   withTenantAuditQueue,

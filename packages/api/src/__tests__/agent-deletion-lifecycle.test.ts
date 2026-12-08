@@ -28,6 +28,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { migrate as pgliteMigrate } from "drizzle-orm/pglite/migrator";
 import { Hono } from "hono";
 import type { AppVariables } from "../services/context";
+import { runTenantDeletionRevocationSweepForTenant } from "../services/tenant-deletion-revocation-scheduler";
 import {
   cleanupAgentBehaviorTestDatabase,
   setupAgentBehaviorTestDatabase,
@@ -524,7 +525,9 @@ describe("agent deletion upstream credential boundary", () => {
       walletAddress: "0x1234567890123456789012345678901234567890",
     });
     const originalRevokeAgentTokens = revocationStore.revokeAgentTokens.bind(revocationStore);
-    revocationStore.revokeAgentTokens = async () => {
+    const invoked: string[] = [];
+    revocationStore.revokeAgentTokens = async (id) => {
+      invoked.push(id);
       throw new Error("injected shared revocation failure");
     };
     try {
@@ -551,6 +554,22 @@ describe("agent deletion upstream credential boundary", () => {
       expect(
         events.filter((event) => event.action === "tenant.delete.token_revocation_completed"),
       ).toHaveLength(0);
+      expect(invoked).toEqual([agentId]);
+      const jobId = events.find((e) => e.action === "tenant.delete")?.metadata.revocationJobId;
+      expect(typeof jobId === "string" && jobId.trim().length > 0).toBe(true);
+      revocationStore.revokeAgentTokens = originalRevokeAgentTokens;
+      expect((await runTenantDeletionRevocationSweepForTenant(tenantId)).completed).toBe(1);
+      expect((await runTenantDeletionRevocationSweepForTenant(tenantId)).completed).toBe(0);
+      const completions = await getDb()
+        .select()
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.tenantId, tenantId),
+            eq(auditEvents.action, "tenant.delete.token_revocation_completed"),
+          ),
+        );
+      expect(completions.map((e) => e.metadata.revocationJobId)).toEqual([jobId]);
     } finally {
       revocationStore.revokeAgentTokens = originalRevokeAgentTokens;
       await getDb().delete(agents).where(eq(agents.id, agentId));
@@ -906,14 +925,20 @@ describe("agent deletion upstream credential boundary", () => {
       .select({ action: auditEvents.action, metadata: auditEvents.metadata })
       .from(auditEvents)
       .where(eq(auditEvents.tenantId, tenantId));
+    const job = deletionEvents.find((e) => e.action === "tenant.delete")?.metadata;
+    const jobId = job?.revocationJobId;
+    expect(typeof jobId === "string" && jobId.trim().length > 0).toBe(true);
+    expect(Array.isArray(job?.agentIds) && [...job.agentIds].sort()).toEqual(
+      [activeAgentId, terminalAgentId].sort(),
+    );
     expect(deletionEvents).toContainEqual({
       action: "tenant.delete",
       metadata: expect.objectContaining({
         agentTokenRevocationTargets: 2,
         userTokenRevocationTargets: 0,
-        agentIds: expect.arrayContaining([activeAgentId, terminalAgentId]),
+        agentIds: job?.agentIds,
         userIds: [],
-        revocationJobId: expect.any(String),
+        revocationJobId: jobId,
         capabilityCleanup: {
           activeGrantsRetired: 1,
           terminalGrantsRemoved: 1,
@@ -927,7 +952,7 @@ describe("agent deletion upstream credential boundary", () => {
       action: "tenant.delete.token_revocation_completed",
       metadata: expect.objectContaining({
         targetTenantId: tenantId,
-        revocationJobId: expect.any(String),
+        revocationJobId: jobId,
         agentTokenRevocationTargets: 2,
         userTokenRevocationTargets: 0,
         failures: 0,
@@ -1569,6 +1594,41 @@ describe("agent deletion upstream credential boundary", () => {
       }
     },
   );
+
+  for (const target of ["tenant", "agent"] as const) {
+    it.skipIf(!USING_REAL_POSTGRES)(
+      `locks the deletion fence before the audit chain for ${target} delete`,
+      async () => {
+        const scope = await createProviderIntentRaceScope(`lock-order-${target}`);
+        const holder = postgres(process.env.DATABASE_URL as string, { max: 1 });
+        const observer = postgres(process.env.DATABASE_URL as string, { max: 1 });
+        let deletion: Promise<Response> | undefined;
+        try {
+          await holder.begin(async (tx) => {
+            const [{ pid }] = await tx<{ pid: number }[]>`select pg_backend_pid() as pid`;
+            await tx`select public.steward_lock_tenant_deletion(${scope.tenantId})`;
+            deletion =
+              target === "tenant"
+                ? platformTenantDelete(scope.tenantId)
+                : platformRoutes.request(`/tenants/${scope.tenantId}/agents/${scope.agentId}`, {
+                    method: "DELETE",
+                    headers: { "X-Steward-Platform-Key": PLATFORM_KEY },
+                  });
+            expect(await waitUntilBackendBlockedBy(observer, pid)).toBe(true);
+            const [{ available }] = await tx<
+              { available: boolean }[]
+            >`select pg_try_advisory_xact_lock(hashtextextended(${`steward_audit_${scope.tenantId}`}, 0)) as available`;
+            expect(available).toBe(true);
+          });
+          expect((await deletion)?.status).toBe(200);
+        } finally {
+          await deletion;
+          await platformTenantDelete(scope.tenantId);
+          await Promise.all([holder.end(), observer.end()]);
+        }
+      },
+    );
+  }
 
   it.skipIf(!USING_REAL_POSTGRES)(
     "retains an intent-only provider action that commits before tenant deletion",

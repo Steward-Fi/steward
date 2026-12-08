@@ -32,7 +32,6 @@ import {
   encryptedChainKeys,
   encryptedKeys,
   getDb,
-  hasTenantTransactionDatabase,
   intents,
   isPersistedPolicyType,
   policies,
@@ -82,7 +81,11 @@ import {
 } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 import { deleteAgentAuthority } from "../services/agent-deletion";
-import { withTenantAuditedTransaction, writeAuditEvent } from "../services/audit";
+import {
+  withDeletionAuditedTransaction,
+  withTenantAuditedTransaction,
+  writeAuditEvent,
+} from "../services/audit";
 import {
   type AppVariables,
   continueWithTenantDatabase,
@@ -2306,29 +2309,7 @@ platform.delete("/tenants/:id", async (c) => {
 
   const db = getDb();
 
-  // When running inside the route's outer tenant transaction, acquire the
-  // deletion fence and tenant/agent row locks BEFORE withTenantAuditedTransaction
-  // acquires steward_audit_<tenantId>. Concurrent execution paths (such as
-  // Monero relay finalization) hold a share lock on agents while acquiring
-  // steward_audit_<tenantId>; taking agents first prevents an AB-BA deadlock.
-  if (hasTenantTransactionDatabase({ tenantId, db })) {
-    await db.execute(sql`SELECT public.steward_lock_tenant_deletion(${tenantId})`);
-    const [existingOuter] = await db
-      .select({ id: tenants.id })
-      .from(tenants)
-      .where(eq(tenants.id, tenantId))
-      .for("update");
-    if (!existingOuter) {
-      return c.json<ApiResponse>({ ok: false, error: "Tenant not found" }, 404);
-    }
-    await db
-      .select({ id: agents.id })
-      .from(agents)
-      .where(eq(agents.tenantId, tenantId))
-      .for("update");
-  }
-
-  const result = await withTenantAuditedTransaction(
+  const result = await withDeletionAuditedTransaction(
     tenantId,
     async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
@@ -2922,14 +2903,14 @@ platform.delete("/tenants/:id/agents/:agentId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found in tenant" }, 404);
   }
 
-  await writeAuditEvent({
+  const authorizationAudit = {
     tenantId,
-    actorType: "platform",
+    actorType: "platform" as const,
     action: "agent.delete.authorized",
     resourceType: "agent",
     resourceId: agentId,
     ...auditCtx(c),
-  });
+  };
 
   let issuedBefore = 0;
   const completionAudit = {
@@ -2944,6 +2925,7 @@ platform.delete("/tenants/:id/agents/:agentId", async (c) => {
   const deletion = await deleteAgentAuthority({
     tenantId,
     agentId,
+    authorizationAudit,
     completionAudit,
     beforeDelete: async () => {
       issuedBefore = await revocationStore.revokeAgentTokens(agentId);

@@ -15,7 +15,7 @@ import {
   upstreamCredentialLeases,
 } from "@stwd/db";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { type AuditEventInput, withTenantAuditedTransaction } from "./audit";
+import { type AuditEventInput, withDeletionAuditedTransaction } from "./audit";
 
 // The lease owner scrubs these states only after confirmed provider revocation
 // (`revoked`/`failed`) or provider expiry (`expired`). Unknown/lost-ack outcomes
@@ -32,6 +32,7 @@ export type AgentDeletionResult =
 interface DeleteAgentAuthorityInput {
   tenantId: string;
   agentId: string;
+  authorizationAudit?: AuditEventInput;
   completionAudit: AuditEventInput;
   beforeDelete?: () => Promise<void>;
 }
@@ -68,7 +69,7 @@ export async function deleteAgentAuthority(
   input: DeleteAgentAuthorityInput,
 ): Promise<AgentDeletionResult> {
   const { tenantId, agentId } = input;
-  return withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+  return withDeletionAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
     const tx = txRaw as ReturnType<typeof getDb>;
     // Every authority writer takes this tenant-scoped advisory fence before it
     // takes a parent-agent key-share lock. Deletion must use the same order:
@@ -200,6 +201,8 @@ export async function deleteAgentAuthority(
     if (leases.some((lease) => !leaseIsTerminalAndScrubbed(lease))) {
       return "blocked_by_upstream_lease";
     }
+
+    if (input.authorizationAudit) await appendRequiredAudit(input.authorizationAudit);
 
     if (leases.length > 0) {
       await tx.insert(upstreamCredentialLeaseEvents).values(
