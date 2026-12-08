@@ -96,6 +96,18 @@ describe("Contract Allowlist Policy", () => {
     );
   });
 
+  it("requires both rule and contract chain scopes to match", async () => {
+    const scoped = makeContractAllowlistRule({
+      chainIds: [1, 10],
+      contracts: [{ address: contract, selectors: [selector], chainId: 10 }],
+    });
+    for (const chainId of [1, 10, 137]) {
+      const ctx = makeContext();
+      const request = { ...ctx.request, to: contract, data: selector, chainId };
+      expect((await evaluatePolicy(scoped, { ...ctx, request })).passed).toBe(chainId === 10);
+    }
+  });
+
   it("passes when target contract and selector are explicitly allowed", async () => {
     const result = await evaluatePolicy(
       rule,

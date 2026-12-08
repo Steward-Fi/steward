@@ -1296,7 +1296,13 @@ function evaluateContractAllowlist(rule: PolicyRule, ctx: EvaluatorContext): Pol
 
   const target = ctx.request.to.toLowerCase();
   const selector = data.slice(0, 10).toLowerCase();
-  const contract = config.contracts?.find((entry) => entry.address.toLowerCase() === target);
+  const chainId = ctx.request.chainId;
+  const contract = config.contracts?.find(
+    (entry) =>
+      entry.address.toLowerCase() === target &&
+      (config.chainIds === undefined || config.chainIds.some((id) => id === chainId)) &&
+      (entry.chainId === undefined || entry.chainId === chainId),
+  );
   if (!contract) {
     return {
       ...base,
