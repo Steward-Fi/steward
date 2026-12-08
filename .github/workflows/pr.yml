@@ -51,6 +51,8 @@ jobs:
       # only packages breaks their v3 API. Both accepted in
       # docs/security/threat-model.mdx#known-accepted-cves; drop ignores once
       # upstream fixes or narrows the advisory.
+      - name: Limit Zod exceptions to documented v3 consumers
+        run: bun scripts/check-zod-audit-exceptions.ts
       - name: Audit dependencies (critical)
         run: >-
           bun audit --audit-level=critical
