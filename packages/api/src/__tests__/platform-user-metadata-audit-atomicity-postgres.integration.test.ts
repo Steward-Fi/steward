@@ -191,6 +191,26 @@ realPostgresIt(
       expect(events.filter((event) => event.requestId === successRequestId)).toEqual([
         { action: "user.metadata.update", requestId: successRequestId },
       ]);
+      const requestId = `metadata-mounted-${suffix}`;
+      const success = await app.request(`/platform/users/${userId}/metadata`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Request-Id": requestId,
+          "X-Steward-Platform-Key": platformKey,
+        },
+        body: JSON.stringify({ customMetadata: { owner: "mounted" } }),
+      });
+      expect(success.status).toBe(200);
+      const mountedEvents = await admin.db
+        .select({ action: auditEvents.action, requestId: auditEvents.requestId })
+        .from(auditEvents)
+        .where(and(eq(auditEvents.resourceId, userId), eq(auditEvents.requestId, requestId)))
+        .orderBy(auditEvents.seq);
+      expect(mountedEvents).toEqual([
+        { action: "user.metadata.update.authorized", requestId },
+        { action: "user.metadata.update", requestId },
+      ]);
     } finally {
       if (gateLocked && locker) await locker`select pg_advisory_unlock(${gateKey})`;
       locker?.release();

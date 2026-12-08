@@ -42,13 +42,15 @@ realPostgresIt(
     app.onError((_error, c) => c.json({ ok: false, error: "tenant creation failed" }, 500));
 
     async function waitForAuditBarrier(): Promise<void> {
+      const [{ pid }] = await locker`select pg_backend_pid() as pid`;
       for (let attempt = 0; attempt < 200; attempt++) {
         const [waiting] = await admin.client<{ count: string }[]>`
           select count(*)::text as count
           from pg_stat_activity
-          where wait_event = 'advisory' and query ilike '%audit_events%'
+          where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))
+            and wait_event = 'advisory' and query ilike '%audit_events%'
         `;
-        if (waiting?.count !== "0") return;
+        if (Number(waiting?.count) > 0) return;
         if (attempt === 199) throw new Error("tenant route did not reach completion-audit barrier");
         await Bun.sleep(10);
       }
