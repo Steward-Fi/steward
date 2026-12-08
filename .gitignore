@@ -12,6 +12,7 @@ out/
 *.tsbuildinfo
 .build/
 bin/
+!packages/sdk/src/bin/
 obj/
 __pycache__/
 *.pyc

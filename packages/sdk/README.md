@@ -494,6 +494,37 @@ This means you can set conservative limits that block dangerous transactions out
 
 ---
 
+## Attended approval CLI (`steward-approve`)
+
+The package ships a small CLI for an owner/admin officer to review and decide one
+pending vault transaction. It never approves blind.
+
+```bash
+export STEWARD_API_URL=https://api.example.com   # https required (loopback http allowed for local dev)
+export STEWARD_TENANT_ID=my-tenant
+export STEWARD_TOKEN=...                         # owner/admin session; or --token-file PATH
+
+steward-approve show    <agentId> <txId>
+steward-approve approve <agentId> <txId> [--comment TEXT]
+steward-approve reject  <agentId> <txId> [--reason TEXT]
+```
+
+`show` prints the agent, chain, target, value, calldata (selector + raw), decoded
+action payload, policy results, requester and a review digest. `approve` and
+`reject` print the same review, then require either an interactive `y`/`yes`
+(anything else, including EOF, aborts) or `--confirm-digest <digest>` matching the
+displayed digest exactly. The transaction is re-fetched right before the decision;
+if it changed or left the queue, nothing is sent. The token is never accepted on
+argv and never printed.
+
+The digest and `--comment`/`--reason` are also sent in the decision body. The
+current vault approve/reject routes do not read that body, so digest pinning is
+enforced by the CLI (review, confirm, re-fetch, compare), not yet by the server.
+
+Exit codes: `0` ok, `1` failure/5xx/network, `2` usage or config, `3` 401/403
+(auth, MFA, separation of duties), `4` not found, `5` 409 or no longer pending,
+`6` aborted or digest mismatch.
+
 ## License
 
 MIT
