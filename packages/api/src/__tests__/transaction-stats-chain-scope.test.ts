@@ -31,6 +31,7 @@ import {
   transactions,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { PolicyEngine } from "@stwd/policy-engine";
 import { eq } from "drizzle-orm";
 
 // context.ts reads required env and touches the DB at module import time, so
@@ -177,6 +178,79 @@ describe("getTransactionStats chain scoping (issue #110)", () => {
       expect(after.recentTxCount24h).toBe(before.recentTxCount24h + 1);
     } finally {
       await getDb().delete(transactions).where(eq(transactions.id, id));
+    }
+  });
+
+  it("prices persisted SOL and SPL debits separately and rejects only windows containing unknown legacy spend", async () => {
+    const ids = ["sol-usd", "spl-usd", "legacy-usd"].map((tag) => `${AGENT_ID}-${tag}`);
+    try {
+      for (const [index, solanaDebits] of [
+        { native: "1000000000" },
+        { native: "0", spl: "1" },
+      ].entries()) {
+        await getDb()
+          .insert(transactions)
+          .values({
+            id: ids[index],
+            agentId: AGENT_ID,
+            chainId: 101,
+            status: "approved",
+            toAddress: RECIPIENT,
+            value: index === 1 ? "1" : "1000000000",
+            actionPayload: { solanaDebits },
+            policyResults: [],
+          });
+      }
+      const evaluate = (
+        stats: Awaited<ReturnType<typeof getTransactionStats>>,
+        config: Record<string, number>,
+      ) =>
+        new PolicyEngine().evaluate(
+          [{ id: "cap", type: "spending-limit", enabled: true, config }],
+          {
+            ...stats,
+            request: {
+              agentId: AGENT_ID,
+              tenantId: TENANT_ID,
+              chainId: 101,
+              to: RECIPIENT,
+              value: "100000000",
+            },
+            priceOracle: {
+              getNativeUsdPrice: async () => 10,
+              getTokenUsdPrice: async () => 90,
+              usdToWei: async () => null,
+              weiToUsd: async (raw, _chain, mint) =>
+                mint === "spl" ? Number(raw) * 90 : Number(raw) / 1e8,
+            },
+          },
+        );
+      // The operator reservation and the two different base units remain independent.
+      const priced = await getTransactionStats(AGENT_ID, 101);
+      // $60 operator + $10 native + $90 SPL + $1 requested.
+      expect((await evaluate(priced, { maxPerDayUsd: 160 })).approved).toBe(false);
+      expect((await evaluate(priced, { maxPerDayUsd: 161 })).approved).toBe(true);
+      expect(priced.solanaUsdHistory?.day).toEqual({ native: "1000000000", spl: "1" });
+      expect(priced.solanaUsdHistory?.week).toEqual({ native: "1000000000", spl: "1" });
+      await getDb()
+        .insert(transactions)
+        .values({
+          id: ids[2],
+          agentId: AGENT_ID,
+          chainId: 101,
+          status: "signed",
+          toAddress: RECIPIENT,
+          value: "0",
+          policyResults: [],
+          createdAt: new Date(Date.now() - 2 * 86400000),
+        });
+      const legacy = await getTransactionStats(AGENT_ID, 101);
+      expect(legacy.solanaUsdHistory?.day).toEqual({ native: "1000000000", spl: "1" });
+      expect(legacy.solanaUsdHistory?.week).toMatchObject({ unknown: null });
+      expect((await evaluate(legacy, { maxPerWeekUsd: 1_000_000 })).approved).toBe(false);
+      expect((await evaluate(legacy, { maxPerDayUsd: 161 })).approved).toBe(true);
+    } finally {
+      for (const id of ids) await getDb().delete(transactions).where(eq(transactions.id, id));
     }
   });
 

@@ -807,7 +807,7 @@ async function assertBundledPluginLedgerIntegrity(db: MigrationQueryExecutor): P
   type PluginEffect =
     | { kind: "relation"; schema: string; name: string; relationKind: "r" | "S" }
     | { kind: "routine"; schema: string; name: string }
-    | { kind: "check"; schema: string; table: string; name: string }
+    | { kind: "check" | "validated-check"; schema: string; table: string; name: string }
     | {
         kind: "trigger";
         schema: string;
@@ -1018,6 +1018,17 @@ async function assertBundledPluginLedgerIntegrity(db: MigrationQueryExecutor): P
             },
           ],
         },
+        {
+          tag: "0008_validate_hourly_reservation",
+          effects: [
+            {
+              kind: "validated-check",
+              schema: "public",
+              table: "capability_invocations",
+              name: "capability_invocations_reservation_decision_check",
+            },
+          ],
+        },
       ],
     },
     {
@@ -1046,8 +1057,9 @@ async function assertBundledPluginLedgerIntegrity(db: MigrationQueryExecutor): P
         return `relation:${effect.schema}.${effect.name}:${effect.relationKind}`;
       case "routine":
         return `routine:${effect.schema}.${effect.name}`;
+      case "validated-check":
       case "check":
-        return `check:${effect.schema}.${effect.table}.${effect.name}`;
+        return `${effect.kind}:${effect.schema}.${effect.table}.${effect.name}`;
       case "trigger":
         return `trigger:${effect.schema}.${effect.table}.${effect.name}`;
       case "policy":
@@ -1103,6 +1115,7 @@ async function assertBundledPluginLedgerIntegrity(db: MigrationQueryExecutor): P
           return sql`(${effect.kind}, ${effect.schema}, ${effect.name}, ${effect.relationKind}, ${null}, ${null}, ${null}, ${null}, ${null}, ${null}, ${null}, ${null})`;
         case "routine":
           return sql`(${effect.kind}, ${effect.schema}, ${effect.name}, ${null}, ${null}, ${null}, ${null}, ${null}, ${null}, ${null}, ${null}, ${null})`;
+        case "validated-check":
         case "check":
           return sql`(${effect.kind}, ${effect.schema}, ${effect.name}, ${null}, ${effect.table}, ${null}, ${null}, ${null}, ${null}, ${null}, ${null}, ${null})`;
         case "trigger":
@@ -1134,12 +1147,12 @@ async function assertBundledPluginLedgerIntegrity(db: MigrationQueryExecutor): P
 
           UNION ALL
 
-          SELECT 'check:' || ns.nspname || '.' || rel.relname || '.' || con.conname AS identity,
-            con.convalidated AS definition_matches
+          SELECT expected.effect_kind || ':' || ns.nspname || '.' || rel.relname || '.' || con.conname AS identity,
+            true AS definition_matches
           FROM pg_constraint con
           JOIN pg_class rel ON rel.oid = con.conrelid
           JOIN pg_namespace ns ON ns.oid = rel.relnamespace
-          JOIN known_effects expected ON expected.effect_kind = 'check'
+          JOIN known_effects expected ON (expected.effect_kind = 'check' OR (expected.effect_kind = 'validated-check' AND con.convalidated))
             AND expected.schema_name = ns.nspname AND expected.table_name = rel.relname
             AND expected.object_name = con.conname
           WHERE con.contype = 'c'

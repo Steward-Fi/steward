@@ -99,7 +99,7 @@ describe("core migration ledger integrity", () => {
       tag: "0005_activated_rls_inheritance",
       when: 1787250000001,
     });
-    expect(pluginJournal.entries.at(-1)?.tag).toBe("0007_hourly_reservation");
+    expect(pluginJournal.entries.at(-1)?.tag).toBe("0008_validate_hourly_reservation");
     expect(pluginJournal.entries[6]).toMatchObject({
       idx: 6,
       tag: "0006_maintenance_policy_reconciliation",

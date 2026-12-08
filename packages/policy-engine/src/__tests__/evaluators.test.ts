@@ -1008,6 +1008,25 @@ describe("Spending Limit Policy", () => {
     expect(result.reason).toContain("weekly spending limit");
   });
 
+  it("does not reprice historical SPL units as lamports and denies an unpriced legacy window", async () => {
+    const ctx = makeContext({
+      request: { ...makeContext().request, chainId: 101, value: "1" },
+      spentToday: 1n,
+      spentThisWeek: 1n,
+      solanaUsdHistory: { day: { native: "1000000000", spl: "1" }, week: { unknown: null } },
+      priceOracle: {
+        ...unavailablePriceOracle,
+        weiToUsd: async (raw, _chain, mint) =>
+          mint === "spl" ? 90 : raw === "1000000000" ? 10 : 1,
+      },
+    });
+    expect((await evaluatePolicy(makeSpendingRule({ maxPerDayUsd: 100 }), ctx)).passed).toBe(false);
+    expect((await evaluatePolicy(makeSpendingRule({ maxPerDayUsd: 101 }), ctx)).passed).toBe(true);
+    expect((await evaluatePolicy(makeSpendingRule({ maxPerWeekUsd: 99999 }), ctx)).passed).toBe(
+      false,
+    );
+  });
+
   it("fails closed when a USD spending limit cannot be priced", async () => {
     const rule = makeSpendingRule({ maxPerTxUsd: 1 });
     const result = await evaluatePolicy(

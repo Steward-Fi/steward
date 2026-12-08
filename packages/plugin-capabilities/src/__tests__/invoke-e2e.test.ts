@@ -474,7 +474,11 @@ describe("invoke e2e: full arc through the real proxy", () => {
   });
 
   it("reserves exactly two dispatch slots for six concurrent fixture calls", async () => {
-    await seedCapability();
+    const capabilityId = await seedCapability();
+    const store = new CapabilityStore(getDb());
+    for (const decision of ["deny", "approval"] as const) {
+      await store.recordInvocation({ tenantId, agentId, capabilityId, decision });
+    }
     currentPolicySet = [capRule("r1", "allow", { maxCallsPerHour: 2 })];
     const app = buildInvokeApp();
     const results = await Promise.all(
@@ -489,6 +493,21 @@ describe("invoke e2e: full arc through the real proxy", () => {
     expect(results.filter((r) => r.status === 201)).toHaveLength(2);
     expect(results.filter((r) => r.status === 403)).toHaveLength(4);
     expect(proxyRateLimitChecks).toBe(2);
+  });
+
+  it("counts unfinished reservations, releases a denied reservation, and charges dispatched errors", async () => {
+    const capabilityId = await seedCapability();
+    const store = new CapabilityStore(getDb());
+    const reserve = () =>
+      store.reserveInvocation(tenantId, agentId, capabilityId, (count) => count < 1);
+    const reservations = await Promise.all([reserve(), reserve(), reserve()]);
+    const active = reservations.filter((id): id is string => id !== null);
+    expect(active).toHaveLength(1);
+    await store.finishInvocation(active[0], "deny");
+    const next = await reserve();
+    expect(next).not.toBeNull();
+    await store.finishInvocation(next!, "dispatch_error");
+    expect(await reserve()).toBeNull();
   });
 
   it("maxCallsPerHour=1 => second invoke denied", async () => {

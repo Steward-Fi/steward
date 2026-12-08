@@ -295,6 +295,8 @@ export interface EvaluatorContext {
   priceOracle?: PriceOracle;
   /** From parsed transaction bytes, never from client policy hints. */
   solanaAssets?: AssetTransfers;
+  /** Raw debits grouped by mint under the spend lock. Null amounts denote unknown history. */
+  solanaUsdHistory?: { day?: Record<string, string | null>; week?: Record<string, string | null> };
   /** Optional reputation score for reputation-based policies */
   reputationScore?: number;
   /**
@@ -765,12 +767,23 @@ async function evaluateSpendingLimit(
       };
     }
 
-    // Daily USD limit - convert spentToday from wei to USD
-    if (config.maxPerDayUsd !== undefined) {
-      const nativeSpentTodayUsd = await ctx.priceOracle.weiToUsd(
-        ctx.spentToday.toString(),
-        chainId,
+    const historyUsd = async (window: "day" | "week", raw: bigint) => {
+      if (chainId !== 101 && chainId !== 102) return oracle.weiToUsd(raw.toString(), chainId);
+      const history = ctx.solanaUsdHistory?.[window];
+      if (!history || typeof history !== "object" || Array.isArray(history)) return null;
+      const assets: { mint: string; amount: string }[] = [];
+      for (const [mint, amount] of Object.entries(history)) {
+        if (typeof amount !== "string" || !/^\d+$/.test(amount)) return null;
+        if (mint !== "native") assets.push({ mint, amount });
+      }
+      return valueAssetTransfers(
+        { totalLamports: history.native ?? "0", tokenTransfers: assets },
+        (amount, mint) => oracle.weiToUsd(amount, chainId, mint),
       );
+    };
+    // Price the rolling chain history, then add separately denominated USD reservations.
+    if (config.maxPerDayUsd !== undefined) {
+      const nativeSpentTodayUsd = await historyUsd("day", ctx.spentToday);
       const additionalUsd = usdMicrosToConservativeNumber(ctx.additionalUsdSpentTodayMicros ?? 0n);
       const spentTodayUsd =
         nativeSpentTodayUsd === null ? null : nativeSpentTodayUsd + additionalUsd;
@@ -790,12 +803,9 @@ async function evaluateSpendingLimit(
       }
     }
 
-    // Weekly USD limit - convert spentThisWeek from wei to USD
+    // An unknown debit outside the daily window can still block the weekly cap.
     if (config.maxPerWeekUsd !== undefined) {
-      const nativeSpentWeekUsd = await ctx.priceOracle.weiToUsd(
-        ctx.spentThisWeek.toString(),
-        chainId,
-      );
+      const nativeSpentWeekUsd = await historyUsd("week", ctx.spentThisWeek);
       const additionalUsd = usdMicrosToConservativeNumber(
         ctx.additionalUsdSpentThisWeekMicros ?? 0n,
       );

@@ -2715,6 +2715,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,
@@ -3494,6 +3495,7 @@ vaultRoutes.post("/:agentId/actions/send-calls", async (c) => {
           recentTxCount24h: stats.recentTxCount24h,
           spentToday: runningSpentToday,
           spentThisWeek: runningSpentThisWeek,
+          solanaUsdHistory: stats.solanaUsdHistory,
           additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
           additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
           priceOracle,
@@ -4043,6 +4045,7 @@ vaultRoutes.post("/:agentId/actions/transfer", async (c) => {
           recentTxCount24h: stats.recentTxCount24h,
           spentToday: stats.spentToday,
           spentThisWeek: stats.spentThisWeek,
+          solanaUsdHistory: stats.solanaUsdHistory,
           additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
           additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
           priceOracle,
@@ -5248,10 +5251,15 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
           }
         : await policyEngine.evaluate(currentPolicySet, {
             request: approvalSignRequest,
+            solanaAssets:
+              queuedParsedSolanaEffects && transactionRow.data
+                ? parseSolanaTransaction(transactionRow.data)
+                : undefined,
             recentTxCount1h: stats.recentTxCount1h,
             recentTxCount24h: stats.recentTxCount24h,
             spentToday: stats.spentToday,
             spentThisWeek: stats.spentThisWeek,
+            solanaUsdHistory: stats.solanaUsdHistory,
             additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
             additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
             priceOracle,
@@ -7282,6 +7290,7 @@ vaultRoutes.post("/:agentId/sign-raw-digest", async (c) => {
     recentTxCount24h: stats.recentTxCount24h,
     spentToday: stats.spentToday,
     spentThisWeek: stats.spentThisWeek,
+    solanaUsdHistory: stats.solanaUsdHistory,
     additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
     additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
     priceOracle,
@@ -7532,6 +7541,7 @@ vaultRoutes.post("/:agentId/sign-bitcoin-psbt", async (c) => {
         recentTxCount24h: stats.recentTxCount24h,
         spentToday: stats.spentToday,
         spentThisWeek: stats.spentThisWeek,
+        solanaUsdHistory: stats.solanaUsdHistory,
         additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
         additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
         priceOracle,
@@ -7575,6 +7585,7 @@ vaultRoutes.post("/:agentId/sign-bitcoin-psbt", async (c) => {
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,
@@ -8091,6 +8102,7 @@ vaultRoutes.post("/:agentId/monero/transfer", async (c) => {
         recentTxCount24h: stats.recentTxCount24h,
         spentToday: stats.spentToday,
         spentThisWeek: stats.spentThisWeek,
+        solanaUsdHistory: stats.solanaUsdHistory,
         additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
         additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
         priceOracle,
@@ -8186,6 +8198,7 @@ vaultRoutes.post("/:agentId/monero/transfer", async (c) => {
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,
@@ -8827,6 +8840,7 @@ vaultRoutes.post("/:agentId/sign-typed-data", async (c) => {
     recentTxCount24h: stats.recentTxCount24h,
     spentToday: stats.spentToday,
     spentThisWeek: stats.spentThisWeek,
+    solanaUsdHistory: stats.solanaUsdHistory,
     additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
     additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
     priceOracle,
@@ -9148,6 +9162,7 @@ vaultRoutes.post("/:agentId/sign-user-operation", async (c) => {
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,
@@ -9527,6 +9542,7 @@ vaultRoutes.post("/:agentId/sign-authorization", async (c) => {
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,
@@ -9769,6 +9785,7 @@ async function signSolanaBlind(
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,
@@ -10499,6 +10516,24 @@ function solanaTransferReplayResponse(
   );
 }
 
+// Null is intentional: blind, legacy or unpriced history cannot authorize rolling USD spend.
+function solanaDebits(
+  value: string,
+  parsedBlob?: string,
+  blind = false,
+): Record<string, string> | null {
+  if (blind) return null;
+  if (!parsedBlob) return { native: value };
+  const summary = parseSolanaTransaction(parsedBlob);
+  if (!summary.fullyParsed) return null;
+  const debits: Record<string, string> = { native: summary.totalLamports };
+  for (const { mint, amount } of summary.tokenTransfers) {
+    if (!mint) return null;
+    debits[mint] = (BigInt(debits[mint] ?? "0") + BigInt(amount)).toString();
+  }
+  return debits;
+}
+
 async function stageSolanaRecoveryAnchor(input: {
   tenantId?: string;
   agentId: string;
@@ -10562,6 +10597,11 @@ async function stageSolanaRecoveryAnchor(input: {
       actionType: input.actionType ?? "solana_transaction",
       actionPayload: {
         ...input.actionPayload,
+        solanaDebits: solanaDebits(
+          input.value,
+          input.parsedAuthorization ? input.transaction : undefined,
+          input.blindSigned,
+        ),
         type: input.actionPayload?.type ?? "solana_transaction",
         recoveryType: "solana_transaction",
         recoveryActionType: input.actionType ?? "solana_transaction",
@@ -10804,6 +10844,7 @@ export async function claimApprovedSolanaExecution(
       ([key]) =>
         ![
           "attemptLeaseUntil",
+          "solanaDebits",
           "executionToken",
           "recoveryAnchor",
           "recoveryActionType",
@@ -10899,6 +10940,13 @@ export async function claimApprovedSolanaExecution(
   }
   const actionPayload = {
     ...prior,
+    solanaDebits: options.takeover
+      ? prior.solanaDebits
+      : solanaDebits(
+          row.value,
+          options.parsedAuthorization ? (row.data ?? undefined) : undefined,
+          prior.blindSigned === true,
+        ),
     recoveryType: "solana_transaction",
     recoveryActionType: row.actionType ?? "transaction",
     recoveryAnchor: true,
@@ -11749,6 +11797,7 @@ vaultRoutes.post("/:agentId/sign-solana", async (c) => {
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,

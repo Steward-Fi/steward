@@ -605,6 +605,7 @@ export async function invokeCapabilityThroughProxy(
   let upstreamStatus: number;
   let upstreamBody: string;
   let upstreamContentType: string | null;
+  let dispatchStarted = false;
   try {
     const token = await signAgentToken(
       { agentId, tenantId, scopes: ["agent", PROXY_SCOPE] },
@@ -626,12 +627,15 @@ export async function invokeCapabilityThroughProxy(
       init.body = typeof request.body === "string" ? request.body : JSON.stringify(request.body);
       init.headers = { "content-type": "application/json" };
     }
+    dispatchStarted = true;
     const res = await client.fetch(path, init);
     upstreamStatus = res.status;
     upstreamContentType = res.headers.get("content-type");
     upstreamBody = await res.text();
   } catch {
-    await store.finishInvocation(reservation, "error").catch(() => {});
+    await store
+      .finishInvocation(reservation, dispatchStarted ? "dispatch_error" : "error")
+      .catch(() => {});
     return jsonResponse({ ok: false, error: "capability delegation failed" }, 502);
   }
 
