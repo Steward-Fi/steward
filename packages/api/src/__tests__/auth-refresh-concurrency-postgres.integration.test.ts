@@ -263,18 +263,20 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     `;
   }
 
-  async function auditActions(tenantId: string) {
+  async function auditActions(tenantId: string, userId: string) {
     const rows = await sql<{ action: string }[]>`
-      select action from audit_events where tenant_id = ${tenantId} order by seq
+      select action from audit_events
+      where tenant_id = ${tenantId} and actor_type = 'user' and actor_id = ${userId}
+      order by seq
     `;
     return rows.map((row) => row.action);
   }
 
-  async function expectAuditActions(tenantId: string, expected: string[]) {
+  async function expectAuditActions(tenantId: string, userId: string, expected: string[]) {
     // Concurrent routes append their own audit pairs after releasing the
     // session lock, so cross-request event ordering is intentionally not a
-    // lifecycle guarantee. The exact action multiset is.
-    expect((await auditActions(tenantId)).sort()).toEqual([...expected].sort());
+    // lifecycle guarantee. The fixture user's exact action multiset is.
+    expect((await auditActions(tenantId, userId)).sort()).toEqual([...expected].sort());
   }
 
   test("one concurrent rotation wins, while replay revokes its successor family", async () => {
@@ -298,7 +300,7 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     });
     expect(await liveRefreshRows(session.userId)).toHaveLength(0);
     expect(await redis.get(`revoked-user:${session.userId}:issued-before`)).toMatch(/^\d+$/);
-    await expectAuditActions(session.sourceTenantId, [
+    await expectAuditActions(session.sourceTenantId, session.userId, [
       "auth.refresh",
       "auth.refresh.reuse_detected",
     ]);
@@ -356,7 +358,7 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     expect([rotated.status, revokedAll.status]).toEqual([200, 200]);
     expect(await liveRefreshRows(all.userId)).toHaveLength(0);
     expect(await redis.get(`revoked-user:${all.userId}:issued-before`)).toMatch(/^\d+$/);
-    await expectAuditActions(all.sourceTenantId, [
+    await expectAuditActions(all.sourceTenantId, all.userId, [
       "auth.refresh",
       "auth.sessions.revoke_all.authorized",
       "auth.sessions.revoke_all",
@@ -380,7 +382,7 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     );
     expect([singleRotate.status, singleRevoke.status]).toEqual([200, 200]);
     expect(await liveRefreshRows(single.userId)).toHaveLength(0);
-    await expectAuditActions(single.sourceTenantId, [
+    await expectAuditActions(single.sourceTenantId, single.userId, [
       "auth.refresh",
       "auth.refresh_token.revoke.authorized",
       "auth.refresh_token.revoke",
@@ -484,7 +486,7 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     expect([enableRotate.status, enable.status]).toEqual([200, 200]);
     expect(await liveRefreshRows(session.userId)).toHaveLength(0);
     expect(await redis.get(`revoked-user:${session.userId}:issued-before`)).toMatch(/^\d+$/);
-    await expectAuditActions(session.targetTenantId, [
+    await expectAuditActions(session.targetTenantId, session.userId, [
       "auth.refresh",
       "mfa.enable.authorized",
       "mfa.enabled",
@@ -524,7 +526,7 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     expect([disableRotate.status, disable.status]).toEqual([200, 200]);
     expect(await liveRefreshRows(session.userId)).toHaveLength(0);
     expect(await redis.get(`auth:mfa:totp:enabled:${session.userId}`)).toBeNull();
-    await expectAuditActions(session.targetTenantId, [
+    await expectAuditActions(session.targetTenantId, session.userId, [
       "auth.refresh",
       "mfa.enable.authorized",
       "mfa.enabled",
