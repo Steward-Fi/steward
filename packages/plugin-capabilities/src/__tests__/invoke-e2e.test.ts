@@ -474,6 +474,20 @@ describe("invoke e2e: full arc through the real proxy", () => {
     expect(lastForwarded).toBeNull();
   });
 
+  it("reserves exactly two dispatch slots for six concurrent fixture calls", async () => {
+    await seedCapability();
+    currentPolicySet = [capRule("r1", "allow", { maxCallsPerHour: 2 })];
+    const app = buildInvokeApp();
+    const results = await Promise.all(Array.from({ length: 6 }, () =>
+      app.request("/capabilities/github.pr.comment/invoke", {
+        method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+      }),
+    ));
+    expect(results.filter((r) => r.status === 201)).toHaveLength(2);
+    expect(results.filter((r) => r.status === 403)).toHaveLength(4);
+    expect(proxyRateLimitChecks).toBe(2);
+  });
+
   it("maxCallsPerHour=1 => second invoke denied", async () => {
     const capId = await seedCapability();
     currentPolicySet = [capRule("r1", "allow", { maxCallsPerHour: 1 })];

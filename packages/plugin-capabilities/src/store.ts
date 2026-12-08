@@ -456,6 +456,28 @@ export class CapabilityStore {
    * new invocation id (used as the 202 `approvalId` for a require-approval
    * decision).
    */
+  async reserveInvocation(
+    tenantId: string,
+    agentId: string,
+    capabilityId: string,
+    allows: (count: number) => boolean,
+  ): Promise<string | null> {
+    return this.db.transaction(async (tx: Db) => {
+      const key = `cap-hour:${agentId}:${capabilityId}`;
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+      const count = await new CapabilityStore(tx).countInvocations1h(agentId, capabilityId);
+      if (!allows(count)) return null;
+      const [row] = await tx.insert(capabilityInvocations)
+        .values({ tenantId, agentId, capabilityId, decision: "reserved" }).returning();
+      return row.id as string;
+    });
+  }
+
+  async finishInvocation(id: string, decision: "allow" | "error"): Promise<void> {
+    await this.db.update(capabilityInvocations).set({ decision })
+      .where(and(eq(capabilityInvocations.id, id), eq(capabilityInvocations.decision, "reserved")));
+  }
+
   async recordInvocation(input: {
     tenantId: string;
     agentId: string;
