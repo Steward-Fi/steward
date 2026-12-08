@@ -93,13 +93,14 @@ describe("core migration ledger integrity", () => {
     const pluginJournal = JSON.parse(
       readFileSync(new URL("meta/_journal.json", pluginMigrations), "utf8"),
     ) as { entries: JournalEntry[] };
-    expect(pluginJournal.entries.at(-3)?.tag).toBe("0004_capability_rate_limit_buckets");
-    expect(pluginJournal.entries.at(-2)).toMatchObject({
+    expect(pluginJournal.entries[4]?.tag).toBe("0004_capability_rate_limit_buckets");
+    expect(pluginJournal.entries[5]).toMatchObject({
       idx: 5,
       tag: "0005_activated_rls_inheritance",
       when: 1787250000001,
     });
-    expect(pluginJournal.entries.at(-1)).toMatchObject({
+    expect(pluginJournal.entries.at(-1)?.tag).toBe("0007_hourly_reservation");
+    expect(pluginJournal.entries[6]).toMatchObject({
       idx: 6,
       tag: "0006_maintenance_policy_reconciliation",
       when: 1787439000001,
