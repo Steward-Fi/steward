@@ -71,6 +71,15 @@ export async function deleteAgentAuthority(
   const { tenantId, agentId } = input;
   return withDeletionAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
     const tx = txRaw as ReturnType<typeof getDb>;
+    // A refused authorized request still leaves its attempt evidence. Take the
+    // audit lock only when no further parent locks remain on that path.
+    const authorize = async () => {
+      if (input.authorizationAudit) await appendRequiredAudit(input.authorizationAudit);
+    };
+    const refuse = async (reason: Exclude<AgentDeletionResult, "deleted">) => {
+      await authorize();
+      return reason;
+    };
     // Every authority writer takes this tenant-scoped advisory fence before it
     // takes a parent-agent key-share lock. Deletion must use the same order:
     // taking the agent row first can deadlock with a writer that already owns
@@ -81,7 +90,7 @@ export async function deleteAgentAuthority(
       .from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
       .limit(1);
-    if (!existingAgent) return "missing";
+    if (!existingAgent) return refuse("missing");
 
     // Check committed executing-intent fences before acquiring FOR UPDATE on
     // the parent agent row. An active autonomous intent executor may hold a
@@ -98,14 +107,14 @@ export async function deleteAgentAuthority(
         ),
       )
       .limit(1);
-    if (activeIntentExecution) return "blocked_by_unresolved_execution";
+    if (activeIntentExecution) return refuse("blocked_by_unresolved_execution");
 
     const [lockedAgent] = await tx
       .select({ id: agents.id })
       .from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
       .for("update");
-    if (!lockedAgent) return "missing";
+    if (!lockedAgent) return refuse("missing");
 
     const [executingProxyRequest] = await tx
       .select({ id: pendingProxyRequests.id })
@@ -119,7 +128,7 @@ export async function deleteAgentAuthority(
       )
       .limit(1)
       .for("update");
-    if (executingProxyRequest) return "blocked_by_executing_proxy";
+    if (executingProxyRequest) return refuse("blocked_by_executing_proxy");
 
     const [unresolvedTransaction] = await tx
       .select({ id: transactions.id })
@@ -177,7 +186,7 @@ export async function deleteAgentAuthority(
       .limit(1)
       .for("update");
     if (unresolvedTransaction || unresolvedProviderAction || unresolvedIntentOnlyProviderAction) {
-      return "blocked_by_unresolved_execution";
+      return refuse("blocked_by_unresolved_execution");
     }
 
     const leases = await tx
@@ -199,10 +208,10 @@ export async function deleteAgentAuthority(
       )
       .for("update");
     if (leases.some((lease) => !leaseIsTerminalAndScrubbed(lease))) {
-      return "blocked_by_upstream_lease";
+      return refuse("blocked_by_upstream_lease");
     }
 
-    if (input.authorizationAudit) await appendRequiredAudit(input.authorizationAudit);
+    await authorize();
 
     if (leases.length > 0) {
       await tx.insert(upstreamCredentialLeaseEvents).values(
