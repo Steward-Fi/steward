@@ -106,9 +106,10 @@ describe("capability plugin migrations: namespaced-journal isolation", () => {
       expect(contaminated.rows[0].n).toBe(0);
     }
 
-    // (d) the decision CHECK constraint is present (allow/deny/approval/error).
+    // (d) the decision CHECK constraint is present (reserved/allow/deny/approval/error).
+    // 0007 replaces the original 0001 constraint with the reservation-aware one.
     const chk = await client.query(
-      `SELECT count(*)::int AS n FROM pg_constraint WHERE conname = 'capability_invocations_decision_check'`,
+      `SELECT count(*)::int AS n FROM pg_constraint WHERE conname = 'capability_invocations_reservation_decision_check'`,
     );
     expect(chk.rows[0].n).toBe(1);
 
