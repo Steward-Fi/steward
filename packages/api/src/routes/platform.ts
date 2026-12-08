@@ -95,6 +95,7 @@ import {
   setNoStoreHeaders,
 } from "../services/context";
 import { normalizeGasSpendQuery, querySponsoredGasSpend } from "../services/gas-sponsorship";
+import { isSafeMagicLinkBaseUrl, isSafeMagicLinkCallbackPath } from "../services/magic-link-url";
 import { normalizeOidcProviders } from "../services/oidc-provider-config";
 import {
   withPlatformAuthorityDatabase,
@@ -1543,23 +1544,29 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
     );
   }
 
-  if (body.magicLinkBaseUrl) {
-    try {
-      const url = new URL(body.magicLinkBaseUrl);
-      if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("protocol");
-    } catch {
-      return c.json<ApiResponse>(
-        { ok: false, error: "magicLinkBaseUrl must be an absolute HTTP(S) URL" },
-        400,
-      );
-    }
+  // The magic link carries a login token in its query string and is built as
+  // `new URL(callbackPath, baseUrl)`, so both fields are validated in the
+  // exact (trimmed) form that is persisted.
+  if (body.magicLinkBaseUrl && !isSafeMagicLinkBaseUrl(body.magicLinkBaseUrl.trim())) {
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error:
+          "magicLinkBaseUrl must be an absolute HTTP(S) origin without credentials, path, query, or fragment",
+      },
+      400,
+    );
   }
   if (
     body.magicLinkCallbackPath &&
-    (!body.magicLinkCallbackPath.startsWith("/") || body.magicLinkCallbackPath.startsWith("//"))
+    !isSafeMagicLinkCallbackPath(body.magicLinkCallbackPath.trim())
   ) {
     return c.json<ApiResponse>(
-      { ok: false, error: "magicLinkCallbackPath must be a root-relative path" },
+      {
+        ok: false,
+        error:
+          "magicLinkCallbackPath must be a root-relative path that stays on the magic-link origin",
+      },
       400,
     );
   }
