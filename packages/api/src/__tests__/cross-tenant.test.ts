@@ -120,22 +120,24 @@ beforeAll(async () => {
   }
 
   // Link test user to open tenant
-  await db
-    .insert(tenants)
-    .values({
-      id: `personal-${testUserId}`,
-      name: "Personal Tenant",
-      apiKeyHash: generateApiKey().hash,
-    })
-    .onConflictDoNothing();
+  await db.transaction(async (tx) => {
+    await tx
+      .insert(tenants)
+      .values({
+        id: `personal-${testUserId}`,
+        name: "Personal Tenant",
+        apiKeyHash: generateApiKey().hash,
+      })
+      .onConflictDoNothing();
 
-  await db
-    .insert(userTenants)
-    .values([
-      { userId: testUserId, tenantId: `personal-${testUserId}`, role: "owner" },
-      { userId: testUserId, tenantId: OPEN_TENANT, role: "member" },
-    ])
-    .onConflictDoNothing();
+    await tx
+      .insert(userTenants)
+      .values([
+        { userId: testUserId, tenantId: `personal-${testUserId}`, role: "owner" },
+        { userId: testUserId, tenantId: OPEN_TENANT, role: "member" },
+      ])
+      .onConflictDoNothing();
+  });
 });
 
 afterAll(async () => {
@@ -143,13 +145,14 @@ afterAll(async () => {
     return;
   }
   const db = getDb();
-  // Clean up in reverse order of dependencies
+  // Clean up in reverse order of dependencies (delete personal tenant before
+  // user_tenants so cascade avoids the reserved-membership delete guard).
+  await db.delete(tenants).where(eq(tenants.id, `personal-${testUserId}`));
   await db.delete(userTenants).where(eq(userTenants.userId, testUserId));
   await db.delete(tenantConfigs).where(eq(tenantConfigs.tenantId, OPEN_TENANT));
   await db.delete(tenantConfigs).where(eq(tenantConfigs.tenantId, INVITE_TENANT));
   await db.delete(tenantConfigs).where(eq(tenantConfigs.tenantId, CLOSED_TENANT));
   await db.delete(tenantConfigs).where(eq(tenantConfigs.tenantId, NO_CONFIG_TENANT));
-  await db.delete(tenants).where(eq(tenants.id, `personal-${testUserId}`));
   await db.delete(tenants).where(eq(tenants.id, OPEN_TENANT));
   await db.delete(tenants).where(eq(tenants.id, INVITE_TENANT));
   await db.delete(tenants).where(eq(tenants.id, CLOSED_TENANT));

@@ -670,8 +670,19 @@ describe("vault approval gates (real /approve path)", () => {
         await request.onBroadcastPrepared?.({
           signature,
           recentBlockhash: "11111111111111111111111111111111",
+          blockhashKind: "recent",
         });
-        return { signature, broadcast: true, chainId: 101 };
+        return {
+          signature,
+          broadcast: true,
+          chainId: 101,
+          artifactSignature: signature,
+          signer: "9J9kqM5kV8Fh1Q3b6N2pR4tYwLcXzAaBbCcDdEeFfGg",
+          recentBlockhash: "11111111111111111111111111111111",
+          blockhashKind: "recent" as const,
+          lastValidBlockHeight: 123_456,
+          rawIntentDigest: "a".repeat(64),
+        };
       },
     );
     try {
@@ -884,8 +895,19 @@ describe("vault approval gates (real /approve path)", () => {
         await request.onBroadcastPrepared?.({
           signature: SOLANA_SIGNATURE,
           recentBlockhash: "11111111111111111111111111111111",
+          blockhashKind: "recent",
         });
-        return { signature: SOLANA_SIGNATURE, broadcast: true, chainId: 101 };
+        return {
+          signature: SOLANA_SIGNATURE,
+          broadcast: true,
+          chainId: 101,
+          artifactSignature: SOLANA_SIGNATURE,
+          signer: "9J9kqM5kV8Fh1Q3b6N2pR4tYwLcXzAaBbCcDdEeFfGg",
+          recentBlockhash: "11111111111111111111111111111111",
+          blockhashKind: "recent" as const,
+          lastValidBlockHeight: 123_456,
+          rawIntentDigest: "a".repeat(64),
+        };
       },
     );
     try {

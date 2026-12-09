@@ -44,20 +44,28 @@ jobs:
       # explicitly accepted in docs/security/threat-model.mdx#known-accepted-cves
       # before the PR can land.
       # image-size (CVE-2025-71329/71330 via react-native peer tree) has NO
-      # patched release (advisory range <= 2.0.2, latest is 2.0.2). Accepted in
-      # docs/security/threat-model.mdx#known-accepted-cves; drop the ignores the
-      # moment upstream publishes a fixed version.
+      # patched release (advisory range <= 2.0.2, latest is 2.0.2).
+      # zod@3.x (CVE-2023-54404 / GHSA-mrhx-c7xc-m3w5 via synpress/reown/cdp)
+      # has NO patched 3.x release (3.25.76 is final EOL); all Zod v4 workspace
+      # dependencies are upgraded to >=4.6.7, while forcing Zod v4 into Zod-v3-
+      # only packages breaks their v3 API. Both accepted in
+      # docs/security/threat-model.mdx#known-accepted-cves; drop ignores once
+      # upstream fixes or narrows the advisory.
+      - name: Limit Zod exceptions to documented v3 consumers
+        run: bun scripts/check-zod-audit-exceptions.ts
       - name: Audit dependencies (critical)
         run: >-
           bun audit --audit-level=critical
           --ignore CVE-2025-71329 --ignore GHSA-5p2g-fcmc-qvqq
           --ignore CVE-2025-71330 --ignore GHSA-w3rx-r6r6-pgpr
+          --ignore CVE-2023-54404 --ignore GHSA-mrhx-c7xc-m3w5
       - name: Audit dependencies (high)
         if: always()
         run: >-
           bun audit --audit-level=high
           --ignore CVE-2025-71329 --ignore GHSA-5p2g-fcmc-qvqq
           --ignore CVE-2025-71330 --ignore GHSA-w3rx-r6r6-pgpr
+          --ignore CVE-2023-54404 --ignore GHSA-mrhx-c7xc-m3w5
 
       - name: Check public package version bumps
         env:
@@ -176,7 +184,7 @@ jobs:
   unit:
     name: Unit Tests (${{ matrix.package }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:

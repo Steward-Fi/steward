@@ -794,6 +794,18 @@ describe("agent admin mutations require human session + MFA (SEC-209)", () => {
       );
       const failed = await app.request(`/agents/${AGENT_ID}`, { method: "DELETE" });
       expect(failed.status).toBe(500);
+      expect(
+        await getDb()
+          .select({ action: auditEvents.action })
+          .from(auditEvents)
+          .where(
+            and(
+              eq(auditEvents.tenantId, TENANT_ID),
+              eq(auditEvents.resourceId, AGENT_ID),
+              inArray(auditEvents.action, ["agent.delete.authorized", "agent.delete"]),
+            ),
+          ),
+      ).toEqual([]);
       expect(await getDb().select().from(agents).where(eq(agents.id, AGENT_ID))).toEqual(
         beforeAgent,
       );
@@ -978,7 +990,6 @@ describe("agent admin mutations require human session + MFA (SEC-209)", () => {
       )
       .orderBy(asc(auditEvents.seq));
     expect(deleteAudits.map(({ action }) => action)).toEqual([
-      "agent.delete.authorized",
       "agent.delete.authorized",
       "agent.delete",
     ]);
