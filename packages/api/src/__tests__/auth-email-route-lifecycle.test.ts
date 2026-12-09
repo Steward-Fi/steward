@@ -272,6 +272,11 @@ describe("mounted email login-code and OTP grant lifecycle", () => {
       TENANT_A,
     );
     const emailGrant = (verified.json.data as { emailGrant: string }).emailGrant;
+    // register/options creates the account and its first-enrollment intent.
+    expect(
+      (await post("/passkey/register/options", { email, emailGrant, tenantId: TENANT_A }, TENANT_A))
+        .response.status,
+    ).toBe(200);
     const registration = spyOn(PasskeyAuth.prototype, "verifyRegistration").mockImplementation(
       async (_userId, response) => ({
         verified: true,

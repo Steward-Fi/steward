@@ -201,7 +201,7 @@ beforeAll(async () => {
         headers: new Headers(init?.headers),
         body: init?.body ?? null,
       };
-      return proxyApp.request(path, init as RequestInit);
+      return proxyApp.request(parsedUrl.href, init as RequestInit);
     }
     return realFetch(input as RequestInfo, init);
   }) as typeof fetch;
@@ -383,7 +383,7 @@ describe("session-broker e2e: full arc through the real proxy", () => {
     // broker 200 passed through verbatim.
     expect(res.status).toBe(200);
     expect(proxyRateLimitChecks).toBe(1);
-    expect(lastProxyRequestHeaders?.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+    expect(lastProxyRequestHeaders?.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
     expect(lastProxyRequestHeaders?.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
     const passthrough = await res.text();
     const parsed = JSON.parse(passthrough) as { ok: boolean; rendered: string };
@@ -557,8 +557,8 @@ describe("session-broker e2e: full arc through the real proxy", () => {
     // broker forwarder runs a second time.
     expect(lastProxyRequest).not.toBeNull();
     expect(lastProxyRequest?.headers.get("idempotency-key")).toMatch(/^[0-9a-f-]{36}$/);
-    expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
-    const replay = await proxyApp!.request(lastProxyRequest!.path, {
+    expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
+    const replay = await proxyApp!.request(PROXY_URL + lastProxyRequest!.path, {
       method: lastProxyRequest!.method,
       headers: new Headers(lastProxyRequest!.headers),
       body: lastProxyRequest!.body,

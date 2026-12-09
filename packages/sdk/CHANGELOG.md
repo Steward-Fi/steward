@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Add offline JWKS and JWT verification helpers (`verifyStewardToken`, `createJwksVerifier`) for institutional self-hosted deployments.
 - Add attended officer approval CLI (`steward-approve`) for digest-bound protected-signer approvals.
 
 ### Security (BREAKING)
