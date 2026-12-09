@@ -24,7 +24,10 @@ function parseArgs(argv: string[]): { tenantIds: string[]; apply: boolean } {
     else throw new Error("Unknown argument");
   }
   tenantIds = tenantIds.map((t) => t.trim()).filter(Boolean);
-  if (tenantIds.length === 0) throw new Error("--tenants <id>[,<id>...] is required");
+  if (tenantIds.length === 0) {
+    console.error("Usage: --tenants <id>[,<id>...] [--apply]");
+    process.exit(1);
+  }
   return { tenantIds, apply };
 }
 
