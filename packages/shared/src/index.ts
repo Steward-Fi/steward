@@ -22,6 +22,8 @@ export * from "./provider-case.js";
 export * from "./provider-execution-auth.js";
 export * from "./provider-profile-conformance.js";
 export * from "./provider-profile-registry.js";
+// ─── Offline-verifiable receipts (steward.receipt.v1) ───
+export * from "./receipt.js";
 // ─── Non-throwing description of an arbitrary thrown value (fail-closed catches) ───
 export {
   describeThrown,

@@ -5,6 +5,9 @@
 ### Added
 - Add offline JWKS and JWT verification helpers (`verifyStewardToken`, `createJwksVerifier`) for institutional self-hosted deployments.
 - Add attended officer approval CLI (`steward-approve`) for digest-bound protected-signer approvals.
+- Offline-verifiable receipts (`steward.receipt.v1`): `signStewardReceipt` (EdDSA/Ed25519 or ES256/P-256 detached JWS over canonical payload bytes), `verifyStewardReceipt`, and `verifyStewardReceiptBundle`. They verify against a caller-supplied JWK, JWKS, or pinned PEM with zero network calls and fail closed on unknown schema, a tampered field or digest, an unknown/ambiguous `kid`, a wrong key, unexpected JWS header members, a key outside its validity window at `verifyAt`, duplicate approvers, approvals bound to a different request digest, an unmet quorum, a cyclic authority chain, or a mismatched RFC 3161 imprint. Also adds `attachRfc3161Checkpoint`, `buildStewardReceiptBundle`, and the shared receipt types and redaction helpers.
+- `steward-verify-receipt` bin: `--receipt <path> --jwks <path> [--json] [--strict-quorum <n>] [--verify-at <iso>]`. Exits 0 when valid, 1 when invalid, 2 on a usage or input error.
+- `jose` moves from devDependencies to dependencies (it is used at runtime by the receipt verifier).
 
 ### Security (BREAKING)
 - `authProxyUrl` now enforces its documented same-origin, credential-free URL contract, refuses redirects, and rejects protocol-relative/query/fragment destinations before any refresh token can be deposited.

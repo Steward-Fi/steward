@@ -233,6 +233,8 @@ export type {
   WalletExportPolicy,
   WalletTier,
 } from "./institutional-types.ts";
+// Offline-verifiable receipts (steward.receipt.v1): signing + zero-network verification
+export * from "./receipt-verifier.ts";
 // Fail-closed server-side verification of Steward-issued JWTs (self-hosting boundary)
 export {
   createStewardJwtVerifier,
