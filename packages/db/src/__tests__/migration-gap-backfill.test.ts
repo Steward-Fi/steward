@@ -45,6 +45,7 @@ describe("merged migration gap backfill", () => {
       "0124_personal_lifecycle_rls_followup",
       "0125_transactions_execution_ref",
       "0126_agents_protected_signer",
+      "0127_application_principals",
     ]);
   });
 });

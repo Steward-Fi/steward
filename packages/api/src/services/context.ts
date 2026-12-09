@@ -939,7 +939,25 @@ export async function tenantAuth(
 ) {
   await ensureDefaultTenantReady();
 
+  // Fail closed: proposal-only `apk_` application principal credentials are
+  // restricted to `/application/*` routes and must never authenticate against
+  // general tenant, vault, agent, approval, or admin surfaces.
   const authHeader = c.req.header("Authorization");
+  const stewardKeyHeader = c.req.header("X-Steward-Key");
+  if (
+    c.req.header("X-Steward-Application-Key") ||
+    (authHeader?.startsWith("Bearer ") && authHeader.slice(7).trim().startsWith("apk_")) ||
+    stewardKeyHeader?.trim().startsWith("apk_")
+  ) {
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error: "Application principal credentials are restricted to /application proposal routes",
+      },
+      403,
+    );
+  }
+
   if (authHeader?.startsWith("Bearer ")) {
     const token = authHeader.slice(7);
     const payload = await verifySessionToken(token);

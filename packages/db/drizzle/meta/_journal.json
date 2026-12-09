@@ -736,6 +736,13 @@
       "when": 1787600200000,
       "tag": "0126_agents_protected_signer",
       "breakpoints": true
+    },
+    {
+      "idx": 128,
+      "version": "7",
+      "when": 1787600300000,
+      "tag": "0127_application_principals",
+      "breakpoints": true
     }
   ]
 }
