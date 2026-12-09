@@ -130,6 +130,29 @@ export {
   parsePiconeroAmount,
   serializeMoneroKeyPayload,
 } from "./monero";
+export type {
+  OfficerApprovalStepInput,
+  OfficerApprovalStepResult,
+  ProtectedMutationInput,
+  ProtectedOfficerApproval,
+  ProtectedReviewDigestInput,
+  ProtectedSignerConfig,
+  ProtectedSignerErrorCode,
+  ProtectedSignerResult,
+} from "./protected-signer";
+export {
+  assertPinnedAdminForChain,
+  computeProtectedReviewDigest,
+  countBindingOfficerApprovals,
+  evaluateOfficerApprovalStep,
+  isProtectedMutationAllowed,
+  isValidProtectedAdminAddress,
+  isWellFormedReviewDigest,
+  PROTECTED_SIGNER_CONFIG_VERSION,
+  ProtectedSignerError,
+  parseProtectedOfficerApprovals,
+  validateProtectedSignerConfig,
+} from "./protected-signer";
 export type { MatchedRoute } from "./route-matcher";
 export {
   findMatchingRoute,

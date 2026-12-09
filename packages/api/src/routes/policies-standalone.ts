@@ -9,6 +9,7 @@ import { invalidateCache } from "@stwd/redis";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { Hono } from "hono";
+import { rejectIfProtectedAgent } from "../middleware/protected-agent";
 import { isRedisAvailable } from "../middleware/redis";
 import { withTenantAuditedTransaction, writeAuditEvent } from "../services/audit";
 import {
@@ -836,6 +837,16 @@ policiesStandaloneRoutes.post("/:id/assign", async (c) => {
       { ok: false, error: `Agents not found: ${invalidAgents.join(", ")}` },
       404,
     );
+  }
+
+  for (const agentId of uniqueAgentIds) {
+    const protectedBlock = await rejectIfProtectedAgent(
+      c,
+      tenantId,
+      agentId,
+      "Policy template assignment",
+    );
+    if (protectedBlock) return protectedBlock;
   }
 
   const previousPolicies = await snapshotAgentPolicies(uniqueAgentIds);

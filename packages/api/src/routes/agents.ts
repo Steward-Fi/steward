@@ -15,8 +15,10 @@ import { shouldUsePGLite } from "@stwd/db/pglite";
 import { getSpend, getSpendByHost, invalidateCache, type SpendPeriod } from "@stwd/redis";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
+import { type ProtectedSignerConfig, validateProtectedSignerConfig } from "@stwd/vault";
 import { and, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
+import { loadProtectedAgentPosture, rejectIfProtectedAgent } from "../middleware/protected-agent";
 import { isRedisAvailable } from "../middleware/redis";
 import { deleteAgentAuthority } from "../services/agent-deletion";
 import {
@@ -998,10 +1000,19 @@ agentRoutes.post("/", async (c) => {
     id?: string;
     name: string;
     platformId?: string;
+    isProtected?: unknown;
+    protectedConfig?: unknown;
   }>(c);
 
   if (!body) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
+  }
+
+  if (body.isProtected !== undefined || body.protectedConfig !== undefined) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Use POST /agents/protected to create a protected signer" },
+      400,
+    );
   }
 
   if (body.id !== undefined && !isValidAgentId(body.id)) {
@@ -1056,6 +1067,176 @@ agentRoutes.post("/", async (c) => {
     // SEC-210: never return raw internal error text (DB constraint names, RPC
     // endpoint details); sanitizeErrorMessage passes through only known-safe
     // client-facing messages.
+    return c.json<ApiResponse>({ ok: false, error: sanitizeErrorMessage(e) }, 400);
+  }
+});
+
+// ─── Create protected signer agent ───────────────────────────────────────────
+
+agentRoutes.post("/protected", async (c) => {
+  if (!requireTenantAdminOrApiKey(c)) {
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error: "Protected agent creation requires owner or admin session",
+      },
+      403,
+    );
+  }
+  const mfaResponse = requireRecentAdminMfa(c, "Protected agent creation");
+  if (mfaResponse) return mfaResponse;
+
+  const tenantId = c.get("tenantId");
+  if (!tenantId) {
+    return c.json<ApiResponse>({ ok: false, error: "Tenant id required" }, 400);
+  }
+
+  const body = await safeJsonParse<Record<string, unknown>>(c);
+  if (!body) {
+    return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
+  }
+
+  if (body.id !== undefined && (typeof body.id !== "string" || !isValidAgentId(body.id))) {
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error: "Invalid agent id — must be 1-128 alphanumeric characters (plus _ - . :)",
+      },
+      400,
+    );
+  }
+
+  if (typeof body.name !== "string" || !isNonEmptyString(body.name)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "name is required and must be a non-empty string" },
+      400,
+    );
+  }
+
+  if (body.platformId !== undefined && typeof body.platformId !== "string") {
+    return c.json<ApiResponse>({ ok: false, error: "platformId must be a string" }, 400);
+  }
+
+  const hasNestedConfig = body.protectedConfig !== undefined;
+  const hasTopLevelConfig =
+    body.pinnedAdminByChain !== undefined ||
+    body.officerUserIds !== undefined ||
+    body.requiredApprovals !== undefined ||
+    body.reviewDigestPolicy !== undefined ||
+    body.version !== undefined;
+  if (hasNestedConfig && hasTopLevelConfig) {
+    return c.json<ApiResponse & { code: string }>(
+      {
+        ok: false,
+        code: "PROTECTED_CONFIG_INVALID",
+        error: "Provide either protectedConfig or top-level protected signer fields, not both",
+      },
+      400,
+    );
+  }
+
+  const rawProtectedConfig = hasNestedConfig
+    ? body.protectedConfig
+    : {
+        ...(body.version !== undefined ? { version: body.version } : {}),
+        pinnedAdminByChain: body.pinnedAdminByChain,
+        officerUserIds: body.officerUserIds,
+        requiredApprovals: body.requiredApprovals,
+        ...(body.reviewDigestPolicy !== undefined
+          ? { reviewDigestPolicy: body.reviewDigestPolicy }
+          : {}),
+      };
+
+  const validated = validateProtectedSignerConfig(rawProtectedConfig);
+  if (!validated.ok) {
+    return c.json<ApiResponse & { code: string }>(
+      { ok: false, code: validated.code, error: validated.error },
+      400,
+    );
+  }
+
+  try {
+    const agentId = typeof body.id === "string" ? body.id : generateAgentId();
+    const platformId = typeof body.platformId === "string" ? body.platformId : undefined;
+
+    await writeAgentAudit(c, {
+      tenantId,
+      action: "agent.protected.create.authorized",
+      resourceType: "agent",
+      resourceId: agentId,
+      metadata: {
+        name: body.name,
+        pinnedChains: Object.keys(validated.config.pinnedAdminByChain),
+        requiredApprovals: validated.config.requiredApprovals,
+        officerCount: validated.config.officerUserIds.length,
+      },
+    });
+
+    const identity = await vault.createAgent(tenantId, agentId, body.name, platformId);
+
+    try {
+      await db.transaction(async (tx) => {
+        await tx
+          .update(agents)
+          .set({
+            isProtected: true,
+            protectedConfig: validated.config,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
+
+        const pinnedChains = Object.keys(validated.config.pinnedAdminByChain).map(
+          (chainId) => `eip155:${chainId}`,
+        );
+        await tx.insert(policies).values([
+          {
+            id: crypto.randomUUID(),
+            agentId,
+            type: "allowed-chains",
+            enabled: true,
+            config: { chains: pinnedChains },
+          },
+          {
+            id: crypto.randomUUID(),
+            agentId,
+            type: "auto-approve-threshold",
+            enabled: true,
+            config: { threshold: "0" },
+          },
+        ]);
+      });
+
+      await writeAgentAudit(c, {
+        tenantId,
+        action: "agent.protected.create",
+        resourceType: "agent",
+        resourceId: agentId,
+        metadata: {
+          name: body.name,
+          pinnedChains: Object.keys(validated.config.pinnedAdminByChain),
+          requiredApprovals: validated.config.requiredApprovals,
+          officerCount: validated.config.officerUserIds.length,
+        },
+      });
+    } catch (error) {
+      await deleteAgentRows(agentId, tenantId);
+      throw error;
+    }
+
+    return c.json<
+      ApiResponse<AgentIdentity & { isProtected: true; protectedConfig: ProtectedSignerConfig }>
+    >(
+      {
+        ok: true,
+        data: {
+          ...identity,
+          isProtected: true,
+          protectedConfig: validated.config,
+        },
+      },
+      201,
+    );
+  } catch (e: unknown) {
     return c.json<ApiResponse>({ ok: false, error: sanitizeErrorMessage(e) }, 400);
   }
 });
@@ -1434,6 +1615,8 @@ agentRoutes.post("/:agentId/token", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Agent token creation");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<{
     expiresIn?: string;
@@ -1539,6 +1722,8 @@ agentRoutes.post("/:agentId/wallets", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Wallet provisioning");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<{
     venue?: string;
@@ -1747,6 +1932,8 @@ agentRoutes.put("/:agentId/policy", async (c) => {
   const agentId = c.req.param("agentId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Trade policy updates");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<AgentTradePolicyPatch>(c);
   if (!body) return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
@@ -1933,13 +2120,20 @@ agentRoutes.get("/:agentId", async (c) => {
   }
 
   const tenantId = c.get("tenantId");
-  const agent = await vault.getAgent(tenantId, c.req.param("agentId"));
+  const agentId = c.req.param("agentId");
+  const agent = await vault.getAgent(tenantId, agentId);
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const posture = await loadProtectedAgentPosture(tenantId, agentId);
   return c.json<ApiResponse<AgentIdentity>>({
     ok: true,
-    data: redactPregeneratedClaimPlatformId(agent),
+    data: {
+      ...redactPregeneratedClaimPlatformId(agent),
+      ...(posture.isProtected
+        ? { isProtected: true, protectedConfig: posture.protectedConfig }
+        : {}),
+    },
   });
 });
 
@@ -1967,6 +2161,8 @@ agentRoutes.delete("/:agentId", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Agent deletion");
+  if (protectedBlock) return protectedBlock;
 
   try {
     const authorizationAudit = agentAuditEvent(c, {
@@ -2454,6 +2650,8 @@ agentRoutes.post("/:agentId/signers", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Signer creation");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<Record<string, unknown>>(c);
   if (!body) {
@@ -2690,6 +2888,8 @@ agentRoutes.patch("/:agentId/signers/:signerId", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Signer updates");
+  if (protectedBlock) return protectedBlock;
 
   const [existingSigner] = await db
     .select()
@@ -2921,6 +3121,8 @@ agentRoutes.delete("/:agentId/signers/:signerId", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Signer revocation");
+  if (protectedBlock) return protectedBlock;
   const [existingSigner] = await db
     .select()
     .from(agentSigners)
@@ -3215,6 +3417,8 @@ agentRoutes.post("/:agentId/key-quorums", async (c) => {
   const agentId = c.req.param("agentId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Key quorum creation");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<Record<string, unknown>>(c);
   if (!body) return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
@@ -3324,6 +3528,8 @@ agentRoutes.patch("/:agentId/key-quorums/:quorumId", async (c) => {
   const quorumId = c.req.param("quorumId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Key quorum updates");
+  if (protectedBlock) return protectedBlock;
 
   const [existing] = await db
     .select()
@@ -3503,6 +3709,13 @@ agentRoutes.delete("/:agentId/key-quorums/:quorumId", async (c) => {
   const quorumId = c.req.param("quorumId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(
+    c,
+    tenantId,
+    agentId,
+    "Key quorum revocation",
+  );
+  if (protectedBlock) return protectedBlock;
   const [existing] = await db
     .select()
     .from(agentKeyQuorums)
@@ -3801,6 +4014,8 @@ agentRoutes.put("/:agentId/policies", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Policy updates");
+  if (protectedBlock) return protectedBlock;
 
   const nextPolicies = await safeJsonParse<PolicyRule[]>(c);
 
@@ -3943,6 +4158,8 @@ agentRoutes.post("/:agentId/policies/rules", async (c) => {
   const agentId = c.req.param("agentId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Policy rule creation");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<unknown>(c);
   if (!body) return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
@@ -4070,6 +4287,8 @@ agentRoutes.patch("/:agentId/policies/rules/:ruleId", async (c) => {
   const ruleId = c.req.param("ruleId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Policy rule updates");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<unknown>(c);
   if (!body) return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
@@ -4176,6 +4395,8 @@ agentRoutes.delete("/:agentId/policies/rules/:ruleId", async (c) => {
   const ruleId = c.req.param("ruleId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Policy rule deletion");
+  if (protectedBlock) return protectedBlock;
   const [existing] = await db
     .select()
     .from(policies)
