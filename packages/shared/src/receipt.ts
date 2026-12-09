@@ -720,13 +720,48 @@ export function checkStewardReceiptSemantics(
 
 // ─── Audit redaction ─────────────────────────────────────────────────────────
 
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const EMAIL_LOCAL_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-";
+const EMAIL_DOMAIN_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-";
+
+function isAsciiLetter(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+/** Linear-time email detector (avoids regex backtracking on uncontrolled strings). */
+function containsEmail(value: string): boolean {
+  let at = value.indexOf("@");
+  while (at !== -1) {
+    if (at > 0 && EMAIL_LOCAL_CHARS.includes(value[at - 1])) {
+      let end = at + 1;
+      while (end < value.length && EMAIL_DOMAIN_CHARS.includes(value[end])) {
+        end += 1;
+      }
+      const domain = value.slice(at + 1, end);
+      const lastDot = domain.lastIndexOf(".");
+      if (lastDot > 0 && domain.length - lastDot - 1 >= 2) {
+        const tld = domain.slice(lastDot + 1);
+        let allLetters = true;
+        for (let i = 0; i < tld.length; i += 1) {
+          if (!isAsciiLetter(tld[i])) {
+            allLetters = false;
+            break;
+          }
+        }
+        if (allLetters) return true;
+      }
+    }
+    at = value.indexOf("@", at + 1);
+  }
+  return false;
+}
+
 const IPV4 = /\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b/;
 const IPV6_CANDIDATE = /[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}/g;
 const BEARER = /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/i;
 const JWT = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/;
 const SECRET_TOKEN =
-  /\b(?:sk|rk|whsec|ghp|gho|ghs|github_pat|xox[abprs]|stwd_sk|pat)[-_][A-Za-z0-9_-]{8,}|\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+  /\b(?:sk|rk|whsec|ghp|gho|ghs|github_pat|xox[abprs]|stwd_sk|pat)[-_][A-Za-z0-9_-]{8,}|\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----/;
 const SENSITIVE_KEY_PARTS = [
   "authorization",
   "cookie",
@@ -758,7 +793,8 @@ function normalizeKey(key: string): string {
 }
 
 function looksSensitiveString(value: string): boolean {
-  if (EMAIL.test(value) || IPV4.test(value) || BEARER.test(value) || JWT.test(value)) return true;
+  if (containsEmail(value) || IPV4.test(value) || BEARER.test(value) || JWT.test(value))
+    return true;
   if (SECRET_TOKEN.test(value)) return true;
   for (const match of value.matchAll(IPV6_CANDIDATE)) {
     const text = match[0];
