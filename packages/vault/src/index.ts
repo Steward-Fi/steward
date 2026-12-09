@@ -123,6 +123,19 @@ export {
   isValidMnemonic,
   mnemonicToSeed,
 } from "./hd-wallet";
+export type {
+  HostedWalletRpcClient,
+  NonceReconciliationState,
+  ReconcileHostedWalletNonceInput,
+  ReconcileHostedWalletNonceResult,
+  SafeRbfReplacementInput,
+  SafeRbfReplacementTx,
+} from "./hosted-wallet-ops";
+export {
+  buildSafeRbfReplacement,
+  MIN_RBF_FEE_BUMP_BPS,
+  reconcileHostedWalletNonce,
+} from "./hosted-wallet-ops";
 export type { EncryptedKey, KeyStoreDomain, KeyStoreRuntimeOptions } from "./keystore";
 export { KeyStore } from "./keystore";
 export type { KeystoreBackend, KeystoreContext } from "./keystore-backend";
@@ -352,12 +365,23 @@ export {
 } from "./threshold-external-custody";
 export type { TokenBalance, TokenDef } from "./tokens";
 export { COMMON_TOKENS, ERC20_ABI, getTokenBalances } from "./tokens";
-export type { UserWalletRestoreResult, UserWalletResult } from "./user-wallet";
+export type {
+  HostedWalletTierOptions,
+  InstitutionalSafeCoSignerConfig,
+  InstitutionalWalletProfile,
+  UserWalletRestoreResult,
+  UserWalletResult,
+} from "./user-wallet";
 export {
+  applyInstitutionalWalletPolicies,
   applyUserWalletDefaults,
+  buildInstitutionalWalletPolicies,
   buildUserWalletDefaultPolicies,
   buildUserWalletRateLimitPolicy,
   getUserWallet,
+  getUserWalletInstitutionalProfile,
+  INSTITUTIONAL_WALLET_DEFAULT_POLICIES,
+  isNonExportableUserWallet,
   normalizeUserWalletIndex,
   provisionRecoverableUserWallet,
   provisionUserWallet,

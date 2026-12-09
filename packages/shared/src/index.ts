@@ -491,6 +491,17 @@ export interface AggregationConditionConfig {
  * addresses to EVM format).
  */
 export interface ContractAllowlistConfig {
+  /**
+   * When true, blocks blind/unlimited ERC-20 approvals (approve, increaseAllowance,
+   * EIP-2612 permit with amount >= 2^255) and ERC-721/1155 setApprovalForAll(..., true)
+   * even when the selector is in the allowlist.
+   */
+  blockUnlimitedApprovals?: boolean;
+  /**
+   * Optional global cap (decimal uint256 string) applied to ERC-20 approval
+   * selectors (approve, increaseAllowance, permit) across all allowlisted contracts.
+   */
+  maxApprovalAmount?: string;
   chainIds?: number[];
   contracts: Array<{
     address: string;
@@ -950,6 +961,10 @@ export interface TenantEmbeddedWalletFeatureFlags {
   createOnLogin?: EmbeddedWalletCreateOnLogin;
 }
 
+export type HostedWalletCustodyTier = "standard" | "institutional-kms" | "institutional-safe";
+
+export type WalletExportPolicy = "allow" | "deny" | "audited-step-up";
+
 export interface TenantFeatureFlags {
   showFundingQR?: boolean;
   showTransactionHistory?: boolean;
@@ -962,6 +977,14 @@ export interface TenantFeatureFlags {
   allowAddressExport?: boolean;
   embeddedWallets?: TenantEmbeddedWalletFeatureFlags;
   embeddedWalletCreateOnLogin?: EmbeddedWalletCreateOnLogin;
+  /** Per-tenant policy controlling hosted wallet private-key export. */
+  walletExportPolicy?: WalletExportPolicy;
+  /** Default custody tier for newly provisioned hosted user wallets. */
+  hostedWalletTier?: HostedWalletCustodyTier;
+  /** Require a fresh digest-bound WebAuthn step-up token for hosted wallet signing. */
+  requireDigestBoundStepUp?: boolean;
+  /** Native value threshold (decimal wei string) above which digest-bound step-up is required. */
+  stepUpValueThresholdWei?: string;
 }
 
 export interface TenantTheme {

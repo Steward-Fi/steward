@@ -24,6 +24,11 @@ import {
   toCaip2,
 } from "@stwd/shared";
 import { type AssetTransfers, valueAssetTransfers } from "./asset-usd";
+import {
+  decodeInstitutionalEvmCalldata,
+  ERC20_SELECTORS,
+  isUnlimitedApprovalAmount,
+} from "./calldata-policy";
 import { type AggregationLookup, evaluateAggregation } from "./evaluators/aggregation";
 import { evaluateLeverageCap } from "./evaluators/leverage-cap";
 import { evaluateReputationScaling } from "./evaluators/reputation-scaling";
@@ -1343,6 +1348,11 @@ function evaluateContractAllowlist(rule: PolicyRule, ctx: EvaluatorContext): Pol
     };
   }
 
+  if (config.blockUnlimitedApprovals || config.maxApprovalAmount !== undefined) {
+    const approvalGuard = evaluateInstitutionalApprovalGuard(rule, config, selector, data);
+    if (approvalGuard) return approvalGuard;
+  }
+
   const constraint = selectorConstraint(contract.constraints, selector);
   if (constraint) {
     const constraintResult = evaluateEvmSelectorConstraint(rule, ctx, selector, data, constraint);
@@ -1350,6 +1360,60 @@ function evaluateContractAllowlist(rule: PolicyRule, ctx: EvaluatorContext): Pol
   }
 
   return { ...base, passed: true };
+}
+
+function evaluateInstitutionalApprovalGuard(
+  rule: PolicyRule,
+  config: ContractAllowlistConfig,
+  selector: string,
+  data: string,
+): PolicyResult | null {
+  const base = { policyId: rule.id, type: rule.type } as const;
+  const isApprovalSelector =
+    selector === ERC20_SELECTORS.approve ||
+    selector === ERC20_SELECTORS.increaseAllowance ||
+    selector === ERC20_SELECTORS.permit ||
+    selector === ERC20_SELECTORS.setApprovalForAll;
+  if (!isApprovalSelector) return null;
+
+  const decoded = decodeInstitutionalEvmCalldata(data);
+  if (!decoded) {
+    return {
+      ...base,
+      passed: false,
+      reason: `Malformed or truncated approval calldata for selector ${selector}`,
+    };
+  }
+
+  if (decoded.kind === "erc721-set-approval-for-all") {
+    if (config.blockUnlimitedApprovals && decoded.approved) {
+      return {
+        ...base,
+        passed: false,
+        reason: "Blanket setApprovalForAll(true) is blocked by institutional approval policy",
+      };
+    }
+    return null;
+  }
+
+  if (
+    decoded.kind === "erc20-approve" ||
+    decoded.kind === "erc20-increase-allowance" ||
+    decoded.kind === "erc20-permit"
+  ) {
+    if (config.blockUnlimitedApprovals && isUnlimitedApprovalAmount(decoded.amount)) {
+      return {
+        ...base,
+        passed: false,
+        reason: `Blind or unlimited token approval (${decoded.kind}) is blocked by institutional policy`,
+      };
+    }
+    if (config.maxApprovalAmount !== undefined) {
+      const amountCheck = checkAmountConstraint(base, decoded.amount, config.maxApprovalAmount);
+      if (amountCheck) return amountCheck;
+    }
+  }
+  return null;
 }
 
 type ContractSelectorConstraint = NonNullable<
@@ -1561,10 +1625,34 @@ function evaluateEvmSelectorConstraint(
         checkAmountConstraint(base, amount, constraint.maxAmount) ?? { ...base, passed: true }
       );
     }
-    case "0x095ea7b3": {
+    case "0x095ea7b3":
+    case "0x39509351": {
       const spender = decodeAbiAddress(calldataWord(data, 0) ?? "");
       const amount = decodeAbiUint256(calldataWord(data, 1) ?? "");
       return (
+        checkAddressConstraint(
+          base,
+          "spender",
+          spender,
+          constraint.spenderAllowlist,
+          constraint.spenderBlocklist,
+        ) ??
+        checkAmountConstraint(base, amount, constraint.maxAmount) ?? { ...base, passed: true }
+      );
+    }
+    // EIP-2612 permit(address owner, address spender, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s)
+    case "0xd505accf": {
+      const owner = decodeAbiAddress(calldataWord(data, 0) ?? "");
+      const spender = decodeAbiAddress(calldataWord(data, 1) ?? "");
+      const amount = decodeAbiUint256(calldataWord(data, 2) ?? "");
+      return (
+        checkAddressConstraint(
+          base,
+          "from",
+          owner,
+          constraint.fromAllowlist,
+          constraint.fromBlocklist,
+        ) ??
         checkAddressConstraint(
           base,
           "spender",

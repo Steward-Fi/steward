@@ -7,15 +7,72 @@
  * default policies pre-applied.
  */
 
-import { agents, getDb, policies, type policyTypeEnum } from "@stwd/db";
-import type { AgentIdentity, PolicyRule } from "@stwd/shared";
-import { eq } from "drizzle-orm";
-import { parseEther } from "viem";
+import {
+  agents,
+  agentWallets,
+  and,
+  eq,
+  getDb,
+  isNull,
+  policies,
+  type policyTypeEnum,
+} from "@stwd/db";
+import type {
+  AgentIdentity,
+  ContractAllowlistConfig,
+  HostedWalletCustodyTier,
+  PolicyRule,
+} from "@stwd/shared";
+import { isAddress, parseEther } from "viem";
 
 import { type EnvSource, getUserWalletRateLimitConfig, type WarnFn } from "./user-wallet-config";
 import type { Vault } from "./vault";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
+
+export interface InstitutionalSafeCoSignerConfig {
+  mode: "2-of-2" | "2-of-3";
+  safeAddress?: string;
+  recoveryKeyAddress?: string;
+}
+
+export interface HostedWalletTierOptions {
+  tier?: HostedWalletCustodyTier;
+  /**
+   * Required for `institutional-kms` unless `allowLocalEnvelopeFallback` is set
+   * explicitly for dev/test environments.
+   */
+  externalKeyHandle?: {
+    providerId: string;
+    keyId: string;
+    region?: string;
+    version?: string;
+  };
+  /** Explicit dev/test escape hatch when KMS external custody is not wired. */
+  allowLocalEnvelopeFallback?: boolean;
+  /** Required configuration when `tier === "institutional-safe"`. */
+  safeConfig?: InstitutionalSafeCoSignerConfig;
+  /** Optional approved ERC-20/protocol contracts for institutional default contract-allowlist. */
+  approvedContracts?: ContractAllowlistConfig["contracts"];
+  /** Optional global cap (decimal uint256 string) on ERC-20 approvals. */
+  maxApprovalAmount?: string;
+  /** Optional override for non-exportable custody flag (defaults true on institutional tiers). */
+  nonExportable?: boolean;
+}
+
+export interface InstitutionalWalletProfile {
+  tier: HostedWalletCustodyTier;
+  nonExportable: boolean;
+  custodyMode: "standard-local" | "external-kms" | "local-envelope-fallback" | "safe-cosigner";
+  externalKeyHandle?: {
+    providerId: string;
+    keyId: string;
+    region?: string;
+    version?: string;
+  };
+  safeConfig?: InstitutionalSafeCoSignerConfig;
+  provisionedAt: string;
+}
 
 export interface UserWalletResult {
   userId: string;
@@ -24,6 +81,8 @@ export interface UserWalletResult {
   walletAddress: string;
   chainType: "evm";
   walletIndex: number;
+  tier?: HostedWalletCustodyTier;
+  nonExportable?: boolean;
 }
 
 export interface UserWalletRestoreResult extends UserWalletResult {
@@ -87,6 +146,197 @@ export function buildUserWalletDefaultPolicies(
  */
 export const USER_WALLET_DEFAULT_POLICIES: PersistedPolicyRule[] = buildUserWalletDefaultPolicies();
 
+/**
+ * Stricter default policy baseline for institutional hosted user wallets.
+ * Caps native ETH spend tightly and pairs with ERC-20/calldata approval guards
+ * when approved contracts are configured.
+ */
+export const INSTITUTIONAL_WALLET_DEFAULT_POLICIES: PersistedPolicyRule[] = [
+  {
+    id: "inst-spend",
+    type: "spending-limit",
+    enabled: true,
+    config: {
+      maxPerTx: parseEther("0.25").toString(),
+      maxPerDay: parseEther("1.0").toString(),
+      maxPerWeek: parseEther("5.0").toString(),
+    },
+  },
+  {
+    id: "inst-rate",
+    type: "rate-limit",
+    enabled: true,
+    config: {
+      maxTxPerHour: 5,
+      maxTxPerDay: 20,
+    },
+  },
+];
+
+export function buildInstitutionalWalletPolicies(
+  options?: Pick<HostedWalletTierOptions, "approvedContracts" | "maxApprovalAmount">,
+): PersistedPolicyRule[] {
+  const rules: PersistedPolicyRule[] = INSTITUTIONAL_WALLET_DEFAULT_POLICIES.map((rule) => ({
+    ...rule,
+    config: { ...rule.config },
+  }));
+  if (options?.approvedContracts && options.approvedContracts.length > 0) {
+    const allowlistConfig: ContractAllowlistConfig = {
+      blockUnlimitedApprovals: true,
+      ...(options.maxApprovalAmount !== undefined
+        ? { maxApprovalAmount: options.maxApprovalAmount }
+        : {}),
+      contracts: options.approvedContracts,
+    };
+    rules.push({
+      id: "inst-calldata",
+      type: "contract-allowlist",
+      enabled: true,
+      config: allowlistConfig as unknown as Record<string, unknown>,
+    });
+  }
+  return rules;
+}
+
+function validateHostedWalletTierOptions(
+  options?: HostedWalletTierOptions,
+): InstitutionalWalletProfile | null {
+  const tier = options?.tier ?? "standard";
+  if (tier === "standard") return null;
+
+  if (tier === "institutional-kms") {
+    const hasExternalHandle = Boolean(
+      options?.externalKeyHandle?.providerId?.trim() && options?.externalKeyHandle?.keyId?.trim(),
+    );
+    if (!hasExternalHandle && !options?.allowLocalEnvelopeFallback) {
+      throw new Error(
+        "institutional-kms tier requires externalKeyHandle (or explicit allowLocalEnvelopeFallback for non-production environments)",
+      );
+    }
+    return {
+      tier,
+      nonExportable: options?.nonExportable ?? true,
+      custodyMode: hasExternalHandle ? "external-kms" : "local-envelope-fallback",
+      ...(hasExternalHandle ? { externalKeyHandle: options?.externalKeyHandle } : {}),
+      provisionedAt: new Date().toISOString(),
+    };
+  }
+
+  if (tier === "institutional-safe") {
+    const safeConfig = options?.safeConfig;
+    if (!safeConfig || (safeConfig.mode !== "2-of-2" && safeConfig.mode !== "2-of-3")) {
+      throw new Error("institutional-safe tier requires safeConfig with mode '2-of-2' or '2-of-3'");
+    }
+    if (safeConfig.safeAddress && !isAddress(safeConfig.safeAddress, { strict: false })) {
+      throw new Error("institutional-safe safeConfig.safeAddress must be a valid EVM address");
+    }
+    if (safeConfig.mode === "2-of-3") {
+      if (
+        !safeConfig.recoveryKeyAddress ||
+        !isAddress(safeConfig.recoveryKeyAddress, { strict: false })
+      ) {
+        throw new Error(
+          "institutional-safe 2-of-3 mode requires a valid EVM safeConfig.recoveryKeyAddress",
+        );
+      }
+    }
+    return {
+      tier,
+      nonExportable: options?.nonExportable ?? true,
+      custodyMode: "safe-cosigner",
+      safeConfig,
+      provisionedAt: new Date().toISOString(),
+    };
+  }
+
+  throw new Error(`Unsupported hosted wallet tier: ${String(tier)}`);
+}
+
+async function persistInstitutionalProfile(
+  agentId: string,
+  profile: InstitutionalWalletProfile,
+): Promise<void> {
+  const db = getDb();
+  const [walletRow] = await db
+    .select({ id: agentWallets.id, metadata: agentWallets.metadata })
+    .from(agentWallets)
+    .where(
+      and(
+        eq(agentWallets.agentId, agentId),
+        eq(agentWallets.chainFamily, "evm"),
+        isNull(agentWallets.venue),
+      ),
+    )
+    .limit(1);
+
+  if (walletRow) {
+    const nextMetadata: Record<string, unknown> = {
+      ...(walletRow.metadata ?? {}),
+      institutionalHostedWallet: profile,
+      nonExportable: profile.nonExportable,
+    };
+    await db
+      .update(agentWallets)
+      .set({ metadata: nextMetadata })
+      .where(eq(agentWallets.id, walletRow.id));
+  }
+}
+
+export async function getUserWalletInstitutionalProfile(
+  agentId: string,
+): Promise<InstitutionalWalletProfile | null> {
+  const db = getDb();
+  const [walletRow] = await db
+    .select({ metadata: agentWallets.metadata })
+    .from(agentWallets)
+    .where(
+      and(
+        eq(agentWallets.agentId, agentId),
+        eq(agentWallets.chainFamily, "evm"),
+        isNull(agentWallets.venue),
+      ),
+    )
+    .limit(1);
+
+  const raw = walletRow?.metadata?.institutionalHostedWallet;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (
+    record.tier !== "standard" &&
+    record.tier !== "institutional-kms" &&
+    record.tier !== "institutional-safe"
+  ) {
+    return null;
+  }
+  return record as unknown as InstitutionalWalletProfile;
+}
+
+export async function isNonExportableUserWallet(agentId: string): Promise<boolean> {
+  const db = getDb();
+  const [walletRow] = await db
+    .select({ metadata: agentWallets.metadata })
+    .from(agentWallets)
+    .where(
+      and(
+        eq(agentWallets.agentId, agentId),
+        eq(agentWallets.chainFamily, "evm"),
+        isNull(agentWallets.venue),
+      ),
+    )
+    .limit(1);
+
+  if (!walletRow?.metadata) return false;
+  if (walletRow.metadata.nonExportable === true) return true;
+  const profile = walletRow.metadata.institutionalHostedWallet as
+    | Record<string, unknown>
+    | undefined;
+  if (profile?.nonExportable === true) return true;
+  if (profile?.tier === "institutional-kms" || profile?.tier === "institutional-safe") {
+    return profile.nonExportable !== false;
+  }
+  return false;
+}
+
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 /** Deterministic agent/tenant IDs from a userId so lookups are cheap. */
@@ -129,6 +379,7 @@ export async function provisionUserWallet(
   displayName: string,
   tenantId?: string,
   walletIndex = 0,
+  options?: HostedWalletTierOptions,
 ): Promise<UserWalletResult> {
   if (!userId || userId.trim().length === 0) {
     throw new Error("userId is required");
@@ -137,6 +388,7 @@ export async function provisionUserWallet(
     throw new Error("displayName is required");
   }
 
+  const institutionalProfile = validateHostedWalletTierOptions(options);
   const normalizedWalletIndex = normalizeUserWalletIndex(walletIndex);
   const agentId = agentIdFor(userId, normalizedWalletIndex);
   const resolvedTenantId = tenantIdFor(userId, tenantId);
@@ -152,11 +404,21 @@ export async function provisionUserWallet(
       `user:${userId}`,
     );
 
-    // Apply default policies for newly-provisioned wallet
-    await applyUserWalletDefaults(userId, resolvedTenantId, normalizedWalletIndex);
+    if (institutionalProfile) {
+      await persistInstitutionalProfile(agentId, institutionalProfile);
+      await applyInstitutionalWalletPolicies(
+        userId,
+        resolvedTenantId,
+        normalizedWalletIndex,
+        options,
+      );
+    } else {
+      // Apply default policies for newly-provisioned wallet
+      await applyUserWalletDefaults(userId, resolvedTenantId, normalizedWalletIndex);
+    }
 
     console.log(
-      `[UserWallet] Provisioned wallet for user "${userId}" — address ${agent.walletAddress}`,
+      `[UserWallet] Provisioned wallet for user "${userId}" (tier=${institutionalProfile?.tier ?? "standard"}) — address ${agent.walletAddress}`,
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -177,6 +439,9 @@ export async function provisionUserWallet(
     }
   }
 
+  const existingProfile =
+    institutionalProfile ?? (await getUserWalletInstitutionalProfile(agent.id));
+
   return {
     userId,
     agentId: agent.id,
@@ -184,6 +449,9 @@ export async function provisionUserWallet(
     walletAddress: agent.walletAddress,
     chainType: "evm",
     walletIndex: normalizedWalletIndex,
+    ...(existingProfile
+      ? { tier: existingProfile.tier, nonExportable: existingProfile.nonExportable }
+      : {}),
   };
 }
 
@@ -354,5 +622,45 @@ export async function applyUserWalletDefaults(
 
   console.log(
     `[UserWallet] Default policies applied for user "${userId}" (${defaults.length} rules)`,
+  );
+}
+
+/**
+ * Apply institutional default policies (spending cap, rate cap, and optional
+ * contract allowlist with blind-approval blocking) to a user's hosted wallet.
+ */
+export async function applyInstitutionalWalletPolicies(
+  userId: string,
+  _tenantId?: string,
+  walletIndex = 0,
+  options?: Pick<HostedWalletTierOptions, "approvedContracts" | "maxApprovalAmount">,
+): Promise<void> {
+  const normalizedWalletIndex = normalizeUserWalletIndex(walletIndex);
+  const agentId = agentIdFor(userId, normalizedWalletIndex);
+  const db = getDb();
+
+  const [agentRow] = await db.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId));
+  if (!agentRow) {
+    throw new Error(
+      `Cannot apply institutional policies: agent "${agentId}" not found in database`,
+    );
+  }
+
+  const rules = buildInstitutionalWalletPolicies(options);
+  await db.delete(policies).where(eq(policies.agentId, agentId));
+  await db.insert(policies).values(
+    rules.map((policy) => {
+      const policyId =
+        normalizedWalletIndex === 0
+          ? `${policy.id}-${userId}`
+          : `${policy.id}-${userId}-${normalizedWalletIndex}`;
+      return {
+        id: policyId,
+        agentId,
+        type: policy.type,
+        enabled: policy.enabled,
+        config: policy.config,
+      };
+    }),
   );
 }
