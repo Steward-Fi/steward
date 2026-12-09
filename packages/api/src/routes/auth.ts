@@ -2338,7 +2338,7 @@ async function resolveAllowlistedMagicLinkOrigin(
   } catch (error) {
     console.error(
       "[auth] Failed to load tenant config for magic-link origin; using configured base URL:",
-      error instanceof Error ? error.message : String(error),
+      redactedThrownDiagnostics(error),
     );
     return null;
   }
