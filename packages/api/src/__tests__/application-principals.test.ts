@@ -14,13 +14,13 @@ import {
 import { GovernedVault } from "@stwd/vault";
 import { inArray } from "drizzle-orm";
 import {
+  cleanupAgentBehaviorTestDatabase,
   setupAgentBehaviorTestDatabase,
   USING_REAL_POSTGRES,
 } from "./agent-behavior-test-database";
 
 let app: typeof import("../app").app;
 let vault: typeof import("../services/context").vault;
-let closeDb: typeof import("@stwd/db").closeDb;
 let generateApplicationPrincipalKey: typeof import("../middleware/application-principal").generateApplicationPrincipalKey;
 let parseApplicationPrincipalKey: typeof import("../middleware/application-principal").parseApplicationPrincipalKey;
 let restoreGovernedSign: (() => void) | null = null;
@@ -51,8 +51,6 @@ beforeAll(async () => {
   process.env.STEWARD_SESSION_COOKIE_SECURE = "false";
 
   await setupAgentBehaviorTestDatabase();
-  const dbMod = await import("@stwd/db");
-  closeDb = dbMod.closeDb;
 
   const appMod = await import("../app");
   app = appMod.app;
@@ -168,10 +166,10 @@ afterAll(async () => {
   await db.delete(policies).where(inArray(policies.agentId, [AGENT_A1, AGENT_A2, AGENT_B1]));
   await db.delete(agents).where(inArray(agents.id, [AGENT_A1, AGENT_A2, AGENT_B1]));
   await db.delete(userTenants).where(inArray(userTenants.tenantId, [TENANT_A, TENANT_B]));
-  await db.delete(users).where(inArray(users.id, [ADMIN_A_ID, MEMBER_A_ID, ADMIN_B_ID]));
-  await db.delete(tenants).where(inArray(tenants.id, [TENANT_A, TENANT_B]));
-  if (!USING_REAL_POSTGRES) {
-    await closeDb();
+  await cleanupAgentBehaviorTestDatabase(TENANT_A);
+  if (USING_REAL_POSTGRES) {
+    await cleanupAgentBehaviorTestDatabase(TENANT_B);
+    await db.delete(users).where(inArray(users.id, [ADMIN_A_ID, MEMBER_A_ID, ADMIN_B_ID]));
   }
 });
 
