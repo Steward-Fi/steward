@@ -10,6 +10,7 @@
  */
 
 import { closeDb } from "@stwd/db";
+import { redactedThrownDiagnostics } from "@stwd/shared";
 import { reapplyUserWalletRateLimit } from "../src/user-wallet-reapply";
 
 function parseArgs(argv: string[]): { tenantIds: string[]; apply: boolean } {
@@ -40,8 +41,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error(
-    `reapply-user-wallet-ratelimit failed: ${err instanceof Error ? err.message : String(err)}`,
-  );
+  console.error("reapply-user-wallet-ratelimit failed", redactedThrownDiagnostics(err));
   process.exit(1);
 });

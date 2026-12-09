@@ -2500,7 +2500,7 @@ function chainRpcPreflightResponse(
     const requestId = c.get("requestId") || "unknown";
     if (isChainRpcNotConfiguredError(error)) {
       console.error(
-        `[${requestId}] RPC preflight failed for agent ${agentId}: endpoint not configured for chainId ${error.chainId}`,
+        `[${requestId}] RPC preflight failed for agent ${agentId}: endpoint not configured for chainId ${chainId}`,
       );
       return c.json<ApiResponse>(
         { ok: false, error: publicChainRpcNotConfiguredMessage(error.chainId) },
@@ -12712,7 +12712,7 @@ vaultRoutes.post("/:agentId/rpc", async (c) => {
     const requestId = c.get("requestId") || "unknown";
     if (isChainRpcNotConfiguredError(e)) {
       console.error(
-        `[${requestId}] RPC passthrough failed for agent ${agentId}: endpoint not configured for chainId ${e.chainId}`,
+        `[${requestId}] RPC passthrough failed for agent ${agentId}: endpoint not configured for chainId ${chainId}`,
       );
       return c.json<ApiResponse>(
         { ok: false, error: publicChainRpcNotConfiguredMessage(e.chainId) },
