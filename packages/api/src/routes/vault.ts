@@ -132,6 +132,7 @@ import {
 import {
   consumeExecutionAuthorization,
   executionPayloadDigestForEvmSign,
+  executionPayloadDigestForTypedData,
   mintExecutionAuthorization,
   policyRevisionHashForPolicySet,
 } from "../services/execution-authorization";
@@ -9327,13 +9328,37 @@ vaultRoutes.post("/:agentId/sign-typed-data", async (c) => {
       },
     });
 
-    const signature = await vault.signTypedData({
+    const typedDataSignRequest = {
       agentId,
       tenantId,
       domain: body.domain,
       types: body.types,
       primaryType: body.primaryType,
       value: body.value,
+    };
+    const executionTarget = await vault.resolveExecutionTarget({
+      tenantId,
+      agentId,
+      chainId: signRequest.chainId,
+    });
+    const payloadDigest = executionPayloadDigestForTypedData(typedDataSignRequest);
+    const executionAuthorization = await mintExecutionAuthorization({
+      requestId: c.get("requestId") || txId,
+      tenantId,
+      agentId,
+      capability: "wallet.sign_typed_data",
+      payloadDigest,
+      backend: executionTarget.backend,
+      backendIdentityDigest: executionTarget.backendIdentityDigest,
+      policyRevisionHash: policyRevisionHashForPolicySet(policySet),
+    });
+    const governedVault = new GovernedVault(vault, async (authorization, expected) => {
+      await consumeExecutionAuthorization(authorization, expected);
+    });
+
+    const signature = await governedVault.signTypedDataAuthorized(typedDataSignRequest, {
+      executionAuthorization,
+      executionPayloadDigest: payloadDigest,
     });
 
     await db.insert(transactions).values({

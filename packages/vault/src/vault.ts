@@ -69,7 +69,7 @@ import {
 } from "./chain-rpc";
 import { allocateEvmNonce, confirmEvmNonce, markEvmNonceDropped } from "./evm-nonce-manager";
 import {
-  assertExternalKeyCustodyProviderV1,
+  assertExternalKeyCustodyProvider,
   assertNoExternalPrivateKeyMaterial,
   ExternalBroadcastOutcomeUnknownError,
   type ExternalKeyCustodyProvider,
@@ -77,8 +77,10 @@ import {
   type ExternalKeyHandleRegistration,
   type ExternalKeySigningAvailability,
   externalKeyCustodyUnavailableError,
+  externalKeyMessageSigningUnavailableError,
   externalKeyPrivateExportUnavailableError,
   externalKeySigningUnavailableError,
+  externalKeyTypedDataSigningUnavailableError,
   normalizeExternalKeyHandleRegistration,
   SolanaBroadcastNotSubmittedError,
 } from "./external-key-custody";
@@ -827,7 +829,7 @@ export class Vault {
 
   constructor(config: VaultConfig) {
     if (config.externalKeyCustodyProvider) {
-      assertExternalKeyCustodyProviderV1(config.externalKeyCustodyProvider);
+      assertExternalKeyCustodyProvider(config.externalKeyCustodyProvider);
     }
     this.config = config;
     this.externalKeyCustodyProvider = config.externalKeyCustodyProvider;
@@ -2928,10 +2930,19 @@ export class Vault {
   }
 
   /**
-   * Sign an arbitrary message. Routes to Solana Ed25519 or EVM ECDSA
-   * based on the agent's wallet address format.
+   * Sign an arbitrary message. Routes to Solana Ed25519, local EVM ECDSA,
+   * or an authorized external custody provider (v2) based on the wallet's
+   * custody backend.
    */
-  async signMessage(tenantId: string, agentId: string, message: string): Promise<string> {
+  async signMessage(
+    tenantId: string,
+    agentId: string,
+    message: string,
+    options?: {
+      expectedBackend?: "local-vault" | "external-custody";
+      expectedBackendIdentityDigest?: string;
+    },
+  ): Promise<string> {
     const db = getDb();
 
     // Verify agent exists for this tenant
@@ -2947,10 +2958,9 @@ export class Vault {
     const isSolana = detectChainType(agentRow.walletAddress) === "solana";
     const chainFamilyToUse = isSolana ? "solana" : "evm";
     await assertVaultSigningActive({ tenantId, agentId, chainFamily: chainFamilyToUse });
-    await this.assertLocalSigningScopeIsNotExternal(agentId, chainFamilyToUse);
 
-    // Resolve signing key: prefer encryptedChainKeys (multi-wallet), fall back to legacy encryptedKeys
-    let secretKey: string;
+    // Resolve signing key: prefer encryptedChainKeys (multi-wallet), then
+    // authorized external custody (v2), then fall back to legacy encryptedKeys.
     const [chainKey] = await db
       .select()
       .from(encryptedChainKeys)
@@ -2963,6 +2973,66 @@ export class Vault {
         ),
       );
 
+    if (!chainKey) {
+      const externalWallet = await this.getExternalKeyWallet({
+        agentId,
+        chainFamily: chainFamilyToUse,
+        venue: null,
+      });
+      if (externalWallet) {
+        if (
+          externalWallet.metadata.externalKey.signingAvailability !== "provider-signing" ||
+          !this.externalKeyCustodyProvider?.signMessage
+        ) {
+          throw new Error(
+            "This wallet uses external custody; this signing operation is not supported for external keys",
+          );
+        }
+        if (options?.expectedBackend !== "external-custody") {
+          throw new BackendBindingMismatchError(
+            options?.expectedBackend ?? "local-vault",
+            "external-custody",
+          );
+        }
+        const resolvedIdentityDigest = externalCustodyIdentityDigest({
+          providerId: externalWallet.metadata.externalKey.providerId,
+          keyId: externalWallet.metadata.externalKey.keyId,
+          version: externalWallet.metadata.externalKey.version,
+          region: externalWallet.metadata.externalKey.region,
+          address: externalWallet.address,
+        });
+        if (options.expectedBackendIdentityDigest !== resolvedIdentityDigest) {
+          throw new BackendBindingMismatchError("external-custody", "external-custody", true);
+        }
+        if (
+          externalWallet.metadata.externalKey.signingAvailability !== "provider-signing" ||
+          !this.externalKeyCustodyProvider?.signMessage
+        ) {
+          throw externalKeyMessageSigningUnavailableError();
+        }
+        const signed = await this.externalKeyCustodyProvider.signMessage({
+          tenantId,
+          agentId,
+          chainFamily: chainFamilyToUse,
+          address: externalWallet.address,
+          handle: {
+            providerId: externalWallet.metadata.externalKey.providerId,
+            keyId: externalWallet.metadata.externalKey.keyId,
+            version: externalWallet.metadata.externalKey.version,
+            region: externalWallet.metadata.externalKey.region,
+          },
+          venue: null,
+          message,
+        });
+        return signed.signature;
+      }
+    }
+
+    if (options?.expectedBackend === "external-custody") {
+      throw new BackendBindingMismatchError("external-custody", "local-vault");
+    }
+
+    let secretKey: string;
     if (chainKey) {
       secretKey = await this.keyStore.decrypt(
         {
@@ -3291,9 +3361,17 @@ export class Vault {
 
   /**
    * Sign EIP-712 typed data (`eth_signTypedData_v4`).
-   * Used for DEX approvals, ERC-20 permits, and structured data signatures.
+   * Used for Safe transactions, DEX approvals, ERC-20 permits, and structured
+   * data signatures. Routes external-custody wallets to the configured v2
+   * provider when bound with an exact `expectedBackend` + identity digest.
    */
-  async signTypedData(request: SignTypedDataRequest): Promise<string> {
+  async signTypedData(
+    request: SignTypedDataRequest,
+    options?: {
+      expectedBackend?: "local-vault" | "external-custody";
+      expectedBackendIdentityDigest?: string;
+    },
+  ): Promise<string> {
     const db = getDb();
 
     if (request.venue === "hyperliquid" && !request.expectedWalletAddress) {
@@ -3310,7 +3388,6 @@ export class Vault {
       chainFamily: "evm",
       venue: request.venue ?? null,
     });
-    await this.assertLocalSigningScopeIsNotExternal(request.agentId, "evm", request.venue ?? null);
 
     const signWithCurrentKey = async (queryDb: Pick<typeof db, "select">): Promise<string> => {
       // Re-check tenant ownership after taking the custody lock. A request that
@@ -3328,7 +3405,7 @@ export class Vault {
       }
       const venue = request.venue ?? null;
       const [walletRow] = await queryDb
-        .select({ address: agentWallets.address })
+        .select({ address: agentWallets.address, metadata: agentWallets.metadata })
         .from(agentWallets)
         .where(
           and(
@@ -3338,9 +3415,8 @@ export class Vault {
           ),
         );
       // Resolve signing key: prefer encryptedChainKeys (multi-wallet), scoped by
-      // venue when requested, then fall back to legacy encryptedKeys only for
-      // legacy NULL-venue requests.
-      let secretKey: string;
+      // venue when requested, then authorized external custody (v2), then fall
+      // back to legacy encryptedKeys only for legacy NULL-venue requests.
       const [chainKey] = await queryDb
         .select()
         .from(encryptedChainKeys)
@@ -3354,6 +3430,68 @@ export class Vault {
           ),
         );
 
+      if (!chainKey && walletRow && isExternalKeyWalletMetadata(walletRow.metadata)) {
+        if (
+          walletRow.metadata.externalKey.signingAvailability !== "provider-signing" ||
+          !this.externalKeyCustodyProvider?.signTypedData
+        ) {
+          throw new Error(
+            "This wallet uses external custody; this signing operation is not supported for external keys",
+          );
+        }
+        if (options?.expectedBackend !== "external-custody") {
+          throw new BackendBindingMismatchError(
+            options?.expectedBackend ?? "local-vault",
+            "external-custody",
+          );
+        }
+        const resolvedIdentityDigest = externalCustodyIdentityDigest({
+          providerId: walletRow.metadata.externalKey.providerId,
+          keyId: walletRow.metadata.externalKey.keyId,
+          version: walletRow.metadata.externalKey.version,
+          region: walletRow.metadata.externalKey.region,
+          address: walletRow.address,
+        });
+        if (options.expectedBackendIdentityDigest !== resolvedIdentityDigest) {
+          throw new BackendBindingMismatchError("external-custody", "external-custody", true);
+        }
+        if (
+          request.expectedWalletAddress &&
+          walletRow.address.toLowerCase() !== request.expectedWalletAddress.toLowerCase()
+        ) {
+          throw new Error("Typed-data signer no longer matches the authorized wallet");
+        }
+        if (
+          walletRow.metadata.externalKey.signingAvailability !== "provider-signing" ||
+          !this.externalKeyCustodyProvider?.signTypedData
+        ) {
+          throw externalKeyTypedDataSigningUnavailableError();
+        }
+        const signed = await this.externalKeyCustodyProvider.signTypedData({
+          tenantId: request.tenantId,
+          agentId: request.agentId,
+          chainFamily: "evm",
+          address: walletRow.address,
+          handle: {
+            providerId: walletRow.metadata.externalKey.providerId,
+            keyId: walletRow.metadata.externalKey.keyId,
+            version: walletRow.metadata.externalKey.version,
+            region: walletRow.metadata.externalKey.region,
+          },
+          venue,
+          domain: request.domain,
+          types: request.types,
+          primaryType: request.primaryType,
+          value: request.value,
+        });
+        return signed.signature;
+      }
+
+      if (options?.expectedBackend === "external-custody") {
+        throw new BackendBindingMismatchError("external-custody", "local-vault");
+      }
+
+      let secretKey: string;
       if (chainKey) {
         secretKey = await this.keyStore.decrypt(
           {
