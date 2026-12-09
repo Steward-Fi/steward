@@ -396,6 +396,109 @@ describe("platform tenant email config routes", () => {
     }
   });
 
+  it("rejects magic-link callback paths that escape the configured origin", async () => {
+    const dbHandle = getDb();
+    const seededConfig = {
+      templateId: "customer-template",
+      magicLinkBaseUrl: "https://app.customer.example",
+      magicLinkCallbackPath: "/auth/callback/email",
+    };
+    await dbHandle
+      .insert(tenantConfigs)
+      .values({ tenantId: TENANT_ID, emailConfig: seededConfig })
+      .onConflictDoUpdate({
+        target: tenantConfigs.tenantId,
+        set: { emailConfig: seededConfig },
+      });
+
+    const patch = (body: Record<string, unknown>) =>
+      platformRoutes.request(`/tenants/${TENANT_ID}/email-config`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Steward-Platform-Key": PLATFORM_KEY,
+        },
+        body: JSON.stringify(body),
+      });
+
+    for (const magicLinkCallbackPath of [
+      "/\\evil.example",
+      "\\\\evil.example",
+      "\\/evil.example",
+      "/\\/evil.example/callback",
+      "//evil.example",
+      "///evil.example",
+      "https://evil.example/callback",
+      "javascript:alert(1)",
+      "auth/callback",
+      "/\tevil",
+      "/auth/\ncallback",
+      "/auth callback",
+      "/auth/callback\u0000",
+    ]) {
+      const response = await patch({ magicLinkCallbackPath });
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { ok: boolean; error: string };
+      expect(body.ok).toBe(false);
+      expect(body.error).toContain("magicLinkCallbackPath");
+    }
+
+    for (const magicLinkBaseUrl of [
+      "https://user:pass@app.customer.example",
+      "https://user@app.customer.example",
+      "https://app.customer.example/path",
+      "https://app.customer.example/?next=1",
+      "https://app.customer.example?",
+      "https://app.customer.example#fragment",
+      "https://app.customer.example#",
+      "ftp://app.customer.example",
+      "not a url",
+    ]) {
+      const response = await patch({ magicLinkBaseUrl });
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { ok: boolean; error: string };
+      expect(body.error).toContain("magicLinkBaseUrl");
+    }
+
+    // Rejections never touch the stored billing header.
+    const [afterRejects] = await dbHandle
+      .select({ emailConfig: tenantConfigs.emailConfig })
+      .from(tenantConfigs)
+      .where(eq(tenantConfigs.tenantId, TENANT_ID));
+    expect(afterRejects?.emailConfig).toMatchObject(seededConfig);
+
+    // Legitimate same-origin paths, including nested and encoded segments, still persist.
+    for (const magicLinkCallbackPath of [
+      "/auth/email/verify",
+      "/app/auth/callback/email",
+      "/auth/%5Ccallback",
+      "/auth/callback?source=email",
+    ]) {
+      const response = await patch({ magicLinkCallbackPath });
+      expect(response.status).toBe(200);
+      const [stored] = await dbHandle
+        .select({ emailConfig: tenantConfigs.emailConfig })
+        .from(tenantConfigs)
+        .where(eq(tenantConfigs.tenantId, TENANT_ID));
+      expect(stored?.emailConfig?.magicLinkCallbackPath).toBe(magicLinkCallbackPath);
+      expect(stored?.emailConfig?.magicLinkBaseUrl).toBe("https://app.customer.example");
+    }
+
+    // Padded values are validated and stored in trimmed form.
+    const padded = await patch({ magicLinkCallbackPath: "  /auth/callback/email  " });
+    expect(padded.status).toBe(200);
+    const [trimmed] = await dbHandle
+      .select({ emailConfig: tenantConfigs.emailConfig })
+      .from(tenantConfigs)
+      .where(eq(tenantConfigs.tenantId, TENANT_ID));
+    expect(trimmed?.emailConfig?.magicLinkCallbackPath).toBe("/auth/callback/email");
+
+    await platformRoutes.request(`/tenants/${TENANT_ID}/email-config`, {
+      method: "DELETE",
+      headers: { "X-Steward-Platform-Key": PLATFORM_KEY },
+    });
+  });
+
   it("stores, returns, and clears deployer-supplied raw templates", async () => {
     const templates = {
       magicLink: {

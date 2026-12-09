@@ -127,6 +127,9 @@ describePostgres("auth login audit through the restricted production app role", 
       STEWARD_JWT_SECRET: `auth-audit-jwt-${suffix}-with-enough-entropy`,
       STEWARD_AUDIT_HMAC_KEY: "cd".repeat(32),
       STEWARD_REDIS_REQUIRED: "false",
+      // The fixture exercises the restricted DB role without Redis or
+      // initAuthStores(); acknowledge single-instance memory auth stores.
+      STEWARD_ALLOW_MEMORY_AUTH_STORES: "true",
       STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL: "true",
       STEWARD_ALLOW_INSECURE_DB: "true",
       STEWARD_PGLITE_MEMORY: "false",

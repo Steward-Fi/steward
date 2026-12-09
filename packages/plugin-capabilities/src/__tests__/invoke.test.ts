@@ -15,8 +15,7 @@
  *   - matched deny => 403.
  *   - matched require-approval => 202 + an invocation row with decision=approval.
  *   - wrong argEquals on an allow rule => 403 (constraint fail).
- *   - maxCallsPerHour=1 => the SECOND invoke is denied (count computed from the
- *     invocations table).
+ *   - maxCallsPerHour does not charge failures before proxy dispatch.
  *   - agent auth required (no agentScope => 401).
  *   - ungranted / expired / revoked / disabled capability => 403 (no-usable-grant).
  *   - every attempt records exactly one invocation row with its decision.
@@ -692,7 +691,7 @@ describe("invoke: allow-rule constraints", () => {
 });
 
 describe("invoke: rate limit (count from invocations table)", () => {
-  test("maxCallsPerHour=1 => second invoke denied", async () => {
+  test("pre-dispatch proxy configuration errors do not exhaust maxCallsPerHour", async () => {
     const capId = await seedCapabilityWithGrant();
     currentPolicySet = [capRule("r1", "allow", { maxCallsPerHour: 1 })];
     const app = buildApp(harness!.db, { agent: true });
@@ -704,18 +703,16 @@ describe("invoke: rate limit (count from invocations table)", () => {
     );
     expect(first.status).toBe(503);
 
-    // second invoke: count=1 (the recorded error attempt) >= 1 => the rate
-    // constraint denies the allow rule => default-deny => 403.
+    // No dispatch occurred, so the second request reaches the same configuration check.
     const second = await app.request(
       "/capabilities/github.pr.comment/invoke",
       invokeReq({ body: {} }),
     );
-    expect(second.status).toBe(403);
+    expect(second.status).toBe(503);
 
     const rows = await invocationRows(capId);
     expect(rows.length).toBe(2);
-    expect(rows.filter((r) => r.decision === "error").length).toBe(1);
-    expect(rows.filter((r) => r.decision === "deny").length).toBe(1);
+    expect(rows.filter((r) => r.decision === "error").length).toBe(2);
   });
 });
 

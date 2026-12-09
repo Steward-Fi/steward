@@ -12,6 +12,7 @@ out/
 *.tsbuildinfo
 .build/
 bin/
+!packages/sdk/src/bin/
 obj/
 __pycache__/
 *.pyc
@@ -63,3 +64,6 @@ web/test-results/
 /test-results/
 .claude/
 artifacts/
+
+# ─── Verification gate receipts ────────────────────────────────────────────────
+.runs/

@@ -10,6 +10,8 @@ INSERT INTO steward_expected_public_relations VALUES
   ('core','agent_signers','r',''),
   ('core','agent_wallets','r',''),
   ('core','agents','r',''),
+  ('core','application_principals','r',''),
+  ('core','application_proposals','r',''),
   ('core','approval_queue','r',''),
   ('core','audit_archive_chunks','r',''),
   ('core','audit_archives','r',''),
@@ -60,6 +62,8 @@ INSERT INTO steward_expected_public_relations VALUES
   ('core','registry_index','r',''),
   ('core','reputation_cache','r',''),
   ('core','retained_user_provider_evidence','r',''),
+  ('core','safe_accounts','r',''),
+  ('core','safe_proposals','r',''),
   ('core','secret_routes','r',''),
   ('core','secrets','r',''),
   ('core','session_signers','r',''),
@@ -105,6 +109,8 @@ INSERT INTO steward_expected_rls_policy_definitions VALUES
    FROM agents parent
   WHERE (((parent.id)::text = (agent_wallets.agent_id)::text) AND ((parent.tenant_id)::text = steward_rls.tenant_id()))))'),
   ('core','agents','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),
+  ('core','application_principals','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),
+  ('core','application_proposals','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),
   ('core','approval_queue','steward_tenant_derived','*',true,'PUBLIC','((tenant_id IS NULL) AND (EXISTS ( SELECT 1
    FROM agents parent
   WHERE (((parent.id)::text = (approval_queue.agent_id)::text) AND ((parent.tenant_id)::text = steward_rls.tenant_id())))))','((tenant_id IS NULL) AND (EXISTS ( SELECT 1
@@ -122,9 +128,13 @@ INSERT INTO steward_expected_rls_policy_definitions VALUES
   ('core','audit_events','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),
   ('core','audit_retention_policies','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),
   ('core','auto_approval_rules','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),
+  ('capabilities','capabilities','steward_migration_maintenance','*',true,'postgres','true','true'),
   ('capabilities','capabilities','steward_tenant_isolation','*',true,'PUBLIC','(tenant_id = steward_rls.tenant_id())','(tenant_id = steward_rls.tenant_id())'),
+  ('capabilities','capability_grants','steward_migration_maintenance','*',true,'postgres','true','true'),
   ('capabilities','capability_grants','steward_tenant_isolation','*',true,'PUBLIC','(tenant_id = steward_rls.tenant_id())','(tenant_id = steward_rls.tenant_id())'),
+  ('capabilities','capability_invocations','steward_migration_maintenance','*',true,'postgres','true','true'),
   ('capabilities','capability_invocations','steward_tenant_isolation','*',true,'PUBLIC','(tenant_id = steward_rls.tenant_id())','(tenant_id = steward_rls.tenant_id())'),
+  ('capabilities','capability_rate_limit_buckets','steward_migration_maintenance','*',true,'postgres','true','true'),
   ('capabilities','capability_rate_limit_buckets','steward_tenant_isolation','*',true,'PUBLIC','(tenant_id = steward_rls.tenant_id())','(tenant_id = steward_rls.tenant_id())'),
   ('core','condition_set_items','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),
   ('core','condition_sets','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),
@@ -176,6 +186,8 @@ INSERT INTO steward_expected_rls_policy_definitions VALUES
   WHERE (((parent.id)::text = (reputation_cache.agent_id)::text) AND ((parent.tenant_id)::text = steward_rls.tenant_id()))))','(EXISTS ( SELECT 1
    FROM agents parent
   WHERE (((parent.id)::text = (reputation_cache.agent_id)::text) AND ((parent.tenant_id)::text = steward_rls.tenant_id()))))'),
+  ('core','safe_accounts','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),
+  ('core','safe_proposals','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),
   ('core','secret_routes','steward_tenant_isolation','*',true,'PUBLIC','(tenant_id = steward_rls.tenant_id())','(tenant_id = steward_rls.tenant_id())'),
   ('core','secrets','steward_tenant_isolation','*',true,'PUBLIC','(tenant_id = steward_rls.tenant_id())','(tenant_id = steward_rls.tenant_id())'),
   ('core','session_signers','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),

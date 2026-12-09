@@ -1,0 +1,118 @@
+import { describe, expect, it } from "bun:test";
+import { createHmac } from "node:crypto";
+import { decodeItfValue, parseItfTrace } from "../replay/itf";
+import { ALL_MUTANTS, generateCorpus, killMutants, replayCorpus } from "../replay/itf-replay";
+import { requestDigest } from "../replay/policy-approval-adapter";
+import { canonicalAuditJson, checkAuditTrace, checkGateReceipts, selfTest } from "../trace-checker";
+import {
+  adversarialAuditCases,
+  adversarialGateCases,
+  chainRows,
+  FIXTURE_HMAC_KEY,
+  toJsonl,
+  validAuditDrafts,
+  validGateReceipt,
+} from "../trace-fixtures";
+
+describe("trace-checker: audit log", () => {
+  it("accepts a valid chained trace with HMAC verification", () => {
+    const jsonl = toJsonl(chainRows(validAuditDrafts()));
+    expect(checkAuditTrace(jsonl, { hmacKey: FIXTURE_HMAC_KEY })).toEqual([]);
+  });
+
+  it("matches the @stwd/db HMAC construction (prev_hash || canonical_json)", () => {
+    const [row] = chainRows([
+      { actor_type: "system", action: "auth.login", metadata: { b: 1, a: undefined } },
+    ]);
+    if (!row) throw new Error("fixture");
+    const expected = createHmac("sha256", FIXTURE_HMAC_KEY)
+      .update(new Uint8Array(32))
+      .update(canonicalAuditJson(row))
+      .digest("hex");
+    expect(row.hmac).toBe(expected);
+    expect(canonicalAuditJson(row)).toContain('"metadata":{"a":null,"b":1}');
+  });
+
+  for (const c of adversarialAuditCases()) {
+    it(`rejects adversarial trace: ${c.name}`, () => {
+      const rules = checkAuditTrace(c.jsonl, { hmacKey: FIXTURE_HMAC_KEY }).map((v) => v.rule);
+      expect(rules).toContain(c.expectedRule);
+    });
+  }
+
+  it("accepts an archived prefix only when explicitly allowed", () => {
+    const rows = chainRows(validAuditDrafts())
+      .filter((r) => r.tenant_id === "tenant-a")
+      .slice(2);
+    const jsonl = toJsonl(rows);
+    expect(checkAuditTrace(jsonl).map((v) => v.rule)).toContain("AUDIT_SEQ_MONOTONIC");
+    expect(checkAuditTrace(jsonl, { allowPrefixFloor: true }).map((v) => v.rule)).not.toContain(
+      "AUDIT_SEQ_MONOTONIC",
+    );
+  });
+});
+
+describe("trace-checker: gate receipts", () => {
+  it("accepts a fail-closed valid receipt", () => {
+    expect(checkGateReceipts(toJsonl([validGateReceipt()]))).toEqual([]);
+  });
+
+  it("accepts a pretty-printed single receipt", () => {
+    expect(checkGateReceipts(JSON.stringify(validGateReceipt(), null, 2))).toEqual([]);
+  });
+
+  for (const c of adversarialGateCases()) {
+    it(`rejects adversarial receipt: ${c.name}`, () => {
+      expect(checkGateReceipts(c.jsonl).map((v) => v.rule)).toContain(c.expectedRule);
+    });
+  }
+
+  it("selftest passes", async () => {
+    expect(await selfTest()).toEqual([]);
+  });
+});
+
+describe("ITF decoding", () => {
+  it("decodes tagged values", () => {
+    const v = decodeItfValue({
+      "#map": [[{ "#bigint": "1" }, { "#set": ["a"] }]],
+    });
+    expect(v instanceof Map).toBe(true);
+    const inner = (v as Map<unknown, unknown>).get(1);
+    expect(inner instanceof Set && inner.has("a")).toBe(true);
+    expect(decodeItfValue({ "#tup": [{ "#bigint": "2" }, true] })).toEqual([2, true]);
+  });
+
+  it("fails closed on an empty trace", () => {
+    expect(() => parseItfTrace('{"states":[]}', "empty")).toThrow("no states");
+  });
+
+  it("binds approval digests to the exact request", () => {
+    expect(requestDigest(0, 5)).toBe(requestDigest(0, 5));
+    expect(requestDigest(0, 5)).not.toBe(requestDigest(1, 5));
+    expect(requestDigest(0, 5)).not.toBe(requestDigest(0, 1));
+  });
+});
+
+describe("ITF replay against real Steward code", () => {
+  // Small, fast corpus; the gate runs the full corpus.
+  const corpus = generateCorpus({ policyTraces: 200, tradingTraces: 400 });
+
+  it("replays clean traces with full state parity and non-vacuous coverage", async () => {
+    const summaries = await replayCorpus(corpus, "none");
+    expect(summaries.map((s) => s.protocol)).toEqual([
+      "policy_approval_lifecycle",
+      "trading_session_policy",
+    ]);
+    for (const s of summaries) expect(s.stepsReplayed).toBeGreaterThan(100);
+  }, 60_000);
+
+  it("kills every injected protocol mutant", async () => {
+    const results = await killMutants(corpus);
+    expect(results.map((r) => r.mutant)).toEqual([...ALL_MUTANTS]);
+    for (const r of results) {
+      expect({ mutant: r.mutant, killed: r.killed }).toEqual({ mutant: r.mutant, killed: true });
+      expect(r.detail).toContain("divergence");
+    }
+  }, 60_000);
+});

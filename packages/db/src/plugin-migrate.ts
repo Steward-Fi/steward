@@ -310,15 +310,16 @@ export async function runPluginMigrations(
             throw new Error(`plugin migration "${source.id}" ledger identity mismatch`);
           }
         }
-        await client.begin(async (transaction: any) => {
-          for (const migration of migrationFiles.slice(ledgerRows.length)) {
+        // Release DDL locks between migrations; keep each ledger entry atomic with its DDL.
+        for (const migration of migrationFiles.slice(ledgerRows.length)) {
+          await client.begin(async (transaction: any) => {
             for (const statement of migration.sql) await transaction.unsafe(statement);
             await transaction.unsafe(
               `INSERT INTO ${PLUGIN_MIGRATIONS_SCHEMA}."${migrationsTable}" (hash, created_at) VALUES ($1, $2)`,
               [migration.hash, migration.folderMillis],
             );
-          }
-        });
+          });
+        }
       } else {
         await migrateFn(db, {
           migrationsFolder: source.migrationsFolder,
