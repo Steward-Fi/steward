@@ -5,6 +5,7 @@ import {
   exportJWK,
   importJWK,
   importPKCS8,
+  importSPKI,
   type JWK,
   type JWTPayload,
   jwtVerify,
@@ -78,6 +79,12 @@ export interface JwtRuntimeEnvironment {
   readonly STEWARD_IDENTITY_JWT_KID?: string;
   readonly STEWARD_IDENTITY_JWT_ISSUER?: string;
   readonly STEWARD_IDENTITY_JWT_AUDIENCE?: string;
+  /**
+   * Retired identity signing PUBLIC keys that stay published in JWKS during an
+   * overlapping key rotation. JSON array of PEM strings, `{ kid, pem }`
+   * objects, or public JWKs; or a comma-separated list of SPKI PEMs.
+   */
+  readonly STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS?: string;
   readonly APP_URL?: string;
 }
 
@@ -91,6 +98,7 @@ export interface JwtRuntimeAuthority {
   readonly identityJwtKid?: string;
   readonly identityJwtIssuer?: string;
   readonly identityJwtAudience: string;
+  readonly identityJwtPreviousPublicKeys?: string;
   readonly appUrl?: string;
 }
 
@@ -410,19 +418,130 @@ async function identityPublicJwk(alg: IdentityJwtAlgorithm): Promise<JWK | null>
     : process.env.STEWARD_IDENTITY_JWT_KID?.trim() ||
       publicJwk.kid ||
       (await calculateJwkThumbprint(publicJwk));
-  delete publicJwk.d;
-  delete publicJwk.dp;
-  delete publicJwk.dq;
-  delete publicJwk.p;
-  delete publicJwk.q;
-  delete publicJwk.qi;
-  return publicJwk;
+  return stripPrivateJwkMembers(publicJwk);
 }
 
+/** Members that carry private or symmetric key material and must never be published. */
+const PRIVATE_JWK_MEMBERS = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"] as const;
+const MAX_PREVIOUS_IDENTITY_KEYS = 10;
+const PREVIOUS_KEYS_ERROR =
+  "STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS must be a JSON array of public PEM/JWK keys or a comma-separated PEM list";
+
+/** Return a copy of a JWK with every private/symmetric member removed (defensive). */
+export function stripPrivateJwkMembers(jwk: JWK): JWK {
+  const copy: Record<string, unknown> = { ...jwk };
+  for (const member of PRIVATE_JWK_MEMBERS) delete copy[member];
+  return copy as JWK;
+}
+
+type PreviousIdentityKeyEntry = { pem: string; kid?: string } | { jwk: JWK };
+
+function getIdentityJwtPreviousPublicKeysInput(): string | undefined {
+  const authority = jwtRuntimeAuthorityStorage.getStore();
+  if (authority) return authority.identityJwtPreviousPublicKeys;
+  return process.env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS?.trim() || undefined;
+}
+
+function parsePreviousIdentityKeys(input: string): PreviousIdentityKeyEntry[] {
+  const trimmed = input.trim();
+  let entries: PreviousIdentityKeyEntry[];
+  if (trimmed.startsWith("[")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new IdentityJwtConfigurationError(PREVIOUS_KEYS_ERROR);
+    }
+    if (!Array.isArray(parsed)) throw new IdentityJwtConfigurationError(PREVIOUS_KEYS_ERROR);
+    entries = parsed.map((entry): PreviousIdentityKeyEntry => {
+      if (typeof entry === "string") return { pem: normalizePrivateKeyInput(entry) };
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const record = entry as Record<string, unknown>;
+        if (typeof record.pem === "string") {
+          const kid = typeof record.kid === "string" ? record.kid.trim() : "";
+          return { pem: normalizePrivateKeyInput(record.pem), ...(kid ? { kid } : {}) };
+        }
+        if (typeof record.kty === "string") return { jwk: record as JWK };
+      }
+      throw new IdentityJwtConfigurationError(PREVIOUS_KEYS_ERROR);
+    });
+  } else {
+    entries = normalizePrivateKeyInput(trimmed)
+      .split(",")
+      .map((pem) => pem.trim())
+      .filter(Boolean)
+      .map((pem) => ({ pem }));
+  }
+  if (entries.length > MAX_PREVIOUS_IDENTITY_KEYS) {
+    throw new IdentityJwtConfigurationError(
+      `STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS supports at most ${MAX_PREVIOUS_IDENTITY_KEYS} keys`,
+    );
+  }
+  return entries;
+}
+
+async function previousIdentityPublicJwk(entry: PreviousIdentityKeyEntry): Promise<JWK> {
+  let jwk: JWK;
+  if ("jwk" in entry) {
+    if (entry.jwk.kty !== "RSA" && entry.jwk.kty !== "EC") {
+      throw new IdentityJwtConfigurationError(PREVIOUS_KEYS_ERROR);
+    }
+    jwk = stripPrivateJwkMembers(entry.jwk);
+  } else {
+    if (/PRIVATE KEY/.test(entry.pem)) {
+      throw new IdentityJwtConfigurationError(
+        "STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS must contain public keys only",
+      );
+    }
+    let imported: Awaited<ReturnType<typeof importSPKI>> | undefined;
+    for (const candidate of ["RS256", "ES256"] as const) {
+      try {
+        imported = await importSPKI(entry.pem, candidate, { extractable: true });
+        break;
+      } catch {
+        // Try the next supported algorithm family.
+      }
+    }
+    if (!imported) throw new IdentityJwtConfigurationError(PREVIOUS_KEYS_ERROR);
+    jwk = stripPrivateJwkMembers(await exportJWK(imported));
+    if (entry.kid) jwk.kid = entry.kid;
+  }
+  const expectedAlg: IdentityJwtAlgorithm = jwk.kty === "EC" ? "ES256" : "RS256";
+  if (jwk.kty === "EC" && jwk.crv !== "P-256") {
+    throw new IdentityJwtConfigurationError(PREVIOUS_KEYS_ERROR);
+  }
+  if (jwk.alg !== undefined && jwk.alg !== expectedAlg) {
+    throw new IdentityJwtConfigurationError(PREVIOUS_KEYS_ERROR);
+  }
+  jwk.alg = expectedAlg;
+  jwk.use = "sig";
+  if (typeof jwk.kid !== "string" || !jwk.kid) {
+    // Deterministic RFC 7638 thumbprint kid for unlabeled retired keys.
+    jwk.kid = await calculateJwkThumbprint(jwk);
+  }
+  return jwk;
+}
+
+/**
+ * Publish the active identity signing key plus any retired public keys
+ * (STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS) so tokens minted before a key
+ * rotation keep verifying until they expire. The active key is always first.
+ */
 export async function getIdentityJwks(): Promise<{ keys: JWK[] }> {
   const alg = getIdentityJwtAlgorithm();
   const publicJwk = await identityPublicJwk(alg);
-  return { keys: publicJwk ? [publicJwk] : [] };
+  const keys: JWK[] = publicJwk ? [publicJwk] : [];
+  const previousInput = getIdentityJwtPreviousPublicKeysInput();
+  if (previousInput) {
+    const seen = new Set(keys.map((key) => key.kid));
+    for (const entry of parsePreviousIdentityKeys(previousInput)) {
+      const jwk = await previousIdentityPublicJwk(entry);
+      if (seen.has(jwk.kid)) continue;
+      seen.add(jwk.kid);
+      keys.push(jwk);
+    }
+  }
+  return { keys: keys.map(stripPrivateJwkMembers) };
 }
 
 export async function getIdentityJwtConfig(
@@ -430,8 +549,7 @@ export async function getIdentityJwtConfig(
 ): Promise<IdentityJwtConfig | null> {
   if (!isAsymmetricIdentityJwtConfigured()) return null;
   const alg = getIdentityJwtAlgorithm();
-  const jwks = await getIdentityJwks();
-  const kid = jwks.keys[0]?.kid;
+  const kid = (await identityPublicJwk(alg))?.kid;
   if (typeof kid !== "string" || !kid) {
     throw new Error("Unable to derive identity JWT key id");
   }
@@ -573,6 +691,8 @@ export function createJwtRuntimeAuthority(
   const identityJwtIssuer =
     environment.STEWARD_IDENTITY_JWT_ISSUER?.trim().replace(/\/$/, "") || undefined;
   const identityJwtAudience = environment.STEWARD_IDENTITY_JWT_AUDIENCE?.trim() || JWT_AUDIENCE;
+  const identityJwtPreviousPublicKeys =
+    environment.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS?.trim() || undefined;
   const appUrl = environment.APP_URL?.trim().replace(/\/$/, "") || undefined;
   return Object.freeze({
     nodeEnv: environment.NODE_ENV,
@@ -583,6 +703,7 @@ export function createJwtRuntimeAuthority(
     identityJwtKid,
     identityJwtIssuer,
     identityJwtAudience,
+    identityJwtPreviousPublicKeys,
     appUrl,
   });
 }
@@ -601,6 +722,7 @@ export function withJwtRuntimeAuthority<T>(
     identityJwtKid: authority.identityJwtKid,
     identityJwtIssuer: authority.identityJwtIssuer,
     identityJwtAudience: authority.identityJwtAudience,
+    identityJwtPreviousPublicKeys: authority.identityJwtPreviousPublicKeys,
     appUrl: authority.appUrl,
   });
   return jwtRuntimeAuthorityStorage.run(immutableAuthority, callback);

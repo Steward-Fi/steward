@@ -72,6 +72,7 @@ import { globalWalletRoutes } from "./routes/global-wallet";
 import { intentRoutes } from "./routes/intents";
 import { kmsRoutes } from "./routes/kms";
 import { metricsRoutes } from "./routes/metrics";
+import { oidcProviderRoutes } from "./routes/oidc-provider";
 import { platformRoutes } from "./routes/platform";
 import { policiesStandaloneRoutes } from "./routes/policies-standalone";
 import { registerProviderActionRoutes } from "./routes/provider-actions";
@@ -321,6 +322,7 @@ export function mountCoreIdempotencyAndRoutes(
   // ─── Route modules ──────────────────────────────────────────────────────────
 
   app.route("/", identityDiscoveryRoutes);
+  app.route("/auth/oidc", oidcProviderRoutes);
   app.route("/auth", authRoutes);
   app.route("/platform", platformRoutes);
   app.route("/user", userRoutes);

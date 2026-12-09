@@ -235,6 +235,21 @@ export type {
 } from "./institutional-types.ts";
 // Offline-verifiable receipts (steward.receipt.v1): signing + zero-network verification
 export * from "./receipt-verifier.ts";
+export {
+  computeS256CodeChallenge,
+  createStewardAuth,
+  generateOidcRandomValue,
+  generatePkcePair,
+  type PkcePair,
+  type StewardAuth as StewardOidcAuth,
+  type StewardAuthenticateResult,
+  StewardAuthMiddlewareError,
+  type StewardAuthMiddlewareOptions,
+  type StewardIdTokenClaims,
+  type StewardTokenResponse,
+  stewardAuth,
+  withStewardAuth,
+} from "./steward-auth-middleware.ts";
 // Fail-closed server-side verification of Steward-issued JWTs (self-hosting boundary)
 export {
   createStewardJwtVerifier,
