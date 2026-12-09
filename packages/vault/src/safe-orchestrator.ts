@@ -215,7 +215,7 @@ export function safeDomain(chainId: number, safeAddress: string): SafeDomain {
 
 export function computeSafeDomainSeparator(domain: SafeDomain): Hex {
   return hashDomain({
-    domain: { chainId: domain.chainId, verifyingContract: domain.verifyingContract },
+    domain: { chainId: BigInt(domain.chainId), verifyingContract: domain.verifyingContract },
     types: { EIP712Domain: [...SAFE_EIP712_DOMAIN_FIELDS] },
   });
 }

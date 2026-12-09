@@ -78,6 +78,7 @@ import { registerProviderCaseRoutes } from "./routes/provider-case";
 import { registerProviderGoogleConnectRoutes } from "./routes/provider-google-connect";
 import { registerProviderXConnectRoutes } from "./routes/provider-x-connect";
 import { quoteRoutes } from "./routes/quote";
+import { safeRoutes } from "./routes/safe";
 import { secretsRoutes } from "./routes/secrets";
 import { tenantConfigRoutes } from "./routes/tenant-config";
 import { tenantRoutes } from "./routes/tenants";
@@ -262,6 +263,8 @@ export function createApp(): Hono<{ Variables: AppVariables }> {
   app.use("/v1/users/*", (c, next) => tenantAuth(c, next));
   app.use("/policies", (c, next) => tenantAuth(c, next));
   app.use("/policies/*", (c, next) => tenantAuth(c, next));
+  app.use("/safe", (c, next) => tenantAuth(c, next));
+  app.use("/safe/*", (c, next) => tenantAuth(c, next));
   app.use("/condition-sets", (c, next) => tenantAuth(c, next));
   app.use("/condition-sets/*", (c, next) => tenantAuth(c, next));
   app.use("/condition_sets", (c, next) => tenantAuth(c, next));
@@ -360,6 +363,7 @@ export function mountCoreIdempotencyAndRoutes(
   // /v2 authority-wildcard collision).
   registerProviderApprovalRoutes(app);
 
+  app.route("/safe", safeRoutes);
   app.route("/condition-sets", conditionSetRoutes);
   app.route("/condition_sets", conditionSetRoutes);
   app.route("/v1/condition_sets", conditionSetRoutes);
