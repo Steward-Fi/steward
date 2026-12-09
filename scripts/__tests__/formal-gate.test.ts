@@ -1,0 +1,185 @@
+import { describe, expect, it } from "bun:test";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { auditQuintSpec, parseDriftHeader } from "../check-formal-vacuity";
+import { scanContent } from "../check-hygiene";
+import { evaluateVerdictsFailClosed, type GateStepSpec, runGate } from "../gate";
+
+const REPO = resolve(import.meta.dir, "../..");
+
+function withTmp<T>(fn: (dir: string) => T): T {
+  const dir = mkdtempSync(join(tmpdir(), "stwd-gate-"));
+  try {
+    return fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function step(name: string, command: string[], extra: Partial<GateStepSpec> = {}): GateStepSpec {
+  return { name, dependsOn: [], inputGlobs: [], command, ...extra };
+}
+
+describe("gate.ts fail-closed semantics", () => {
+  it("passes and then serves a cache hit for an unchanged passing step", () =>
+    withTmp((runsDir) => {
+      const specs = [step("ok", ["true"])];
+      const first = runGate({ root: REPO, specs, runsDir });
+      expect(first.status).toBe("pass");
+      expect(first.steps[0]?.status).toBe("pass");
+      const second = runGate({ root: REPO, specs, runsDir });
+      expect(second.steps[0]?.status).toBe("cached");
+    }));
+
+  it("never caches a failing step", () =>
+    withTmp((runsDir) => {
+      const specs = [step("bad", ["false"])];
+      expect(runGate({ root: REPO, specs, runsDir }).status).toBe("fail");
+      const again = runGate({ root: REPO, specs, runsDir });
+      expect(again.steps[0]?.status).toBe("fail");
+      expect(readdirSync(join(runsDir, "cache"))).toEqual([]);
+    }));
+
+  it("kills a step past its deadline with SIGKILL and reports infra_fail", () =>
+    withTmp((runsDir) => {
+      const specs = [step("slow", ["sleep", "5"], { timeoutMs: 300 })];
+      const r = runGate({ root: REPO, specs, runsDir });
+      expect(r.status).toBe("fail");
+      expect(r.steps[0]?.status).toBe("infra_fail");
+      expect(r.steps[0]?.timedOut).toBe(true);
+    }));
+
+  it("treats a missing tool as infra_fail under --strict-tools and never caches skips", () =>
+    withTmp((runsDir) => {
+      const specs = [step("tool", ["true"], { requiredTool: "definitely-not-a-real-tool-xyz" })];
+      expect(runGate({ root: REPO, specs, runsDir, strictTools: true }).steps[0]?.status).toBe(
+        "infra_fail",
+      );
+      const lax = runGate({ root: REPO, specs, runsDir });
+      expect(lax.steps[0]?.status).toBe("skipped_tool_missing");
+      expect(readdirSync(join(runsDir, "cache"))).toEqual([]);
+    }));
+
+  it("reports downstream targets as missing after an upstream failure", () =>
+    withTmp((runsDir) => {
+      const specs = [step("a", ["false"]), step("b", ["true"], { dependsOn: ["a"] })];
+      const r = runGate({ root: REPO, specs, runsDir });
+      expect(r.status).toBe("fail");
+      expect(r.missingTargets).toEqual(["b"]);
+    }));
+
+  it("honours expectExitCode (mutant runs must fail)", () =>
+    withTmp((runsDir) => {
+      const specs = [step("mutant", ["sh", "-c", "exit 1"], { expectExitCode: 1 })];
+      expect(runGate({ root: REPO, specs, runsDir }).status).toBe("pass");
+      const survived = [step("mutant2", ["true"], { expectExitCode: 1 })];
+      expect(runGate({ root: REPO, specs: survived, runsDir }).status).toBe("fail");
+    }));
+
+  it("writes a JSON receipt", () =>
+    withTmp((runsDir) => {
+      const r = runGate({ root: REPO, specs: [step("ok", ["true"])], runsDir });
+      expect(existsSync(r.receiptPath)).toBe(true);
+      expect(r.expectedTargets).toEqual(["ok"]);
+    }));
+
+  it("rejects empty manifests and duplicate steps", () => {
+    expect(evaluateVerdictsFailClosed([], [], new Map(), true).passed).toBe(false);
+    const s = {
+      name: "x",
+      status: "pass" as const,
+      inputHash: "",
+      cached: false,
+      exitCode: 0,
+      signalCode: null,
+      timedOut: false,
+      durationMs: 0,
+      stdoutTail: "",
+      stderrTail: "",
+    };
+    expect(evaluateVerdictsFailClosed(["x"], [s, s], new Map(), true).passed).toBe(false);
+  });
+});
+
+describe("check-formal-vacuity.ts", () => {
+  const good = [
+    "// covered_files: packages/policy-engine/src/engine.ts",
+    "// last_checked_sha: efc5b210",
+    "module m {",
+    "  var x: int",
+    "  val inv = x >= 0",
+    "  run mReachableTest = init.then(step).expect(x == 1 and inv)",
+    "  run mRejectTest = init.then(step).expect(x == 0 and inv)",
+    "}",
+  ].join("\n");
+
+  it("parses drift headers", () => {
+    expect(parseDriftHeader(good)).toEqual({
+      coveredFiles: ["packages/policy-engine/src/engine.ts"],
+      lastCheckedSha: "efc5b210",
+      rawSha: "efc5b210",
+    });
+  });
+
+  it("accepts a well-formed spec", () => {
+    expect(auditQuintSpec("x.qnt", good)).toEqual([]);
+  });
+
+  const rulesFor = (src: string) => auditQuintSpec("x.qnt", src).map((f) => f.rule);
+
+  it("rejects missing headers, tautologies, bypasses, and missing witnesses", () => {
+    expect(rulesFor(good.replace(/^\/\/ covered_files.*$/m, ""))).toContain(
+      "require-covered-files",
+    );
+    expect(rulesFor(good.replace("efc5b210", "HEAD"))).toContain("require-last-checked-sha");
+    expect(rulesFor(good.replace("val inv = x >= 0", "val inv = true"))).toContain(
+      "no-trivial-invariant",
+    );
+    expect(rulesFor(good.replace("var x: int", "var x: int\n  assume a = x > 0"))).toContain(
+      "no-assume",
+    );
+    expect(rulesFor(good.replace(".expect(x == 1 and inv)", ".expect(true)"))).toContain(
+      "no-trivial-expect",
+    );
+    expect(rulesFor(good.replace("mRejectTest", "mOtherTest"))).toContain(
+      "require-adversarial-witness",
+    );
+    expect(rulesFor(good.replace("mReachableTest", "mOtherTest"))).toContain(
+      "require-reachability-witness",
+    );
+    expect(rulesFor(good.replace("x == 0 and inv", "x == 0"))).toContain(
+      "witness-does-not-check-inv",
+    );
+  });
+
+  it("rejects covered files that do not exist on disk", () => {
+    const src = good.replace("engine.ts", "does-not-exist.ts");
+    expect(auditQuintSpec("x.qnt", src, REPO).map((f) => f.rule)).toContain("covered-file-missing");
+  });
+
+  it("rejects an unknown last_checked_sha", () => {
+    const src = good.replace("efc5b210", "deadbeefdeadbeef");
+    expect(auditQuintSpec("x.qnt", src, REPO).map((f) => f.rule)).toContain(
+      "last-checked-sha-unknown",
+    );
+  });
+});
+
+describe("check-hygiene.ts", () => {
+  it("flags assembled forbidden tokens and ignores normal text", () => {
+    const hits = (s: string) => scanContent("f", s).map((v) => v.rule);
+    expect(hits(`cd /${"Users"}/someone/repo`)).toContain("local-home-path");
+    expect(hits("/home/steward/.bun/bin/bun")).toEqual([]);
+    expect(hits(`see #${"cc"}-ops`)).toContain("internal-channel-tag");
+    expect(hits(`${"Nin"}th Rock`)).toContain("private-business-name");
+    expect(hits("policy engine evaluates rules")).toEqual([]);
+  });
+
+  it("does not trip on its own source", () => {
+    const self = Bun.file(join(REPO, "scripts/check-hygiene.ts"));
+    return self.text().then((src) => {
+      expect(scanContent("scripts/check-hygiene.ts", src)).toEqual([]);
+    });
+  });
+});

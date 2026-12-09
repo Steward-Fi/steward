@@ -688,6 +688,40 @@ describe("vault approval gates (real /approve path)", () => {
     try {
       expect((await approve(app, AGENT_SOLANA, "tx-solana-parsed-approval")).status).toBe(200);
       expect((await approve(app, AGENT_SOLANA, "tx-solana-blind-approval")).status).toBe(200);
+      const [original] = await getDb()
+        .select()
+        .from(transactions)
+        .where(eq(transactions.id, "tx-solana-spl-transfer-approval"));
+      const cappedId = "tx-solana-spl-capped";
+      await getDb()
+        .insert(transactions)
+        .values({ ...original, id: cappedId });
+      await getDb()
+        .insert(approvalQueue)
+        .values({ id: `aq-${cappedId}`, txId: cappedId, agentId: AGENT_SOLANA, status: "pending" });
+      const capId = "spl-approval-usd-cap";
+      await getDb()
+        .insert(policies)
+        .values({
+          id: capId,
+          agentId: AGENT_SOLANA,
+          enabled: true,
+          type: "spending-limit",
+          config: { maxPerTxUsd: 2 },
+        });
+      const { priceOracle } = await import("../services/context");
+      const quote = spyOn(priceOracle, "weiToUsd").mockImplementation(async (_raw, _chain, mint) =>
+        mint === SOLANA_MINT ? 100 : 0.01,
+      );
+      try {
+        const rejected = await approve(app, AGENT_SOLANA, cappedId);
+        expect(rejected.status).toBe(403);
+        expect(await rejected.text()).toContain("exceeds per-tx USD limit");
+        expect(quote).toHaveBeenCalledWith("123", 101, SOLANA_MINT);
+      } finally {
+        quote.mockRestore();
+        await getDb().delete(policies).where(eq(policies.id, capId));
+      }
       expect((await approve(app, AGENT_SOLANA, "tx-solana-spl-transfer-approval")).status).toBe(
         200,
       );
@@ -709,7 +743,7 @@ describe("vault approval gates (real /approve path)", () => {
         .select({ id: transactions.id, actionPayload: transactions.actionPayload })
         .from(transactions)
         .where(
-          sql`${transactions.id} in ('tx-solana-parsed-approval', 'tx-solana-blind-approval')`,
+          sql`${transactions.id} in ('tx-solana-parsed-approval', 'tx-solana-blind-approval', 'tx-solana-spl-transfer-approval')`,
         );
       expect(rows).toEqual(
         expect.arrayContaining([
@@ -723,8 +757,18 @@ describe("vault approval gates (real /approve path)", () => {
             }),
           }),
           expect.objectContaining({
+            id: "tx-solana-spl-transfer-approval",
+            actionPayload: expect.objectContaining({
+              solanaDebits: { native: "0", [SOLANA_MINT]: "123" },
+            }),
+          }),
+          expect.objectContaining({
             id: "tx-solana-blind-approval",
-            actionPayload: expect.objectContaining({ signingMode: "blind", blindSigned: true }),
+            actionPayload: expect.objectContaining({
+              signingMode: "blind",
+              blindSigned: true,
+              solanaDebits: null,
+            }),
           }),
         ]),
       );

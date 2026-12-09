@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { assertTokenNotRevoked, hashSha256Hex, revocationStore } from "@stwd/auth";
 import { accounts, closeDb, getDb, refreshTokens, tenants, users, userTenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { and, eq } from "drizzle-orm";
 import { exportPKCS8, generateKeyPair, jwtVerify, SignJWT } from "jose";
 
 process.env.STEWARD_MASTER_PASSWORD ??= "dev-secret";
@@ -19,6 +20,7 @@ const JWT_ISSUER = "steward";
 let authRoutes: typeof import("../routes/auth").authRoutes;
 let createSessionToken: typeof import("../routes/auth").createSessionToken;
 let verifySessionToken: typeof import("../routes/auth").verifySessionToken;
+let seedRefreshSessionClaims: typeof import("../routes/auth")._seedRefreshSessionClaimsForTests;
 let identityPublicKey: Awaited<ReturnType<typeof generateKeyPair>>["publicKey"];
 
 const ORIGINAL_IDENTITY_ENV = {
@@ -46,6 +48,7 @@ beforeAll(async () => {
   authRoutes = auth.authRoutes;
   createSessionToken = auth.createSessionToken;
   verifySessionToken = auth.verifySessionToken;
+  seedRefreshSessionClaims = auth._seedRefreshSessionClaimsForTests;
 });
 
 afterAll(async () => {
@@ -227,6 +230,12 @@ describe("API access-token revocation", () => {
       tokenHash: hashSha256Hex(rawRefreshToken),
       expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
     });
+    // A cross-tenant refresh requires login provenance and a recent MFA step-up.
+    await seedRefreshSessionClaims(rawRefreshToken, {
+      authMethod: "email",
+      mfaVerifiedAt: Date.now(),
+      mfaMethod: "totp",
+    });
 
     const switched = await authRoutes.request("/refresh", {
       method: "POST",
@@ -240,18 +249,53 @@ describe("API access-token revocation", () => {
       tenantId: targetTenantId,
     });
 
+    const deniedRefreshToken = `refresh-switch-denied-${randomUUID()}`;
+    await db.insert(refreshTokens).values({
+      id: randomUUID(),
+      userId,
+      tenantId: targetTenantId,
+      tokenHash: hashSha256Hex(deniedRefreshToken),
+      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+    });
+    await seedRefreshSessionClaims(deniedRefreshToken, {
+      authMethod: "email",
+      mfaVerifiedAt: Date.now(),
+      mfaMethod: "totp",
+    });
     const denied = await authRoutes.request("/refresh", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        refreshToken: switchedBody.refreshToken,
+        refreshToken: deniedRefreshToken,
         tenantId: deniedTenantId,
       }),
     });
     expect(denied.status).toBe(403);
-    expect(await denied.json()).toMatchObject({ ok: false, error: "Not a member of this tenant" });
-    const remaining = await db.select().from(refreshTokens);
-    expect(remaining.some((row) => row.userId === userId)).toBe(false);
+    expect(await denied.json()).toMatchObject({
+      ok: false,
+      code: "not_member",
+      error: "Not a member of this tenant",
+    });
+    // Refused cross-tenant switch must NOT wipe the user's valid source session.
+    const remainingAfterSwitchRefusal = await db.select().from(refreshTokens);
+    expect(
+      remainingAfterSwitchRefusal.some(
+        (row) => row.userId === userId && row.tokenHash === hashSha256Hex(deniedRefreshToken),
+      ),
+    ).toBe(true);
+
+    // Losing membership in the session's OWN tenant still deletes its refresh tokens.
+    await db
+      .delete(userTenants)
+      .where(and(eq(userTenants.userId, userId), eq(userTenants.tenantId, targetTenantId)));
+    const lostOwnMembership = await authRoutes.request("/refresh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refreshToken: deniedRefreshToken }),
+    });
+    expect(lostOwnMembership.status).toBe(403);
+    const remainingAfterOwnRemoval = await db.select().from(refreshTokens);
+    expect(remainingAfterOwnRemoval.some((row) => row.userId === userId)).toBe(false);
   });
 
   it("/auth/logout revokes the presented access token", async () => {

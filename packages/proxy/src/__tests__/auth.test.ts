@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { createHash, createHmac } from "node:crypto";
 import { revocationStore, verifyToken } from "@stwd/auth";
 import { agents, closeDb, getDb, tenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
@@ -207,7 +208,7 @@ describe("proxy auth middleware", () => {
         },
         "proxy-signing-secret",
       );
-      const signed = await app().request("/", {
+      const signed = await app().request("https://proxy.test/", {
         headers: {
           authorization: `Bearer ${token}`,
           "x-steward-request-timestamp": timestamp,
@@ -216,6 +217,35 @@ describe("proxy auth middleware", () => {
       });
 
       expect(signed.status).toBe(200);
+      const headers = {
+        authorization: `Bearer ${token}`,
+        "x-steward-request-timestamp": timestamp,
+        "x-steward-signature": signature,
+      };
+      expect((await app().request("https://other.test/", { headers })).status).toBe(401);
+      const canonical = [
+        "steward-proxy-request-signature-v1",
+        "GET",
+        "/",
+        "tenant-1",
+        "agent-1",
+        timestamp,
+        "",
+        "",
+        createHash("sha256").update("").digest("hex"),
+      ].join("\n");
+      headers["x-steward-signature"] =
+        `v1=${createHmac("sha256", "proxy-signing-secret").update(canonical).digest("hex")}`;
+      const previous = process.env.STEWARD_PROXY_ACCEPT_SIGNATURE_V1;
+      try {
+        delete process.env.STEWARD_PROXY_ACCEPT_SIGNATURE_V1;
+        expect((await app().request("https://proxy.test/", { headers })).status).toBe(401);
+        process.env.STEWARD_PROXY_ACCEPT_SIGNATURE_V1 = "true";
+        expect((await app().request("https://proxy.test/", { headers })).status).toBe(200);
+      } finally {
+        if (previous === undefined) delete process.env.STEWARD_PROXY_ACCEPT_SIGNATURE_V1;
+        else process.env.STEWARD_PROXY_ACCEPT_SIGNATURE_V1 = previous;
+      }
     } finally {
       delete process.env.STEWARD_PROXY_REQUIRE_REQUEST_SIGNATURE;
       delete process.env.STEWARD_PROXY_REQUEST_SIGNING_SECRET;

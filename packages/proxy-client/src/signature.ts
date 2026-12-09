@@ -12,10 +12,10 @@
  * changes, those tests fail and force this file to be updated in lockstep.
  */
 
-const SIGNATURE_PREFIX = "v1=";
+const SIGNATURE_PREFIX = "v2=";
 
 /** Canonical-form domain separator. Must match the proxy verifier. */
-const CANONICAL_VERSION = "steward-proxy-request-signature-v1";
+const CANONICAL_VERSION = "steward-proxy-request-signature-v2";
 
 /** Placeholder base used only to parse a relative request path/search. */
 const RELATIVE_URL_BASE = "https://steward-proxy.local";
@@ -89,11 +89,12 @@ export async function buildCanonicalRequest(input: ProxySignatureInput): Promise
     input.expiresAt ?? "",
     input.idempotencyKey ?? "",
     bodyHash,
+    url.host.toLowerCase(),
   ].join("\n");
 }
 
 /**
- * Produce the `X-Steward-Signature` header value: `v1=<hex hmac>`.
+ * Produce the `X-Steward-Signature` header value: `v2=<hex hmac>`.
  */
 export async function signProxyRequest(
   input: ProxySignatureInput,

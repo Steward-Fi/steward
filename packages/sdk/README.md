@@ -423,6 +423,37 @@ interface PolicyResult {
 
 ---
 
+## Server-Side Token Verification
+
+Services that accept Steward bearer tokens should verify them locally with the
+fail-closed verifier. It pins one algorithm (`HS256` or `RS256`), rejects
+`none` and algorithm confusion, ignores header-supplied keys, requires exact
+`iss` / `aud`, a live `exp`, and a `tenant_id` (optionally pinned), and treats
+any JWKS fetch or parse error as a denial.
+
+```ts
+import { createStewardJwtVerifier, extractBearerToken } from "@stwd/sdk";
+
+const issuer = `https://steward.example.internal/tenants/${tenantId}`;
+const verifier = createStewardJwtVerifier({
+  algorithm: "RS256",
+  issuer,
+  audience: "my-api",
+  tenantId,
+  jwksUrl: `${issuer}/.well-known/jwks.json`,
+});
+
+const token = extractBearerToken(request.headers.get("authorization"));
+const result = token ? await verifier.verifyResult(token) : null;
+if (!result?.ok) return new Response("unauthorized", { status: 401 });
+const { tenantId: verifiedTenant, subject, claims } = result.token;
+```
+
+Pass a static `jwks` alongside `jwksUrl` to keep a retiring or pre-published
+key trusted during an overlapping rotation. See
+`docs/runbooks/institutional-self-hosting.md` for the full contract and the
+rotation procedure.
+
 ## Error Handling
 
 All methods throw `StewardApiError` on failure.
@@ -493,6 +524,37 @@ Understanding how policies interact:
 This means you can set conservative limits that block dangerous transactions outright, while still letting moderately large (but in-policy) transactions go to a human reviewer rather than being auto-executed.
 
 ---
+
+## Attended approval CLI (`steward-approve`)
+
+The package ships a small CLI for an owner/admin officer to review and decide one
+pending vault transaction. It never approves blind.
+
+```bash
+export STEWARD_API_URL=https://api.example.com   # https required (loopback http allowed for local dev)
+export STEWARD_TENANT_ID=my-tenant
+export STEWARD_TOKEN=...                         # owner/admin session; or --token-file PATH
+
+steward-approve show    <agentId> <txId>
+steward-approve approve <agentId> <txId> [--comment TEXT]
+steward-approve reject  <agentId> <txId> [--reason TEXT]
+```
+
+`show` prints the agent, chain, target, value, calldata (selector + raw), decoded
+action payload, policy results, requester and a review digest. `approve` and
+`reject` print the same review, then require either an interactive `y`/`yes`
+(anything else, including EOF, aborts) or `--confirm-digest <digest>` matching the
+displayed digest exactly. The transaction is re-fetched right before the decision;
+if it changed or left the queue, nothing is sent. The token is never accepted on
+argv and never printed.
+
+The digest and `--comment`/`--reason` are also sent in the decision body. The
+current vault approve/reject routes do not read that body, so digest pinning is
+enforced by the CLI (review, confirm, re-fetch, compare), not yet by the server.
+
+Exit codes: `0` ok, `1` failure/5xx/network, `2` usage or config, `3` 401/403
+(auth, MFA, separation of duties), `4` not found, `5` 409 or no longer pending,
+`6` aborted or digest mismatch.
 
 ## License
 

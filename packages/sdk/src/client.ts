@@ -1,4 +1,19 @@
 import { assertSecureBaseUrl, stripTrailingSlashes } from "./base-url.ts";
+import {
+  type ApplicationPrincipalsClient,
+  createApplicationPrincipalsClient,
+  createHostedWalletsClient,
+  createProtectedSignersClient,
+  createSafeMultisigClient,
+  type HostedWalletsClient,
+  type ProtectedSignersClient,
+  type SafeMultisigClient,
+  stringifyBigIntSafe,
+} from "./institutional-client.ts";
+import type {
+  SignMessageWithCustodyInput,
+  SignTypedDataWithCustodyInput,
+} from "./institutional-types.ts";
 import type {
   AgentAccountSummary,
   AgentBalance,
@@ -258,15 +273,28 @@ export interface SignTransactionInput {
   data?: string;
   chainId?: number;
   broadcast?: boolean; // default true; set false to get signed tx without broadcasting
+  /** Optional caller-supplied action reference for idempotent lookup and reconciliation. */
+  executionRef?: string;
+  /** Optional EIP-1559 maxFeePerGas in wei (decimal string or bigint). */
+  maxFeePerGas?: string | bigint;
+  /** Optional EIP-1559 maxPriorityFeePerGas in wei (decimal string or bigint). */
+  maxPriorityFeePerGas?: string | bigint;
+  /** Optional explicit EVM transaction envelope type. */
+  txType?: "legacy" | "eip1559";
 }
 
-export type SignTransactionOptions = StewardSignerAuthOptions;
+export interface SignTransactionOptions extends StewardSignerAuthOptions {
+  /** Optional caller-supplied Idempotency-Key header for replay-safe signing. */
+  idempotencyKey?: string;
+}
 
 export interface SignTypedDataInput {
   domain: TypedDataDomain;
   types: Record<string, TypedDataField[]>;
   primaryType: string;
   value: Record<string, unknown>;
+  chainId?: number;
+  executionRef?: string;
 }
 
 export type SignTypedDataOptions = StewardSignerAuthOptions;
@@ -345,7 +373,10 @@ export interface SignMessageResult {
   signature: string;
 }
 
-export type SignMessageOptions = StewardSignerAuthOptions;
+export interface SignMessageOptions extends StewardSignerAuthOptions {
+  /** Optional caller-supplied action reference for idempotent lookup and auditing. */
+  executionRef?: string;
+}
 
 export interface SignRawHashInput {
   hash: `0x${string}`;
@@ -1537,6 +1568,33 @@ export class StewardClient {
     );
   }
 
+  private readonly requestOrThrow = async <TSuccess>(
+    path: string,
+    init: RequestInit = {},
+  ): Promise<TSuccess> => {
+    const response = await this.request<TSuccess, StewardErrorResponse>(path, init);
+    if (!response.ok) {
+      throw new StewardApiError(response.error, response.status, response.data);
+    }
+    return response.data;
+  };
+
+  /** First-class Safe v1.4.1+ / ERC-1271 multisig orchestration client. */
+  readonly safe: SafeMultisigClient = createSafeMultisigClient(this.requestOrThrow);
+
+  /** Generalized protected signer provisioning and attested officer approval client. */
+  readonly protectedSigners: ProtectedSignersClient = createProtectedSignersClient(
+    this.requestOrThrow,
+  );
+
+  /** Proposal-only `apk_` application principal and MFA-gated proposal execution client. */
+  readonly applicationPrincipals: ApplicationPrincipalsClient = createApplicationPrincipalsClient(
+    this.requestOrThrow,
+  );
+
+  /** Institutional hosted wallet signing, export, and digest-bound WebAuthn step-up client. */
+  readonly hostedWallets: HostedWalletsClient = createHostedWalletsClient(this.requestOrThrow);
+
   readonly tradeSessions = {
     create: async (input: CreateTradeSessionInput): Promise<CreateTradeSessionResult> => {
       const response = await this.request<CreateTradeSessionResult, StewardErrorResponse>(
@@ -2239,13 +2297,17 @@ export class StewardClient {
     tx: SignTransactionInput,
     options?: SignTransactionOptions,
   ): Promise<SignTransactionResult> {
+    const baseHeaders = signerHeaders(options) as Record<string, string> | undefined;
+    const headers = options?.idempotencyKey
+      ? { ...(baseHeaders ?? {}), "Idempotency-Key": options.idempotencyKey }
+      : baseHeaders;
     const response = await this.request<
       { txHash: string },
       StewardPendingApproval | StewardBroadcastOutcomeUnknown | StewardErrorResponse
     >(`/vault/${encodeURIComponent(agentId)}/sign`, {
       method: "POST",
-      headers: signerHeaders(options),
-      body: JSON.stringify(tx),
+      headers,
+      body: stringifyBigIntSafe(tx),
     });
 
     if (response.ok) {
@@ -2726,15 +2788,29 @@ export class StewardClient {
 
   async signMessage(
     agentId: string,
-    message: string,
+    message: string | SignMessageWithCustodyInput,
     options?: SignMessageOptions,
   ): Promise<SignMessageResult> {
+    const payload: { message: string; executionRef?: string } =
+      typeof message === "string"
+        ? {
+            message,
+            ...(options?.executionRef !== undefined ? { executionRef: options.executionRef } : {}),
+          }
+        : {
+            message: message.message,
+            ...(message.executionRef !== undefined
+              ? { executionRef: message.executionRef }
+              : options?.executionRef !== undefined
+                ? { executionRef: options.executionRef }
+                : {}),
+          };
     const response = await this.request<SignMessageResult, StewardErrorResponse>(
       `/vault/${encodeURIComponent(agentId)}/sign-message`,
       {
         method: "POST",
         headers: signerHeaders(options),
-        body: JSON.stringify({ message }),
+        body: JSON.stringify(payload),
       },
     );
 
@@ -2855,15 +2931,43 @@ export class StewardClient {
    */
   async signTypedData(
     agentId: string,
-    input: SignTypedDataInput,
+    input: SignTypedDataInput | SignTypedDataWithCustodyInput,
     options?: SignTypedDataOptions,
   ): Promise<SignTypedDataResult> {
+    let payload: SignTypedDataInput;
+    if ("value" in input && input.value !== undefined) {
+      payload = input as SignTypedDataInput;
+    } else {
+      const custodyInput = input as SignTypedDataWithCustodyInput;
+      if (
+        custodyInput.chainId !== undefined &&
+        custodyInput.domain.chainId !== undefined &&
+        custodyInput.chainId !== custodyInput.domain.chainId
+      ) {
+        throw new StewardApiError("chainId does not match typed-data domain", 0);
+      }
+      payload = {
+        domain: {
+          ...custodyInput.domain,
+          ...(custodyInput.domain.chainId === undefined && custodyInput.chainId !== undefined
+            ? { chainId: custodyInput.chainId }
+            : {}),
+        },
+        types: custodyInput.types,
+        primaryType: custodyInput.primaryType,
+        value: custodyInput.message ?? {},
+        ...(custodyInput.chainId !== undefined ? { chainId: custodyInput.chainId } : {}),
+        ...(custodyInput.executionRef !== undefined
+          ? { executionRef: custodyInput.executionRef }
+          : {}),
+      };
+    }
     const response = await this.request<SignTypedDataResult, StewardErrorResponse>(
       `/vault/${encodeURIComponent(agentId)}/sign-typed-data`,
       {
         method: "POST",
         headers: signerHeaders(options),
-        body: JSON.stringify(input),
+        body: stringifyBigIntSafe(payload),
       },
     );
 
@@ -6011,15 +6115,17 @@ export class StewardClient {
     if (!merged.has("Accept")) {
       merged.set("Accept", "application/json");
     }
-    if (this.platformKey) {
-      merged.set("X-Steward-Platform-Key", this.platformKey);
-    } else if (this.bearerToken) {
-      merged.set("Authorization", `Bearer ${this.bearerToken}`);
-    } else if (this.appId && this.appSecret) {
-      merged.set("Authorization", `Basic ${btoa(`${this.appId}:${this.appSecret}`)}`);
-      merged.set("X-Steward-App-Id", this.appId);
-    } else if (this.apiKey) {
-      merged.set("X-Steward-Key", this.apiKey);
+    if (!merged.has("X-Steward-Application-Key")) {
+      if (this.platformKey) {
+        merged.set("X-Steward-Platform-Key", this.platformKey);
+      } else if (this.bearerToken) {
+        merged.set("Authorization", `Bearer ${this.bearerToken}`);
+      } else if (this.appId && this.appSecret) {
+        merged.set("Authorization", `Basic ${btoa(`${this.appId}:${this.appSecret}`)}`);
+        merged.set("X-Steward-App-Id", this.appId);
+      } else if (this.apiKey) {
+        merged.set("X-Steward-Key", this.apiKey);
+      }
     }
     if (this.tenantId) {
       merged.set("X-Steward-Tenant", this.tenantId);

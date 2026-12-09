@@ -6552,6 +6552,7 @@ export function getOpenApiSpec() {
       { name: "Trading" },
       { name: "Tenant Config" },
       { name: "Provider Authority" },
+      { name: "Safe" },
     ],
     components: {
       securitySchemes: {
@@ -7177,6 +7178,223 @@ export function getOpenApiSpec() {
             ),
             "409": jsonResponse(errorResponse()),
             "502": jsonResponse(errorResponse()),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/user/me/wallet/step-up/challenge": {
+        post: {
+          tags: ["Wallets"],
+          summary:
+            "Create a digest-bound WebAuthn step-up challenge for a sensitive hosted wallet action",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["action"],
+            properties: {
+              action: {
+                type: "string",
+                enum: ["sign_transaction", "wallet_export", "recovery_change", "transfer"],
+              },
+              walletIndex: { type: "integer", minimum: 0, maximum: 255 },
+              chainId: { type: "integer", minimum: 1 },
+              target: stringSchema,
+              asset: stringSchema,
+              amount: stringSchema,
+              data: stringSchema,
+              dataHash: stringSchema,
+              nonce: stringSchema,
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/user/me/wallet/step-up/verify": {
+        post: {
+          tags: ["Wallets"],
+          summary:
+            "Verify a digest-bound WebAuthn step-up assertion and issue a single-use step-up token",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["challengeId", "response"],
+            properties: {
+              challengeId: stringSchema,
+              response: metadataSchema,
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/accounts": {
+        get: {
+          tags: ["Safe"],
+          summary: "List registered Safe multisig accounts for the active tenant",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(apiResponse({ type: "array", items: metadataSchema })),
+            ...errorResponses(),
+          },
+        },
+        post: {
+          tags: ["Safe"],
+          summary: "Register a Safe multisig account after live on-chain governance preflight",
+          description:
+            "Requires an owner/admin session with recent MFA. Reads owners, threshold, and Safe version directly from chain and enforces signer independence policy.",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["chainId", "safeAddress"],
+            properties: {
+              chainId: { type: "integer", minimum: 1 },
+              safeAddress: stringSchema,
+              version: stringSchema,
+              signerRoles: { type: "array", items: metadataSchema },
+              policyConfig: metadataSchema,
+            },
+          }),
+          responses: {
+            "201": jsonResponse(apiResponse(metadataSchema)),
+            "409": jsonResponse(errorResponse()),
+            "422": jsonResponse(errorResponse()),
+            "503": jsonResponse(errorResponse()),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/accounts/{id}": {
+        parameters: [parameter("id", "path")],
+        get: {
+          tags: ["Safe"],
+          summary: "Get a registered Safe multisig account",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/accounts/{id}/refresh": {
+        parameters: [parameter("id", "path")],
+        post: {
+          tags: ["Safe"],
+          summary: "Refresh Safe owners and threshold from chain and reject drifted proposals",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            "503": jsonResponse(errorResponse()),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/accounts/{id}/proposals": {
+        parameters: [parameter("id", "path")],
+        get: {
+          tags: ["Safe"],
+          summary: "List Safe transaction proposals",
+          security: [{ bearerAuth: [] }],
+          parameters: [parameter("status", "query")],
+          responses: {
+            "200": jsonResponse(apiResponse({ type: "array", items: metadataSchema })),
+            ...errorResponses(),
+          },
+        },
+        post: {
+          tags: ["Safe"],
+          summary: "Create a Safe transaction proposal with live on-chain governance preflight",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["to", "nonce"],
+            properties: {
+              to: stringSchema,
+              value: stringSchema,
+              data: stringSchema,
+              operation: { type: "integer", enum: [0, 1] },
+              safeTxGas: stringSchema,
+              baseGas: stringSchema,
+              gasPrice: stringSchema,
+              gasToken: stringSchema,
+              refundReceiver: stringSchema,
+              nonce: stringSchema,
+            },
+          }),
+          responses: {
+            "201": jsonResponse(apiResponse(metadataSchema)),
+            "409": jsonResponse(errorResponse()),
+            "422": jsonResponse(errorResponse()),
+            "503": jsonResponse(errorResponse()),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/proposals/{proposalId}": {
+        parameters: [parameter("proposalId", "path")],
+        get: {
+          tags: ["Safe"],
+          summary: "Get a Safe proposal with canonical EIP-712 typed data",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/proposals/{proposalId}/signatures": {
+        parameters: [parameter("proposalId", "path")],
+        post: {
+          tags: ["Safe"],
+          summary: "Verify and attach a Steward or external owner signature to a Safe proposal",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["owner", "kind", "signature", "source", "signerKind"],
+            properties: {
+              owner: stringSchema,
+              kind: { type: "string", enum: ["eip712", "eth_sign", "contract"] },
+              signature: stringSchema,
+              source: { type: "string", enum: ["steward", "external"] },
+              signerKind: stringSchema,
+              physicalSignerId: stringSchema,
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            "409": jsonResponse(errorResponse()),
+            "422": jsonResponse(errorResponse()),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/proposals/{proposalId}/execution-payload": {
+        parameters: [parameter("proposalId", "path")],
+        post: {
+          tags: ["Safe"],
+          summary: "Pack verified signatures and return Safe execTransaction calldata",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            "409": jsonResponse(errorResponse()),
+            "503": jsonResponse(errorResponse()),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/proposals/{proposalId}/cancel": {
+        parameters: [parameter("proposalId", "path")],
+        post: {
+          tags: ["Safe"],
+          summary: "Cancel a pending or ready Safe proposal",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            "409": jsonResponse(errorResponse()),
             ...errorResponses(),
           },
         },

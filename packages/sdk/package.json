@@ -5,6 +5,10 @@
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "bin": {
+    "steward-approve": "dist/bin/approve-cli.js",
+    "steward-verify-receipt": "./dist/verify-receipt-cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
