@@ -81,6 +81,7 @@ COPY packages/vault/package.json             packages/vault/package.json
 COPY packages/venue-hyperliquid/package.json packages/venue-hyperliquid/package.json
 COPY packages/venue-polymarket/package.json  packages/venue-polymarket/package.json
 COPY packages/webhooks/package.json          packages/webhooks/package.json
+COPY packages/invariants/package.json        packages/invariants/package.json
 COPY packages/examples/                      packages/examples/
 
 RUN bun install --frozen-lockfile --ignore-scripts
@@ -130,6 +131,7 @@ COPY packages/vault/package.json             packages/vault/package.json
 COPY packages/venue-hyperliquid/package.json packages/venue-hyperliquid/package.json
 COPY packages/venue-polymarket/package.json  packages/venue-polymarket/package.json
 COPY packages/webhooks/package.json          packages/webhooks/package.json
+COPY packages/invariants/package.json        packages/invariants/package.json
 COPY packages/examples/                      packages/examples/
 
 # Keep the real web importer so the frozen lockfile remains authoritative.
@@ -253,6 +255,7 @@ COPY packages/vault/package.json             packages/vault/package.json
 COPY packages/venue-hyperliquid/package.json packages/venue-hyperliquid/package.json
 COPY packages/venue-polymarket/package.json  packages/venue-polymarket/package.json
 COPY packages/webhooks/package.json          packages/webhooks/package.json
+COPY packages/invariants/package.json        packages/invariants/package.json
 COPY packages/examples/                      packages/examples/
 
 COPY --from=deps /app/bun.lock ./bun.lock

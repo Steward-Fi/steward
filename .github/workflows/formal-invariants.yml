@@ -34,6 +34,17 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Install Quint Rust evaluator (v0.7.1)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p "$HOME/.quint/rust-evaluator-v0.7.1"
+          curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://github.com/quint-co/quint/releases/download/evaluator/v0.7.1/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C "$HOME/.quint/rust-evaluator-v0.7.1"
+          chmod +x "$HOME/.quint/rust-evaluator-v0.7.1/quint_evaluator"
+
       - name: Run formal gate
         run: bun run scripts/gate.ts --strict-tools --no-cache
 

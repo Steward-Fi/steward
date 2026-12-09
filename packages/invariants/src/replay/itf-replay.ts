@@ -229,8 +229,8 @@ async function main(): Promise<number> {
 if (import.meta.main) {
   main()
     .then((code) => process.exit(code))
-    .catch((err: unknown) => {
-      console.error(err instanceof Error ? err.message : String(err));
+    .catch(() => {
+      console.error("[itf-replay] unexpected fatal error");
       process.exit(2);
     });
 }
