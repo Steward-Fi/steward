@@ -1,7 +1,16 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { signAccessToken } from "@stwd/auth";
-import { getDb, runMigrations, tenants, users, userTenants } from "@stwd/db";
+import {
+  approvalQueue,
+  getDb,
+  runMigrations,
+  tenants,
+  transactions,
+  users,
+  userTenants,
+} from "@stwd/db";
 import { GovernedVault, Vault } from "@stwd/vault";
+import { eq, inArray } from "drizzle-orm";
 import {
   cleanupAgentBehaviorTestDatabase,
   setupAgentBehaviorTestDatabase,
@@ -147,7 +156,17 @@ beforeAll(async () => {
 afterAll(async () => {
   restoreGovernedSign?.();
   restoreRpc?.();
+  const db = getDb();
+  if (protectedAgentId) {
+    await db.delete(approvalQueue).where(eq(approvalQueue.agentId, protectedAgentId));
+    await db.delete(transactions).where(eq(transactions.agentId, protectedAgentId));
+  }
   await cleanupAgentBehaviorTestDatabase(TEST_TENANT);
+  if (USING_REAL_POSTGRES) {
+    await db
+      .delete(users)
+      .where(inArray(users.id, [OFFICER_1_ID, OFFICER_2_ID, OFFICER_3_ID, NON_OFFICER_ADMIN_ID]));
+  }
 });
 
 describe("Protected Signer API lifecycle", () => {
