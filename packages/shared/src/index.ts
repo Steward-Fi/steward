@@ -486,8 +486,10 @@ export interface AggregationConditionConfig {
  * addresses to EVM format).
  */
 export interface ContractAllowlistConfig {
+  chainIds?: number[];
   contracts: Array<{
     address: string;
+    chainId?: number;
     selectors: string[];
     constraints?: Record<
       string,
