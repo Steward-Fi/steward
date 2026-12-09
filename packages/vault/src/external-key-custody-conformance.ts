@@ -1,7 +1,6 @@
 import { getAddress, type Hex, hashMessage, hashTypedData, recoverAddress } from "viem";
 import {
   assertExternalKeyCustodyProvider,
-  assertExternalKeyCustodyProviderV1,
   assertNoExternalPrivateKeyMaterial,
   type ExternalKeyCustodyCapabilities,
   type ExternalKeyCustodyProvider,
@@ -35,7 +34,7 @@ export async function runExternalKeyCustodyV1Conformance(
 ): Promise<ExternalKeyCustodyV1ConformanceResult> {
   assertNoExternalPrivateKeyMaterial(subject.validRegistrationRequest);
   const provider = subject.createProvider();
-  assertExternalKeyCustodyProviderV1(provider);
+  assertExternalKeyCustodyProvider(provider);
 
   const raw = await provider.registerKeyHandle(subject.validRegistrationRequest);
   if (

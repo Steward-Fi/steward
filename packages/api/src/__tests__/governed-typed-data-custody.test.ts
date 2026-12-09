@@ -299,12 +299,20 @@ describe("Governed EIP-712 typed-data signing across local and external AWS KMS 
 
   test("raw vault.signTypedData fails closed on an external-custody wallet without governed backend binding", async () => {
     await expect(
-      vault.signTypedData({
+      kmsVault.signTypedData({
         tenantId: TENANT_ID,
         agentId: KMS_AGENT_ID,
         ...TYPED_DATA_PAYLOAD,
       }),
     ).rejects.toBeInstanceOf(BackendBindingMismatchError);
+
+    await expect(
+      vault.signTypedData({
+        tenantId: TENANT_ID,
+        agentId: KMS_AGENT_ID,
+        ...TYPED_DATA_PAYLOAD,
+      }),
+    ).rejects.toThrow("not supported for external keys");
   });
 
   test("GovernedVault.signTypedDataAuthorized consumes single-use authorization and blocks replay", async () => {
