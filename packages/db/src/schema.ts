@@ -3398,3 +3398,84 @@ export const auditArchiveChunks = pgTable(
 export type AuditRetentionPolicy = typeof auditRetentionPolicies.$inferSelect;
 export type AuditArchive = typeof auditArchives.$inferSelect;
 export type AuditArchiveChunk = typeof auditArchiveChunks.$inferSelect;
+
+// ─── Application principals (proposal-only machine credentials) ─────────────
+//
+// An application principal is a tenant-scoped `apk_` credential that can ONLY
+// submit and read its own transaction proposals. It never signs, never reads
+// vault material, and never reaches agent/approval/platform routes. A tenant
+// human approves a proposal; execution is a separate MFA-gated step that runs
+// through the normal signing/policy path.
+
+export const applicationPrincipals = pgTable(
+  "application_principals",
+  {
+    id: varchar("id", { length: 64 }).primaryKey(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    name: varchar("name", { length: 255 }).notNull(),
+    keyHash: varchar("key_hash", { length: 128 }).notNull(),
+    allowedAgentIds: jsonb("allowed_agent_ids").$type<string[]>().notNull().default([]),
+    allowedChainIds: jsonb("allowed_chain_ids").$type<number[]>().notNull().default([]),
+    status: varchar("status", { length: 16 }).notNull().default("active"),
+    createdBy: varchar("created_by", { length: 255 }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantIdx: index("application_principals_tenant_idx").on(table.tenantId),
+    statusCheck: check(
+      "application_principals_status_chk",
+      sql`${table.status} IN ('active','revoked')`,
+    ),
+  }),
+);
+
+export type ApplicationPrincipalRow = typeof applicationPrincipals.$inferSelect;
+
+export const applicationProposals = pgTable(
+  "application_proposals",
+  {
+    id: varchar("id", { length: 64 }).primaryKey(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    principalId: varchar("principal_id", { length: 64 })
+      .notNull()
+      .references(() => applicationPrincipals.id, { onDelete: "cascade" }),
+    agentId: varchar("agent_id", { length: 64 }).notNull(),
+    chainId: integer("chain_id").notNull(),
+    toAddress: varchar("to_address", { length: 64 }).notNull(),
+    value: varchar("value", { length: 78 }).notNull().default("0"),
+    data: text("data").notNull().default("0x"),
+    idempotencyKey: varchar("idempotency_key", { length: 255 }).notNull(),
+    proposalDigest: varchar("proposal_digest", { length: 80 }).notNull(),
+    status: varchar("status", { length: 16 }).notNull().default("pending"),
+    approvedBy: varchar("approved_by", { length: 255 }),
+    approvedAt: timestamp("approved_at", { withTimezone: true }),
+    executedBy: varchar("executed_by", { length: 255 }),
+    executedAt: timestamp("executed_at", { withTimezone: true }),
+    executionTxHash: varchar("execution_tx_hash", { length: 128 }),
+    executionError: text("execution_error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    idempotencyUnique: uniqueIndex("application_proposals_idempotency_uidx").on(
+      table.tenantId,
+      table.principalId,
+      table.idempotencyKey,
+    ),
+    tenantStatusIdx: index("application_proposals_tenant_status_idx").on(
+      table.tenantId,
+      table.status,
+    ),
+    statusCheck: check(
+      "application_proposals_status_chk",
+      sql`${table.status} IN ('pending','approved','rejected','executing','executed','failed')`,
+    ),
+  }),
+);
+
+export type ApplicationProposalRow = typeof applicationProposals.$inferSelect;

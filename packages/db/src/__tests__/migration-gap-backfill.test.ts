@@ -43,6 +43,7 @@ describe("merged migration gap backfill", () => {
       "0123_personal_lifecycle_invariants",
       "0114_passkey_rp_provenance",
       "0124_personal_lifecycle_rls_followup",
+      "0127_application_principals",
     ]);
   });
 });

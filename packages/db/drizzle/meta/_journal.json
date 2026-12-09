@@ -722,6 +722,13 @@
       "when": 1787529856000,
       "tag": "0124_personal_lifecycle_rls_followup",
       "breakpoints": true
+    },
+    {
+      "idx": 127,
+      "version": "7",
+      "when": 1787600300000,
+      "tag": "0127_application_principals",
+      "breakpoints": true
     }
   ]
 }

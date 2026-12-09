@@ -339,6 +339,8 @@ async function assertExactMigrationObjectInventory(db: MigrationQueryExecutor): 
         ('public', 'agent_signers', 'r'),
         ('public', 'agent_wallets', 'r'),
         ('public', 'agents', 'r'),
+        ('public', 'application_principals', 'r'),
+        ('public', 'application_proposals', 'r'),
         ('public', 'approval_queue', 'r'),
         ('public', 'audit_archive_chunks', 'r'),
         ('public', 'audit_archives', 'r'),
