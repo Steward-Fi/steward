@@ -10,6 +10,8 @@ INSERT INTO steward_expected_public_relations VALUES
   ('core','agent_signers','r',''),
   ('core','agent_wallets','r',''),
   ('core','agents','r',''),
+  ('core','application_principals','r',''),
+  ('core','application_proposals','r',''),
   ('core','approval_queue','r',''),
   ('core','audit_archive_chunks','r',''),
   ('core','audit_archives','r',''),
@@ -107,6 +109,8 @@ INSERT INTO steward_expected_rls_policy_definitions VALUES
    FROM agents parent
   WHERE (((parent.id)::text = (agent_wallets.agent_id)::text) AND ((parent.tenant_id)::text = steward_rls.tenant_id()))))'),
   ('core','agents','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),
+  ('core','application_principals','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),
+  ('core','application_proposals','steward_tenant_isolation','*',true,'PUBLIC','((tenant_id)::text = steward_rls.tenant_id())','((tenant_id)::text = steward_rls.tenant_id())'),
   ('core','approval_queue','steward_tenant_derived','*',true,'PUBLIC','((tenant_id IS NULL) AND (EXISTS ( SELECT 1
    FROM agents parent
   WHERE (((parent.id)::text = (approval_queue.agent_id)::text) AND ((parent.tenant_id)::text = steward_rls.tenant_id())))))','((tenant_id IS NULL) AND (EXISTS ( SELECT 1

@@ -50,6 +50,20 @@
       "when": 1787439000001,
       "tag": "0006_maintenance_policy_reconciliation",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796158800000,
+      "tag": "0007_hourly_reservation",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796158800001,
+      "tag": "0008_validate_hourly_reservation",
+      "breakpoints": true
     }
   ]
 }

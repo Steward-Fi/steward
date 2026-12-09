@@ -178,7 +178,6 @@ function makeAppFetch(app: ReturnType<typeof buildProxyApp>): {
   }> = [];
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    const path = new URL(url).pathname + new URL(url).search;
     const bodyStr = typeof init?.body === "string" ? init.body : null;
     agentRequests.push({
       url,
@@ -186,7 +185,7 @@ function makeAppFetch(app: ReturnType<typeof buildProxyApp>): {
       headers: new Headers(init?.headers),
       body: bodyStr,
     });
-    return app.request(path, init as RequestInit);
+    return app.request(url, init as RequestInit);
   }) as typeof fetch;
   return { fetch: fetchImpl, agentRequests };
 }
@@ -277,7 +276,7 @@ describe("proxy-client e2e: injection + scrub on the openai alias", () => {
 
     // 3b. The real client attached the proof-of-possession signature +
     //     idempotency key that the proxy required.
-    expect(agentReq.headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+    expect(agentReq.headers.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
     expect(agentReq.headers.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
     expect(agentReq.headers.get("idempotency-key")).toMatch(/^[0-9a-f-]{36}$/);
 

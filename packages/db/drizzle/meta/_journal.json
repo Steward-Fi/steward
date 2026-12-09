@@ -726,6 +726,27 @@
     {
       "idx": 126,
       "version": "7",
+      "when": 1787600100000,
+      "tag": "0125_transactions_execution_ref",
+      "breakpoints": true
+    },
+    {
+      "idx": 127,
+      "version": "7",
+      "when": 1787600200000,
+      "tag": "0126_agents_protected_signer",
+      "breakpoints": true
+    },
+    {
+      "idx": 128,
+      "version": "7",
+      "when": 1787600300000,
+      "tag": "0127_application_principals",
+      "breakpoints": true
+    },
+    {
+      "idx": 129,
+      "version": "7",
       "when": 1787600400000,
       "tag": "0128_safe_orchestrator",
       "breakpoints": true

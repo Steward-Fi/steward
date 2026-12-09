@@ -1,6 +1,7 @@
 export type {
   AwsKmsEvmRpc,
   AwsKmsExternalKeyCustodyOptions,
+  AwsKmsPreparedTransaction,
   AwsKmsSigningClientLike,
 } from "./aws-kms-external-custody";
 export {
@@ -14,6 +15,22 @@ export {
   parseBitcoinPsbtSigningMetadata,
   signBitcoinPsbt,
 } from "./bitcoin-psbt";
+export type { ChainRpcConfig, RequiredExplicitRpcChains } from "./chain-rpc";
+export {
+  assertChainRpcReady,
+  ChainRpcNotConfiguredError,
+  chainRpcConfigFromEnv,
+  chainRpcEnvKey,
+  EXPLICIT_RPC_ENV_PREFIX,
+  isChainRpcNotConfiguredError,
+  parseRequiredExplicitRpcChainIds,
+  REQUIRE_EXPLICIT_RPC_CHAIN_IDS_ENV,
+  RPC_ENDPOINT_REDACTED,
+  redactRpcEndpoints,
+  redactRpcError,
+  requiresExplicitRpc,
+  resolveEvmRpcUrl,
+} from "./chain-rpc";
 export type {
   Eip7702BroadcastRequest,
   Eip7702DelegationStatus,
@@ -34,23 +51,33 @@ export {
 } from "./eip7702-auth";
 export { allocateEvmNonce } from "./evm-nonce-manager";
 export type {
+  ExternalKeyCustodyCapabilities,
+  ExternalKeyCustodyContractVersion,
   ExternalKeyCustodyProvider,
   ExternalKeyHandleDescriptor,
   ExternalKeyHandleExportRequest,
   ExternalKeyHandleImportRequest,
   ExternalKeyHandleRegistration,
   ExternalKeySigningAvailability,
+  ExternalKeySignMessageRequest,
+  ExternalKeySignMessageResult,
   ExternalKeySignTransactionRequest,
   ExternalKeySignTransactionResult,
+  ExternalKeySignTypedDataRequest,
+  ExternalKeySignTypedDataResult,
 } from "./external-key-custody";
 export {
+  assertExternalKeyCustodyProvider,
   assertExternalKeyCustodyProviderV1,
   assertNoExternalPrivateKeyMaterial,
   EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION,
+  EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION_V2,
   ExternalBroadcastOutcomeUnknownError,
   externalKeyCustodyUnavailableError,
+  externalKeyMessageSigningUnavailableError,
   externalKeyPrivateExportUnavailableError,
   externalKeySigningUnavailableError,
+  externalKeyTypedDataSigningUnavailableError,
   FailClosedExternalKeyCustodyProvider,
   InMemoryExternalKeyCustodyProvider,
   normalizeExternalKeyHandleRegistration,
@@ -59,21 +86,31 @@ export {
 export type {
   ExternalKeyCustodyV1ConformanceResult,
   ExternalKeyCustodyV1ConformanceSubject,
+  ExternalKeyCustodyV2ConformanceResult,
 } from "./external-key-custody-conformance";
-export { runExternalKeyCustodyV1Conformance } from "./external-key-custody-conformance";
+export {
+  runExternalKeyCustodyV1Conformance,
+  runExternalKeyCustodyV2Conformance,
+} from "./external-key-custody-conformance";
 export type {
   ExecutionAuthorizationConsumeCallback,
+  GovernedSignMessageOptions,
   GovernedSignTransactionOptions,
+  GovernedSignTypedDataOptions,
   GovernedSolanaNativeSignOptions,
   GovernedSolanaParsedEffects,
   GovernedSolanaParsedExecutionClaim,
   GovernedSolanaParsedSignOptions,
   GovernedSolanaParsedSignRequest,
+  GovernedSolanaParsedSwapEffect,
 } from "./governed-vault";
 export {
   executionClaimDigestForGovernedSolanaParsedSign,
+  executionPayloadDigestForGovernedEvmSign,
+  executionPayloadDigestForGovernedMessage,
   executionPayloadDigestForGovernedSolanaNativeSign,
   executionPayloadDigestForGovernedSolanaParsedSign,
+  executionPayloadDigestForGovernedTypedData,
   GovernedVault,
   GovernedVaultError,
 } from "./governed-vault";
@@ -130,6 +167,39 @@ export {
   parsePiconeroAmount,
   serializeMoneroKeyPayload,
 } from "./monero";
+export type {
+  Pkcs11EvmRpc,
+  Pkcs11ExternalKeyCustodyOptions,
+  Pkcs11SigningSessionLike,
+} from "./pkcs11-external-custody";
+export {
+  decodePkcs11EcdsaSignature,
+  PKCS11_EXTERNAL_CUSTODY_PROVIDER_ID,
+  Pkcs11ExternalKeyCustodyProvider,
+} from "./pkcs11-external-custody";
+export type {
+  OfficerApprovalStepInput,
+  OfficerApprovalStepResult,
+  ProtectedMutationInput,
+  ProtectedOfficerApproval,
+  ProtectedReviewDigestInput,
+  ProtectedSignerConfig,
+  ProtectedSignerErrorCode,
+  ProtectedSignerResult,
+} from "./protected-signer";
+export {
+  assertPinnedAdminForChain,
+  computeProtectedReviewDigest,
+  countBindingOfficerApprovals,
+  evaluateOfficerApprovalStep,
+  isProtectedMutationAllowed,
+  isValidProtectedAdminAddress,
+  isWellFormedReviewDigest,
+  PROTECTED_SIGNER_CONFIG_VERSION,
+  ProtectedSignerError,
+  parseProtectedOfficerApprovals,
+  validateProtectedSignerConfig,
+} from "./protected-signer";
 export type { MatchedRoute } from "./route-matcher";
 export {
   findMatchingRoute,
@@ -237,6 +307,7 @@ export {
   getSplTokenBalances,
   isValidSolanaPublicKey,
   normalizedSolanaMessageDigest,
+  resolveSolanaLookupTables,
   restoreSolanaKeypair,
   signSolanaMessage,
   signSolanaTransaction,
@@ -244,7 +315,9 @@ export {
 export type {
   DerivedSolanaPolicyFields,
   ParsedInstruction,
+  ParsedSwapSummary,
   ParsedTransactionSummary,
+  ParseSolanaTransactionOptions,
   SolanaInstructionType,
   TokenTransferSummary,
 } from "./solana-instructions";
@@ -255,24 +328,53 @@ export {
   deriveSolanaPolicyFields,
   deserializeSolanaMessage,
   detectSolanaPolicyConflicts,
+  extractSolanaLookupTableAddresses,
   MEMO_PROGRAM_ID,
   parseSolanaTransaction,
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from "./solana-instructions";
+export {
+  computeJupiterMinimumOutput,
+  decodeJupiterSwapInstruction,
+  JUPITER_EVENT_AUTHORITY,
+  JUPITER_ROUTE_V2_DISCRIMINATOR,
+  JUPITER_SHARED_ACCOUNTS_ROUTE_V2_DISCRIMINATOR,
+  JUPITER_V6_PROGRAM_ID,
+  ORCA_WHIRLPOOL_PROGRAM_ID,
+  WRAPPED_SOL_MINT,
+} from "./solana-jupiter";
+export type { ThresholdExternalKeyCustodyOptions } from "./threshold-external-custody";
+export {
+  THRESHOLD_EXTERNAL_CUSTODY_PROVIDER_ID,
+  ThresholdExternalKeyCustodyProvider,
+} from "./threshold-external-custody";
 export type { TokenBalance, TokenDef } from "./tokens";
 export { COMMON_TOKENS, ERC20_ABI, getTokenBalances } from "./tokens";
 export type { UserWalletRestoreResult, UserWalletResult } from "./user-wallet";
 export {
   applyUserWalletDefaults,
+  buildUserWalletDefaultPolicies,
+  buildUserWalletRateLimitPolicy,
   getUserWallet,
   normalizeUserWalletIndex,
   provisionRecoverableUserWallet,
   provisionUserWallet,
   restoreRecoverableUserWallet,
   USER_WALLET_DEFAULT_POLICIES,
+  USER_WALLET_RATE_LIMIT_POLICY_ID,
 } from "./user-wallet";
+export type { UserWalletRateLimitConfig } from "./user-wallet-config";
+export {
+  DEFAULT_USER_WALLET_MAX_TX_PER_DAY,
+  DEFAULT_USER_WALLET_MAX_TX_PER_HOUR,
+  getUserWalletRateLimitConfig,
+  USER_WALLET_MAX_TX_PER_DAY_ENV,
+  USER_WALLET_MAX_TX_PER_HOUR_ENV,
+} from "./user-wallet-config";
+export type { ReapplyRateLimitOptions, ReapplyRateLimitResult } from "./user-wallet-reapply";
+export { reapplyUserWalletRateLimit } from "./user-wallet-reapply";
 export type { PackedUserOperation, UnpackedUserOperationFields } from "./userop";
 export {
   ENTRY_POINT_V07,
@@ -301,6 +403,7 @@ export {
   custodyTransitionLockKey,
   externalCustodyIdentityDigest,
   SolanaRecoveryOwnershipLostError,
+  SUPPORTED_EVM_CHAIN_IDS,
   Vault,
   Vault as VaultClient,
 } from "./vault";

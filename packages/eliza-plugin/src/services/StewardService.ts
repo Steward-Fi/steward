@@ -370,7 +370,15 @@ export class StewardService extends Service {
     this.assertConnected();
     const target = new URL(input.url);
     if (target.protocol !== "https:") throw new Error("Governed API target must use https://");
-    const headers = new Headers(input.headers);
+    const headers = new Headers();
+    new Headers(input.headers).forEach((value, name) => {
+      if (
+        !name.startsWith("x-steward-") &&
+        !["authorization", "idempotency-key", "host"].includes(name)
+      ) {
+        headers.set(name, value);
+      }
+    });
     let body: string | undefined;
     if (input.body !== undefined) {
       body = typeof input.body === "string" ? input.body : JSON.stringify(input.body);

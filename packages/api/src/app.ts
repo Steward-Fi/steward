@@ -45,6 +45,7 @@ import { redactedThrownDiagnostics } from "@stwd/shared";
 import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { applicationPrincipalAuth } from "./middleware/application-principal";
 import { authorizationSignature } from "./middleware/authorization-signature";
 import { correlationId } from "./middleware/correlation";
 import { globalRateLimit } from "./middleware/global-rate-limit";
@@ -58,6 +59,8 @@ import { accountRoutes } from "./routes/accounts";
 import { adapterRoutes, fiatRoutes } from "./routes/adapters";
 import { agentEnrollRoutes } from "./routes/agent-enroll";
 import { agentRoutes, createAgentBatch } from "./routes/agents";
+import { applicationRoutes } from "./routes/application";
+import { applicationPrincipalRoutes } from "./routes/application-principals";
 import { approvalRoutes } from "./routes/approvals";
 import { auditRoutes } from "./routes/audit";
 import { authRoutes, validatePhoneAuthProviderEnvironment } from "./routes/auth";
@@ -280,6 +283,10 @@ export function createApp(): Hono<{ Variables: AppVariables }> {
   app.use("/v2/provider-grants", (c, next) => tenantAuth(c, next));
   app.use("/v2/provider-grants/*", (c, next) => tenantAuth(c, next));
   app.use("/v2/provider-access/check", (c, next) => tenantAuth(c, next));
+  app.use("/application-principals", (c, next) => tenantAuth(c, next));
+  app.use("/application-principals/*", (c, next) => tenantAuth(c, next));
+  app.use("/application", (c, next) => applicationPrincipalAuth(c, next));
+  app.use("/application/*", (c, next) => applicationPrincipalAuth(c, next));
 
   return app;
 }
@@ -339,6 +346,8 @@ export function mountCoreIdempotencyAndRoutes(
   app.route("/dashboard", dashboardRoutes);
   app.route("/webhooks", webhookRoutes);
   app.route("/approvals", approvalRoutes);
+  app.route("/application-principals", applicationPrincipalRoutes);
+  app.route("/application", applicationRoutes);
   app.route("/intents", intentRoutes);
   app.route("/audit", auditRoutes);
   app.route("/adapters", adapterRoutes);

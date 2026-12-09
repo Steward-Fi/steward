@@ -48,7 +48,9 @@
     "/v2/provider-actions",
     "/dashboard",
     "/agent-enroll",
-    "/v1/agent-enroll"
+    "/v1/agent-enroll",
+    "/application-principals",
+    "/application"
   ],
   "tags": [
     {
