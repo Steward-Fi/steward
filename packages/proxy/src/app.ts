@@ -2,6 +2,7 @@ import { metricsTokenIsValid, renderSecurityMetrics, securityMetricsEnabled } fr
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { configuredProxyCorsOrigins } from "./config";
+import { handleGovernedDispatch } from "./handlers/governed-dispatch-route";
 import { handleProxy } from "./handlers/proxy";
 import { handlePendingProxyRequest, listPendingProxyRequests } from "./handlers/release";
 import { authMiddleware } from "./middleware/auth";
@@ -30,6 +31,10 @@ export function createProxyApp() {
       return c.json({ ok: false, error: "Metrics unavailable" }, 503);
     }
   });
+
+  // Private API -> proxy dispatch. Registered BEFORE agent auth so agent JWTs
+  // can never reach it; authenticated solely by the dispatch HMAC.
+  app.post("/internal/governed-executions/dispatch", handleGovernedDispatch);
 
   app.use("*", authMiddleware);
   app.get("/approvals/proxy", listPendingProxyRequests);

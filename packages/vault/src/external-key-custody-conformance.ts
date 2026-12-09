@@ -1,6 +1,8 @@
+import { getAddress, type Hex, hashMessage, hashTypedData, recoverAddress } from "viem";
 import {
-  assertExternalKeyCustodyProviderV1,
+  assertExternalKeyCustodyProvider,
   assertNoExternalPrivateKeyMaterial,
+  type ExternalKeyCustodyCapabilities,
   type ExternalKeyCustodyProvider,
   type ExternalKeyHandleImportRequest,
   normalizeExternalKeyHandleRegistration,
@@ -32,7 +34,7 @@ export async function runExternalKeyCustodyV1Conformance(
 ): Promise<ExternalKeyCustodyV1ConformanceResult> {
   assertNoExternalPrivateKeyMaterial(subject.validRegistrationRequest);
   const provider = subject.createProvider();
-  assertExternalKeyCustodyProviderV1(provider);
+  assertExternalKeyCustodyProvider(provider);
 
   const raw = await provider.registerKeyHandle(subject.validRegistrationRequest);
   if (
@@ -54,9 +56,13 @@ export async function runExternalKeyCustodyV1Conformance(
   }
   if (
     registration.signingAvailability === "provider-signing" &&
-    typeof provider.signTransaction !== "function"
+    typeof provider.signTransaction !== "function" &&
+    !(
+      provider.contractVersion === 2 &&
+      (typeof provider.signTypedData === "function" || typeof provider.signMessage === "function")
+    )
   ) {
-    throw new Error("External custody v1 provider declares signing without signTransaction");
+    throw new Error("External custody provider declares signing without any signing method");
   }
   const negativeProvider = subject.createProvider();
   const contaminated: ExternalKeyHandleImportRequest = {
@@ -80,5 +86,145 @@ export async function runExternalKeyCustodyV1Conformance(
     contractVersion: 1,
     providerId: provider.id,
     signingAvailability: registration.signingAvailability,
+  };
+}
+
+export interface ExternalKeyCustodyV2ConformanceResult {
+  contractVersion: 2;
+  providerId: string;
+  capabilities: ExternalKeyCustodyCapabilities;
+  typedDataVerified: boolean;
+  messageVerified: boolean;
+}
+
+/**
+ * Reusable v2 provider conformance probe verifying EIP-712 typed-data signing,
+ * EIP-191 message signing, address recovery, and fail-closed rejection of
+ * nested private key material across v2 methods.
+ */
+export async function runExternalKeyCustodyV2Conformance(
+  subject: ExternalKeyCustodyV1ConformanceSubject,
+): Promise<ExternalKeyCustodyV2ConformanceResult> {
+  await runExternalKeyCustodyV1Conformance(subject);
+  const provider = subject.createProvider();
+  assertExternalKeyCustodyProvider(provider);
+  if (provider.contractVersion !== 2) {
+    throw new Error(
+      `Expected v2 external custody provider, received ${String(provider.contractVersion)}`,
+    );
+  }
+  const capabilities = provider.capabilities ?? {
+    eip1559: false,
+    typedData: typeof provider.signTypedData === "function",
+    signMessage: typeof provider.signMessage === "function",
+  };
+  const expectedAddress = getAddress(subject.validRegistrationRequest.address);
+  let typedDataVerified = false;
+  let messageVerified = false;
+
+  if (capabilities.typedData) {
+    if (typeof provider.signTypedData !== "function") {
+      throw new Error("v2 provider advertises capabilities.typedData without signTypedData()");
+    }
+    const domain = {
+      name: "StewardConformance",
+      version: "1",
+      chainId: 8453,
+      verifyingContract: "0x0000000000000000000000000000000000000001",
+    };
+    const types = {
+      Approval: [
+        { name: "owner", type: "address" },
+        { name: "nonce", type: "uint256" },
+      ],
+    };
+    const value = { owner: expectedAddress, nonce: "1" };
+    const signed = await provider.signTypedData({
+      tenantId: subject.validRegistrationRequest.tenantId,
+      agentId: subject.validRegistrationRequest.agentId,
+      chainFamily: "evm",
+      address: expectedAddress,
+      handle: subject.validRegistrationRequest.handle,
+      domain,
+      types,
+      primaryType: "Approval",
+      value,
+    });
+    const expectedDigest = hashTypedData({
+      domain: {
+        ...domain,
+        verifyingContract: domain.verifyingContract as `0x${string}`,
+      },
+      types,
+      primaryType: "Approval",
+      message: value,
+    });
+    if (signed.digest.toLowerCase() !== expectedDigest.toLowerCase()) {
+      throw new Error("v2 provider returned a mismatched EIP-712 digest");
+    }
+    if (signed.signature.length === 132) {
+      const recovered = getAddress(
+        await recoverAddress({ hash: expectedDigest, signature: signed.signature as Hex }),
+      );
+      if (recovered !== expectedAddress) {
+        throw new Error("v2 provider EIP-712 signature failed address recovery");
+      }
+    }
+    typedDataVerified = true;
+
+    let rejected = false;
+    try {
+      await provider.signTypedData({
+        tenantId: subject.validRegistrationRequest.tenantId,
+        agentId: subject.validRegistrationRequest.agentId,
+        chainFamily: "evm",
+        address: expectedAddress,
+        handle: subject.validRegistrationRequest.handle,
+        domain,
+        types,
+        primaryType: "Approval",
+        value: { ...value, privateKey: "must-reject" },
+      });
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) {
+      throw new Error("v2 provider signTypedData accepted privateKey material");
+    }
+  }
+
+  if (capabilities.signMessage) {
+    if (typeof provider.signMessage !== "function") {
+      throw new Error("v2 provider advertises capabilities.signMessage without signMessage()");
+    }
+    const message = "Steward v2 external custody conformance probe";
+    const signed = await provider.signMessage({
+      tenantId: subject.validRegistrationRequest.tenantId,
+      agentId: subject.validRegistrationRequest.agentId,
+      chainFamily: "evm",
+      address: expectedAddress,
+      handle: subject.validRegistrationRequest.handle,
+      message,
+    });
+    if (signed.signature.length === 132) {
+      const recovered = getAddress(
+        await recoverAddress({
+          hash: hashMessage(message),
+          signature: signed.signature as Hex,
+        }),
+      );
+      if (recovered !== expectedAddress) {
+        throw new Error("v2 provider EIP-191 signature failed address recovery");
+      }
+    }
+    messageVerified = true;
+  }
+
+  return {
+    contractVersion: 2,
+    providerId: provider.id,
+    capabilities,
+    typedDataVerified,
+    messageVerified,
   };
 }

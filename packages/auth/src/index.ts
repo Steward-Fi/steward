@@ -1,6 +1,7 @@
 export * from "./agent-enroll";
 export * from "./api-keys";
 export * from "./authorization-keys";
+export * from "./callback-url";
 export * from "./challenge-store";
 export * from "./crypto";
 export * from "./email";

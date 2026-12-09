@@ -318,6 +318,10 @@ approvalRoutes.get("/", async (c) => {
       requestedById: approvalQueue.requestedById,
       resolvedByType: approvalQueue.resolvedByType,
       resolvedById: approvalQueue.resolvedById,
+      reviewDigest: approvalQueue.reviewDigest,
+      officerApprovals: approvalQueue.officerApprovals,
+      isProtected: agents.isProtected,
+      protectedConfig: agents.protectedConfig,
       // Transaction details
       toAddress: transactions.toAddress,
       value: transactions.value,

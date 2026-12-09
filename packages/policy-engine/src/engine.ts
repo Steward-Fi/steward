@@ -37,6 +37,8 @@ export interface ProxySimulationRequest {
 export type PolicySimulationRequest = TransactionSimulationRequest | ProxySimulationRequest;
 
 export interface PolicyEvaluationContext {
+  solanaAssets?: EvaluatorContext["solanaAssets"];
+  solanaUsdHistory?: EvaluatorContext["solanaUsdHistory"];
   request: SignRequest;
   recentTxCount24h: number;
   recentTxCount1h: number;
@@ -222,6 +224,8 @@ export class PolicyEngine {
       additionalUsdSpentTodayMicros: ctx.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: ctx.additionalUsdSpentThisWeekMicros,
       priceOracle: ctx.priceOracle,
+      solanaAssets: ctx.solanaAssets,
+      solanaUsdHistory: ctx.solanaUsdHistory,
       reputationScore: ctx.reputationScore,
       venue: ctx.venue,
       leverage: ctx.leverage,

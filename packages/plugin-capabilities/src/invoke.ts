@@ -576,9 +576,36 @@ export async function invokeCapabilityThroughProxy(
     });
   }
 
+  let reservation: string | null = null;
+  try {
+    reservation = await store.reserveInvocation(
+      tenantId,
+      agentId,
+      cap.id,
+      (count) =>
+        composeCapabilityIntentDecision(capRules, {
+          ...evaluatorCtx,
+          capabilityInvokeCount1h: count,
+        }).effect === "allow",
+    );
+  } catch {
+    // An unavailable reservation must never authorize dispatch.
+  }
+  if (!reservation) {
+    return recordAndJson(store, {
+      tenantId,
+      agentId,
+      capabilityId: cap.id,
+      decision: "deny",
+      status: 403,
+      payload: { ok: false, error: "capability reservation denied" },
+    });
+  }
+
   let upstreamStatus: number;
   let upstreamBody: string;
   let upstreamContentType: string | null;
+  let dispatchStarted = false;
   try {
     const token = await signAgentToken(
       { agentId, tenantId, scopes: ["agent", PROXY_SCOPE] },
@@ -600,23 +627,20 @@ export async function invokeCapabilityThroughProxy(
       init.body = typeof request.body === "string" ? request.body : JSON.stringify(request.body);
       init.headers = { "content-type": "application/json" };
     }
+    dispatchStarted = true;
     const res = await client.fetch(path, init);
     upstreamStatus = res.status;
     upstreamContentType = res.headers.get("content-type");
     upstreamBody = await res.text();
   } catch {
-    return recordAndJson(store, {
-      tenantId,
-      agentId,
-      capabilityId: cap.id,
-      decision: "error",
-      status: 502,
-      payload: { ok: false, error: "capability delegation failed" } satisfies ApiResponse,
-    });
+    await store
+      .finishInvocation(reservation, dispatchStarted ? "dispatch_error" : "error")
+      .catch(() => {});
+    return jsonResponse({ ok: false, error: "capability delegation failed" }, 502);
   }
 
   try {
-    await store.recordInvocation({ tenantId, agentId, capabilityId: cap.id, decision: "allow" });
+    await store.finishInvocation(reservation, "allow");
   } catch {
     // audit write failed: do NOT block the already-authorized upstream response.
   }

@@ -9,6 +9,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { resolveTxt } from "node:dns/promises";
 import { hashSha256Hex } from "@stwd/auth";
 import {
+  afterTenantTransactionCommit,
   policies,
   tenantAppClientSecrets,
   tenantAppClients as tenantAppClientsTable,
@@ -71,7 +72,21 @@ import {
   publicTestAccount,
 } from "../services/test-account-credentials";
 import { getConfiguredKeyStore } from "../services/vault-factory";
+import { invalidateEmailAuthForTenant } from "./auth";
 import { requireTenantId } from "./tenants";
+
+/**
+ * `POST /auth/email/send` may build magic links against an origin taken from
+ * the tenant's `allowedOrigins`, and caches EmailAuth per {tenant, origin}.
+ * Any mutation of that allowlist must retire those instances so a removed
+ * origin stops producing links. Runs after the outer tenant transaction
+ * commits when there is one, mirroring the platform email-config routes.
+ */
+function invalidateEmailAuthAfterTenantCommit(tenantId: string): void {
+  if (!afterTenantTransactionCommit(() => invalidateEmailAuthForTenant(tenantId))) {
+    invalidateEmailAuthForTenant(tenantId);
+  }
+}
 
 export const tenantConfigRoutes = new Hono<{ Variables: AppVariables }>();
 
@@ -2920,6 +2935,7 @@ tenantConfigRoutes.post("/:id/app-origins", requireTenantId, async (c) => {
     },
   );
   invalidateTenantCorsCache(tenantId);
+  invalidateEmailAuthAfterTenantCommit(tenantId);
 
   return c.json<ApiResponse<{ entries: string[] }>>({ ok: true, data: { entries } });
 });
@@ -2982,6 +2998,7 @@ tenantConfigRoutes.delete("/:id/app-origins", requireTenantId, async (c) => {
     },
   );
   invalidateTenantCorsCache(tenantId);
+  invalidateEmailAuthAfterTenantCommit(tenantId);
 
   return c.json<ApiResponse<{ entries: string[] }>>({ ok: true, data: { entries } });
 });
@@ -3788,6 +3805,7 @@ tenantConfigRoutes.put("/:id/config", requireTenantId, async (c) => {
   );
   const { row, persistedAppClients } = mutation;
   invalidateTenantCorsCache(tenantId);
+  invalidateEmailAuthAfterTenantCommit(tenantId);
 
   const config: TenantControlPlaneConfig = {
     tenantId: row.tenantId,

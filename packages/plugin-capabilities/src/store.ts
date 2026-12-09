@@ -456,6 +456,35 @@ export class CapabilityStore {
    * new invocation id (used as the 202 `approvalId` for a require-approval
    * decision).
    */
+  async reserveInvocation(
+    tenantId: string,
+    agentId: string,
+    capabilityId: string,
+    allows: (count: number) => boolean,
+  ): Promise<string | null> {
+    return this.db.transaction(async (tx: Db) => {
+      const key = `cap-hour:${agentId}:${capabilityId}`;
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+      const count = await new CapabilityStore(tx).countInvocations1h(agentId, capabilityId);
+      if (!allows(count)) return null;
+      const [row] = await tx
+        .insert(capabilityInvocations)
+        .values({ tenantId, agentId, capabilityId, decision: "reserved" })
+        .returning();
+      return row.id as string;
+    });
+  }
+
+  async finishInvocation(
+    id: string,
+    decision: "allow" | "error" | "dispatch_error" | "deny",
+  ): Promise<void> {
+    await this.db
+      .update(capabilityInvocations)
+      .set({ decision })
+      .where(and(eq(capabilityInvocations.id, id), eq(capabilityInvocations.decision, "reserved")));
+  }
+
   async recordInvocation(input: {
     tenantId: string;
     agentId: string;
@@ -477,11 +506,8 @@ export class CapabilityStore {
   /**
    * Count this agent's invocations of a specific capability in the trailing
    * `windowMs` (default 1h) as of `now`. This is the source for the
-   * `capability-intent` `maxCallsPerHour` constraint. Counts ALL recorded
-   * attempts in the window (an attempt consumes rate whether or not it forwarded
-   * — a denied/errored attempt still counts, so a caller cannot probe the cap for
-   * free). Only rows carrying THIS capability id are counted (a pre-resolution
-   * denial with a null capability id is not attributed to any capability's cap).
+   * `capability-intent` `maxCallsPerHour` constraint. Count live reservations and dispatched requests, not policy denials
+   * or requests waiting for approval.
    */
   async countInvocations1h(
     agentId: string,
@@ -497,6 +523,7 @@ export class CapabilityStore {
         and(
           eq(capabilityInvocations.agentId, agentId),
           eq(capabilityInvocations.capabilityId, capabilityId),
+          sql`${capabilityInvocations.decision} IN ('reserved','allow','dispatch_error')`,
           gte(capabilityInvocations.createdAt, since),
         ),
       );
@@ -646,8 +673,8 @@ export class GrantExistsError extends Error {
 
 /** true if `expiresAt` is set and at/before `now` (expired). null = never. */
 export function isExpired(expiresAt: Date | string | null, now: Date): boolean {
-  if (!expiresAt) return false;
+  if (expiresAt === null) return false;
   const t = expiresAt instanceof Date ? expiresAt.getTime() : Date.parse(expiresAt);
-  if (!Number.isFinite(t)) return false;
+  if (!Number.isFinite(t)) return true;
   return t <= now.getTime();
 }

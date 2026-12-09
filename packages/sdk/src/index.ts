@@ -233,6 +233,24 @@ export type {
   WalletExportPolicy,
   WalletTier,
 } from "./institutional-types.ts";
+// Fail-closed server-side verification of Steward-issued JWTs (self-hosting boundary)
+export {
+  createStewardJwtVerifier,
+  extractBearerToken,
+  type StewardHs256VerifierConfig,
+  type StewardJsonWebKey,
+  type StewardJsonWebKeySet,
+  type StewardJwtAlgorithm,
+  type StewardJwtVerifier,
+  type StewardJwtVerifierConfig,
+  type StewardRs256VerifierConfig,
+  type StewardTokenClaims,
+  type StewardTokenErrorCode,
+  StewardTokenVerificationError,
+  type StewardTokenVerifyResult,
+  type VerifiedStewardToken,
+  verifyStewardToken,
+} from "./token-verify.ts";
 // v0.4.0 - Tenant config, dashboard, approvals, webhooks
 export type {
   AgentAccountCapability,
