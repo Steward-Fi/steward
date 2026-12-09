@@ -47,6 +47,7 @@ export const SENSITIVE_PATH_PREFIXES: readonly string[] = [
   "/v2/provider-accounts",
   "/v2/provider-role-bindings",
   "/v2/provider-grants",
+  "/v2/delegations",
   // Money-movement + key-material + auth-adjacent surfaces that must stay
   // covered (SEC-150): KMS key ops, provider action execution/approval,
   // dashboard session mutations, and agent enrollment.

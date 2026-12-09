@@ -750,6 +750,13 @@
       "when": 1787600400000,
       "tag": "0128_safe_orchestrator",
       "breakpoints": true
+    },
+    {
+      "idx": 130,
+      "version": "7",
+      "when": 1787600500000,
+      "tag": "0129_delegation_chains",
+      "breakpoints": true
     }
   ]
 }

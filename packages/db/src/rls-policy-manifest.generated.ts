@@ -153,6 +153,18 @@ export const EXPECTED_PUBLIC_RELATIONS = [
   },
   {
     "policy_group": "core",
+    "relation_name": "delegation_budget_reservations",
+    "relation_kind": "r",
+    "partition_parents": ""
+  },
+  {
+    "policy_group": "core",
+    "relation_name": "delegation_grants",
+    "relation_kind": "r",
+    "partition_parents": ""
+  },
+  {
+    "policy_group": "core",
     "relation_name": "digital_asset_account_aggregations",
     "relation_kind": "r",
     "partition_parents": ""
@@ -807,6 +819,26 @@ export const EXPECTED_RLS_POLICY_DEFINITIONS = [
   {
     "policy_group": "core",
     "relation_name": "condition_sets",
+    "policy_name": "steward_tenant_isolation",
+    "command": "*",
+    "permissive": true,
+    "roles": "PUBLIC",
+    "using_expression": "((tenant_id)::text = steward_rls.tenant_id())",
+    "check_expression": "((tenant_id)::text = steward_rls.tenant_id())"
+  },
+  {
+    "policy_group": "core",
+    "relation_name": "delegation_budget_reservations",
+    "policy_name": "steward_tenant_isolation",
+    "command": "*",
+    "permissive": true,
+    "roles": "PUBLIC",
+    "using_expression": "((tenant_id)::text = steward_rls.tenant_id())",
+    "check_expression": "((tenant_id)::text = steward_rls.tenant_id())"
+  },
+  {
+    "policy_group": "core",
+    "relation_name": "delegation_grants",
     "policy_name": "steward_tenant_isolation",
     "command": "*",
     "permissive": true,

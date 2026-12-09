@@ -486,6 +486,235 @@ function errorResponses(): JsonSchema {
   };
 }
 
+const delegationSecurity = [{ tenantApiKey: [] }, { bearerAuth: [] }];
+const delegationScopeSchema: JsonSchema = {
+  type: "object",
+  required: ["operations", "resources"],
+  properties: {
+    operations: { type: "array", items: stringSchema, minItems: 1, maxItems: 256 },
+    resources: { type: "array", items: stringSchema, maxItems: 256 },
+    hosts: { type: "array", items: stringSchema, maxItems: 256 },
+    chains: { type: "array", items: { type: "integer", minimum: 1 }, maxItems: 256 },
+  },
+  additionalProperties: false,
+};
+const atomicAmountSchema: JsonSchema = { type: "string", pattern: "^(0|[1-9][0-9]{0,77})$" };
+const delegationGrantSchema: JsonSchema = {
+  type: "object",
+  required: ["id", "rootGrantId", "granteeId", "resourceScope", "depth", "status"],
+  properties: {
+    id: stringSchema,
+    tenantId: stringSchema,
+    parentGrantId: nullableStringSchema,
+    rootGrantId: stringSchema,
+    grantorId: stringSchema,
+    granteeId: stringSchema,
+    beneficiaryId: stringSchema,
+    resourceScope: delegationScopeSchema,
+    budgetLimitAtomic: { anyOf: [atomicAmountSchema, { type: "null" }] },
+    budgetSpentAtomic: atomicAmountSchema,
+    budgetReservedAtomic: atomicAmountSchema,
+    canDelegate: { type: "boolean" },
+    depth: { type: "integer", minimum: 0, maximum: 8 },
+    maxDepth: { type: "integer", minimum: 0, maximum: 8 },
+    approvalRequired: { type: "boolean" },
+    approvalQuorum: { type: "integer", minimum: 0, maximum: 64 },
+    status: { type: "string", enum: ["active", "revoked", "expired"] },
+    reason: nullableStringSchema,
+    expiresAt: { type: ["string", "null"], format: "date-time" },
+    revokedAt: { type: ["string", "null"], format: "date-time" },
+    revokedBy: nullableStringSchema,
+    createdAt: dateTimeSchema,
+    updatedAt: dateTimeSchema,
+  },
+};
+const delegationCreateSchema: JsonSchema = {
+  type: "object",
+  required: ["granteeId", "resourceScope"],
+  properties: {
+    parentGrantId: nullableStringSchema,
+    granteeId: stringSchema,
+    beneficiaryId: stringSchema,
+    resourceScope: delegationScopeSchema,
+    budgetLimitAtomic: { anyOf: [atomicAmountSchema, { type: "null" }] },
+    canDelegate: { type: "boolean" },
+    maxDepth: { type: "integer", minimum: 0, maximum: 8 },
+    approvalRequired: { type: "boolean" },
+    approvalQuorum: { type: "integer", minimum: 0, maximum: 64 },
+    reason: nullableStringSchema,
+    expiresAt: { type: ["string", "null"], format: "date-time" },
+  },
+  additionalProperties: false,
+};
+const delegationEffectiveSchema: JsonSchema = {
+  type: "object",
+  required: ["grantId", "rootGrantId", "depth", "chain", "approvalRequired", "approvalQuorum"],
+  properties: {
+    grantId: stringSchema,
+    rootGrantId: stringSchema,
+    depth: { type: "integer" },
+    chain: { type: "array", items: stringSchema },
+    resourceScope: delegationScopeSchema,
+    approvalRequired: { type: "boolean" },
+    approvalQuorum: { type: "integer", minimum: 0 },
+    expiresAt: { type: ["string", "null"], format: "date-time" },
+    remainingBudgetAtomic: { anyOf: [atomicAmountSchema, { type: "null" }] },
+  },
+};
+const delegationReservationSchema: JsonSchema = {
+  type: "object",
+  required: ["id", "grantId", "ancestorGrantIds", "amountAtomic", "executionRef", "status"],
+  properties: {
+    id: stringSchema,
+    tenantId: stringSchema,
+    grantId: stringSchema,
+    ancestorGrantIds: { type: "array", items: stringSchema },
+    amountAtomic: atomicAmountSchema,
+    executionRef: stringSchema,
+    status: { type: "string", enum: ["reserved", "settled", "released"] },
+    expiresAt: { type: ["string", "null"], format: "date-time" },
+    createdAt: dateTimeSchema,
+    updatedAt: dateTimeSchema,
+  },
+};
+
+function delegationPaths(): Record<string, OpenApiPathItem> {
+  return {
+    "/v2/delegations": {
+      get: {
+        tags: ["Delegations"],
+        summary: "List delegation grants in the tenant",
+        description: "Agent tokens only see grants whose granteeId is their own agent id.",
+        security: delegationSecurity,
+        parameters: [
+          parameter("granteeId", "query"),
+          parameter("beneficiaryId", "query"),
+          parameter("status", "query", { type: "string", enum: ["active", "revoked", "expired"] }),
+          parameter("parentGrantId", "query"),
+          parameter("limit", "query", { type: "integer", minimum: 1, maximum: 500 }),
+        ],
+        responses: {
+          "200": jsonResponse(apiResponse({ type: "array", items: delegationGrantSchema })),
+          ...errorResponses(),
+        },
+      },
+      post: {
+        tags: ["Delegations"],
+        summary: "Create a root or attenuated child delegation grant",
+        description:
+          "Child grants must be monotonic attenuations of the parent: operations, resources, hosts, and chains are subsets; expiresAt, budgetLimitAtomic, and maxDepth cannot exceed the parent; the parent must have canDelegate=true; depth is parent.depth + 1 and bounded by maxDepth and the system ceiling of 8. Every ancestor is revalidated under lock.",
+        security: delegationSecurity,
+        requestBody: jsonRequestBody(delegationCreateSchema),
+        responses: {
+          "201": jsonResponse(apiResponse(delegationGrantSchema)),
+          ...errorResponses(),
+        },
+      },
+    },
+    "/v2/delegations/{id}": {
+      parameters: [parameter("id", "path")],
+      get: {
+        tags: ["Delegations"],
+        summary: "Get a delegation grant with its resolved effective chain",
+        description:
+          "Effective approval obligations are the union over all ancestors: approvalRequired is true when any ancestor requires approval and approvalQuorum is the maximum ancestor quorum.",
+        security: delegationSecurity,
+        responses: {
+          "200": jsonResponse(
+            apiResponse({
+              type: "object",
+              required: ["grant", "effective", "valid", "invalidReason"],
+              properties: {
+                grant: delegationGrantSchema,
+                effective: { anyOf: [delegationEffectiveSchema, { type: "null" }] },
+                valid: { type: "boolean" },
+                invalidReason: nullableStringSchema,
+              },
+            }),
+          ),
+          ...errorResponses(),
+        },
+      },
+    },
+    "/v2/delegations/{id}/revoke": {
+      parameters: [parameter("id", "path")],
+      post: {
+        tags: ["Delegations"],
+        summary: "Revoke a delegation grant and all of its descendants",
+        description:
+          "Cascades to every descendant and releases their outstanding budget reservations atomically.",
+        security: delegationSecurity,
+        requestBody: jsonRequestBody(
+          { type: "object", properties: { reason: stringSchema }, additionalProperties: false },
+          false,
+        ),
+        responses: {
+          "200": jsonResponse(
+            apiResponse({
+              type: "object",
+              required: ["revokedGrantIds", "releasedReservationIds"],
+              properties: {
+                revokedGrantIds: { type: "array", items: stringSchema },
+                releasedReservationIds: { type: "array", items: stringSchema },
+              },
+            }),
+          ),
+          ...errorResponses(),
+        },
+      },
+    },
+    "/v2/delegations/{id}/reserve": {
+      parameters: [parameter("id", "path")],
+      post: {
+        tags: ["Delegations"],
+        summary: "Atomically reserve budget against a grant and all of its ancestors",
+        description:
+          "Locks the chain in ascending id order, revalidates every ancestor, and requires spent + reserved + amount <= budgetLimitAtomic on every bounded ancestor. Idempotent on executionRef; 409 when the shared budget would be exceeded.",
+        security: delegationSecurity,
+        requestBody: jsonRequestBody({
+          type: "object",
+          required: ["amountAtomic", "executionRef"],
+          properties: {
+            amountAtomic: { type: "string", pattern: "^[1-9][0-9]{0,77}$" },
+            executionRef: { type: "string", minLength: 1, maxLength: 255 },
+            expiresAt: { type: ["string", "null"], format: "date-time" },
+          },
+          additionalProperties: false,
+        }),
+        responses: {
+          "200": jsonResponse(apiResponse(delegationReservationSchema)),
+          "201": jsonResponse(apiResponse(delegationReservationSchema)),
+          ...errorResponses(),
+        },
+      },
+    },
+    "/v2/delegations/reservations/{reservationId}/settle": {
+      parameters: [parameter("reservationId", "path")],
+      post: {
+        tags: ["Delegations"],
+        summary: "Settle a delegation budget reservation (reserved -> spent)",
+        security: delegationSecurity,
+        responses: {
+          "200": jsonResponse(apiResponse(delegationReservationSchema)),
+          ...errorResponses(),
+        },
+      },
+    },
+    "/v2/delegations/reservations/{reservationId}/release": {
+      parameters: [parameter("reservationId", "path")],
+      post: {
+        tags: ["Delegations"],
+        summary: "Release a delegation budget reservation",
+        security: delegationSecurity,
+        responses: {
+          "200": jsonResponse(apiResponse(delegationReservationSchema)),
+          ...errorResponses(),
+        },
+      },
+    },
+  };
+}
+
 function providerAuthorityPaths(): Record<string, OpenApiPathItem> {
   const security = [{ bearerAuth: [] }];
   const mutation = (summary: string, schema: JsonSchema): OpenApiOperation => ({
@@ -6552,6 +6781,7 @@ export function getOpenApiSpec() {
       { name: "Trading" },
       { name: "Tenant Config" },
       { name: "Provider Authority" },
+      { name: "Delegations" },
       { name: "Safe" },
     ],
     components: {
@@ -6577,6 +6807,7 @@ export function getOpenApiSpec() {
     paths: {
       ...authPaths(),
       ...providerAuthorityPaths(),
+      ...delegationPaths(),
       ...accountPaths(),
       ...accountPaths("/v1"),
       ...policyPaths(),

@@ -22,6 +22,7 @@
 - `/accounts` and `/global-wallet` mutations are now HMAC-signed when `requestSigningSecret` is configured, aligning the request-signing prefix list with all eight other SDKs (SEC-049). Servers that enforce signatures on these routes previously saw unsigned mutations from this SDK.
 ### Added
 - Add typed institutional client namespaces on `StewardClient` (`safe`, `protectedSigners`, `applicationPrincipals`, and `hostedWallets`) plus `executionRef` / EIP-1559 custody extensions on `signTransaction`, `signTypedData`, and `signMessage`, with full bigint-safe JSON serialization and zero Node.js runtime imports.
+- Generated API types now include the `/v2/delegations` hierarchical delegation chain endpoints (create, list, get with effective chain, cascade revoke, budget reserve/settle/release).
 - Add the public `listAgentsPage({ limit, offset })` API with typed
   `{ agents, limit, offset }` metadata. The historical `listAgents()` and
   `getTransactionHistory()` array APIs now exhaust stable, bounded server pages

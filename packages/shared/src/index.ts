@@ -1519,3 +1519,4 @@ export function getExplorerTxLink(chainId: number, txHash: string): string | und
   const meta = CHAIN_META[chainId];
   return meta ? `${meta.explorerTxUrl}${txHash}` : undefined;
 }
+export * from "./delegation.js";

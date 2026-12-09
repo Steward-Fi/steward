@@ -3266,6 +3266,147 @@ export const safeProposals = pgTable(
 export type SafeProposalRow = typeof safeProposals.$inferSelect;
 export type NewSafeProposalRow = typeof safeProposals.$inferInsert;
 
+/** Resource scope carried by a delegation grant. Children must be subsets. */
+export type DelegationResourceScopeColumn = {
+  operations: string[];
+  resources: string[];
+  hosts?: string[];
+  chains?: number[];
+};
+
+/**
+ * Hierarchical delegation grants (Pillar 3-A). A child grant is a monotonic
+ * attenuation of its parent: scope, expiry, budget, and depth can only narrow,
+ * while approval obligations are the union over every ancestor. Budget columns
+ * are non-negative integer strings in atomic units (wei / minor units).
+ */
+export const delegationGrants = pgTable(
+  "delegation_grants",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    parentGrantId: uuid("parent_grant_id"),
+    rootGrantId: uuid("root_grant_id").notNull(),
+    grantorId: varchar("grantor_id", { length: 255 }).notNull(),
+    granteeId: varchar("grantee_id", { length: 255 }).notNull(),
+    beneficiaryId: varchar("beneficiary_id", { length: 255 }).notNull(),
+    resourceScope: jsonb("resource_scope").$type<DelegationResourceScopeColumn>().notNull(),
+    budgetLimitAtomic: text("budget_limit_atomic"),
+    budgetSpentAtomic: text("budget_spent_atomic").notNull().default("0"),
+    budgetReservedAtomic: text("budget_reserved_atomic").notNull().default("0"),
+    canDelegate: boolean("can_delegate").notNull().default(false),
+    depth: integer("depth").notNull().default(0),
+    maxDepth: integer("max_depth").notNull().default(3),
+    approvalRequired: boolean("approval_required").notNull().default(false),
+    approvalQuorum: integer("approval_quorum").notNull().default(0),
+    status: varchar("status", { length: 16 }).notNull().default("active"),
+    reason: text("reason"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    revokedBy: text("revoked_by"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantIdUnique: uniqueIndex("delegation_grants_tenant_id_uidx").on(table.tenantId, table.id),
+    parentFk: foreignKey({
+      columns: [table.tenantId, table.parentGrantId],
+      foreignColumns: [table.tenantId, table.id],
+      name: "delegation_grants_parent_fk",
+    }).onDelete("cascade"),
+    parentIdx: index("delegation_grants_parent_idx").on(table.tenantId, table.parentGrantId),
+    rootIdx: index("delegation_grants_root_idx").on(table.tenantId, table.rootGrantId),
+    granteeIdx: index("delegation_grants_grantee_idx").on(
+      table.tenantId,
+      table.granteeId,
+      table.status,
+    ),
+    statusCheck: check(
+      "delegation_grants_status_chk",
+      sql`${table.status} IN ('active','revoked','expired')`,
+    ),
+    budgetCheck: check(
+      "delegation_grants_budget_chk",
+      sql`(${table.budgetLimitAtomic} IS NULL OR ${table.budgetLimitAtomic} ~ '^(0|[1-9][0-9]{0,77})$') AND ${table.budgetSpentAtomic} ~ '^(0|[1-9][0-9]{0,77})$' AND ${table.budgetReservedAtomic} ~ '^(0|[1-9][0-9]{0,77})$'`,
+    ),
+    depthCheck: check(
+      "delegation_grants_depth_chk",
+      sql`${table.depth} >= 0 AND ${table.maxDepth} >= 0 AND ${table.maxDepth} <= 8 AND ${table.depth} <= ${table.maxDepth}`,
+    ),
+    quorumCheck: check(
+      "delegation_grants_quorum_chk",
+      sql`${table.approvalQuorum} >= 0 AND ${table.approvalQuorum} <= 64`,
+    ),
+    rootCheck: check(
+      "delegation_grants_root_chk",
+      sql`(${table.parentGrantId} IS NULL AND ${table.rootGrantId} = ${table.id} AND ${table.depth} = 0) OR (${table.parentGrantId} IS NOT NULL AND ${table.parentGrantId} <> ${table.id} AND ${table.depth} > 0)`,
+    ),
+  }),
+);
+
+export type DelegationGrantRow = typeof delegationGrants.$inferSelect;
+export type NewDelegationGrantRow = typeof delegationGrants.$inferInsert;
+
+/**
+ * Idempotent budget reservations against a delegation chain. A reservation
+ * increments `budget_reserved_atomic` on the leaf grant AND every ancestor
+ * listed in `ancestor_grant_ids`, so sibling sub-grants share the parent cap.
+ */
+export const delegationBudgetReservations = pgTable(
+  "delegation_budget_reservations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    grantId: uuid("grant_id").notNull(),
+    ancestorGrantIds: jsonb("ancestor_grant_ids").$type<string[]>().notNull().default([]),
+    amountAtomic: text("amount_atomic").notNull(),
+    executionRef: text("execution_ref").notNull(),
+    status: varchar("status", { length: 16 }).notNull().default("reserved"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    grantFk: foreignKey({
+      columns: [table.tenantId, table.grantId],
+      foreignColumns: [delegationGrants.tenantId, delegationGrants.id],
+      name: "delegation_budget_reservations_grant_fk",
+    }).onDelete("cascade"),
+    executionRefUnique: uniqueIndex("delegation_budget_reservations_execution_ref_uidx").on(
+      table.tenantId,
+      table.executionRef,
+    ),
+    grantStatusIdx: index("delegation_budget_reservations_grant_status_idx").on(
+      table.tenantId,
+      table.grantId,
+      table.status,
+    ),
+    statusCheck: check(
+      "delegation_budget_reservations_status_chk",
+      sql`${table.status} IN ('reserved','settled','released')`,
+    ),
+    amountCheck: check(
+      "delegation_budget_reservations_amount_chk",
+      sql`${table.amountAtomic} ~ '^[1-9][0-9]{0,77}$'`,
+    ),
+    refCheck: check(
+      "delegation_budget_reservations_ref_chk",
+      sql`length(${table.executionRef}) BETWEEN 1 AND 255`,
+    ),
+    ancestorsCheck: check(
+      "delegation_budget_reservations_ancestors_chk",
+      sql`jsonb_typeof(${table.ancestorGrantIds}) = 'array'`,
+    ),
+  }),
+);
+
+export type DelegationBudgetReservationRow = typeof delegationBudgetReservations.$inferSelect;
+export type NewDelegationBudgetReservationRow = typeof delegationBudgetReservations.$inferInsert;
+
 export const agentPolicies = pgTable(
   "agent_policies",
   {

@@ -19,6 +19,8 @@ export const DIRECT_TENANT_TABLES = [
   "auto_approval_rules",
   "condition_set_items",
   "condition_sets",
+  "delegation_budget_reservations",
+  "delegation_grants",
   "digital_asset_account_aggregations",
   "digital_asset_account_wallet_lifecycles",
   "digital_asset_account_wallets",
