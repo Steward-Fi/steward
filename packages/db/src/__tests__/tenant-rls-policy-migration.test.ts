@@ -2,6 +2,12 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { createPGLiteDb } from "../pglite";
 
+const RLS_ENABLED_AT_INSTALL = new Set([
+  "delegation_budget_reservations",
+  "delegation_grants",
+  "trade_order_recoveries",
+]);
+
 describe("0111 tenant RLS policy installation", () => {
   let client: Awaited<ReturnType<typeof createPGLiteDb>>["client"];
 
@@ -27,17 +33,21 @@ describe("0111 tenant RLS policy installation", () => {
       WHERE n.nspname = 'public' AND p.polname LIKE 'steward_%'
       ORDER BY c.relname, p.polname
     `);
-    expect(policies.rows).toHaveLength(76);
+    expect(policies.rows).toHaveLength(78);
     expect(
       policies.rows
-        .filter((row) => row.relname !== "trade_order_recoveries")
+        .filter((row) => !RLS_ENABLED_AT_INSTALL.has(row.relname))
         .every((row) => !row.relrowsecurity && !row.relforcerowsecurity),
     ).toBe(true);
     expect(
       policies.rows
-        .filter((row) => row.relname === "trade_order_recoveries")
+        .filter((row) => RLS_ENABLED_AT_INSTALL.has(row.relname))
         .map((row) => ({ rls: row.relrowsecurity, forced: row.relforcerowsecurity })),
-    ).toEqual([{ rls: true, forced: false }]);
+    ).toEqual([
+      { rls: true, forced: false },
+      { rls: true, forced: false },
+      { rls: true, forced: false },
+    ]);
     expect(
       policies.rows.filter((row) => row.relname === "approval_queue").map((row) => row.polname),
     ).toEqual(["steward_tenant_derived", "steward_tenant_direct"]);
@@ -156,7 +166,7 @@ describe("0111 tenant RLS policy installation", () => {
     );
     expect(bootstrap).toContain("BEGIN;");
     expect(bootstrap).toContain("COMMIT;");
-    expect(inventory).toContain("core 74/76 and optional capabilities 0/0 or 4/4");
+    expect(inventory).toContain("core 76/78 and optional capabilities 0/0 or 4/4");
     expect(inventory).toContain("rls-policy-manifest.sql");
     expect(inventory).toContain("pg_get_expr");
     expect(activate).toContain("\\ir rls-policy-inventory.sql");

@@ -63,6 +63,7 @@ import { auditRoutes } from "./routes/audit";
 import { authRoutes, validatePhoneAuthProviderEnvironment } from "./routes/auth";
 import { conditionSetRoutes } from "./routes/condition-sets";
 import { dashboardRoutes } from "./routes/dashboard";
+import { delegationRoutes } from "./routes/delegations";
 import { identityDiscoveryRoutes } from "./routes/discovery";
 import { discoveryRoutes, erc8004Routes } from "./routes/erc8004";
 import { globalWalletRoutes } from "./routes/global-wallet";
@@ -277,6 +278,8 @@ export function createApp(): Hono<{ Variables: AppVariables }> {
   app.use("/v2/provider-grants", (c, next) => tenantAuth(c, next));
   app.use("/v2/provider-grants/*", (c, next) => tenantAuth(c, next));
   app.use("/v2/provider-access/check", (c, next) => tenantAuth(c, next));
+  app.use("/v2/delegations", (c, next) => tenantAuth(c, next));
+  app.use("/v2/delegations/*", (c, next) => tenantAuth(c, next));
 
   return app;
 }
@@ -351,6 +354,9 @@ export function mountCoreIdempotencyAndRoutes(
   // authority sub-app so the specific /provider-actions/:id/{case,evidence}
   // paths win over the authority wildcards (same pattern as provider-actions).
   registerProviderCaseRoutes(app);
+  // Delegation chains mount at their own concrete prefix before the `/v2`
+  // authority sub-app so its wildcard middleware never shadows them.
+  app.route("/v2/delegations", delegationRoutes);
   app.route("/v2", providerAuthorityRoutes);
   // provider-actions registers its concrete `/v2/provider-actions` handler + auth
   // middleware directly on the app (see registerProviderActionRoutes) to avoid a

@@ -351,6 +351,8 @@ async function assertExactMigrationObjectInventory(db: MigrationQueryExecutor): 
         ('public', 'auto_approval_rules', 'r'),
         ('public', 'condition_set_items', 'r'),
         ('public', 'condition_sets', 'r'),
+        ('public', 'delegation_budget_reservations', 'r'),
+        ('public', 'delegation_grants', 'r'),
         ('public', 'digital_asset_account_aggregations', 'r'),
         ('public', 'digital_asset_account_wallet_lifecycles', 'r'),
         ('public', 'digital_asset_account_wallets', 'r'),

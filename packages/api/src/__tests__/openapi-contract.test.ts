@@ -1004,6 +1004,19 @@ describe("generated OpenAPI contract", () => {
     expect(caseManifest.required).toContain("events");
   });
 
+  it("registers hierarchical delegation chain surfaces", () => {
+    const paths = getOpenApiSpec().paths;
+    expect(paths["/v2/delegations"]).toHaveProperty("get");
+    expect(paths["/v2/delegations"]).toHaveProperty("post");
+    expect(paths["/v2/delegations/{id}"]).toHaveProperty("get");
+    expect(paths["/v2/delegations/{id}/revoke"]).toHaveProperty("post");
+    expect(paths["/v2/delegations/{id}/reserve"]).toHaveProperty("post");
+    expect(paths["/v2/delegations/reservations/{reservationId}/settle"]).toHaveProperty("post");
+    expect(paths["/v2/delegations/reservations/{reservationId}/release"]).toHaveProperty("post");
+    expectHardening(paths["/v2/delegations/{id}/reserve"].post, "/v2/delegations");
+    expect(paths["/v2/delegations/{id}"].get.description).toContain("union over all ancestors");
+  });
+
   it("serves the generated contract at /openapi.json", async () => {
     process.env.DATABASE_URL ??= "postgres://openapi-contract.invalid/steward";
     process.env.STEWARD_MASTER_PASSWORD ??= "openapi-contract-master-password";
