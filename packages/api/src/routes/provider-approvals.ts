@@ -17,6 +17,11 @@
 import { decodeUtf8Strict, isApprovalReasonCode, strictParseJson } from "@stwd/shared";
 import type { Context, Hono } from "hono";
 import { type AppVariables, setNoStoreHeaders, tenantAuth } from "../services/context";
+import {
+  type GovernedDispatcherConfig,
+  readGovernedDispatcherConfig,
+  triggerGovernedDispatch,
+} from "../services/governed-dispatcher";
 import { providerApprovalService } from "../services/provider-approval";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
 
@@ -238,6 +243,14 @@ async function handlePostExecute(c: RouteContext) {
     return err(c, "RESUME_BODY_NOT_ALLOWED", 400);
   }
 
+  // Validate the private dispatcher wiring BEFORE any state mutation: a
+  // half-configured or invalid dispatcher fails closed without consuming the
+  // resume transition.
+  const dispatcherConfig = readGovernedDispatcherConfig();
+  if (dispatcherConfig.configured && !dispatcherConfig.ok) {
+    return err(c, dispatcherConfig.code, dispatcherConfig.httpStatus);
+  }
+
   const result = await providerApprovalService.resume({
     intentId,
     tenantId,
@@ -248,17 +261,74 @@ async function handlePostExecute(c: RouteContext) {
   });
 
   if (!result.ok) return err(c, result.code, result.httpStatus);
-  return c.json(
-    {
-      id: result.id,
-      status: result.status,
-      version: result.version,
-      requestHash: result.requestHash,
-      actionDigest: result.actionDigest,
-      ...(result.resumeAttemptId ? { resumeAttemptId: result.resumeAttemptId } : {}),
+  const base = {
+    id: result.id,
+    status: result.status,
+    version: result.version,
+    requestHash: result.requestHash,
+    actionDigest: result.actionDigest,
+    ...(result.resumeAttemptId ? { resumeAttemptId: result.resumeAttemptId } : {}),
+  };
+  if (!dispatcherConfig.configured || result.status !== "execution_ready") {
+    return c.json(base, result.httpStatus);
+  }
+  // The request-scoped tenant transaction is still open here: the proxy could
+  // not observe the execution_ready row yet. Defer the live dispatch to the
+  // outer post-commit middleware (registered ahead of tenantAuth).
+  pendingGovernedDispatch.set(c.req.raw, { intentId, tenantId, base, config: dispatcherConfig });
+  return c.json(base, result.httpStatus);
+}
+
+interface PendingGovernedDispatch {
+  intentId: string;
+  tenantId: string;
+  base: Record<string, unknown>;
+  config: GovernedDispatcherConfig;
+}
+
+const pendingGovernedDispatch = new WeakMap<Request, PendingGovernedDispatch>();
+
+/**
+ * Runs OUTSIDE tenantAuth's request transaction. After the handler's
+ * execution_ready state has committed, trigger the private proxy dispatch and
+ * replace the response with the committed state plus the zero-readback
+ * dispatch summary. Dispatch failures never roll back execution_ready.
+ */
+async function governedDispatchAfterCommit(c: RouteContext, next: () => Promise<void>) {
+  await next();
+  const pending = pendingGovernedDispatch.get(c.req.raw);
+  if (!pending) return;
+  pendingGovernedDispatch.delete(c.req.raw);
+  if (c.res.status !== 200) return;
+  const dispatch = await triggerGovernedDispatch(pending.intentId, pending.tenantId, {
+    config: pending.config,
+  });
+  if (!dispatch.configured) return;
+  const status = dispatch.ok
+    ? 200
+    : dispatch.dispatchState === "outcome_unknown"
+      ? 202
+      : dispatch.httpStatus;
+  const headers = new Headers(c.res.headers);
+  headers.delete("content-length");
+  headers.set("content-type", "application/json");
+  headers.set("Cache-Control", "no-store, max-age=0");
+  headers.set("Pragma", "no-cache");
+  headers.set("Expires", "0");
+  const body = JSON.stringify({
+    ...pending.base,
+    dispatch: {
+      ok: dispatch.ok,
+      code: dispatch.code,
+      ...(dispatch.dispatchState ? { dispatchState: dispatch.dispatchState } : {}),
+      ...(dispatch.executionId ? { executionId: dispatch.executionId } : {}),
+      ...(typeof dispatch.upstreamStatusCode === "number"
+        ? { upstreamStatusCode: dispatch.upstreamStatusCode }
+        : {}),
     },
-    result.httpStatus,
-  );
+  });
+  c.res = undefined;
+  c.res = new Response(body, { status, headers });
 }
 
 /**
@@ -274,6 +344,7 @@ export function registerProviderApprovalRoutes(app: Hono<{ Variables: AppVariabl
       setNoStoreHeaders(c);
       await next();
     });
+    if (p.endsWith("/execute")) app.use(p, governedDispatchAfterCommit);
     app.use(p, (c, next) => tenantAuth(c, next));
   }
   app.get("/v2/provider-actions/:id/approval", handleGetApproval);
