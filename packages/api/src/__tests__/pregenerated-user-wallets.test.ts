@@ -47,7 +47,7 @@ describe("pregenerated user wallet routes", () => {
     expect(route).toContain("walletIndex.value === 0");
     expect(route).toContain("`user-wallet-${userId}-${walletIndex.value}`");
     expect(route).toContain("getUserWallet(vault, userId, undefined, walletIndex.value)");
-    expect(route).toContain("USER_WALLET_DEFAULT_POLICIES.map");
+    expect(route).toContain("buildUserWalletDefaultPolicies().map");
     expect(route).toContain("CLAIMED_PREGENERATED_CLAIM_PREFIX");
     expect(route).toContain("Claim source authority could not be retired");
     expect(route).toContain('"user.wallet_created"');

@@ -51,11 +51,13 @@ import {
   executionClaimDigestForGovernedSolanaParsedSign,
   executionPayloadDigestForGovernedSolanaNativeSign,
   executionPayloadDigestForGovernedSolanaParsedSign,
+  extractSolanaLookupTableAddresses,
   type GovernedSolanaParsedEffects,
   type GovernedSolanaParsedExecutionClaim,
   GovernedVault,
   GovernedVaultError,
   getUserOperationHash,
+  isChainRpcNotConfiguredError,
   isVaultSigningFrozenError,
   MoneroNotConfiguredError,
   MoneroRelayOutcomeUnknownError,
@@ -68,6 +70,7 @@ import {
   parseProtectedOfficerApprovals,
   parseSolanaTransaction,
   readEip7702Delegation,
+  resolveSolanaLookupTables,
   SolanaBroadcastNotSubmittedError,
   SolanaRecoveryOwnershipLostError,
   type UnpackedUserOperationFields,
@@ -103,8 +106,10 @@ import {
   loadConditionSetsForPolicies,
   policyEngine,
   priceOracle,
+  publicChainRpcNotConfiguredMessage,
   type RpcRequest,
   type RpcResponse,
+  redactRpcMessage,
   requireAgentAccess,
   requireTenantLevel,
   type SignRequest,
@@ -116,6 +121,7 @@ import {
   toTxRecord,
   transactions,
   vault,
+  withAuthenticatedTenantDatabase,
   withIndependentAuthenticatedTenantDatabase,
 } from "../services/context";
 import {
@@ -2490,6 +2496,47 @@ async function nativeTransferGasAccountingGuard(
 
 // ─── Sign transaction (EVM) ───────────────────────────────────────────────────
 
+/**
+ * RPC readiness preflight shared by sign and approve. Runs before anything is
+ * reserved, rate-limited, evaluated, claimed or decrypted, so a missing
+ * explicit endpoint changes no state. The public body names only the chain id.
+ */
+function chainRpcPreflightResponse(
+  c: Context<{ Variables: AppVariables }>,
+  chainId: number,
+  agentId: string,
+): Response | null {
+  try {
+    vault.assertChainRpcReady(chainId);
+    return null;
+  } catch (error: unknown) {
+    const requestId = c.get("requestId") || "unknown";
+    if (isChainRpcNotConfiguredError(error)) {
+      console.error(
+        `[${requestId}] RPC preflight failed for agent ${agentId}: endpoint not configured for chainId ${chainId}`,
+      );
+      return c.json<ApiResponse>(
+        { ok: false, error: publicChainRpcNotConfiguredMessage(error.chainId) },
+        503,
+      );
+    }
+    console.error(
+      `[${requestId}] RPC preflight failed for agent ${agentId}`,
+      redactedThrownDiagnostics(error),
+    );
+    return c.json<ApiResponse>({ ok: false, error: sanitizeErrorMessage(error) }, 500);
+  }
+}
+
+function validExecutionRef(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 128 &&
+    /^[A-Za-z0-9]/.test(value) &&
+    !/[^A-Za-z0-9_.:@-]/.test(value)
+  );
+}
+
 vaultRoutes.post("/:agentId/sign", async (c) => {
   if (!requireAgentAccess(c)) {
     return c.json<ApiResponse>(
@@ -2519,6 +2566,9 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
   }
 
+  if (request.executionRef !== undefined && !validExecutionRef(request.executionRef)) {
+    return c.json<ApiResponse>({ ok: false, error: "Invalid executionRef" }, 400);
+  }
   if (!isNonEmptyString(request.to)) {
     return c.json<ApiResponse>({ ok: false, error: "'to' address is required" }, 400);
   }
@@ -2581,6 +2631,10 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
     );
   }
 
+  // RPC readiness first: the native-transfer guard below already talks to the
+  // chain, so a missing explicit endpoint must surface as a clean 503 here.
+  const rpcPreflight = chainRpcPreflightResponse(c, resolvedChainId, agentId);
+  if (rpcPreflight) return rpcPreflight;
   if (!hasCalldata(request.data)) {
     const gasGuard = await nativeTransferGasAccountingGuard(
       c,
@@ -2591,6 +2645,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
     if (gasGuard) return gasGuard;
   }
   const signRequest: SignRequest = {
+    executionRef: request.executionRef,
     tenantId,
     agentId,
     to: request.to,
@@ -2680,7 +2735,11 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
           );
         }
         const [priorTransaction] = await db
-          .select({ status: transactions.status, txHash: transactions.txHash })
+          .select({
+            status: transactions.status,
+            txHash: transactions.txHash,
+            executionRef: transactions.executionRef,
+          })
           .from(transactions)
           .where(
             and(
@@ -2688,6 +2747,12 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
               eq(transactions.agentId, agentId),
             ),
           );
+        if (priorTransaction && priorTransaction.executionRef !== (request.executionRef ?? null)) {
+          return c.json<ApiResponse>(
+            { ok: false, error: "Idempotency-Key reference mismatch" },
+            409,
+          );
+        }
         if (priorTransaction?.status === "outcome_unknown" && priorTransaction.txHash) {
           if (
             !(await completeNonSolanaAccountingEffects({
@@ -2743,6 +2808,51 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
       }
     }
 
+    // An executionRef names exactly one action per agent. Reuse is refused
+    // before policy evaluation or signing, unless this is the same request
+    // being replayed under its original Idempotency-Key (handled above for
+    // EVM and checked here for non-EVM paths). The partial unique index stays
+    // the cross-process backstop.
+    if (request.executionRef) {
+      const [existingRef] = await db
+        .select({ id: transactions.id, status: transactions.status })
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.agentId, agentId),
+            eq(transactions.executionRef, request.executionRef),
+          ),
+        )
+        .limit(1);
+      if (existingRef) {
+        const replayKey = c.req.header("Idempotency-Key");
+        const [replay] = replayKey
+          ? await db
+              .select({ requestId: executionAuthorizationNonces.requestId })
+              .from(executionAuthorizationNonces)
+              .where(
+                and(
+                  eq(executionAuthorizationNonces.tenantId, tenantId),
+                  eq(executionAuthorizationNonces.agentId, agentId),
+                  eq(executionAuthorizationNonces.idempotencyKey, replayKey),
+                  eq(executionAuthorizationNonces.requestId, existingRef.id),
+                ),
+              )
+              .limit(1)
+          : [];
+        if (!replay) {
+          return c.json<ApiResponse>(
+            {
+              ok: false,
+              error: "executionRef already used for another action",
+              data: { txId: existingRef.id, status: existingRef.status },
+            },
+            409,
+          );
+        }
+      }
+    }
+
     const stats = await getTransactionStats(agentId, signRequest.chainId);
 
     // Authoritative cumulative aggregates (Redis-sourced) for any aggregation
@@ -2759,6 +2869,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,
@@ -2775,6 +2886,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
       ) {
         await db.transaction(async (tx) => {
           await tx.insert(transactions).values({
+            executionRef: request.executionRef,
             id: txId,
             agentId,
             status: "pending",
@@ -2852,6 +2964,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
       }
 
       await db.insert(transactions).values({
+        executionRef: request.executionRef,
         id: txId,
         agentId,
         status: "rejected",
@@ -2970,6 +3083,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
       });
       if (solanaNativeBinding) {
         const staged = await stageSolanaRecoveryAnchor({
+          executionRef: request.executionRef,
           agentId,
           transaction: signRequest.data,
           chainId: resolvedChainId,
@@ -3020,6 +3134,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
                 // row is the durable recovery anchor if the provider returns a
                 // hash and Vault.recordSignedTransaction subsequently fails.
                 await db.insert(transactions).values({
+                  executionRef: request.executionRef,
                   id: txId,
                   agentId,
                   status: "approved",
@@ -3554,6 +3669,7 @@ vaultRoutes.post("/:agentId/actions/send-calls", async (c) => {
           recentTxCount24h: stats.recentTxCount24h,
           spentToday: runningSpentToday,
           spentThisWeek: runningSpentThisWeek,
+          solanaUsdHistory: stats.solanaUsdHistory,
           additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
           additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
           priceOracle,
@@ -4097,10 +4213,15 @@ vaultRoutes.post("/:agentId/actions/transfer", async (c) => {
         }
       : await policyEngine.evaluate(policySet, {
           request: signRequest,
+          solanaAssets:
+            isSolanaTokenTransfer && signRequest.data
+              ? parseSolanaTransaction(signRequest.data)
+              : undefined,
           recentTxCount1h: stats.recentTxCount1h,
           recentTxCount24h: stats.recentTxCount24h,
           spentToday: stats.spentToday,
           spentThisWeek: stats.spentThisWeek,
+          solanaUsdHistory: stats.solanaUsdHistory,
           additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
           additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
           priceOracle,
@@ -4756,6 +4877,42 @@ vaultRoutes.post("/:agentId/actions/transfer", async (c) => {
   });
 });
 
+vaultRoutes.get("/:agentId/actions/by-ref/:ref", async (c) => {
+  const missing = () => c.json<ApiResponse>({ ok: false, error: "Wallet action not found" }, 404);
+  if (!requireAgentAccess(c)) return missing();
+  const ref = c.req.param("ref");
+  if (!validExecutionRef(ref))
+    return c.json<ApiResponse>({ ok: false, error: "Invalid executionRef" }, 400);
+  const tenantId = c.get("tenantId");
+  const userId = c.get("userId");
+  return withAuthenticatedTenantDatabase(
+    tenantId,
+    "vault-action-lookup",
+    userId ?? tenantId,
+    async () => {
+      const [row] = await db
+        .select({
+          txId: transactions.id,
+          executionRef: transactions.executionRef,
+          status: transactions.status,
+          txHash: transactions.txHash,
+        })
+        .from(transactions)
+        .innerJoin(agents, eq(agents.id, transactions.agentId))
+        .where(
+          and(
+            eq(agents.tenantId, tenantId),
+            eq(transactions.agentId, c.req.param("agentId")),
+            eq(transactions.executionRef, ref),
+          ),
+        )
+        .limit(1);
+      return row ? c.json<ApiResponse>({ ok: true, data: row }) : missing();
+    },
+    userId,
+  );
+});
+
 vaultRoutes.get("/:agentId/actions/:actionId", async (c) => {
   if (!requireAgentAccess(c)) {
     return c.json<ApiResponse>(
@@ -4948,6 +5105,9 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
     );
   }
 
+  const approveRpcPreflight = chainRpcPreflightResponse(c, transactionRow.chainId, agentId);
+  if (approveRpcPreflight) return approveRpcPreflight;
+
   const isSolana = transactionRow.chainId === 101 || transactionRow.chainId === 102;
   const approvalRecoveryMetadata = readSolanaRecoveryMetadata(transactionRow.actionPayload);
   const queuedSolanaSigningMode =
@@ -4992,6 +5152,10 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
       );
     }
     try {
+      const lookupTables = await resolveServerSolanaLookupTables(
+        transactionRow.data,
+        transactionRow.chainId,
+      );
       queuedParsedSolanaEffects = assertQueuedParsedSolanaIntent({
         tenantId,
         agentId,
@@ -5001,6 +5165,7 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
         value: transactionRow.value,
         actionType: transactionRow.actionType,
         metadata: approvalRecoveryMetadata,
+        lookupTables,
       });
     } catch (error) {
       return c.json<ApiResponse>(
@@ -5442,10 +5607,15 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
           }
         : await policyEngine.evaluate(currentPolicySet, {
             request: approvalSignRequest,
+            solanaAssets:
+              queuedParsedSolanaEffects && transactionRow.data
+                ? parseSolanaTransaction(transactionRow.data)
+                : undefined,
             recentTxCount1h: stats.recentTxCount1h,
             recentTxCount24h: stats.recentTxCount24h,
             spentToday: stats.spentToday,
             spentThisWeek: stats.spentThisWeek,
+            solanaUsdHistory: stats.solanaUsdHistory,
             additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
             additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
             priceOracle,
@@ -7483,6 +7653,7 @@ vaultRoutes.post("/:agentId/sign-raw-digest", async (c) => {
     recentTxCount24h: stats.recentTxCount24h,
     spentToday: stats.spentToday,
     spentThisWeek: stats.spentThisWeek,
+    solanaUsdHistory: stats.solanaUsdHistory,
     additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
     additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
     priceOracle,
@@ -7733,6 +7904,7 @@ vaultRoutes.post("/:agentId/sign-bitcoin-psbt", async (c) => {
         recentTxCount24h: stats.recentTxCount24h,
         spentToday: stats.spentToday,
         spentThisWeek: stats.spentThisWeek,
+        solanaUsdHistory: stats.solanaUsdHistory,
         additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
         additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
         priceOracle,
@@ -7776,6 +7948,7 @@ vaultRoutes.post("/:agentId/sign-bitcoin-psbt", async (c) => {
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,
@@ -8292,6 +8465,7 @@ vaultRoutes.post("/:agentId/monero/transfer", async (c) => {
         recentTxCount24h: stats.recentTxCount24h,
         spentToday: stats.spentToday,
         spentThisWeek: stats.spentThisWeek,
+        solanaUsdHistory: stats.solanaUsdHistory,
         additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
         additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
         priceOracle,
@@ -8387,6 +8561,7 @@ vaultRoutes.post("/:agentId/monero/transfer", async (c) => {
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,
@@ -9028,6 +9203,7 @@ vaultRoutes.post("/:agentId/sign-typed-data", async (c) => {
     recentTxCount24h: stats.recentTxCount24h,
     spentToday: stats.spentToday,
     spentThisWeek: stats.spentThisWeek,
+    solanaUsdHistory: stats.solanaUsdHistory,
     additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
     additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
     priceOracle,
@@ -9349,6 +9525,7 @@ vaultRoutes.post("/:agentId/sign-user-operation", async (c) => {
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,
@@ -9728,6 +9905,7 @@ vaultRoutes.post("/:agentId/sign-authorization", async (c) => {
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,
@@ -9970,6 +10148,7 @@ async function signSolanaBlind(
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,
@@ -10285,6 +10464,28 @@ function solanaCallerIntentDigest(intent: SolanaCallerIntent): string {
   return sha256(canonicalJsonStringify(intent));
 }
 
+function resolveSolanaRpcUrlForChain(chainId: number): string {
+  if (chainId === 102) {
+    return process.env.SOLANA_DEVNET_RPC_URL?.trim() || "https://api.devnet.solana.com";
+  }
+  return process.env.SOLANA_RPC_URL?.trim() || "https://api.mainnet-beta.solana.com";
+}
+
+/**
+ * Resolve any v0 Address Lookup Tables exclusively from Steward's configured
+ * Solana RPC (never from caller request payloads). Returns `undefined` with no
+ * network call when the transaction references no lookup tables.
+ */
+async function resolveServerSolanaLookupTables(
+  serialized: string,
+  chainId: number,
+): Promise<Record<string, string[]> | undefined> {
+  if (extractSolanaLookupTableAddresses(serialized).length === 0) {
+    return undefined;
+  }
+  return resolveSolanaLookupTables(serialized, resolveSolanaRpcUrlForChain(chainId));
+}
+
 function solanaParsedEffects(derived: DerivedSolanaPolicyFields): GovernedSolanaParsedEffects {
   return {
     movesNativeSol: derived.movesNativeSol,
@@ -10294,6 +10495,19 @@ function solanaParsedEffects(derived: DerivedSolanaPolicyFields): GovernedSolana
       destination: transfer.destination,
       amount: transfer.amount,
     })),
+    ...(derived.summary.swaps.length > 0
+      ? {
+          swaps: derived.summary.swaps.map((swap) => ({
+            programId: swap.programId,
+            inputMint: swap.inputMint,
+            outputMint: swap.outputMint,
+            inputAmount: swap.inputAmount,
+            minimumOutput: swap.minimumOutput,
+            slippageBps: swap.slippageBps,
+            venues: swap.venues,
+          })),
+        }
+      : {}),
   };
 }
 
@@ -10306,8 +10520,11 @@ function assertQueuedParsedSolanaIntent(input: {
   value: string | null;
   actionType: string | null;
   metadata: Record<string, unknown>;
+  lookupTables?: Readonly<Record<string, readonly string[]>>;
 }): GovernedSolanaParsedEffects {
-  const summary = parseSolanaTransaction(input.transaction);
+  const summary = input.lookupTables
+    ? parseSolanaTransaction(input.transaction, { lookupTables: input.lookupTables })
+    : parseSolanaTransaction(input.transaction);
   assertSolanaPriorityFeeWithinCap(summary);
   const derived = deriveSolanaPolicyFields(summary);
   if (!derived.fullyParsed || !input.toAddress || input.value === null) {
@@ -10700,7 +10917,26 @@ function solanaTransferReplayResponse(
   );
 }
 
+// Null is intentional: blind, legacy or unpriced history cannot authorize rolling USD spend.
+function solanaDebits(
+  value: string,
+  parsedBlob?: string,
+  blind = false,
+): Record<string, string> | null {
+  if (blind) return null;
+  if (!parsedBlob) return { native: value };
+  const summary = parseSolanaTransaction(parsedBlob);
+  if (!summary.fullyParsed) return null;
+  const debits: Record<string, string> = { native: summary.totalLamports };
+  for (const { mint, amount } of summary.tokenTransfers) {
+    if (!mint) return null;
+    debits[mint] = (BigInt(debits[mint] ?? "0") + BigInt(amount)).toString();
+  }
+  return debits;
+}
+
 async function stageSolanaRecoveryAnchor(input: {
+  executionRef?: string;
   tenantId?: string;
   agentId: string;
   transaction?: string;
@@ -10754,6 +10990,7 @@ async function stageSolanaRecoveryAnchor(input: {
     .insert(transactions)
     .values({
       id: input.binding.txId,
+      executionRef: input.executionRef,
       agentId: input.agentId,
       status: "approved",
       toAddress: input.toAddress,
@@ -10763,6 +11000,11 @@ async function stageSolanaRecoveryAnchor(input: {
       actionType: input.actionType ?? "solana_transaction",
       actionPayload: {
         ...input.actionPayload,
+        solanaDebits: solanaDebits(
+          input.value,
+          input.parsedAuthorization ? input.transaction : undefined,
+          input.blindSigned,
+        ),
         type: input.actionPayload?.type ?? "solana_transaction",
         recoveryType: "solana_transaction",
         recoveryActionType: input.actionType ?? "solana_transaction",
@@ -10789,6 +11031,7 @@ async function stageSolanaRecoveryAnchor(input: {
   const metadata = readSolanaRecoveryMetadata(existing?.actionPayload);
   if (
     !existing ||
+    existing.executionRef !== (input.executionRef ?? null) ||
     existing.agentId !== input.agentId ||
     (metadata.recoveryType ?? metadata.type) !== "solana_transaction" ||
     (metadata.recoveryActionType ??
@@ -11005,6 +11248,7 @@ export async function claimApprovedSolanaExecution(
       ([key]) =>
         ![
           "attemptLeaseUntil",
+          "solanaDebits",
           "executionToken",
           "recoveryAnchor",
           "recoveryActionType",
@@ -11100,6 +11344,13 @@ export async function claimApprovedSolanaExecution(
   }
   const actionPayload = {
     ...prior,
+    solanaDebits: options.takeover
+      ? prior.solanaDebits
+      : solanaDebits(
+          row.value,
+          options.parsedAuthorization ? (row.data ?? undefined) : undefined,
+          prior.blindSigned === true,
+        ),
     recoveryType: "solana_transaction",
     recoveryActionType: row.actionType ?? "transaction",
     recoveryAnchor: true,
@@ -11781,7 +12032,10 @@ vaultRoutes.post("/:agentId/sign-solana", async (c) => {
   // token transfers from the serialized message itself.
   let derived: DerivedSolanaPolicyFields;
   try {
-    const summary = parseSolanaTransaction(body.transaction);
+    const lookupTables = await resolveServerSolanaLookupTables(body.transaction, chainId);
+    const summary = lookupTables
+      ? parseSolanaTransaction(body.transaction, { lookupTables })
+      : parseSolanaTransaction(body.transaction);
     try {
       assertSolanaPriorityFeeWithinCap(summary);
     } catch (feeErr) {
@@ -11947,10 +12201,12 @@ vaultRoutes.post("/:agentId/sign-solana", async (c) => {
 
     const evaluation = await policyEngine.evaluate(policySet, {
       request: signRequest,
+      solanaAssets: derived.summary,
       recentTxCount1h: stats.recentTxCount1h,
       recentTxCount24h: stats.recentTxCount24h,
       spentToday: stats.spentToday,
       spentThisWeek: stats.spentThisWeek,
+      solanaUsdHistory: stats.solanaUsdHistory,
       additionalUsdSpentTodayMicros: stats.additionalUsdSpentTodayMicros,
       additionalUsdSpentThisWeekMicros: stats.additionalUsdSpentThisWeekMicros,
       priceOracle,
@@ -12763,7 +13019,17 @@ vaultRoutes.post("/:agentId/rpc", async (c) => {
     });
   } catch (e: unknown) {
     const requestId = c.get("requestId") || "unknown";
-    const message = e instanceof Error ? e.message : "Unknown error";
+    if (isChainRpcNotConfiguredError(e)) {
+      console.error(
+        `[${requestId}] RPC passthrough failed for agent ${agentId}: endpoint not configured for chainId ${body.chainId}`,
+      );
+      return c.json<ApiResponse>(
+        { ok: false, error: publicChainRpcNotConfiguredMessage(e.chainId) },
+        503,
+      );
+    }
+    // Passthrough errors can name the endpoint: redact for the response body.
+    const message = redactRpcMessage(e instanceof Error ? e.message : "Unknown error");
     console.error(
       `[${requestId}] RPC passthrough failed for agent ${agentId}`,
       redactedThrownDiagnostics(e),

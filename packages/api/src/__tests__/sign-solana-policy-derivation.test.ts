@@ -83,8 +83,10 @@ describe("sign-solana — parser-derived policy wiring", () => {
     const route = routeSlice();
     expect(route).toContain("could not be decoded for policy evaluation and was rejected");
     // The catch around parseSolanaTransaction must gate on the blind flag too.
-    const tryParse = route.indexOf("try {\n    const summary = parseSolanaTransaction");
-    expect(tryParse).toBeGreaterThanOrEqual(0);
+    const tryBlock = route.indexOf("try {");
+    const parseCall = route.indexOf("parseSolanaTransaction(body.transaction", tryBlock);
+    expect(tryBlock).toBeGreaterThanOrEqual(0);
+    expect(parseCall).toBeGreaterThan(tryBlock);
   });
 
   it("enforces the parsed priority-fee cap before signing", () => {
@@ -191,5 +193,33 @@ describe("sign-solana — blind signing fallback", () => {
     expect(helper).toContain("Broadcast Solana signing requests");
     expect(helper).toMatch(/completedResult\s*=\s*\{\s*txId,\s*signature:\s*result\.signature,/);
     expect(helper).toContain("returning completed result to prevent duplicate retry");
+  });
+});
+
+describe("sign-solana — v0 ALT & Jupiter swap wiring", () => {
+  it("resolves v0 address lookup tables exclusively server-side before parsing", () => {
+    const route = routeSlice();
+    const resolveCall = route.indexOf(
+      "const lookupTables = await resolveServerSolanaLookupTables(body.transaction, chainId)",
+    );
+    const parseCall = route.indexOf("parseSolanaTransaction(body.transaction, { lookupTables })");
+    expect(resolveCall).toBeGreaterThanOrEqual(0);
+    expect(parseCall).toBeGreaterThan(resolveCall);
+    // Caller payloads must never supply lookup tables directly.
+    expect(route).not.toContain("body.lookupTables");
+  });
+
+  it("re-resolves server-side lookup tables before validating queued parsed Solana approvals", () => {
+    expect(vaultSource).toContain("resolveServerSolanaLookupTables(\n        transactionRow.data");
+    expect(vaultSource).toContain("lookupTables?: Readonly<Record<string, readonly string[]>>");
+  });
+
+  it("binds decoded swap effects into GovernedSolanaParsedEffects", () => {
+    const start = vaultSource.indexOf("function solanaParsedEffects(");
+    const end = vaultSource.indexOf("function assertQueuedParsedSolanaIntent(", start);
+    const helper = vaultSource.slice(start, end);
+    expect(helper).toContain("derived.summary.swaps.length > 0");
+    expect(helper).toContain("minimumOutput: swap.minimumOutput");
+    expect(helper).toContain("slippageBps: swap.slippageBps");
   });
 });

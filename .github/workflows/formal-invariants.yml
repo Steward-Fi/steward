@@ -1,0 +1,56 @@
+name: Formal Invariants
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-invariants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: Formal gate (strict tools)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Spec drift checks walk git history back to each last_checked_sha.
+          fetch-depth: 0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.3"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build workspace dependencies for ITF replay
+        run: bunx turbo run build --filter=@stwd/shared --filter=@stwd/db --filter=@stwd/policy-engine --filter=@stwd/trade-sessions
+
+      - name: Install Quint Rust evaluator (v0.7.1)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p "$HOME/.quint/rust-evaluator-v0.7.1"
+          curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://github.com/quint-co/quint/releases/download/evaluator/v0.7.1/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C "$HOME/.quint/rust-evaluator-v0.7.1"
+          chmod +x "$HOME/.quint/rust-evaluator-v0.7.1/quint_evaluator"
+
+      - name: Run formal gate
+        run: bun run scripts/gate.ts --strict-tools --no-cache
+
+      - name: Verify gate receipt
+        if: always()
+        run: bun packages/invariants/src/trace-checker.ts gate .runs/gates/latest.json

@@ -1079,6 +1079,7 @@ policiesStandaloneRoutes.post("/simulate", async (c) => {
       recentTxCount1h: liveStats?.recentTxCount1h ?? 0,
       spentToday: liveStats?.spentToday ?? 0n,
       spentThisWeek: liveStats?.spentThisWeek ?? 0n,
+      solanaUsdHistory: liveStats?.solanaUsdHistory,
       additionalUsdSpentTodayMicros: liveStats?.additionalUsdSpentTodayMicros ?? 0n,
       additionalUsdSpentThisWeekMicros: liveStats?.additionalUsdSpentThisWeekMicros ?? 0n,
       priceOracle,

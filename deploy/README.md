@@ -62,6 +62,20 @@ docker compose up -d
 
 ---
 
+## Institutional Self-Hosting
+
+For a hardened, single-tenant-organization deployment (forced RLS, ACL Redis,
+non-root read-only API container, no default secrets), use
+`deploy/institutional/` and follow
+[`docs/runbooks/institutional-self-hosting.md`](../docs/runbooks/institutional-self-hosting.md).
+Gate every deploy with:
+
+```bash
+bun run packages/cli/src/index.ts doctor --institutional --env deploy/institutional/.env
+```
+
+---
+
 ## Development: Hot Reload
 
 Mounts your local source, skips Postgres (uses embedded PGLite), skips Redis (in-memory fallback). No rebuilds needed when editing source files.

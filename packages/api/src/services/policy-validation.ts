@@ -278,12 +278,23 @@ function validatePolicyConfig(policy: PolicyRule): string | null {
 
     case "contract-allowlist":
       if (
+        config.chainIds !== undefined &&
+        (!Array.isArray(config.chainIds) ||
+          !config.chainIds.every((id) => Number.isSafeInteger(id) && id > 0))
+      ) {
+        return "contract-allowlist.chainIds must contain positive integer chain IDs";
+      }
+      if (
         !Array.isArray(config.contracts) ||
         config.contracts.length === 0 ||
         !config.contracts.every((contract) => {
           if (
             !isPlainObject(contract) ||
             !isEvmAddress(contract.address) ||
+            (contract.chainId !== undefined &&
+              (typeof contract.chainId !== "number" ||
+                !Number.isSafeInteger(contract.chainId) ||
+                contract.chainId <= 0)) ||
             !Array.isArray(contract.selectors) ||
             contract.selectors.length === 0 ||
             !contract.selectors.every(isEvmSelector)
@@ -527,6 +538,20 @@ export function getPolicyRulesValidationError(policies: unknown[]): string | nul
       if (singletonTypes.has(policy.type)) return `Duplicate policy type "${policy.type}"`;
       singletonTypes.add(policy.type);
     }
+  }
+  const enabled = policies.filter(isPlainObject).filter((p) => p.enabled !== false);
+  if (
+    !enabled.some((p) => p.type === "allowed-chains") &&
+    enabled.some(
+      (p) =>
+        p.type === "contract-allowlist" &&
+        isPlainObject(p.config) &&
+        p.config.chainIds === undefined &&
+        Array.isArray(p.config.contracts) &&
+        p.config.contracts.some((c: unknown) => isPlainObject(c) && c.chainId === undefined),
+    )
+  ) {
+    console.warn("Contract allowlist contains an address without a chain scope");
   }
   return null;
 }
