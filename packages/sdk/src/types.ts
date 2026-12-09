@@ -1068,6 +1068,10 @@ export interface TenantEmbeddedWalletFeatureFlags {
 }
 
 export interface TenantFeatureFlags extends Record<string, unknown> {
+  walletTier?: "standard" | "institutional" | "non-exportable";
+  walletExportPolicy?: "allow" | "deny" | "audited-step-up";
+  requireDigestBoundStepUp?: boolean;
+  stepUpValueThresholdWei?: string;
   showFundingQR?: boolean;
   showTransactionHistory?: boolean;
   showSpendDashboard?: boolean;

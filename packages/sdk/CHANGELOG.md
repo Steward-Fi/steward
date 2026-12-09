@@ -17,6 +17,7 @@
 - `StewardClient`, `StewardAuth`, and `AgentClient` constructors now REJECT a plaintext non-loopback `baseUrl` (fail closed, SEC-048). These clients transmit platform keys, app secrets, bearer tokens, and HMAC-signed credentials, which must never travel cleartext off-loopback — the CLI has always enforced this. `http://localhost`/`127.0.0.1`/`[::1]` stay allowed for local development; operators on trusted private networks can opt out with the new `allowInsecureBaseUrl: true` config (warns loudly at construction). Previously-working insecure configs must pass the flag or switch to HTTPS.
 - `/accounts` and `/global-wallet` mutations are now HMAC-signed when `requestSigningSecret` is configured, aligning the request-signing prefix list with all eight other SDKs (SEC-049). Servers that enforce signatures on these routes previously saw unsigned mutations from this SDK.
 ### Added
+- Add typed institutional client namespaces on `StewardClient` (`safe`, `protectedSigners`, `applicationPrincipals`, and `hostedWallets`) plus `executionRef` / EIP-1559 custody extensions on `signTransaction`, `signTypedData`, and `signMessage`, with full bigint-safe JSON serialization and zero Node.js runtime imports.
 - Add the public `listAgentsPage({ limit, offset })` API with typed
   `{ agents, limit, offset }` metadata. The historical `listAgents()` and
   `getTransactionHistory()` array APIs now exhaust stable, bounded server pages
