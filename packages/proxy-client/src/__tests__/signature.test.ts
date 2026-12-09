@@ -82,7 +82,8 @@ describe("proxy-client signer golden vectors", () => {
       timestamp: "1751000000",
     });
     const lines = canonical.split("\n");
-    expect(lines[0]).toBe("steward-proxy-request-signature-v1");
+    expect(lines[0]).toBe("steward-proxy-request-signature-v2");
+    expect(lines[9]).toBe("proxy.test");
     expect(lines[1]).toBe("GET");
     expect(lines[2]).toBe("/openai/v1/models");
     expect(lines[3]).toBe("tenant-1");
@@ -95,7 +96,7 @@ describe("proxy-client signer golden vectors", () => {
     expect(lines[8]).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
   });
 
-  test("signature has v1= prefix and 64-hex body", async () => {
+  test("signature has v2= prefix and 64-hex body", async () => {
     const sig = await signProxyRequest(
       {
         method: "GET",
@@ -106,6 +107,6 @@ describe("proxy-client signer golden vectors", () => {
       },
       SECRET,
     );
-    expect(sig).toMatch(/^v1=[0-9a-f]{64}$/);
+    expect(sig).toMatch(/^v2=[0-9a-f]{64}$/);
   });
 });

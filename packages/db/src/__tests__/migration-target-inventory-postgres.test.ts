@@ -342,12 +342,11 @@ describeWithPostgres("migration target inventory (real Postgres)", () => {
       await target.client`DROP TABLE drizzle.__drizzle_migrations_plugin_capabilities`;
       const pluginMigrated = await runCapabilitiesMigrator(target.url);
       expect(pluginMigrated.exitCode, pluginMigrated.stderr || pluginMigrated.stdout).toBe(0);
-      const reconciliationEntry = pluginLedgerEntries("capabilities").at(-1)!;
-      await target.client`
-        DELETE FROM drizzle.__drizzle_migrations_plugin_capabilities
-        WHERE hash = ${reconciliationEntry.hash}
-          AND created_at = ${reconciliationEntry.createdAt}
-      `;
+      const entries = pluginLedgerEntries("capabilities");
+      const reconciliationEntry = entries[6];
+      // Reconstruct the real 0005 prefix, including its original CHECK.
+      await target.client`DELETE FROM drizzle.__drizzle_migrations_plugin_capabilities WHERE created_at >= ${reconciliationEntry.createdAt}`;
+      await target.client`ALTER TABLE public.capability_invocations DROP CONSTRAINT capability_invocations_reservation_decision_check, ADD CONSTRAINT capability_invocations_decision_check CHECK (decision IN ('allow','deny','approval','error'))`;
       const old0005FourPolicyPrefix = await runMigrator(target.url);
       expect(
         old0005FourPolicyPrefix.exitCode,
@@ -393,6 +392,22 @@ describeWithPostgres("migration target inventory (real Postgres)", () => {
         INSERT INTO drizzle.__drizzle_migrations_plugin_capabilities(hash, created_at)
         VALUES (${reconciliationEntry.hash}, ${reconciliationEntry.createdAt})
       `;
+      // Inspect the validating backend's actual relation locks before commit. A
+      // statement breakpoint alone does not release the replacement's exclusive lock.
+      await target.client`CREATE FUNCTION assert_validation_lock() RETURNS event_trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF current_query() ILIKE '%VALIDATE CONSTRAINT capability_invocations_reservation_decision_check%'
+             AND EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid()
+               AND relation = 'public.capability_invocations'::regclass AND mode = 'AccessExclusiveLock') THEN
+            RAISE EXCEPTION 'validation inherited exclusive lock';
+          END IF;
+        END $$`;
+      await target.client`CREATE EVENT TRIGGER inspect_validation_lock ON ddl_command_end WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION assert_validation_lock()`;
+      const upgraded = await runCapabilitiesMigrator(target.url);
+      expect(upgraded.exitCode, upgraded.stderr || upgraded.stdout).toBe(0);
+      await target.client`DROP EVENT TRIGGER inspect_validation_lock`;
+      await target.client`DROP FUNCTION assert_validation_lock()`;
+      expect((await runMigrator(target.url)).exitCode).toBe(0);
       await target.client`
         DROP POLICY steward_tenant_isolation ON public.capability_invocations
       `;

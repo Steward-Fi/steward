@@ -1,4 +1,16 @@
 export type {
+  BuildInstitutionalContractAllowlistInput,
+  DecodedInstitutionalCalldata,
+} from "./calldata-policy";
+export {
+  buildInstitutionalContractAllowlistRule,
+  decodeInstitutionalEvmCalldata,
+  ERC20_SELECTORS,
+  isUnlimitedApprovalAmount,
+  MAX_UINT256,
+  UNLIMITED_APPROVAL_THRESHOLD,
+} from "./calldata-policy";
+export type {
   CapabilityIntentCompositionEffect,
   CapabilityIntentCompositionResult,
   CapabilityIntentConfig,
@@ -88,6 +100,21 @@ export {
 } from "./policy-rule-registry";
 export type { ReputationInput } from "./reputation";
 export { calculateInternalReputation } from "./reputation";
+export type {
+  SignerCustody,
+  SignerIndependenceApproval,
+  SignerIndependenceConfig,
+  SignerIndependenceInput,
+  SignerIndependenceResult,
+  SignerIndependenceSigner,
+  SignerIndependenceViolation,
+  SignerIndependenceViolationCode,
+} from "./signer-independence";
+export {
+  evaluateSignerIndependence,
+  parseSignerIndependenceConfig,
+  SIGNER_INDEPENDENCE_RULE_TYPE,
+} from "./signer-independence";
 export type {
   EvaluationResult as TradeOrderEvaluationResult,
   TradeOrderEvaluation,

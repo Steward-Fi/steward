@@ -56,6 +56,8 @@ export const SENSITIVE_PATH_PREFIXES: readonly string[] = [
   "/dashboard",
   "/agent-enroll",
   "/v1/agent-enroll",
+  "/application-principals",
+  "/application",
 ];
 
 /**

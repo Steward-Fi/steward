@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Security
+- Enforce Solana mint allowlist and capability quota policy validation across plugin policy handling.
+
 ### Changed
 - Synchronize the mainline security and provider-action behavior into the develop release line.
 

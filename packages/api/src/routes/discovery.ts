@@ -8,7 +8,7 @@ import {
 } from "@stwd/auth";
 import { getDb, tenants } from "@stwd/db";
 import { eq } from "drizzle-orm";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 
 const IDENTITY_DISCOVERY_UNAVAILABLE = "Identity discovery unavailable";
 
@@ -33,10 +33,25 @@ function discoveryMetadata(requestUrl: string, tenantId?: string) {
     id_token_signing_alg_values_supported: isAsymmetricIdentityJwtConfigured()
       ? ["RS256", "ES256"]
       : ["HS256"],
-    response_types_supported: ["id_token"],
+    authorization_endpoint: `${baseUrl}/auth/oidc/authorize`,
+    token_endpoint: `${baseUrl}/auth/oidc/token`,
+    response_types_supported: ["code", "id_token"],
+    grant_types_supported: ["authorization_code"],
+    // S256 only: "plain" PKCE is deliberately never advertised or accepted.
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: ["none"],
+    scopes_supported: ["openid", "email", "profile"],
     subject_types_supported: ["public"],
     claims_supported: [
       "sub",
+      "aud",
+      "iss",
+      "exp",
+      "iat",
+      "nonce",
+      "auth_time",
+      "amr",
+      "tenant_id",
       "userId",
       "tenantId",
       "email",
@@ -54,6 +69,19 @@ function discoveryMetadata(requestUrl: string, tenantId?: string) {
 
 export const identityDiscoveryRoutes = new Hono();
 
+async function jwksResponse(c: Context) {
+  try {
+    const jwks = await getIdentityJwks();
+    c.header("Cache-Control", "public, max-age=300");
+    return c.json(jwks);
+  } catch (error) {
+    if (error instanceof IdentityJwtConfigurationError) {
+      return c.json({ ok: false, error: IDENTITY_DISCOVERY_UNAVAILABLE }, 503);
+    }
+    throw error;
+  }
+}
+
 async function tenantExists(tenantId: string): Promise<boolean> {
   const [row] = await getDb()
     .select({ id: tenants.id })
@@ -63,10 +91,7 @@ async function tenantExists(tenantId: string): Promise<boolean> {
   return Boolean(row);
 }
 
-identityDiscoveryRoutes.get("/.well-known/jwks.json", async (c) => {
-  c.header("Cache-Control", "public, max-age=300");
-  return c.json(await getIdentityJwks());
-});
+identityDiscoveryRoutes.get("/.well-known/jwks.json", (c) => jwksResponse(c));
 
 identityDiscoveryRoutes.get("/.well-known/openid-configuration", async (c) => {
   c.header("Cache-Control", "public, max-age=300");
@@ -92,8 +117,7 @@ identityDiscoveryRoutes.get("/tenants/:tenantId/.well-known/jwks.json", async (c
   if (!(await tenantExists(tenantId))) {
     return c.json({ ok: false, error: "Tenant not found" }, 404);
   }
-  c.header("Cache-Control", "public, max-age=300");
-  return c.json(await getIdentityJwks());
+  return jwksResponse(c);
 });
 
 identityDiscoveryRoutes.get("/tenants/:tenantId/.well-known/openid-configuration", async (c) => {

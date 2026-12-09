@@ -45,6 +45,18 @@ export const EXPECTED_PUBLIC_RELATIONS = [
   },
   {
     "policy_group": "core",
+    "relation_name": "application_principals",
+    "relation_kind": "r",
+    "partition_parents": ""
+  },
+  {
+    "policy_group": "core",
+    "relation_name": "application_proposals",
+    "relation_kind": "r",
+    "partition_parents": ""
+  },
+  {
+    "policy_group": "core",
     "relation_name": "approval_queue",
     "relation_kind": "r",
     "partition_parents": ""
@@ -357,6 +369,18 @@ export const EXPECTED_PUBLIC_RELATIONS = [
   },
   {
     "policy_group": "core",
+    "relation_name": "safe_accounts",
+    "relation_kind": "r",
+    "partition_parents": ""
+  },
+  {
+    "policy_group": "core",
+    "relation_name": "safe_proposals",
+    "relation_kind": "r",
+    "partition_parents": ""
+  },
+  {
+    "policy_group": "core",
     "relation_name": "secret_routes",
     "relation_kind": "r",
     "partition_parents": ""
@@ -585,6 +609,26 @@ export const EXPECTED_RLS_POLICY_DEFINITIONS = [
   {
     "policy_group": "core",
     "relation_name": "agents",
+    "policy_name": "steward_tenant_isolation",
+    "command": "*",
+    "permissive": true,
+    "roles": "PUBLIC",
+    "using_expression": "((tenant_id)::text = steward_rls.tenant_id())",
+    "check_expression": "((tenant_id)::text = steward_rls.tenant_id())"
+  },
+  {
+    "policy_group": "core",
+    "relation_name": "application_principals",
+    "policy_name": "steward_tenant_isolation",
+    "command": "*",
+    "permissive": true,
+    "roles": "PUBLIC",
+    "using_expression": "((tenant_id)::text = steward_rls.tenant_id())",
+    "check_expression": "((tenant_id)::text = steward_rls.tenant_id())"
+  },
+  {
+    "policy_group": "core",
+    "relation_name": "application_proposals",
     "policy_name": "steward_tenant_isolation",
     "command": "*",
     "permissive": true,
@@ -1121,6 +1165,26 @@ export const EXPECTED_RLS_POLICY_DEFINITIONS = [
     "roles": "PUBLIC",
     "using_expression": "(EXISTS ( SELECT 1\n   FROM agents parent\n  WHERE (((parent.id)::text = (reputation_cache.agent_id)::text) AND ((parent.tenant_id)::text = steward_rls.tenant_id()))))",
     "check_expression": "(EXISTS ( SELECT 1\n   FROM agents parent\n  WHERE (((parent.id)::text = (reputation_cache.agent_id)::text) AND ((parent.tenant_id)::text = steward_rls.tenant_id()))))"
+  },
+  {
+    "policy_group": "core",
+    "relation_name": "safe_accounts",
+    "policy_name": "steward_tenant_isolation",
+    "command": "*",
+    "permissive": true,
+    "roles": "PUBLIC",
+    "using_expression": "((tenant_id)::text = steward_rls.tenant_id())",
+    "check_expression": "((tenant_id)::text = steward_rls.tenant_id())"
+  },
+  {
+    "policy_group": "core",
+    "relation_name": "safe_proposals",
+    "policy_name": "steward_tenant_isolation",
+    "command": "*",
+    "permissive": true,
+    "roles": "PUBLIC",
+    "using_expression": "((tenant_id)::text = steward_rls.tenant_id())",
+    "check_expression": "((tenant_id)::text = steward_rls.tenant_id())"
   },
   {
     "policy_group": "core",

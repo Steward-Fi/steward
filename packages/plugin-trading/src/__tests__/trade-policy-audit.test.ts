@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, mock, setDefaultTimeout } from "bun:test";
 import {
+  __resetAuditHmacKeyCacheForTests,
   agents,
   agentWallets,
   auditEvents,
@@ -32,6 +33,10 @@ afterAll(async () => {
   globalThis.fetch = originalFetch;
   await closeDb();
   delete process.env.STEWARD_AUDIT_HMAC_KEY;
+  // The audit HMAC key is memoized process-wide. Drop it with the env var so a
+  // later test file in the same bun process does not sign or verify its audit
+  // chain with this file's key.
+  __resetAuditHmacKeyCacheForTests();
 });
 
 describe("trade policy audit", () => {

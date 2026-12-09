@@ -38,6 +38,14 @@ export type VerifiedAgentPrincipal = {
   authnMethod: "agent-jwt-rs256";
 };
 
+export type ApplicationPrincipalContext = {
+  id: string;
+  tenantId: string;
+  name: string;
+  allowedAgentIds: readonly string[];
+  allowedChainIds: readonly number[];
+};
+
 export type AppVariables = {
   tenant: Tenant;
   tenantConfig: TenantConfig;
@@ -55,13 +63,19 @@ export type AppVariables = {
    * immutable actor; provider authority is NOT derived from its `scopes`.
    */
   verifiedAgentPrincipal?: VerifiedAgentPrincipal;
+  /**
+   * Set ONLY by the application-principal (`apk_`) authenticator after
+   * constant-time hash verification against `application_principals`.
+   */
+  applicationPrincipal?: ApplicationPrincipalContext;
   authType?:
     | "api-key"
     | "app-secret"
     | "session-jwt"
     | "agent-token"
     | "dashboard-jwt"
-    | "platform";
+    | "platform"
+    | "application-principal";
   requestSignatureVerified?: boolean;
   requestId?: string;
   platformKeyHash?: string;
