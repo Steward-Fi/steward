@@ -384,6 +384,8 @@ async function assertExactMigrationObjectInventory(db: MigrationQueryExecutor): 
         ('public', 'refresh_tokens', 'r'),
         ('public', 'registry_index', 'r'),
         ('public', 'reputation_cache', 'r'),
+        ('public', 'safe_accounts', 'r'),
+        ('public', 'safe_proposals', 'r'),
         ('public', 'secret_routes', 'r'),
         ('public', 'secrets', 'r'),
         ('public', 'session_signers', 'r'),
