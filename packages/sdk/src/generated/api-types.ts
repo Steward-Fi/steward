@@ -2182,6 +2182,473 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/auth/oidc/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Issue an OIDC authorization code (Authorization Code + S256 PKCE)
+         * @description Requires an authenticated Steward session; codes are never minted for anonymous callers. Validates client_id against STEWARD_OIDC_CLIENTS, requires an exact-match registered redirect_uri (no prefix matching or open redirects), response_type=code, code_challenge_method=S256 (plain is rejected) and a 43-128 char base64url code_challenge. Stores a hashed, single-use, 120-second authorization code bound to the user, tenant, client, redirect URI, challenge, nonce, scope, auth_time and amr.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    client_id?: string;
+                    redirect_uri?: string;
+                    response_type?: "code";
+                    code_challenge?: string;
+                    code_challenge_method?: "S256";
+                    scope?: string;
+                    state?: string;
+                    nonce?: string;
+                    response_mode?: "json" | "redirect";
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description JSON response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: true;
+                            code: string;
+                            state?: string;
+                            redirect_uri: string;
+                            redirect_to: string;
+                            expires_in: number;
+                        };
+                    };
+                };
+                /** @description Redirect to the registered redirect_uri with code and state */
+                302: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description JSON response */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        /**
+         * Issue an OIDC authorization code (Authorization Code + S256 PKCE)
+         * @description Requires an authenticated Steward session; codes are never minted for anonymous callers. Validates client_id against STEWARD_OIDC_CLIENTS, requires an exact-match registered redirect_uri (no prefix matching or open redirects), response_type=code, code_challenge_method=S256 (plain is rejected) and a 43-128 char base64url code_challenge. Stores a hashed, single-use, 120-second authorization code bound to the user, tenant, client, redirect URI, challenge, nonce, scope, auth_time and amr.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Unix seconds, Unix milliseconds, or HTTP/ISO timestamp. Sensitive mutating routes require this or X-Steward-Request-Expires-At when request-expiry or request signatures are enforced. */
+                    "X-Steward-Request-Timestamp"?: string;
+                    /** @description Unix seconds, Unix milliseconds, or HTTP/ISO expiry time. Sensitive mutating routes require this or X-Steward-Request-Timestamp when request-expiry or request signatures are enforced. */
+                    "X-Steward-Request-Expires-At"?: string;
+                    /** @description Authorization signature for sensitive mutating routes when STEWARD_REQUIRE_AUTH_SIGNATURE=true or production enforcement is enabled. Use v1=<hmac-sha256> or p256=<signature>. */
+                    "X-Steward-Signature"?: string;
+                    /** @description Tenant request-signing key id used to select a managed HMAC signing key. Required when signing with a managed tenant key; omit only for static or app-client signing secrets. */
+                    "X-Steward-Signing-Key-Id"?: string;
+                    /** @description Required for signed sensitive requests and recommended for all sensitive mutating requests. Replays are scoped to authenticated or explicitly signed contexts. */
+                    "Idempotency-Key"?: string;
+                };
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        client_id: string;
+                        redirect_uri: string;
+                        /** @enum {string} */
+                        response_type: "code";
+                        code_challenge: string;
+                        /** @enum {string} */
+                        code_challenge_method: "S256";
+                        scope?: string;
+                        state?: string;
+                        nonce?: string;
+                        /** @enum {string} */
+                        response_mode?: "json" | "redirect";
+                    };
+                    "application/x-www-form-urlencoded": {
+                        client_id: string;
+                        redirect_uri: string;
+                        /** @enum {string} */
+                        response_type: "code";
+                        code_challenge: string;
+                        /** @enum {string} */
+                        code_challenge_method: "S256";
+                        scope?: string;
+                        state?: string;
+                        nonce?: string;
+                        /** @enum {string} */
+                        response_mode?: "json" | "redirect";
+                    };
+                };
+            };
+            responses: {
+                /** @description JSON response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: true;
+                            code: string;
+                            state?: string;
+                            redirect_uri: string;
+                            redirect_to: string;
+                            expires_in: number;
+                        };
+                    };
+                };
+                /** @description Redirect to the registered redirect_uri with code and state */
+                302: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description JSON response */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                408: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/auth/oidc/token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Redeem an OIDC authorization code with a PKCE code_verifier
+         * @description Public-client token endpoint (token_endpoint_auth_method=none). Atomically consumes the single-use code before any validation so replays fail closed, requires exact client_id and redirect_uri matches, verifies BASE64URL(SHA256(code_verifier)) against the stored S256 challenge in constant time, and returns no-store RS256/ES256 id_token and access_token with aud=client_id, verifiable via /.well-known/jwks.json.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Unix seconds, Unix milliseconds, or HTTP/ISO timestamp. Sensitive mutating routes require this or X-Steward-Request-Expires-At when request-expiry or request signatures are enforced. */
+                    "X-Steward-Request-Timestamp"?: string;
+                    /** @description Unix seconds, Unix milliseconds, or HTTP/ISO expiry time. Sensitive mutating routes require this or X-Steward-Request-Timestamp when request-expiry or request signatures are enforced. */
+                    "X-Steward-Request-Expires-At"?: string;
+                    /** @description Authorization signature for sensitive mutating routes when STEWARD_REQUIRE_AUTH_SIGNATURE=true or production enforcement is enabled. Use v1=<hmac-sha256> or p256=<signature>. */
+                    "X-Steward-Signature"?: string;
+                    /** @description Tenant request-signing key id used to select a managed HMAC signing key. Required when signing with a managed tenant key; omit only for static or app-client signing secrets. */
+                    "X-Steward-Signing-Key-Id"?: string;
+                    /** @description Required for signed sensitive requests and recommended for all sensitive mutating requests. Replays are scoped to authenticated or explicitly signed contexts. */
+                    "Idempotency-Key"?: string;
+                };
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/x-www-form-urlencoded": {
+                        /** @enum {string} */
+                        grant_type: "authorization_code";
+                        code: string;
+                        redirect_uri: string;
+                        client_id: string;
+                        code_verifier: string;
+                    };
+                    "application/json": {
+                        /** @enum {string} */
+                        grant_type: "authorization_code";
+                        code: string;
+                        redirect_uri: string;
+                        client_id: string;
+                        code_verifier: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description JSON response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            access_token: string;
+                            /** @constant */
+                            token_type: "Bearer";
+                            expires_in: number;
+                            id_token: string;
+                            scope?: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                408: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/auth/logout": {
         parameters: {
             query?: never;

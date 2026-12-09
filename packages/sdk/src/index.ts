@@ -160,6 +160,21 @@ export {
   StewardApiError,
   StewardClient,
 } from "./client.ts";
+export {
+  computeS256CodeChallenge,
+  createStewardAuth,
+  generateOidcRandomValue,
+  generatePkcePair,
+  type PkcePair,
+  type StewardAuth as StewardOidcAuth,
+  type StewardAuthenticateResult,
+  StewardAuthMiddlewareError,
+  type StewardAuthMiddlewareOptions,
+  type StewardIdTokenClaims,
+  type StewardTokenResponse,
+  stewardAuth,
+  withStewardAuth,
+} from "./steward-auth-middleware.ts";
 // v0.4.0 - Tenant config, dashboard, approvals, webhooks
 export type {
   AgentAccountCapability,

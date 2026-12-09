@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added (OIDC relying party)
+- `createStewardAuth()` / `stewardAuth()`: drop-in, runtime-neutral (Fetch + WebCrypto + `jose`, no `node:*`) OIDC relying-party helpers for Cloudflare Workers, Bun, Node 20+, and Hono. Includes `generatePkcePair()` (S256 only), `buildAuthorizationUrl()`, `exchangeCode()` (state + nonce checks), `verifyIdToken()` with bounded JWKS caching and a single rate-limited refresh on an unknown `kid` (seamless overlapping key rotation), strict `iss` and `aud === clientId` enforcement, `authenticateRequest(Request)`, and the `withStewardAuth()` Fetch-handler wrapper.
+- `jose` moved from `devDependencies` to `dependencies` (required at runtime by the middleware).
+
 ### Security (BREAKING)
 - `authProxyUrl` now enforces its documented same-origin, credential-free URL contract, refuses redirects, and rejects protocol-relative/query/fragment destinations before any refresh token can be deposited.
 - Production auth-proxy custody now uses a `__Host-` refresh cookie, preventing sibling subdomains from shadowing the host-only session with a parent-domain cookie.

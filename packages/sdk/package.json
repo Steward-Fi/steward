@@ -44,10 +44,10 @@
     "registry": "https://registry.npmjs.org/"
   },
   "dependencies": {
-    "bs58": "^6.0.0"
+    "bs58": "^6.0.0",
+    "jose": "^6.2.1"
   },
   "devDependencies": {
-    "@simplewebauthn/browser": "^13.0.0",
-    "jose": "^6.2.1"
+    "@simplewebauthn/browser": "^13.0.0"
   }
 }
