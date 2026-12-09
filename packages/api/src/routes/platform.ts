@@ -13,6 +13,7 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 import {
+  emailCallbackConfigError,
   generateApiKey,
   hashSha256Hex,
   hasPlatformScope,
@@ -95,7 +96,6 @@ import {
   setNoStoreHeaders,
 } from "../services/context";
 import { normalizeGasSpendQuery, querySponsoredGasSpend } from "../services/gas-sponsorship";
-import { isSafeMagicLinkBaseUrl, isSafeMagicLinkCallbackPath } from "../services/magic-link-url";
 import { normalizeOidcProviders } from "../services/oidc-provider-config";
 import {
   withPlatformAuthorityDatabase,
@@ -1453,6 +1453,8 @@ platform.get("/tenants/:id", async (c) => {
  * {{placeholder}} substitution (see TenantEmailConfig.templates); pass
  * `templates: null` to clear them.
  */
+class EmailCallbackConfigRejected extends Error {}
+
 platform.patch("/tenants/:tenantId/email-config", async (c) => {
   const scopeResponse = requirePlatformRouteScope(c, "platform:tenant-email-config:write");
   if (scopeResponse) return scopeResponse;
@@ -1544,29 +1546,13 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
     );
   }
 
-  // The magic link carries a login token in its query string and is built as
-  // `new URL(callbackPath, baseUrl)`, so both fields are validated in the
-  // exact (trimmed) form that is persisted.
-  if (body.magicLinkBaseUrl && !isSafeMagicLinkBaseUrl(body.magicLinkBaseUrl.trim())) {
+  // One canonical check (shared with the send path in @stwd/auth): exact
+  // https origin, canonical root-relative path, resolved link stays on the
+  // origin. Values are validated exactly as they will be stored.
+  const callbackError = emailCallbackConfigError(body.magicLinkBaseUrl, body.magicLinkCallbackPath);
+  if (callbackError) {
     return c.json<ApiResponse>(
-      {
-        ok: false,
-        error:
-          "magicLinkBaseUrl must be an absolute HTTP(S) origin without credentials, path, query, or fragment",
-      },
-      400,
-    );
-  }
-  if (
-    body.magicLinkCallbackPath &&
-    !isSafeMagicLinkCallbackPath(body.magicLinkCallbackPath.trim())
-  ) {
-    return c.json<ApiResponse>(
-      {
-        ok: false,
-        error:
-          "magicLinkCallbackPath must be a root-relative path that stays on the magic-link origin",
-      },
+      { ok: false, error: `Invalid magic-link callback: ${callbackError}` },
       400,
     );
   }
@@ -1590,9 +1576,9 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
         ...(body.brandName ? { brandName: body.brandName.trim() } : {}),
         ...(body.templateId ? { templateId: body.templateId.trim() } : {}),
         ...(body.subjectOverride ? { subjectOverride: body.subjectOverride.trim() } : {}),
-        ...(body.magicLinkBaseUrl ? { magicLinkBaseUrl: body.magicLinkBaseUrl.trim() } : {}),
+        ...(body.magicLinkBaseUrl ? { magicLinkBaseUrl: body.magicLinkBaseUrl } : {}),
         ...(body.magicLinkCallbackPath
-          ? { magicLinkCallbackPath: body.magicLinkCallbackPath.trim() }
+          ? { magicLinkCallbackPath: body.magicLinkCallbackPath }
           : {}),
         ...templatesPatch,
       };
@@ -1610,52 +1596,71 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
     ...auditCtx(c),
   });
 
-  const emailConfig = await withTenantAuditedTransaction(
-    tenantId,
-    async (txRaw, appendRequiredAudit) => {
-      const tx = txRaw as typeof db;
-      const [lockedConfig] = await tx
-        .select({ emailConfig: tenantConfigs.emailConfig })
-        .from(tenantConfigs)
-        .where(eq(tenantConfigs.tenantId, tenantId))
-        .for("update");
-      const nextEmailConfig = replacementEmailConfig ?? {
-        // Re-read while locked so a template-only PATCH merges over the
-        // authoritative committed config without clobbering concurrent fields.
-        ...(lockedConfig?.emailConfig ?? {}),
-        ...(body.replyTo ? { replyTo: body.replyTo.trim() } : {}),
-        ...(body.brandName ? { brandName: body.brandName.trim() } : {}),
-        ...(body.templateId ? { templateId: body.templateId.trim() } : {}),
-        ...(body.subjectOverride ? { subjectOverride: body.subjectOverride.trim() } : {}),
-        ...(body.magicLinkBaseUrl ? { magicLinkBaseUrl: body.magicLinkBaseUrl.trim() } : {}),
-        ...(body.magicLinkCallbackPath
-          ? { magicLinkCallbackPath: body.magicLinkCallbackPath.trim() }
-          : {}),
-        ...templatesPatch,
-      };
-      const [updated] = await tx
-        .insert(tenantConfigs)
-        .values({ tenantId, emailConfig: nextEmailConfig })
-        .onConflictDoUpdate({
-          target: tenantConfigs.tenantId,
-          set: { emailConfig: nextEmailConfig, updatedAt: new Date() },
-        })
-        .returning({ emailConfig: tenantConfigs.emailConfig });
-      await appendRequiredAudit({
-        tenantId,
-        actorType: "platform",
-        action: "tenant.email_config.update",
-        resourceType: "tenant",
-        resourceId: tenantId,
-        metadata: {
-          from: nextEmailConfig.from,
-          hasReplyTo: Boolean(nextEmailConfig.replyTo),
-        },
-        ...auditCtx(c),
-      });
-      return updated?.emailConfig ?? nextEmailConfig;
-    },
-  );
+  let emailConfig: TenantEmailConfig;
+  try {
+    emailConfig = await withTenantAuditedTransaction(
+      tenantId,
+      async (txRaw, appendRequiredAudit) => {
+        const tx = txRaw as typeof db;
+        const [lockedConfig] = await tx
+          .select({ emailConfig: tenantConfigs.emailConfig })
+          .from(tenantConfigs)
+          .where(eq(tenantConfigs.tenantId, tenantId))
+          .for("update");
+        const nextEmailConfig = replacementEmailConfig ?? {
+          // Re-read while locked so a template-only PATCH merges over the
+          // authoritative committed config without clobbering concurrent fields.
+          ...(lockedConfig?.emailConfig ?? {}),
+          ...(body.replyTo ? { replyTo: body.replyTo.trim() } : {}),
+          ...(body.brandName ? { brandName: body.brandName.trim() } : {}),
+          ...(body.templateId ? { templateId: body.templateId.trim() } : {}),
+          ...(body.subjectOverride ? { subjectOverride: body.subjectOverride.trim() } : {}),
+          ...(body.magicLinkBaseUrl ? { magicLinkBaseUrl: body.magicLinkBaseUrl } : {}),
+          ...(body.magicLinkCallbackPath
+            ? { magicLinkCallbackPath: body.magicLinkCallbackPath }
+            : {}),
+          ...templatesPatch,
+        };
+        // The merged result is what links are built from; check the pair.
+        const mergedCallbackError = nextEmailConfig.magicLinkBaseUrl
+          ? emailCallbackConfigError(
+              nextEmailConfig.magicLinkBaseUrl,
+              nextEmailConfig.magicLinkCallbackPath ?? "/auth/email/verify",
+            )
+          : null;
+        if (mergedCallbackError) throw new EmailCallbackConfigRejected(mergedCallbackError);
+        const [updated] = await tx
+          .insert(tenantConfigs)
+          .values({ tenantId, emailConfig: nextEmailConfig })
+          .onConflictDoUpdate({
+            target: tenantConfigs.tenantId,
+            set: { emailConfig: nextEmailConfig, updatedAt: new Date() },
+          })
+          .returning({ emailConfig: tenantConfigs.emailConfig });
+        await appendRequiredAudit({
+          tenantId,
+          actorType: "platform",
+          action: "tenant.email_config.update",
+          resourceType: "tenant",
+          resourceId: tenantId,
+          metadata: {
+            from: nextEmailConfig.from,
+            hasReplyTo: Boolean(nextEmailConfig.replyTo),
+          },
+          ...auditCtx(c),
+        });
+        return updated?.emailConfig ?? nextEmailConfig;
+      },
+    );
+  } catch (error) {
+    if (error instanceof EmailCallbackConfigRejected) {
+      return c.json<ApiResponse>(
+        { ok: false, error: `Invalid magic-link callback: ${error.message}` },
+        400,
+      );
+    }
+    throw error;
+  }
 
   // The audited helper may be a savepoint inside the middleware-owned tenant
   // transaction. Retire request-local authority only after that outer commit.

@@ -123,8 +123,8 @@ export const capabilityInvocations = pgTable(
   },
   (table) => ({
     decisionCheck: check(
-      "capability_invocations_decision_check",
-      sql`${table.decision} IN ('allow','deny','approval','error')`,
+      "capability_invocations_reservation_decision_check",
+      sql`${table.decision} IN ('reserved','allow','deny','approval','error','dispatch_error')`,
     ),
     // the rate-limit + audit read path: this agent's rows for a capability in a
     // time window. (agent_id, capability_id, created_at) covers the count query.

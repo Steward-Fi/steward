@@ -2,6 +2,7 @@ import { createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 
+import { emailCallbackConfigError, resolveEmailCallbackUrl } from "./callback-url";
 import { hashSha256Hex } from "./crypto";
 import type { EmailDeliveryReceipt, EmailProvider } from "./email-provider";
 import {
@@ -40,6 +41,13 @@ export interface EmailAuthConfig {
   deliveryTimeoutMs?: number;
   /** Path that receives the magic-link callback. Default: "/auth/callback/email" */
   callbackPath?: string;
+  /**
+   * Hold `baseUrl` to an https origin. Set for tenant-supplied link config.
+   * When false (default) an operator-supplied `http:` origin is accepted.
+   * Either way the link must resolve to a canonical path on `baseUrl`'s origin
+   * or magic links and invitations are refused.
+   */
+  requireHttpsCallbackOrigin?: boolean;
   /**
    * Optional external TokenStore to use for magic-link tokens.
    * Defaults to a fresh TokenStore backed by in-memory storage.
@@ -117,9 +125,10 @@ function buildMagicLink(
   callbackPath: string,
   token: string,
   email: string,
-  tenantId?: string,
+  tenantId: string | undefined,
+  allowHttp: boolean,
 ): string {
-  const url = new URL(callbackPath, baseUrl);
+  const url = resolveEmailCallbackUrl(baseUrl, callbackPath, { allowHttp });
   url.searchParams.set("token", token);
   url.searchParams.set("email", email);
   // Carry the tenant so GET /auth/callback/email resolves the SAME tenant the
@@ -137,8 +146,9 @@ function buildInvitationLink(
   token: string,
   tenantId: string,
   email: string,
+  allowHttp: boolean,
 ): string {
-  const url = new URL(acceptPath, baseUrl);
+  const url = resolveEmailCallbackUrl(baseUrl, acceptPath, { allowHttp });
   url.searchParams.set("tenantId", tenantId);
   url.searchParams.set("token", token);
   url.searchParams.set("email", email);
@@ -448,6 +458,7 @@ export class EmailAuth {
   private tokenStore: TokenStore;
   private baseUrl: string;
   private callbackPath: string;
+  private allowHttpCallbackOrigin: boolean;
   private tokenTtlMs: number;
   private deliveryTimeoutMs: number;
   private from: string;
@@ -469,6 +480,7 @@ export class EmailAuth {
     this.from = config.from;
     this.baseUrl = config.baseUrl.replace(/\/$/, ""); // strip trailing slash
     this.callbackPath = config.callbackPath ?? DEFAULT_CALLBACK;
+    this.allowHttpCallbackOrigin = config.requireHttpsCallbackOrigin !== true;
     this.tokenTtlMs = config.tokenTtlMs ?? DEFAULT_TTL_MS;
     this.deliveryTimeoutMs = config.deliveryTimeoutMs ?? DEFAULT_DELIVERY_TIMEOUT_MS;
     if (
@@ -539,6 +551,20 @@ export class EmailAuth {
   private assertDeliveryConfigured(): void {
     if (this.deliveryNotConfigured) {
       throw new EmailDeliveryNotConfiguredError();
+    }
+  }
+
+  /**
+   * Refuse to issue a link credential when the configured link would not land
+   * on the configured origin. Checked before any challenge is stored.
+   */
+  private assertLinkConfigured(path: string): void {
+    const error = emailCallbackConfigError(this.baseUrl, path, {
+      allowHttp: this.allowHttpCallbackOrigin,
+    });
+    if (error) {
+      console.error(`[steward:email] refusing to send link email: ${error}`);
+      throw new EmailDeliveryNotConfiguredError("Email link callback is misconfigured");
     }
   }
 
@@ -674,6 +700,7 @@ export class EmailAuth {
     context: { tenantId?: string } = {},
   ): Promise<{ tokenHash: string; expiresAt: Date; challengeId: string; pollSecret: string }> {
     this.assertDeliveryConfigured();
+    this.assertLinkConfigured(this.callbackPath);
     email = email.toLowerCase().trim();
     const token = generateToken();
     const tokenHash = hashToken(token);
@@ -728,6 +755,7 @@ export class EmailAuth {
       token,
       email,
       context.tenantId,
+      this.allowHttpCallbackOrigin,
     );
     const rendered = this.templateRenderer(this.templateId, {
       magicLink,
@@ -1025,12 +1053,15 @@ export class EmailAuth {
 
   async sendTenantInvitation(email: string, context: TenantInvitationEmailContext): Promise<void> {
     this.assertDeliveryConfigured();
+    const acceptPath = context.acceptPath ?? "/accept-invitation";
+    this.assertLinkConfigured(acceptPath);
     const acceptLink = buildInvitationLink(
       this.baseUrl,
-      context.acceptPath ?? "/accept-invitation",
+      acceptPath,
       context.token,
       context.tenantId,
       email,
+      this.allowHttpCallbackOrigin,
     );
     const expiresAt = context.expiresAt.toISOString();
     const tenantLabel = context.tenantName || context.tenantId;

@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { ApiError, type StewardApiClient } from "../api";
 import { runDoctor } from "../doctor";
 import { describeSecret } from "../format";
+import { INSTITUTIONAL_ENV_KEYS } from "../institutional";
 
 // runDoctor deliberately lets the real process env override the .env file
 // ({ ...parseEnv(envPath), ...process.env }). These tests assert on exact
@@ -368,5 +369,365 @@ describe("operator-integrity diagnostics", () => {
       expect(result.checks.find((check) => check.name === name)?.ok).toBe(false);
     }
     expect(result.ok).toBe(false);
+  });
+});
+
+// ─── steward doctor --institutional ────────────────────────────────────────
+
+describe("steward doctor --institutional", () => {
+  const scrubbed = new Map<string, string | undefined>();
+  beforeAll(() => {
+    const keys = new Set<string>([...INSTITUTIONAL_ENV_KEYS, ...DOCTOR_ENV_KEYS]);
+    for (const key of Object.keys(process.env)) {
+      if (/^(STEWARD_EVM_RPC_URL_|SIWE_RPC_)/.test(key)) keys.add(key);
+    }
+    for (const key of keys) {
+      scrubbed.set(key, process.env[key]);
+      delete process.env[key];
+    }
+  });
+  afterAll(() => {
+    for (const [key, value] of scrubbed) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  function strongSecret(): string {
+    return randomBytes(32).toString("base64url");
+  }
+
+  function goodEnv(): Record<string, string> {
+    return {
+      NODE_ENV: "production",
+      DATABASE_URL: "postgresql://steward_app:pw@postgres:5432/steward?sslmode=verify-full",
+      STEWARD_MASTER_PASSWORD: strongSecret(),
+      STEWARD_JWT_SECRET: strongSecret(),
+      STEWARD_EMAIL_CODE_SECRET: strongSecret(),
+      STEWARD_EXECUTION_AUTH_SECRET: strongSecret(),
+      STEWARD_KDF_SALT: randomBytes(16).toString("hex"),
+      STEWARD_AUDIT_HMAC_KEY: strongSecret(),
+      STEWARD_AUDIT_SIGNING_KEY: randomBytes(32).toString("hex"),
+      APP_URL: "https://wallet.institution.test",
+      PASSKEY_ORIGIN: "https://wallet.institution.test",
+      PASSKEY_ALLOWED_ORIGINS: "https://wallet.institution.test,https://ops.institution.test",
+      STEWARD_INSTITUTIONAL_JWT_ALG: "RS256",
+      STEWARD_IDENTITY_JWT_ALG: "RS256",
+      STEWARD_IDENTITY_JWT_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----fake-----END PRIVATE KEY-----",
+      STEWARD_IDENTITY_JWT_KID: "2026-01",
+      STEWARD_IDENTITY_JWT_ISSUER: "https://steward.institution.test",
+      STEWARD_IDENTITY_JWT_AUDIENCE: "institution-api",
+      STEWARD_REPLICA_COUNT: "3",
+      REDIS_URL: "rediss://redis.internal:6380",
+      RPC_URL: "https://eth.rpc.institution.test",
+      STEWARD_EVM_RPC_URL_8453: "https://base.rpc.institution.test",
+    };
+  }
+
+  function without(env: Record<string, string>, ...keys: string[]): Record<string, string> {
+    const copy = { ...env };
+    for (const key of keys) delete copy[key];
+    return copy;
+  }
+
+  function writeEnv(dir: string, env: Record<string, string>): string {
+    const envPath = join(dir, ".env");
+    const body = Object.entries(env)
+      .map(([key, value]) => `${key}=${value}`)
+      .join("\n");
+    writeFileSync(envPath, `${body}\n`);
+    return envPath;
+  }
+
+  async function run(env: Record<string, string>, extra: { strict?: boolean } = {}) {
+    const dir = mkdtempSync(join(tmpdir(), "steward-doctor-inst-"));
+    try {
+      const envPath = writeEnv(dir, env);
+      let apiCalls = 0;
+      const api = {
+        baseUrl: "http://stub.local",
+        request: async (method: string, path: string) => {
+          apiCalls += 1;
+          return stubApi().request(method, path);
+        },
+      } as unknown as StewardApiClient;
+      const result = await runDoctor({ envPath, api, institutional: true, ...extra });
+      return { ...result, apiCalls };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  type Check = { name: string; ok: boolean; detail: string; warning?: boolean };
+  function check(result: { checks: Check[] }, name: string): Check {
+    const found = result.checks.find((entry) => entry.name === name);
+    if (!found) throw new Error(`missing check ${name}`);
+    return found;
+  }
+  async function okOf(env: Record<string, string>, name: string): Promise<boolean> {
+    return check(await run(env), name).ok;
+  }
+
+  test("a fully hardened RS256 env passes every check without contacting the API", async () => {
+    const result = await run(goodEnv());
+    expect(result.checks.filter((entry) => !entry.ok).map((entry) => entry.name)).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(result.apiCalls).toBe(0);
+  });
+
+  test("--institutional --strict also runs the live probes", async () => {
+    const result = await run(goodEnv(), { strict: true });
+    expect(result.apiCalls).toBeGreaterThan(0);
+    expect(result.checks.some((entry) => entry.name === "api:/ready")).toBe(true);
+  });
+
+  test("a hardened HS256 single-replica env passes", async () => {
+    const env = without(
+      goodEnv(),
+      "STEWARD_IDENTITY_JWT_ALG",
+      "STEWARD_IDENTITY_JWT_PRIVATE_KEY",
+      "REDIS_URL",
+    );
+    env.STEWARD_INSTITUTIONAL_JWT_ALG = "HS256";
+    env.STEWARD_REPLICA_COUNT = "1";
+    env.STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT = "true";
+    const result = await run(env);
+    expect(result.checks.filter((entry) => !entry.ok).map((entry) => entry.name)).toEqual([]);
+  });
+
+  test("requires NODE_ENV=production and rejects dev overrides", async () => {
+    expect(await okOf({ ...goodEnv(), NODE_ENV: "staging" }, "institutional:node-env")).toBe(false);
+    expect(await okOf(without(goodEnv(), "NODE_ENV"), "institutional:node-env")).toBe(false);
+    for (const flag of [
+      "STEWARD_ALLOW_DEV_SECRETS",
+      "STEWARD_PROXY_DEV_MODE",
+      "STEWARD_EMBEDDED",
+    ]) {
+      const result = await run({ ...goodEnv(), [flag]: "true" });
+      expect(check(result, "institutional:no-dev-overrides").ok).toBe(false);
+      expect(result.ok).toBe(false);
+    }
+  });
+
+  test("refuses PGlite, non-Postgres URLs, and in-memory stores", async () => {
+    for (const override of <Record<string, string>[]>[
+      { STEWARD_DB_MODE: "pglite" },
+      { STEWARD_PGLITE_MEMORY: "true" },
+      { STEWARD_PGLITE_PATH: "/data/pglite" },
+    ]) {
+      expect(await okOf({ ...goodEnv(), ...override }, "institutional:no-pglite")).toBe(false);
+    }
+    expect(
+      await okOf({ ...goodEnv(), DATABASE_URL: "file:./steward.db" }, "institutional:postgres"),
+    ).toBe(false);
+    expect(await okOf(without(goodEnv(), "DATABASE_URL"), "institutional:postgres")).toBe(false);
+    expect(
+      await okOf(
+        { ...goodEnv(), STEWARD_ALLOW_MEMORY_AUTH_STORES: "true" },
+        "institutional:no-memory-stores",
+      ),
+    ).toBe(false);
+  });
+
+  test("flags unverified database transport as a warning", async () => {
+    const result = await run({
+      ...goodEnv(),
+      DATABASE_URL: "postgresql://steward_app:pw@db.internal:5432/steward",
+    });
+    const tls = check(result, "institutional:database-tls");
+    expect(tls.ok).toBe(true);
+    expect(tls.warning).toBe(true);
+  });
+
+  test("rejects weak, placeholder, short, and reused master keys without echoing them", async () => {
+    const weak = [
+      "changeme-changeme-changeme-changeme",
+      "a".repeat(64),
+      "abcdabcdabcdabcdabcdabcdabcdabcdabcd",
+      "short-but-random-Q7x",
+      "your-master-password-goes-here-please-1234",
+    ];
+    for (const value of weak) {
+      const result = await run({ ...goodEnv(), STEWARD_MASTER_PASSWORD: value });
+      expect(check(result, "institutional:master-key-strength").ok).toBe(false);
+      expect(JSON.stringify(result).includes(value)).toBe(false);
+    }
+    const env = goodEnv();
+    env.STEWARD_JWT_SECRET = env.STEWARD_MASTER_PASSWORD ?? "";
+    expect(await okOf(env, "institutional:master-key-distinct")).toBe(false);
+  });
+
+  test("never prints any fragment of a strong secret", async () => {
+    const env = goodEnv();
+    const serialized = JSON.stringify(await run(env));
+    for (const key of ["STEWARD_MASTER_PASSWORD", "STEWARD_JWT_SECRET"]) {
+      for (const fragment of substringsOf(env[key] ?? "", 12)) {
+        expect(serialized.includes(fragment)).toBe(false);
+      }
+    }
+  });
+
+  test("refuses wildcard, http, loopback, path-bearing, and missing origins", async () => {
+    for (const override of <Record<string, string>[]>[
+      { PASSKEY_ALLOWED_ORIGINS: "*" },
+      { PASSKEY_ALLOWED_ORIGINS: "https://*.institution.test" },
+      { PASSKEY_ALLOWED_ORIGINS: "http://wallet.institution.test" },
+      { PASSKEY_ALLOWED_ORIGINS: "https://localhost:3000" },
+      { PASSKEY_ALLOWED_ORIGINS: "https://wallet.institution.test/login" },
+      { STEWARD_PROXY_CORS_ORIGINS: "*" },
+      { APP_URL: "http://wallet.institution.test" },
+    ]) {
+      expect(await okOf({ ...goodEnv(), ...override }, "institutional:explicit-origins")).toBe(
+        false,
+      );
+    }
+    expect(
+      await okOf(
+        without(goodEnv(), "PASSKEY_ALLOWED_ORIGINS", "PASSKEY_ORIGIN"),
+        "institutional:explicit-origins",
+      ),
+    ).toBe(false);
+  });
+
+  test("requires a pinned JWT algorithm with matching key material", async () => {
+    for (const alg of ["", "none", "ES256", "HS512", "rs256"]) {
+      expect(
+        await okOf(
+          { ...goodEnv(), STEWARD_INSTITUTIONAL_JWT_ALG: alg },
+          "institutional:jwt-algorithm",
+        ),
+      ).toBe(false);
+    }
+    expect(
+      await okOf(
+        { ...goodEnv(), STEWARD_IDENTITY_JWT_ALG: "ES256" },
+        "institutional:jwt-algorithm",
+      ),
+    ).toBe(false);
+    expect(
+      await okOf(without(goodEnv(), "STEWARD_IDENTITY_JWT_KID"), "institutional:jwt-algorithm"),
+    ).toBe(false);
+    expect(
+      await okOf(
+        without(goodEnv(), "STEWARD_IDENTITY_JWT_PRIVATE_KEY"),
+        "institutional:jwt-algorithm",
+      ),
+    ).toBe(false);
+    const hsWeak = {
+      ...goodEnv(),
+      STEWARD_INSTITUTIONAL_JWT_ALG: "HS256",
+      STEWARD_JWT_SECRET: "x".repeat(40),
+    };
+    expect(await okOf(hsWeak, "institutional:jwt-algorithm")).toBe(false);
+  });
+
+  test("requires an exact https issuer and a single explicit audience", async () => {
+    expect(
+      await okOf(without(goodEnv(), "STEWARD_IDENTITY_JWT_ISSUER"), "institutional:jwt-issuer"),
+    ).toBe(false);
+    expect(
+      await okOf(
+        { ...goodEnv(), STEWARD_IDENTITY_JWT_ISSUER: "http://steward.institution.test" },
+        "institutional:jwt-issuer",
+      ),
+    ).toBe(false);
+    for (const audience of ["", "*", "a,b"]) {
+      expect(
+        await okOf(
+          { ...goodEnv(), STEWARD_IDENTITY_JWT_AUDIENCE: audience },
+          "institutional:jwt-audience",
+        ),
+      ).toBe(false);
+    }
+  });
+
+  test("multi-replica deployments require Redis and forbid single-instance acks", async () => {
+    const name = "institutional:distributed-rate-limit";
+    expect(await okOf(without(goodEnv(), "REDIS_URL"), name)).toBe(false);
+    expect(
+      await okOf(
+        { ...goodEnv(), STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT: "true" },
+        name,
+      ),
+    ).toBe(false);
+    expect(await okOf({ ...goodEnv(), REDIS_URL: "redis://redis:6379" }, name)).toBe(false);
+    expect(
+      await okOf(
+        { ...goodEnv(), REDIS_URL: "redis://redis:6379", STEWARD_ALLOW_INSECURE_REDIS: "true" },
+        name,
+      ),
+    ).toBe(true);
+  });
+
+  test("an undeclared replica count fails and is treated as multi-replica", async () => {
+    const env = without(goodEnv(), "STEWARD_REPLICA_COUNT", "REDIS_URL");
+    env.STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT = "true";
+    const result = await run(env);
+    expect(check(result, "institutional:replica-count").ok).toBe(false);
+    expect(check(result, "institutional:distributed-rate-limit").ok).toBe(false);
+  });
+
+  test("single replica without Redis requires an explicit acknowledgement", async () => {
+    const env = without(goodEnv(), "REDIS_URL");
+    env.STEWARD_REPLICA_COUNT = "1";
+    expect(await okOf(env, "institutional:distributed-rate-limit")).toBe(false);
+  });
+
+  test("requires explicit https RPC URLs and flags public shared RPCs", async () => {
+    expect(await okOf(without(goodEnv(), "RPC_URL"), "institutional:explicit-rpc")).toBe(false);
+    expect(
+      await okOf(
+        { ...goodEnv(), STEWARD_EVM_RPC_URL_1: "http://eth.rpc.institution.test" },
+        "institutional:explicit-rpc",
+      ),
+    ).toBe(false);
+    expect(
+      await okOf({ ...goodEnv(), SIWE_RPC_1: "not-a-url" }, "institutional:explicit-rpc"),
+    ).toBe(false);
+
+    const publicRpc = await run({ ...goodEnv(), RPC_URL: "https://mainnet.base.org" });
+    const warn = check(publicRpc, "institutional:private-rpc");
+    expect(warn.ok).toBe(true);
+    expect(warn.warning).toBe(true);
+    const strictPublic = await run({
+      ...goodEnv(),
+      RPC_URL: "https://mainnet.base.org",
+      STEWARD_INSTITUTIONAL_REJECT_PUBLIC_RPC: "true",
+    });
+    expect(check(strictPublic, "institutional:private-rpc").ok).toBe(false);
+    expect(strictPublic.ok).toBe(false);
+  });
+
+  function runCli(envPath: string) {
+    return spawnSync(
+      process.execPath,
+      ["packages/cli/src/index.ts", "doctor", "--institutional", "--json", "--env", envPath],
+      {
+        cwd: resolve(import.meta.dir, "../../../.."),
+        env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+  }
+
+  test("the real CLI exits nonzero for --institutional --json on an empty env", () => {
+    const result = runCli("/dev/null");
+    expect(result.status).toBe(1);
+    const parsed = JSON.parse(result.stdout) as { ok: boolean; checks: { name: string }[] };
+    expect(parsed.ok).toBe(false);
+    expect(parsed.checks.some((entry) => entry.name === "institutional:node-env")).toBe(true);
+    expect(parsed.checks.some((entry) => entry.name.startsWith("api:"))).toBe(false);
+  });
+
+  test("the real CLI exits zero for a hardened env file", () => {
+    const dir = mkdtempSync(join(tmpdir(), "steward-doctor-inst-cli-"));
+    try {
+      const result = runCli(writeEnv(dir, goodEnv()));
+      expect(result.status).toBe(0);
+      expect((JSON.parse(result.stdout) as { ok: boolean }).ok).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
