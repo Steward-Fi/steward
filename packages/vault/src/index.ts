@@ -85,6 +85,7 @@ export type {
   GovernedSolanaParsedExecutionClaim,
   GovernedSolanaParsedSignOptions,
   GovernedSolanaParsedSignRequest,
+  GovernedSolanaParsedSwapEffect,
 } from "./governed-vault";
 export {
   executionClaimDigestForGovernedSolanaParsedSign,
@@ -205,6 +206,7 @@ export {
   getSplTokenBalances,
   isValidSolanaPublicKey,
   normalizedSolanaMessageDigest,
+  resolveSolanaLookupTables,
   restoreSolanaKeypair,
   signSolanaMessage,
   signSolanaTransaction,
@@ -212,7 +214,9 @@ export {
 export type {
   DerivedSolanaPolicyFields,
   ParsedInstruction,
+  ParsedSwapSummary,
   ParsedTransactionSummary,
+  ParseSolanaTransactionOptions,
   SolanaInstructionType,
   TokenTransferSummary,
 } from "./solana-instructions";
@@ -223,12 +227,23 @@ export {
   deriveSolanaPolicyFields,
   deserializeSolanaMessage,
   detectSolanaPolicyConflicts,
+  extractSolanaLookupTableAddresses,
   MEMO_PROGRAM_ID,
   parseSolanaTransaction,
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from "./solana-instructions";
+export {
+  computeJupiterMinimumOutput,
+  decodeJupiterSwapInstruction,
+  JUPITER_EVENT_AUTHORITY,
+  JUPITER_ROUTE_V2_DISCRIMINATOR,
+  JUPITER_SHARED_ACCOUNTS_ROUTE_V2_DISCRIMINATOR,
+  JUPITER_V6_PROGRAM_ID,
+  ORCA_WHIRLPOOL_PROGRAM_ID,
+  WRAPPED_SOL_MINT,
+} from "./solana-jupiter";
 export type { TokenBalance, TokenDef } from "./tokens";
 export { COMMON_TOKENS, ERC20_ABI, getTokenBalances } from "./tokens";
 export type { UserWalletRestoreResult, UserWalletResult } from "./user-wallet";

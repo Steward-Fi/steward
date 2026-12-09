@@ -48,6 +48,7 @@ import {
   executionClaimDigestForGovernedSolanaParsedSign,
   executionPayloadDigestForGovernedSolanaNativeSign,
   executionPayloadDigestForGovernedSolanaParsedSign,
+  extractSolanaLookupTableAddresses,
   type GovernedSolanaParsedEffects,
   type GovernedSolanaParsedExecutionClaim,
   GovernedVault,
@@ -63,6 +64,7 @@ import {
   parseMoneroWalletScope,
   parseSolanaTransaction,
   readEip7702Delegation,
+  resolveSolanaLookupTables,
   SolanaBroadcastNotSubmittedError,
   SolanaRecoveryOwnershipLostError,
   type UnpackedUserOperationFields,
@@ -5038,6 +5040,10 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
       );
     }
     try {
+      const lookupTables = await resolveServerSolanaLookupTables(
+        transactionRow.data,
+        transactionRow.chainId,
+      );
       queuedParsedSolanaEffects = assertQueuedParsedSolanaIntent({
         tenantId,
         agentId,
@@ -5047,6 +5053,7 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
         value: transactionRow.value,
         actionType: transactionRow.actionType,
         metadata: approvalRecoveryMetadata,
+        lookupTables,
       });
     } catch (error) {
       return c.json<ApiResponse>(
@@ -10252,6 +10259,28 @@ function solanaCallerIntentDigest(intent: SolanaCallerIntent): string {
   return sha256(canonicalJsonStringify(intent));
 }
 
+function resolveSolanaRpcUrlForChain(chainId: number): string {
+  if (chainId === 102) {
+    return process.env.SOLANA_DEVNET_RPC_URL?.trim() || "https://api.devnet.solana.com";
+  }
+  return process.env.SOLANA_RPC_URL?.trim() || "https://api.mainnet-beta.solana.com";
+}
+
+/**
+ * Resolve any v0 Address Lookup Tables exclusively from Steward's configured
+ * Solana RPC (never from caller request payloads). Returns `undefined` with no
+ * network call when the transaction references no lookup tables.
+ */
+async function resolveServerSolanaLookupTables(
+  serialized: string,
+  chainId: number,
+): Promise<Record<string, string[]> | undefined> {
+  if (extractSolanaLookupTableAddresses(serialized).length === 0) {
+    return undefined;
+  }
+  return resolveSolanaLookupTables(serialized, resolveSolanaRpcUrlForChain(chainId));
+}
+
 function solanaParsedEffects(derived: DerivedSolanaPolicyFields): GovernedSolanaParsedEffects {
   return {
     movesNativeSol: derived.movesNativeSol,
@@ -10261,6 +10290,19 @@ function solanaParsedEffects(derived: DerivedSolanaPolicyFields): GovernedSolana
       destination: transfer.destination,
       amount: transfer.amount,
     })),
+    ...(derived.summary.swaps.length > 0
+      ? {
+          swaps: derived.summary.swaps.map((swap) => ({
+            programId: swap.programId,
+            inputMint: swap.inputMint,
+            outputMint: swap.outputMint,
+            inputAmount: swap.inputAmount,
+            minimumOutput: swap.minimumOutput,
+            slippageBps: swap.slippageBps,
+            venues: swap.venues,
+          })),
+        }
+      : {}),
   };
 }
 
@@ -10273,8 +10315,11 @@ function assertQueuedParsedSolanaIntent(input: {
   value: string | null;
   actionType: string | null;
   metadata: Record<string, unknown>;
+  lookupTables?: Readonly<Record<string, readonly string[]>>;
 }): GovernedSolanaParsedEffects {
-  const summary = parseSolanaTransaction(input.transaction);
+  const summary = input.lookupTables
+    ? parseSolanaTransaction(input.transaction, { lookupTables: input.lookupTables })
+    : parseSolanaTransaction(input.transaction);
   assertSolanaPriorityFeeWithinCap(summary);
   const derived = deriveSolanaPolicyFields(summary);
   if (!derived.fullyParsed || !input.toAddress || input.value === null) {
@@ -11780,7 +11825,10 @@ vaultRoutes.post("/:agentId/sign-solana", async (c) => {
   // token transfers from the serialized message itself.
   let derived: DerivedSolanaPolicyFields;
   try {
-    const summary = parseSolanaTransaction(body.transaction);
+    const lookupTables = await resolveServerSolanaLookupTables(body.transaction, chainId);
+    const summary = lookupTables
+      ? parseSolanaTransaction(body.transaction, { lookupTables })
+      : parseSolanaTransaction(body.transaction);
     try {
       assertSolanaPriorityFeeWithinCap(summary);
     } catch (feeErr) {
