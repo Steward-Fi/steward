@@ -51,6 +51,7 @@ import { parseXml2JsFromString } from "@node-saml/node-saml/lib/xml";
 import {
   ACCESS_TOKEN_EXPIRY,
   ACCESS_TOKEN_EXPIRY_SECONDS,
+  assertCanonicalEmailCallbackPath,
   assertPinnedDnsTransportSupported,
   assertPublicHttpsEndpoint,
   assertTokenNotRevoked,
@@ -121,6 +122,7 @@ import {
   getDb,
   hasTenantTransactionDatabase,
   refreshTokens,
+  sessions,
   type TenantEmailConfig,
   tenantContextFromAuthenticatedPrincipal,
   tenantSamlAssertionReplays,
@@ -165,6 +167,7 @@ import {
   normalizeOidcProviders,
 } from "../services/oidc-provider-config";
 import { withPlatformAuthorityDatabase } from "../services/platform-authority-database";
+import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { socketPeerFromEnv } from "../services/runtime-gate";
 import { buildSamlServiceProviderUrls } from "../services/saml-sso-config";
 import { lockUserSession } from "../services/session-lock";
@@ -1033,7 +1036,162 @@ type RefreshRotationResult =
   | { status: "invalid" }
   | { status: "deactivated"; userId: string; tenantId: string }
   | { status: "not_member"; userId: string; tenantId: string }
-  | { status: "revoked"; userId: string; tenantId: string };
+  | { status: "revoked"; userId: string; tenantId: string }
+  | {
+      status: "switch_refused";
+      userId: string;
+      tenantId: string;
+      code: "step_up_required" | "login_method_not_allowed" | "not_member";
+      error: string;
+    };
+
+/** MFA step-up age accepted for a cross-tenant switch (matches /user/me/tenants/switch). */
+const REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS = 5 * 60_000;
+
+/**
+ * Session claims that are scoped to the tenant where they were earned. They are
+ * never carried into another tenant's token: MFA freshness must be re-proven
+ * there, and tenant/app-client bindings belong to the source tenant.
+ */
+const TENANT_SCOPED_SESSION_CLAIMS = [
+  "mfaVerifiedAt",
+  "mfaMethod",
+  "factorEnrollmentVerifiedAt",
+  "tenantId",
+  "activeTenantId",
+  "appClientId",
+] as const;
+
+function stripTenantScopedSessionClaims(claims: Record<string, unknown>): Record<string, unknown> {
+  const next = { ...claims };
+  for (const key of TENANT_SCOPED_SESSION_CLAIMS) delete next[key];
+  return next;
+}
+
+const SESSION_PROVENANCE_CLAIM_KEYS = [
+  "authMethod",
+  "oauthProvider",
+  "oidcProviderId",
+  "oidcIssuer",
+  "samlIdpEntityId",
+] as const;
+
+function extractSessionProvenanceClaims(
+  source: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  if (!source) return {};
+  const provenance: Record<string, unknown> = {};
+  for (const key of SESSION_PROVENANCE_CLAIM_KEYS) {
+    if (typeof source[key] === "string" && source[key].length > 0) {
+      provenance[key] = source[key];
+    }
+  }
+  return provenance;
+}
+
+const SESSION_AUTH_METHOD_TO_LOGIN_METHOD: Record<string, LoginMethodName> = {
+  passkey: "passkey",
+  email: "email",
+  sms: "sms",
+  whatsapp: "whatsapp",
+  siwe: "siwe",
+  siws: "siws",
+  telegram: "telegram",
+  farcaster: "farcaster",
+  oauth: "oauth",
+  oidc: "oidc",
+};
+
+/**
+ * Re-run the target tenant's login policy for the method that created the
+ * session. A cross-tenant refresh must fail closed if provenance is missing or
+ * unrecognized, must not let a user enter a tenant through a method/provider
+ * that tenant has disabled, and must require a target-trusted SSO issuer on
+ * SSO-required email domains.
+ */
+async function refreshTenantSwitchLoginPolicyError(
+  targetTenantId: string,
+  claims: Record<string, unknown>,
+  email: string | undefined,
+  targetActiveSamlIdpEntityId?: string | null,
+): Promise<string | null> {
+  const authMethod =
+    typeof claims.authMethod === "string" && claims.authMethod.length > 0
+      ? claims.authMethod
+      : undefined;
+  const method = authMethod ? SESSION_AUTH_METHOD_TO_LOGIN_METHOD[authMethod] : undefined;
+  if (!authMethod || (authMethod !== "saml" && !method)) {
+    return "Session authentication method cannot be verified for tenant switching";
+  }
+
+  const loginMethods = (await getTenantAuthAbuseConfig(targetTenantId)).loginMethods;
+  if (method && loginMethods) {
+    if (method !== "oauth" && method !== "oidc" && loginMethods[method] === false) {
+      return `${method} login is disabled for this tenant`;
+    }
+    if (method === "oauth" && loginMethods.oauth) {
+      const oauthProvider =
+        typeof claims.oauthProvider === "string" && claims.oauthProvider.trim().length > 0
+          ? claims.oauthProvider
+          : undefined;
+      if (!oauthProvider) {
+        return "OAuth provider provenance is required for tenant switching";
+      }
+      if (loginMethods.oauth[loginMethodProviderKey(oauthProvider)] === false) {
+        return "OAuth login is disabled for this tenant";
+      }
+    }
+    if (method === "oidc" && loginMethods.oidc) {
+      const providerId =
+        typeof claims.oidcProviderId === "string" && claims.oidcProviderId.trim().length > 0
+          ? claims.oidcProviderId
+          : undefined;
+      if (!providerId) {
+        return "OIDC provider provenance is required for tenant switching";
+      }
+      if (loginMethods.oidc[loginMethodProviderKey(providerId)] === false) {
+        return "OIDC login is disabled for this tenant";
+      }
+    }
+  }
+
+  if (email && (await isSsoRequiredForEmailDomain(targetTenantId, email))) {
+    if (authMethod === "saml") {
+      const samlIdpEntityId =
+        typeof claims.samlIdpEntityId === "string" && claims.samlIdpEntityId.trim().length > 0
+          ? claims.samlIdpEntityId
+          : undefined;
+      if (
+        !samlIdpEntityId ||
+        !targetActiveSamlIdpEntityId ||
+        targetActiveSamlIdpEntityId !== samlIdpEntityId
+      ) {
+        return "This email domain requires SSO through an identity provider trusted by this tenant";
+      }
+    } else if (authMethod === "oidc") {
+      const oidcIssuer =
+        typeof claims.oidcIssuer === "string" && claims.oidcIssuer.trim().length > 0
+          ? claims.oidcIssuer
+          : undefined;
+      if (!oidcIssuer) {
+        return "This email domain requires SSO through an identity provider trusted by this tenant";
+      }
+      const targetProviders = await getTenantOidcProviders(targetTenantId);
+      const trustedMatch = targetProviders.some(
+        (provider) =>
+          provider.enabled !== false &&
+          provider.issuer === oidcIssuer &&
+          loginMethods?.oidc?.[loginMethodProviderKey(provider.id)] !== false,
+      );
+      if (!trustedMatch) {
+        return "This email domain requires SSO through an identity provider trusted by this tenant";
+      }
+    } else {
+      return "This email domain requires SSO for this tenant";
+    }
+  }
+  return null;
+}
 
 type UsedRefreshTokenRecord = {
   userId?: string;
@@ -1075,14 +1233,21 @@ async function rotateRefreshTokenForUserSession(
   const tenantId = subject?.tenant_id ?? used?.tenantId;
   const userId = subject?.user_id ?? used?.userId;
   if (!tenantId || !userId) return { status: "invalid" };
+  // Read target tenant's active SAML IdP before entering the source-tenant
+  // RLS transaction so cross-tenant policy checks never nest tenant contexts.
+  const targetActiveSamlIdpEntityId =
+    requestedTenantId && requestedTenantId !== tenantId
+      ? ((await getActiveSamlSsoConfig(requestedTenantId))?.idpEntityId ?? null)
+      : null;
   return withVerifiedAuthTenant(tenantId, userId, () =>
-    rotateRefreshTokenInsideTenant(raw, requestedTenantId),
+    rotateRefreshTokenInsideTenant(raw, requestedTenantId, targetActiveSamlIdpEntityId),
   );
 }
 
 async function rotateRefreshTokenInsideTenant(
   raw: string,
   requestedTenantId?: string,
+  targetActiveSamlIdpEntityId?: string | null,
 ): Promise<RefreshRotationResult> {
   const db = getDb();
   const now = new Date();
@@ -1151,8 +1316,18 @@ async function rotateRefreshTokenInsideTenant(
     }
 
     const targetTenantId = requestedTenantId ?? record.tenantId;
+    const switchingTenant = targetTenantId !== record.tenantId;
     const membership = await authTenantSubject(targetTenantId, record.userId);
     if (!membership?.membership_role) {
+      if (switchingTenant) {
+        return {
+          status: "switch_refused",
+          userId: record.userId,
+          tenantId: record.tenantId,
+          code: "not_member",
+          error: "Not a member of this tenant",
+        };
+      }
       await tx
         .delete(refreshTokens)
         .where(
@@ -1169,8 +1344,42 @@ async function rotateRefreshTokenInsideTenant(
 
     const walletAddress = user?.walletAddress ?? "";
     const email = user?.email ?? undefined;
-    const sessionClaims =
+    const storedClaims =
       (await readMfaJson<Record<string, unknown>>(`refresh:claims:${record.tokenHash}`)) ?? {};
+
+    // Cross-tenant switch: same bar as /user/me/tenants/switch. Refuse before
+    // any mutation so the presented token stays usable in its own tenant.
+    if (switchingTenant) {
+      if (
+        !isRecentMfaTimestamp(storedClaims.mfaVerifiedAt, REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS)
+      ) {
+        return {
+          status: "switch_refused",
+          userId: record.userId,
+          tenantId: record.tenantId,
+          code: "step_up_required",
+          error: "Tenant switching requires a recent MFA step-up session",
+        };
+      }
+      const policyError = await refreshTenantSwitchLoginPolicyError(
+        targetTenantId,
+        storedClaims,
+        email,
+        targetActiveSamlIdpEntityId,
+      );
+      if (policyError) {
+        return {
+          status: "switch_refused",
+          userId: record.userId,
+          tenantId: record.tenantId,
+          code: "login_method_not_allowed",
+          error: policyError,
+        };
+      }
+    }
+    const sessionClaims = switchingTenant
+      ? stripTenantScopedSessionClaims(storedClaims)
+      : storedClaims;
     await getMfaBackend().delete(`refresh:claims:${record.tokenHash}`);
 
     const newAccessToken = await createSessionToken(walletAddress, targetTenantId, {
@@ -1251,6 +1460,10 @@ export async function verifySessionToken(token: string): Promise<{
   exp?: number;
   iat?: number;
   authMethod?: string;
+  oauthProvider?: string;
+  oidcProviderId?: string;
+  oidcIssuer?: string;
+  samlIdpEntityId?: string;
   factorEnrollmentVerifiedAt?: number;
   mfaVerifiedAt?: number;
   mfaMethod?: string;
@@ -1267,6 +1480,10 @@ export async function verifySessionToken(token: string): Promise<{
       exp?: number;
       iat?: number;
       authMethod?: string;
+      oauthProvider?: string;
+      oidcProviderId?: string;
+      oidcIssuer?: string;
+      samlIdpEntityId?: string;
       factorEnrollmentVerifiedAt?: number;
       mfaVerifiedAt?: number;
       mfaMethod?: string;
@@ -1308,6 +1525,33 @@ export async function verifySessionToken(token: string): Promise<{
   }
 }
 
+// ─── Lazy store fallback guard ───────────────────────────────────────────────
+//
+// Every auth store getter below falls back to a process-local memory store if
+// it is used before initAuthStores() selected a shared backend. That is fine
+// for tests and local development, but in production or on Workers it would
+// silently drop single-use guarantees across processes. Refuse it there, with
+// the same STEWARD_ALLOW_MEMORY_AUTH_STORES escape hatch as the startup gate.
+
+let _authStoresInitialized = false;
+
+function requiresDurableAuthStores(): boolean {
+  return (
+    (runtimeEnvironmentValue("NODE_ENV") === "production" ||
+      runtimeEnvironmentValue("STEWARD_RUNTIME") === "workers") &&
+    runtimeEnvironmentValue("STEWARD_ALLOW_MEMORY_AUTH_STORES") !== "true"
+  );
+}
+
+function assertLazyAuthStoreAllowed(store: string): void {
+  if (_authStoresInitialized || !requiresDurableAuthStores()) return;
+  throw new Error(
+    `Durable auth storage is required; the ${store} store was used before initAuthStores() ` +
+      "selected Redis/Postgres. Configure Redis/Postgres or explicitly set " +
+      "STEWARD_ALLOW_MEMORY_AUTH_STORES=true for a single-instance deployment.",
+  );
+}
+
 // ─── Nonce store (SIWE / SIWS) ───────────────────────────────────────────────
 //
 // Backed by the same StoreBackend abstraction the challenge/token stores use,
@@ -1329,6 +1573,7 @@ type SiweNonceRecord = {
 };
 
 function getNonceBackend(): import("@stwd/auth").StoreBackend {
+  assertLazyAuthStoreAllowed("siweNonce");
   if (_nonceBackend) return _nonceBackend;
   // Lazily fall back to a fresh in-memory backend if initAuthStores() hasn't
   // been called yet (e.g. tests or Workers cold-boot before middleware runs).
@@ -1508,6 +1753,7 @@ export async function initAuthStores(usePostgres = false): Promise<void> {
     ttlMs: EMAIL_GRANT_TTL_MS,
   });
   _importSessionBackend = importSessionBackend;
+  _authStoresInitialized = true;
 
   const { initUserLinkChallengeStores } = await import("./user.js");
   initUserLinkChallengeStores(challengeBackend);
@@ -1521,6 +1767,7 @@ export async function initAuthStores(usePostgres = false): Promise<void> {
 }
 
 function getChallengeStore(): ChallengeStore {
+  assertLazyAuthStoreAllowed("challenge");
   _challengeStore ??= new ChallengeStore();
   return _challengeStore;
 }
@@ -1533,6 +1780,7 @@ function getChallengeStore(): ChallengeStore {
 export { getChallengeStore as getAuthChallengeStore };
 
 function getOAuthCodeStore(): ChallengeStore {
+  assertLazyAuthStoreAllowed("oauthCode");
   _oauthCodeStore ??= new ChallengeStore({ ttlMs: OAUTH_CODE_TTL_MS });
   return _oauthCodeStore;
 }
@@ -1549,6 +1797,7 @@ const EMAIL_GRANT_TTL_MS = 5 * 60 * 1000;
 let _emailGrantStore: ChallengeStore | null = null;
 
 function getEmailGrantStore(): ChallengeStore {
+  assertLazyAuthStoreAllowed("emailGrant");
   _emailGrantStore ??= new ChallengeStore({ ttlMs: EMAIL_GRANT_TTL_MS });
   return _emailGrantStore;
 }
@@ -1595,6 +1844,95 @@ async function peekEmailGrant(grant: string, email: string, tenantId: string): P
   }
 }
 
+// ── Verified-email first passkey enrollment intent ──────────────────────────
+//
+// A verified-email grant proves control of an inbox, not ownership of an
+// account. It may therefore only create the FIRST credential of an account
+// that this grant flow itself created. /passkey/register/options issues a
+// short-lived intent bound to (user, tenant, RP) only when it just created the
+// user row (or re-issues one it already holds for a retry), and
+// /passkey/register/verify consumes it under the user row lock immediately
+// before inserting the credential, after re-checking that the account still
+// has no credential or linked identity. Every other account must add a
+// passkey from an authenticated session with step-up.
+
+// Durable pending first-enrollment sentinel stored in Postgres `sessions` inside
+// the same DB transaction as user creation and credential enrollment. Unlike an
+// ephemeral KV intent, abandoning the ceremony or rolling back the DB transaction
+// leaves the pending marker intact so a fresh verified-email grant for the same
+// (user, tenant, RP) can recover without stranding the account.
+type PasskeyFirstEnrollmentIntent = { userId: string; tenantId: string; rpId: string };
+
+const PASSKEY_FIRST_ENROLLMENT_TOKEN_PREFIX = "passkey-first-enrollment:v1:";
+const PASSKEY_FIRST_ENROLLMENT_DURABLE_EXPIRY = new Date("9999-12-31T00:00:00.000Z");
+
+class PasskeyCredentialConflictError extends Error {
+  constructor() {
+    super("Passkey credential is already registered");
+    this.name = "PasskeyCredentialConflictError";
+  }
+}
+
+function passkeyFirstEnrollmentToken(intent: PasskeyFirstEnrollmentIntent): string {
+  return `${PASSKEY_FIRST_ENROLLMENT_TOKEN_PREFIX}${intent.userId}:${encodeURIComponent(intent.tenantId)}:${encodeURIComponent(intent.rpId)}`;
+}
+
+async function hasDurablePasskeyFirstEnrollment(
+  db: PasskeyEnrollmentDb,
+  intent: PasskeyFirstEnrollmentIntent,
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: sessions.id })
+    .from(sessions)
+    .where(
+      and(
+        eq(sessions.userId, intent.userId),
+        eq(sessions.sessionToken, passkeyFirstEnrollmentToken(intent)),
+      ),
+    )
+    .limit(1);
+  return Boolean(row);
+}
+
+type PasskeyEnrollmentDb = Pick<ReturnType<typeof getDb>, "select">;
+
+/**
+ * True only for an account with no sign-in material at all: unverified email,
+ * no wallet, no passkey, no linked OAuth/OIDC/SIWE account, no TOTP or SMS.
+ */
+async function isBareAccountForGrantEnrollment(
+  db: PasskeyEnrollmentDb,
+  user: typeof users.$inferSelect,
+): Promise<boolean> {
+  if (user.emailVerified || user.walletAddress || user.isGuest || user.deactivatedAt) return false;
+  const [credential] = await db
+    .select({ id: authenticators.id })
+    .from(authenticators)
+    .where(eq(authenticators.userId, user.id))
+    .limit(1);
+  if (credential) return false;
+  const [linked] = await db
+    .select({ id: accounts.id })
+    .from(accounts)
+    .where(eq(accounts.userId, user.id))
+    .limit(1);
+  if (linked) return false;
+  if (await hasTotpEnabled(user.id)) return false;
+  if (await getSmsMfa(user.id)) return false;
+  return true;
+}
+
+function accountExistsResponse(c: Context) {
+  return c.json<ApiResponse & { code: "account_exists" }>(
+    {
+      ok: false,
+      error: "Account exists. Sign in, then add a passkey from settings.",
+      code: "account_exists",
+    },
+    409,
+  );
+}
+
 /**
  * Test-only seam for exercising verified-email enrollment routes without
  * sending or scraping an OTP. Production grants are still issued exclusively
@@ -1608,6 +1946,21 @@ export async function _seedEmailGrantForTests(
   await getEmailGrantStore().set(
     emailGrantKey(grant),
     JSON.stringify({ email: email.toLowerCase().trim(), tenantId }),
+  );
+}
+
+/**
+ * Test-only seam: attach stored session claims (as a login would) to a refresh
+ * token that a test inserted directly into `refresh_tokens`.
+ */
+export async function _seedRefreshSessionClaimsForTests(
+  rawRefreshToken: string,
+  claims: Record<string, unknown>,
+): Promise<void> {
+  await writeMfaJson(
+    `refresh:claims:${hashToken(rawRefreshToken)}`,
+    claims,
+    REFRESH_TOKEN_EXPIRY_DAYS * 86400 * 1000,
   );
 }
 
@@ -1683,11 +2036,13 @@ async function pkceChallengeForVerifier(verifier: string, method: string): Promi
 }
 
 function getTokenStore(): TokenStore {
+  assertLazyAuthStoreAllowed("token");
   _tokenStore ??= new TokenStore();
   return _tokenStore;
 }
 
 function getMfaBackend(): StoreBackend {
+  assertLazyAuthStoreAllowed("mfa");
   if (_mfaBackend) return _mfaBackend;
   const { MemoryBackend } = require("@stwd/auth") as typeof import("@stwd/auth");
   _mfaBackend = new MemoryBackend();
@@ -1700,6 +2055,7 @@ export function _getAuthMfaBackendForTests(): StoreBackend {
 }
 
 export function getImportSessionBackend(): StoreBackend {
+  assertLazyAuthStoreAllowed("importSession");
   if (_importSessionBackend) return _importSessionBackend;
   const { MemoryBackend } = require("@stwd/auth") as typeof import("@stwd/auth");
   _importSessionBackend = new MemoryBackend();
@@ -2102,14 +2458,24 @@ function globalEmailMagicLinkBaseUrl(): string {
     return parsed.origin;
   }
 
-  return runtimeEnvironmentValue("APP_URL")?.trim().replace(/\/$/, "") || "https://steward.fi";
+  // An absolute callback path always replaced any APP_URL path, so links are
+  // built on its origin. EmailAuth re-validates the result before sending.
+  const appUrl = runtimeEnvironmentValue("APP_URL")?.trim();
+  if (!appUrl) return "https://steward.fi";
+  try {
+    return new URL(appUrl).origin;
+  } catch {
+    return appUrl.replace(/\/$/, "");
+  }
 }
 
 function globalEmailMagicLinkCallbackPath(): string | undefined {
   const callbackPath = runtimeEnvironmentValue("EMAIL_MAGIC_LINK_CALLBACK_PATH")?.trim();
   if (!callbackPath) return undefined;
-  if (!callbackPath.startsWith("/") || callbackPath.startsWith("//")) {
-    throw new Error("EMAIL_MAGIC_LINK_CALLBACK_PATH must be a root-relative path");
+  try {
+    assertCanonicalEmailCallbackPath(callbackPath);
+  } catch {
+    throw new Error("EMAIL_MAGIC_LINK_CALLBACK_PATH must be a canonical root-relative path");
   }
   return callbackPath;
 }
@@ -2126,6 +2492,7 @@ function globalEmailBrandName(): string | undefined {
 function buildGlobalEmailAuth(overrides?: {
   baseUrl?: string;
   callbackPath?: string;
+  requireHttpsCallbackOrigin?: boolean;
   templateId?: string;
   brandName?: string;
   subjectOverride?: string;
@@ -2148,6 +2515,7 @@ function buildGlobalEmailAuth(overrides?: {
     from: emailFrom,
     baseUrl: overrides?.baseUrl?.replace(/\/$/, "") || globalEmailMagicLinkBaseUrl(),
     callbackPath: overrides?.callbackPath || globalEmailMagicLinkCallbackPath(),
+    requireHttpsCallbackOrigin: overrides?.requireHttpsCallbackOrigin,
     provider,
     tokenStore: getTokenStore(),
     codeVerifierSecret: runtimeEnvironmentValue("STEWARD_EMAIL_CODE_SECRET"),
@@ -2200,6 +2568,10 @@ async function createEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
   const callbackPath = magicLinkBaseUrl
     ? emailConfig?.magicLinkCallbackPath || "/auth/email/verify"
     : undefined; // let EmailAuth fall through to its DEFAULT_CALLBACK
+  // Tenant-supplied link targets are re-validated on every read (rows written
+  // before write validation existed, or edited out of band). EmailAuth holds
+  // them to an exact https origin and refuses link emails if they fail.
+  const requireHttpsCallbackOrigin = magicLinkBaseUrl ? true : undefined;
 
   if (!emailConfig || !emailConfig.apiKeyEncrypted) {
     // No per-tenant Resend config (or only magic-link override) — use the
@@ -2210,6 +2582,7 @@ async function createEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
     return buildGlobalEmailAuth({
       baseUrl: magicLinkBaseUrl,
       callbackPath,
+      requireHttpsCallbackOrigin,
       templateId: emailConfig?.templateId,
       brandName: emailConfig?.brandName,
       subjectOverride: emailConfig?.subjectOverride,
@@ -2239,6 +2612,7 @@ async function createEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
     from,
     baseUrl,
     callbackPath: callbackPath || globalEmailMagicLinkCallbackPath(),
+    requireHttpsCallbackOrigin,
     provider,
     tokenStore: getTokenStore(),
     codeVerifierSecret: runtimeEnvironmentValue("STEWARD_EMAIL_CODE_SECRET"),
@@ -2950,6 +3324,10 @@ async function requireSession(c: Context): Promise<
         email?: string;
         iat?: number;
         authMethod?: string;
+        oauthProvider?: string;
+        oidcProviderId?: string;
+        oidcIssuer?: string;
+        samlIdpEntityId?: string;
         factorEnrollmentVerifiedAt?: number;
         mfaVerifiedAt?: number;
         mfaMethod?: string;
@@ -3402,7 +3780,9 @@ async function currentSessionMfaStepUpResponse(
     .from(users)
     .where(eq(users.id, session.payload.userId));
 
+  const provenanceClaims = extractSessionProvenanceClaims(session.payload);
   const mfaClaims = {
+    ...provenanceClaims,
     mfaVerifiedAt: Date.now(),
     mfaMethod: method,
     factorEnrollmentVerifiedAt: Date.now(),
@@ -3410,7 +3790,6 @@ async function currentSessionMfaStepUpResponse(
   const token = await createSessionToken(session.payload.address, session.payload.tenantId, {
     userId: session.payload.userId,
     email: session.payload.email,
-    authMethod: session.payload.authMethod,
     ...mfaClaims,
   });
   const refreshToken = await createRefreshToken(
@@ -3938,6 +4317,7 @@ async function provisionOidcUser(opts: {
     const claims: Record<string, unknown> = {
       userId: user.id,
       oidcProviderId: provider.id,
+      oidcIssuer: provider.issuer,
       oidcSubject: subject,
       emailVerified: emailVerified === true,
       authMethod: "oidc",
@@ -4112,6 +4492,7 @@ async function provisionSamlUser(opts: {
         {
           userId: user.id,
           samlSubject: subject,
+          samlIdpEntityId: config.idpEntityId,
           authMethod: "saml",
           email,
           emailVerified: true,
@@ -7432,12 +7813,19 @@ auth.post("/mfa/totp/complete", async (c) => {
   await writeAuthLoginAudit(c, challenge.tenantId, challenge.userId, challenge.claims, {
     mfaMethod: method,
   });
-  const token = await createSessionToken(challenge.address, challenge.tenantId, {
+  const sessionClaims = {
     ...(challenge.claims ?? {}),
-    userId: challenge.userId,
     ...mfaClaims,
+  };
+  const token = await createSessionToken(challenge.address, challenge.tenantId, {
+    ...sessionClaims,
+    userId: challenge.userId,
   });
-  const refreshToken = await createRefreshToken(challenge.userId, challenge.tenantId, mfaClaims);
+  const refreshToken = await createRefreshToken(
+    challenge.userId,
+    challenge.tenantId,
+    sessionClaims,
+  );
   dispatchUserAuthenticated(
     challenge.tenantId,
     challenge.userId,
@@ -7878,12 +8266,19 @@ auth.post("/mfa/sms/complete", async (c) => {
   await writeAuthLoginAudit(c, challenge.tenantId, challenge.userId, challenge.claims, {
     mfaMethod: "sms",
   });
-  const token = await createSessionToken(challenge.address, challenge.tenantId, {
+  const sessionClaims = {
     ...(challenge.claims ?? {}),
-    userId: challenge.userId,
     ...mfaClaims,
+  };
+  const token = await createSessionToken(challenge.address, challenge.tenantId, {
+    ...sessionClaims,
+    userId: challenge.userId,
   });
-  const refreshToken = await createRefreshToken(challenge.userId, challenge.tenantId, mfaClaims);
+  const refreshToken = await createRefreshToken(
+    challenge.userId,
+    challenge.tenantId,
+    sessionClaims,
+  );
   dispatchUserAuthenticated(
     challenge.tenantId,
     challenge.userId,
@@ -8121,7 +8516,9 @@ const completePasskeyMfaHandler = async (c: Context) => {
     .from(users)
     .where(eq(users.id, session.payload.userId));
 
+  const provenanceClaims = extractSessionProvenanceClaims(session.payload);
   const mfaClaims = {
+    ...provenanceClaims,
     mfaVerifiedAt: Date.now(),
     mfaMethod: "passkey",
     factorEnrollmentVerifiedAt: Date.now(),
@@ -8132,7 +8529,6 @@ const completePasskeyMfaHandler = async (c: Context) => {
   const token = await createSessionToken(session.payload.address, session.payload.tenantId, {
     userId: session.payload.userId,
     email: session.payload.email,
-    authMethod: session.payload.authMethod,
     ...mfaClaims,
   });
   const refreshToken = await createRefreshToken(
@@ -8442,6 +8838,9 @@ auth.post("/refresh", async (c) => {
       401,
     );
   }
+  if (rotatedRefresh.status === "switch_refused") {
+    return c.json({ ok: false, error: rotatedRefresh.error, code: rotatedRefresh.code }, 403);
+  }
 
   const { record, newAccessToken, newRefreshToken } = rotatedRefresh;
   await withVerifiedAuthTenant(record.tenantId, record.userId, async () => {
@@ -8643,9 +9042,83 @@ auth.post("/passkey/register/options", async (c) => {
     if (!grantOk) {
       return c.json<ApiResponse>({ ok: false, error: "Invalid or expired email grant" }, 401);
     }
-    const { user } = await findOrCreateUserWithStatus(email);
-    userId = user.id;
-    userEmail = user.email;
+    // SSO-required domains are refused before any user row is created.
+    const grantSsoResponse = await requireNonSsoEmailLoginAllowed(
+      c,
+      resolvedTenantId,
+      email,
+      "Passkey",
+    );
+    if (grantSsoResponse) return grantSsoResponse;
+    const grantRpId = getPasskeyAuth(c.req.header("origin")).rpID;
+    const enrollmentOutcome = await db.transaction(async (tx) => {
+      const [existing] = await tx.select().from(users).where(eq(users.email, email));
+      let user = existing;
+      let isNew = false;
+      if (!user) {
+        const [inserted] = await tx
+          .insert(users)
+          .values({ email, emailVerified: false })
+          .onConflictDoNothing({ target: users.email })
+          .returning();
+        if (inserted) {
+          user = inserted;
+          isNew = true;
+        } else {
+          const [winner] = await tx.select().from(users).where(eq(users.email, email));
+          if (!winner) throw new Error("Concurrent user provisioning did not produce a user");
+          user = winner;
+        }
+      }
+
+      const intent: PasskeyFirstEnrollmentIntent = {
+        userId: user.id,
+        tenantId: resolvedTenantId,
+        rpId: grantRpId,
+      };
+      if (isNew) {
+        await tx
+          .insert(sessions)
+          .values({
+            userId: user.id,
+            sessionToken: passkeyFirstEnrollmentToken(intent),
+            expiresAt: PASSKEY_FIRST_ENROLLMENT_DURABLE_EXPIRY,
+          })
+          .onConflictDoNothing({ target: sessions.sessionToken });
+        return { status: "ok" as const, user };
+      }
+
+      const sameRpCredential = await tx
+        .select({ id: authenticators.id })
+        .from(authenticators)
+        .where(and(eq(authenticators.userId, user.id), eq(authenticators.rpId, grantRpId)))
+        .limit(1);
+      if (sameRpCredential.length > 0) {
+        return { status: "passkey_already_registered" as const };
+      }
+      if (
+        !(await hasDurablePasskeyFirstEnrollment(tx, intent)) ||
+        !(await isBareAccountForGrantEnrollment(tx, user))
+      ) {
+        return { status: "account_exists" as const };
+      }
+      return { status: "ok" as const, user };
+    });
+    if (enrollmentOutcome.status === "passkey_already_registered") {
+      return c.json<ApiResponse & { code: "passkey_already_registered" }>(
+        {
+          ok: false,
+          error: "A passkey already exists for this email. Sign in with it instead.",
+          code: "passkey_already_registered",
+        },
+        409,
+      );
+    }
+    if (enrollmentOutcome.status === "account_exists") {
+      return accountExistsResponse(c);
+    }
+    userId = enrollmentOutcome.user.id;
+    userEmail = enrollmentOutcome.user.email;
     ssoTenantId = resolvedTenantId;
   } else {
     const session = await requireSession(c);
@@ -8784,8 +9257,23 @@ auth.post("/passkey/register/verify", async (c) => {
     if (!grantOk) {
       return c.json<ApiResponse>({ ok: false, error: "Invalid or expired email grant" }, 401);
     }
-    const found = await findOrCreateUserWithStatus(email);
-    user = found.user;
+    // The account must have been created by /passkey/register/options for
+    // this grant flow; verify never creates or adopts an account.
+    const found = await findUserByEmail(email);
+    if (!found) {
+      return c.json<ApiResponse>({ ok: false, error: "Start passkey registration again" }, 400);
+    }
+    if (
+      !(await hasDurablePasskeyFirstEnrollment(db, {
+        userId: found.id,
+        tenantId: grantTenantId,
+        rpId: getPasskeyAuth(c.req.header("origin")).rpID,
+      })) ||
+      !(await isBareAccountForGrantEnrollment(db, found))
+    ) {
+      return accountExistsResponse(c);
+    }
+    user = found;
   } else {
     const session = await requireSession(c);
     if (!session.ok) return session.response;
@@ -8859,27 +9347,98 @@ auth.post("/passkey/register/verify", async (c) => {
     if (!consumed) {
       return c.json<ApiResponse>({ ok: false, error: "Invalid or expired email grant" }, 401);
     }
-    // The OTP proved address ownership.
-    await db.update(users).set({ emailVerified: true }).where(eq(users.id, user.id));
-    user = { ...user, emailVerified: true };
   }
 
   const { credential, credentialDeviceType, credentialBackedUp } = verification.registrationInfo;
+  const authenticatorRow = {
+    userId: user.id,
+    credentialId: credential.id,
+    credentialPublicKey: uint8ArrayToBase64url(credential.publicKey),
+    rpId: passkeyAuth.rpID,
+    counter: credential.counter,
+    credentialDeviceType,
+    credentialBackedUp,
+    transports: (body.response.response as { transports?: string[] } | undefined)?.transports ?? [],
+  };
 
-  await db
-    .insert(authenticators)
-    .values({
-      userId: user.id,
-      credentialId: credential.id,
-      credentialPublicKey: uint8ArrayToBase64url(credential.publicKey),
+  if (usingGrant && grantTenantId) {
+    // First enrollment: re-check under the user row lock, atomically consume the
+    // durable Postgres pending-enrollment sentinel, and require the credential
+    // insert to succeed before marking the email verified. Any conflict or DB
+    // error rolls back the entire transaction so the pending marker remains
+    // recoverable with a fresh verified-email grant.
+    const enrollmentTenantId = grantTenantId;
+    const enrolledUserId = user.id;
+    const expectedPendingToken = passkeyFirstEnrollmentToken({
+      userId: enrolledUserId,
+      tenantId: enrollmentTenantId,
       rpId: passkeyAuth.rpID,
-      counter: credential.counter,
-      credentialDeviceType,
-      credentialBackedUp,
-      transports:
-        (body.response.response as { transports?: string[] } | undefined)?.transports ?? [],
-    })
-    .onConflictDoNothing();
+    });
+    let enrolled: typeof users.$inferSelect | null;
+    try {
+      enrolled = await db.transaction(async (tx) => {
+        await lockUserSession(tx, enrolledUserId);
+        const [locked] = await tx
+          .select()
+          .from(users)
+          .where(eq(users.id, enrolledUserId))
+          .for("update");
+        if (!locked || !(await isBareAccountForGrantEnrollment(tx, locked))) return null;
+        const consumedPending = await tx
+          .delete(sessions)
+          .where(
+            and(
+              eq(sessions.userId, enrolledUserId),
+              eq(sessions.sessionToken, expectedPendingToken),
+            ),
+          )
+          .returning({ id: sessions.id });
+        if (consumedPending.length === 0) return null;
+
+        const insertedAuth = await tx
+          .insert(authenticators)
+          .values(authenticatorRow)
+          .onConflictDoNothing()
+          .returning({ id: authenticators.id });
+        if (insertedAuth.length === 0) {
+          throw new PasskeyCredentialConflictError();
+        }
+        // The OTP proved address ownership and the credential row committed.
+        await tx.update(users).set({ emailVerified: true }).where(eq(users.id, enrolledUserId));
+        return { ...locked, emailVerified: true };
+      });
+    } catch (err) {
+      if (err instanceof PasskeyCredentialConflictError) {
+        return c.json<ApiResponse & { code: "credential_already_registered" }>(
+          {
+            ok: false,
+            error: "This passkey credential is already registered",
+            code: "credential_already_registered",
+          },
+          409,
+        );
+      }
+      throw err;
+    }
+    if (!enrolled) return accountExistsResponse(c);
+    user = enrolled;
+  } else {
+    const insertedAuth = await db
+      .insert(authenticators)
+      .values(authenticatorRow)
+      .onConflictDoNothing()
+      .returning({ id: authenticators.id });
+    if (insertedAuth.length === 0) {
+      return c.json<ApiResponse & { code: "credential_already_registered" }>(
+        {
+          ok: false,
+          error: "This passkey credential is already registered",
+          code: "credential_already_registered",
+        },
+        409,
+      );
+    }
+  }
 
   // Provision the user's personal wallet (idempotent)
   let walletAddress = user.walletAddress;
@@ -11105,6 +11664,7 @@ async function provisionOAuthUser(opts: {
           userId: user.id,
           email,
           authMethod: "oauth",
+          oauthProvider: providerName,
         },
         { id: user.id, email, walletAddress },
         c,
