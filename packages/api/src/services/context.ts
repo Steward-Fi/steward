@@ -59,7 +59,7 @@ import type { Vault } from "@stwd/vault";
 import { WebhookDispatcher } from "@stwd/webhooks";
 import { and, eq, gte, sql } from "drizzle-orm";
 import type { Context, Next } from "hono";
-import { sanitizePublicError } from "./public-error";
+import { redactPublicRpcText, sanitizePublicError } from "./public-error";
 import { getConfiguredVault } from "./vault-factory";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -293,7 +293,25 @@ export function sanitizeErrorMessage(error: unknown): string {
   return sanitizePublicError(error);
 }
 
-export { PublicApiError } from "./public-error";
+export {
+  PublicApiError,
+  publicChainRpcNotConfiguredMessage,
+} from "./public-error";
+
+/**
+ * Redact every RPC endpoint the active vault may use (RPC_URL,
+ * STEWARD_EVM_RPC_URL_<chainId>, built-in defaults) plus any remaining URL by
+ * pattern. If the vault cannot be resolved, pattern-only redaction still runs.
+ */
+export function redactRpcMessage(text: string): string {
+  let urls: string[] = [];
+  try {
+    urls = vault.configuredRpcUrls();
+  } catch {
+    urls = [];
+  }
+  return redactPublicRpcText(text, urls);
+}
 export { extractRpcErrorMessage, isRpcError } from "./rpc-error";
 
 // ─── Environment ──────────────────────────────────────────────────────────────
@@ -746,8 +764,30 @@ export async function getTransactionStats(agentId: string, chainId?: number) {
   const chainFilter =
     chainId === undefined ? sql`` : sql` and ${transactions.chainId} = ${chainId}`;
 
+  const solana = chainId === 101 || chainId === 102;
+  const solanaWindow = (daily: boolean) => {
+    if (!solana) return sql`null`;
+    const window = sql`where true${chainFilter}${daily ? sql` and ${transactions.createdAt} >= ${oneDayAgoStr}::timestamptz` : sql``}`;
+    // Group by mint before quoting. Unattributed or malformed history is never zero.
+    const debit = sql`${transactions.actionPayload}->'solanaDebits'`;
+    const debits = sql`case
+      when jsonb_typeof(${debit}) = 'object' and (${debit}) ? 'native' then ${debit}
+      else '{"unknown": null}'::jsonb end`;
+    const valid = sql`e.value ~ '^[0-9]{1,32}$'`;
+    return sql`(
+      select coalesce(jsonb_object_agg(asset, amount), '{}'::jsonb) from (
+        select e.key as asset, case when bool_and(coalesce(${valid}, false))
+          then sum(case when ${valid} then e.value::numeric end)::text end as amount
+        from jsonb_array_elements(jsonb_agg(${debits}) filter (${window})) as r(debits)
+        cross join lateral jsonb_each_text(r.debits) e
+        group by e.key
+      ) sums
+    )`;
+  };
   const [stats] = await db
     .select({
+      solanaDay: sql<Record<string, string | null>>`${solanaWindow(true)}`,
+      solanaWeek: sql<Record<string, string | null>>`${solanaWindow(false)}`,
       recentTxCount1h: sql<number>`count(*) filter (where ${transactions.createdAt} >= ${oneHourAgoStr}::timestamptz)`,
       recentTxCount24h: sql<number>`count(*) filter (where ${transactions.createdAt} >= ${oneDayAgoStr}::timestamptz)`,
       operatorTxCount1h: sql<number>`
@@ -822,6 +862,7 @@ export async function getTransactionStats(agentId: string, chainId?: number) {
     recentTxCount24h: Number(stats?.recentTxCount24h ?? 0) + Number(stats?.operatorTxCount24h ?? 0),
     spentToday: BigInt(stats?.spentToday ?? "0"),
     spentThisWeek: BigInt(stats?.spentThisWeek ?? "0"),
+    solanaUsdHistory: solana ? { day: stats?.solanaDay, week: stats?.solanaWeek } : undefined,
     additionalUsdSpentTodayMicros: BigInt(stats?.additionalUsdSpentTodayMicros ?? "0"),
     additionalUsdSpentThisWeekMicros: BigInt(stats?.additionalUsdSpentThisWeekMicros ?? "0"),
   };

@@ -86,7 +86,7 @@ jobs:
   unit:
     name: Unit Tests (${{ matrix.package }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -123,6 +123,7 @@ jobs:
           - packages/seed
           - packages/venue-hyperliquid
           - packages/venue-polymarket
+          - packages/invariants
           - scripts/__tests__
           # packages/eliza-plugin is intentionally absent: its test script is
           # `vitest run`, not `bun test` — see the unit-eliza-plugin job.

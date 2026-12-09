@@ -11,6 +11,7 @@ export * from "./execution-payload.js";
 export * from "./generic-http-provider-action.js";
 export * from "./google-provider-action.js";
 export * from "./google-provider-action.js";
+export * from "./governed-dispatch-auth.js";
 export * from "./oauth-token.js";
 export type { PriceOracle } from "./price-oracle.js";
 export { createPriceOracle } from "./price-oracle.js";
@@ -490,8 +491,10 @@ export interface AggregationConditionConfig {
  * addresses to EVM format).
  */
 export interface ContractAllowlistConfig {
+  chainIds?: number[];
   contracts: Array<{
     address: string;
+    chainId?: number;
     selectors: string[];
     constraints?: Record<
       string,
@@ -607,6 +610,8 @@ export type TxStatus =
   | "retired";
 
 export interface SignRequest {
+  /** Optional caller reference scoped to this agent. */
+  executionRef?: string;
   agentId: string;
   tenantId: string;
   to: string;

@@ -72,9 +72,8 @@ beforeAll(async () => {
     const url =
       typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     if (!url.startsWith(PROXY_URL)) return realFetch(input as RequestInfo, init);
-    const path = url.slice(PROXY_URL.length) || "/";
     lastProxyRequest = new Request(url, init);
-    return proxyApp.request(path, init as RequestInit);
+    return proxyApp.request(url, init as RequestInit);
   }) as typeof fetch;
 }, PGLITE_SETUP_TIMEOUT_MS);
 
@@ -99,9 +98,29 @@ describe("Eliza plugin proxy request signing", () => {
 
     expect(result.status).toBe(200);
     expect(lastProxyRequest).not.toBeNull();
-    expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+    expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
     expect(lastProxyRequest?.headers.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
     expect(lastProxyRequest?.headers.get("idempotency-key")).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it("preserves application headers but drops caller transport credentials", async () => {
+    await configuredService().callGovernedApi({
+      url: "https://api.example.com/items",
+      method: "POST",
+      headers: {
+        Host: "fixture.invalid",
+        Authorization: "fixture",
+        "X-Steward-Fixture": "fixture",
+        "Idempotency-Key": "fixture",
+        Accept: "text/plain",
+      },
+    });
+    const headers = lastProxyRequest!.headers;
+    expect(headers.has("x-steward-fixture")).toBe(false);
+    expect(headers.get("host")).not.toBe("fixture.invalid");
+    expect(headers.get("authorization")).not.toBe("fixture");
+    expect(headers.get("idempotency-key")).not.toBe("fixture");
+    expect(headers.get("accept")).toBe("text/plain");
   });
 
   it("rejects the same request when signature headers are dropped", async () => {
@@ -144,7 +163,7 @@ describe("Eliza plugin proxy request signing", () => {
       });
 
       expect(result.status).toBe(200);
-      expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+      expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
       expect(lastProxyRequest?.headers.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
     } finally {
       process.env.STEWARD_PROXY_REQUIRE_REQUEST_SIGNATURE = "true";

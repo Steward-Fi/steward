@@ -20,6 +20,7 @@ import {
 } from "./external-key-custody";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
+  extractSolanaLookupTableAddresses,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from "./solana-instructions";
@@ -926,4 +927,30 @@ export function assertSolanaTransferTransactionMatches(
   if (lamports !== expected.lamports) {
     throw new Error("Solana transfer amount does not match the policy envelope");
   }
+}
+
+/**
+ * Load all Address Lookup Tables referenced by a v0 Solana transaction directly
+ * from a trusted Solana RPC endpoint. Returns `undefined` without issuing any
+ * RPC call when the transaction references no lookup tables. Throws fail-closed
+ * if any referenced table cannot be fetched or decoded.
+ */
+export async function resolveSolanaLookupTables(
+  serialized: string,
+  rpcUrl: string,
+): Promise<Record<string, string[]> | undefined> {
+  const tableAddresses = extractSolanaLookupTableAddresses(serialized);
+  if (tableAddresses.length === 0) return undefined;
+
+  const connection = new Connection(rpcUrl, "confirmed");
+  const resolved: Record<string, string[]> = {};
+  for (const address of tableAddresses) {
+    const response = await connection.getAddressLookupTable(new PublicKey(address));
+    const table = response.value;
+    if (!table) {
+      throw new Error(`Address lookup table ${address} was not found on Solana RPC`);
+    }
+    resolved[address] = table.state.addresses.map((key) => key.toBase58());
+  }
+  return resolved;
 }

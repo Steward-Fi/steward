@@ -14,6 +14,22 @@ export {
   parseBitcoinPsbtSigningMetadata,
   signBitcoinPsbt,
 } from "./bitcoin-psbt";
+export type { ChainRpcConfig, RequiredExplicitRpcChains } from "./chain-rpc";
+export {
+  assertChainRpcReady,
+  ChainRpcNotConfiguredError,
+  chainRpcConfigFromEnv,
+  chainRpcEnvKey,
+  EXPLICIT_RPC_ENV_PREFIX,
+  isChainRpcNotConfiguredError,
+  parseRequiredExplicitRpcChainIds,
+  REQUIRE_EXPLICIT_RPC_CHAIN_IDS_ENV,
+  RPC_ENDPOINT_REDACTED,
+  redactRpcEndpoints,
+  redactRpcError,
+  requiresExplicitRpc,
+  resolveEvmRpcUrl,
+} from "./chain-rpc";
 export type {
   Eip7702BroadcastRequest,
   Eip7702DelegationStatus,
@@ -69,6 +85,7 @@ export type {
   GovernedSolanaParsedExecutionClaim,
   GovernedSolanaParsedSignOptions,
   GovernedSolanaParsedSignRequest,
+  GovernedSolanaParsedSwapEffect,
 } from "./governed-vault";
 export {
   executionClaimDigestForGovernedSolanaParsedSign,
@@ -130,6 +147,29 @@ export {
   parsePiconeroAmount,
   serializeMoneroKeyPayload,
 } from "./monero";
+export type {
+  OfficerApprovalStepInput,
+  OfficerApprovalStepResult,
+  ProtectedMutationInput,
+  ProtectedOfficerApproval,
+  ProtectedReviewDigestInput,
+  ProtectedSignerConfig,
+  ProtectedSignerErrorCode,
+  ProtectedSignerResult,
+} from "./protected-signer";
+export {
+  assertPinnedAdminForChain,
+  computeProtectedReviewDigest,
+  countBindingOfficerApprovals,
+  evaluateOfficerApprovalStep,
+  isProtectedMutationAllowed,
+  isValidProtectedAdminAddress,
+  isWellFormedReviewDigest,
+  PROTECTED_SIGNER_CONFIG_VERSION,
+  ProtectedSignerError,
+  parseProtectedOfficerApprovals,
+  validateProtectedSignerConfig,
+} from "./protected-signer";
 export type { MatchedRoute } from "./route-matcher";
 export {
   findMatchingRoute,
@@ -189,6 +229,7 @@ export {
   getSplTokenBalances,
   isValidSolanaPublicKey,
   normalizedSolanaMessageDigest,
+  resolveSolanaLookupTables,
   restoreSolanaKeypair,
   signSolanaMessage,
   signSolanaTransaction,
@@ -196,7 +237,9 @@ export {
 export type {
   DerivedSolanaPolicyFields,
   ParsedInstruction,
+  ParsedSwapSummary,
   ParsedTransactionSummary,
+  ParseSolanaTransactionOptions,
   SolanaInstructionType,
   TokenTransferSummary,
 } from "./solana-instructions";
@@ -207,24 +250,48 @@ export {
   deriveSolanaPolicyFields,
   deserializeSolanaMessage,
   detectSolanaPolicyConflicts,
+  extractSolanaLookupTableAddresses,
   MEMO_PROGRAM_ID,
   parseSolanaTransaction,
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from "./solana-instructions";
+export {
+  computeJupiterMinimumOutput,
+  decodeJupiterSwapInstruction,
+  JUPITER_EVENT_AUTHORITY,
+  JUPITER_ROUTE_V2_DISCRIMINATOR,
+  JUPITER_SHARED_ACCOUNTS_ROUTE_V2_DISCRIMINATOR,
+  JUPITER_V6_PROGRAM_ID,
+  ORCA_WHIRLPOOL_PROGRAM_ID,
+  WRAPPED_SOL_MINT,
+} from "./solana-jupiter";
 export type { TokenBalance, TokenDef } from "./tokens";
 export { COMMON_TOKENS, ERC20_ABI, getTokenBalances } from "./tokens";
 export type { UserWalletRestoreResult, UserWalletResult } from "./user-wallet";
 export {
   applyUserWalletDefaults,
+  buildUserWalletDefaultPolicies,
+  buildUserWalletRateLimitPolicy,
   getUserWallet,
   normalizeUserWalletIndex,
   provisionRecoverableUserWallet,
   provisionUserWallet,
   restoreRecoverableUserWallet,
   USER_WALLET_DEFAULT_POLICIES,
+  USER_WALLET_RATE_LIMIT_POLICY_ID,
 } from "./user-wallet";
+export type { UserWalletRateLimitConfig } from "./user-wallet-config";
+export {
+  DEFAULT_USER_WALLET_MAX_TX_PER_DAY,
+  DEFAULT_USER_WALLET_MAX_TX_PER_HOUR,
+  getUserWalletRateLimitConfig,
+  USER_WALLET_MAX_TX_PER_DAY_ENV,
+  USER_WALLET_MAX_TX_PER_HOUR_ENV,
+} from "./user-wallet-config";
+export type { ReapplyRateLimitOptions, ReapplyRateLimitResult } from "./user-wallet-reapply";
+export { reapplyUserWalletRateLimit } from "./user-wallet-reapply";
 export type { PackedUserOperation, UnpackedUserOperationFields } from "./userop";
 export {
   ENTRY_POINT_V07,
@@ -253,6 +320,7 @@ export {
   custodyTransitionLockKey,
   externalCustodyIdentityDigest,
   SolanaRecoveryOwnershipLostError,
+  SUPPORTED_EVM_CHAIN_IDS,
   Vault,
   Vault as VaultClient,
 } from "./vault";
