@@ -483,12 +483,15 @@
     "packages/sdk": {
       "name": "@stwd/sdk",
       "version": "0.10.3",
+      "bin": {
+        "steward-verify-receipt": "./dist/verify-receipt-cli.js",
+      },
       "dependencies": {
         "bs58": "^6.0.0",
+        "jose": "^6.2.1",
       },
       "devDependencies": {
         "@simplewebauthn/browser": "^13.0.0",
-        "jose": "^6.2.1",
       },
     },
     "packages/seed": {

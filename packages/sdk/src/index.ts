@@ -160,6 +160,8 @@ export {
   StewardApiError,
   StewardClient,
 } from "./client.ts";
+// Offline-verifiable receipts (steward.receipt.v1): signing + zero-network verification
+export * from "./receipt-verifier.ts";
 // v0.4.0 - Tenant config, dashboard, approvals, webhooks
 export type {
   AgentAccountCapability,
