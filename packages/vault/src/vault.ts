@@ -63,7 +63,7 @@ import {
 } from "./bitcoin-psbt";
 import { allocateEvmNonce, confirmEvmNonce, markEvmNonceDropped } from "./evm-nonce-manager";
 import {
-  assertExternalKeyCustodyProviderV1,
+  assertExternalKeyCustodyProvider,
   assertNoExternalPrivateKeyMaterial,
   ExternalBroadcastOutcomeUnknownError,
   type ExternalKeyCustodyProvider,
@@ -807,7 +807,7 @@ export class Vault {
 
   constructor(config: VaultConfig) {
     if (config.externalKeyCustodyProvider) {
-      assertExternalKeyCustodyProviderV1(config.externalKeyCustodyProvider);
+      assertExternalKeyCustodyProvider(config.externalKeyCustodyProvider);
     }
     this.config = config;
     this.externalKeyCustodyProvider = config.externalKeyCustodyProvider;
@@ -2919,6 +2919,14 @@ export class Vault {
         venue: null,
       });
       if (externalWallet) {
+        if (
+          externalWallet.metadata.externalKey.signingAvailability !== "provider-signing" ||
+          !this.externalKeyCustodyProvider?.signMessage
+        ) {
+          throw new Error(
+            "This wallet uses external custody; this signing operation is not supported for external keys",
+          );
+        }
         if (options?.expectedBackend !== "external-custody") {
           throw new BackendBindingMismatchError(
             options?.expectedBackend ?? "local-vault",
@@ -3362,6 +3370,14 @@ export class Vault {
         );
 
       if (!chainKey && walletRow && isExternalKeyWalletMetadata(walletRow.metadata)) {
+        if (
+          walletRow.metadata.externalKey.signingAvailability !== "provider-signing" ||
+          !this.externalKeyCustodyProvider?.signTypedData
+        ) {
+          throw new Error(
+            "This wallet uses external custody; this signing operation is not supported for external keys",
+          );
+        }
         if (options?.expectedBackend !== "external-custody") {
           throw new BackendBindingMismatchError(
             options?.expectedBackend ?? "local-vault",

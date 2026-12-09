@@ -187,7 +187,17 @@ export function assertExternalKeyCustodyProvider(provider: ExternalKeyCustodyPro
   }
 }
 
+/**
+ * Strict v1 compatibility marker check, kept for v1 conformance suites and
+ * integrators that pin the v1 contract. Vault itself accepts v1 or v2 via
+ * {@link assertExternalKeyCustodyProvider}.
+ */
 export function assertExternalKeyCustodyProviderV1(provider: ExternalKeyCustodyProvider): void {
+  if (provider.contractVersion !== EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION) {
+    throw new Error(
+      `Unsupported external key custody contract version: ${String(provider.contractVersion)}`,
+    );
+  }
   assertExternalKeyCustodyProvider(provider);
 }
 
