@@ -1,0 +1,481 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import {
+  __resetAuditHmacKeyCacheForTests,
+  getDb,
+  safeAccounts,
+  safeProposals,
+  tenants,
+} from "@stwd/db";
+import type { SafeReadClient } from "@stwd/vault";
+import { eq } from "drizzle-orm";
+import { Hono } from "hono";
+import { encodeFunctionData, getAddress, type Hex, parseAbi } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import type { AppVariables } from "../services/context";
+import {
+  cleanupAgentBehaviorTestDatabase,
+  setupAgentBehaviorTestDatabase,
+} from "./agent-behavior-test-database";
+
+const SUFFIX = crypto.randomUUID().slice(0, 8);
+const TENANT_A = `safe-tenant-a-${SUFFIX}`;
+const TENANT_B = `safe-tenant-b-${SUFFIX}`;
+const USER_A = crypto.randomUUID();
+const USER_B = crypto.randomUUID();
+const CHAIN_ID = 8453;
+const SAFE_ADDRESS = getAddress("0x1111111111111111111111111111111111111411");
+const TARGET_ADDRESS = getAddress("0x2222222222222222222222222222222222222222");
+const ERC20_ADDRESS = getAddress("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+
+const stewardOwner = privateKeyToAccount(
+  "0x1111111111111111111111111111111111111111111111111111111111111111",
+);
+const hardwareOwner = privateKeyToAccount(
+  "0x2222222222222222222222222222222222222222222222222222222222222222",
+);
+const recoveryOwner = privateKeyToAccount(
+  "0x3333333333333333333333333333333333333333333333333333333333333333",
+);
+const rogueSigner = privateKeyToAccount(
+  "0x4444444444444444444444444444444444444444444444444444444444444444",
+);
+
+const ERC20_ABI = parseAbi(["function transfer(address to, uint256 amount) returns (bool)"]);
+
+const MUTATED_ENV = [
+  "STEWARD_PGLITE_MEMORY",
+  "STEWARD_MASTER_PASSWORD",
+  "STEWARD_AUDIT_HMAC_KEY",
+] as const;
+const originalEnv = new Map(MUTATED_ENV.map((name) => [name, process.env[name]]));
+
+interface MockSafeState {
+  chainId: number;
+  version: string;
+  owners: string[];
+  threshold: number;
+  nonce: bigint;
+  rpcOffline: boolean;
+}
+
+let mockState: MockSafeState;
+let safeRoutesModule: typeof import("../routes/safe");
+
+function makeMockReadClient(): SafeReadClient {
+  return {
+    async getChainId() {
+      if (mockState.rpcOffline) throw new Error("rpc unavailable");
+      return mockState.chainId;
+    },
+    async readContract(args) {
+      if (mockState.rpcOffline) throw new Error("rpc unavailable");
+      switch (args.functionName) {
+        case "getOwners":
+          return mockState.owners;
+        case "getThreshold":
+          return BigInt(mockState.threshold);
+        case "nonce":
+          return mockState.nonce;
+        case "VERSION":
+          return mockState.version;
+        default:
+          throw new Error(`unexpected readContract: ${args.functionName}`);
+      }
+    },
+  };
+}
+
+function makeApp(opts: {
+  tenantId: string;
+  userId?: string;
+  authMode: "owner-mfa" | "owner-no-mfa" | "api-key";
+}) {
+  const app = new Hono<{ Variables: AppVariables }>();
+  app.use("*", async (c, next) => {
+    c.set("tenantId", opts.tenantId);
+    if (opts.authMode === "api-key") {
+      c.set("authType", "api-key");
+    } else {
+      c.set("authType", "session-jwt");
+      c.set("tenantRole", "owner");
+      c.set("userId", opts.userId ?? USER_A);
+      if (opts.authMode === "owner-mfa") {
+        c.set("sessionMfaVerifiedAt", Date.now());
+      }
+    }
+    await next();
+  });
+  app.route("/safe", safeRoutesModule.safeRoutes);
+  app.onError((_error, c) => c.json({ ok: false, error: "Internal server error" }, 500));
+  return app;
+}
+
+beforeAll(async () => {
+  process.env.STEWARD_MASTER_PASSWORD = "safe-routes-test-master-password";
+  process.env.STEWARD_AUDIT_HMAC_KEY = "safe-routes-test-audit-hmac-key-with-enough-entropy";
+  __resetAuditHmacKeyCacheForTests();
+  await setupAgentBehaviorTestDatabase();
+
+  safeRoutesModule = await import("../routes/safe");
+  const db = getDb();
+  await db
+    .insert(tenants)
+    .values([
+      { id: TENANT_A, name: "Safe Tenant A", apiKeyHash: `hash-a-${SUFFIX}` },
+      { id: TENANT_B, name: "Safe Tenant B", apiKeyHash: `hash-b-${SUFFIX}` },
+    ])
+    .onConflictDoNothing();
+});
+
+beforeEach(async () => {
+  mockState = {
+    chainId: CHAIN_ID,
+    version: "1.4.1",
+    owners: [stewardOwner.address, hardwareOwner.address, recoveryOwner.address],
+    threshold: 2,
+    nonce: 7n,
+    rpcOffline: false,
+  };
+  safeRoutesModule.setSafeReadClientFactoryForTests((chainId) =>
+    chainId === CHAIN_ID ? makeMockReadClient() : null,
+  );
+  const db = getDb();
+  await db.delete(safeProposals).where(eq(safeProposals.tenantId, TENANT_A));
+  await db.delete(safeAccounts).where(eq(safeAccounts.tenantId, TENANT_A));
+  await db.delete(safeProposals).where(eq(safeProposals.tenantId, TENANT_B));
+  await db.delete(safeAccounts).where(eq(safeAccounts.tenantId, TENANT_B));
+});
+
+afterAll(async () => {
+  safeRoutesModule.setSafeReadClientFactoryForTests(null);
+  const db = getDb();
+  await db.delete(safeProposals).where(eq(safeProposals.tenantId, TENANT_A));
+  await db.delete(safeAccounts).where(eq(safeAccounts.tenantId, TENANT_A));
+  await db.delete(safeProposals).where(eq(safeProposals.tenantId, TENANT_B));
+  await db.delete(safeAccounts).where(eq(safeAccounts.tenantId, TENANT_B));
+  await cleanupAgentBehaviorTestDatabase(TENANT_A);
+  await cleanupAgentBehaviorTestDatabase(TENANT_B);
+  for (const name of MUTATED_ENV) {
+    const prev = originalEnv.get(name);
+    if (prev === undefined) delete process.env[name];
+    else process.env[name] = prev;
+  }
+});
+
+async function registerHybridSafe(
+  app: ReturnType<typeof makeApp>,
+  policyConfig?: Record<string, unknown>,
+) {
+  const res = await app.request("/safe/accounts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      chainId: CHAIN_ID,
+      safeAddress: SAFE_ADDRESS,
+      signerRoles: [
+        {
+          address: stewardOwner.address,
+          custody: "steward",
+          signerKind: "kms",
+          roles: ["operator"],
+          physicalSignerId: "steward-kms-1",
+          label: "Steward Policy Co-Signer",
+        },
+        {
+          address: hardwareOwner.address,
+          custody: "external",
+          signerKind: "hardware",
+          roles: ["treasury-officer"],
+          physicalSignerId: "officer-ledger-1",
+          label: "Treasury Officer Hardware",
+        },
+        {
+          address: recoveryOwner.address,
+          custody: "external",
+          signerKind: "hardware",
+          roles: ["recovery"],
+          physicalSignerId: "cold-recovery-1",
+          label: "Cold Recovery Key",
+        },
+      ],
+      policyConfig: policyConfig ?? {
+        allowDelegateCall: false,
+        signerIndependence: {
+          minExternalSigners: 1,
+          disjointRoles: [["operator", "treasury-officer"]],
+          requireDistinctPhysicalSigners: true,
+        },
+      },
+    }),
+  });
+  return { res, body: (await res.json()) as { ok: boolean; data?: any; error?: string } };
+}
+
+describe("Safe multisig orchestrator API routes (/safe/*)", () => {
+  test("requires owner session + recent MFA for mutations and enforces signer independence", async () => {
+    const appNoMfa = makeApp({ tenantId: TENANT_A, authMode: "owner-no-mfa" });
+    const noMfa = await appNoMfa.request("/safe/accounts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chainId: CHAIN_ID, safeAddress: SAFE_ADDRESS }),
+    });
+    expect(noMfa.status).toBe(403);
+
+    const appApiKey = makeApp({ tenantId: TENANT_A, authMode: "api-key" });
+    const apiKeyRes = await appApiKey.request("/safe/accounts");
+    expect(apiKeyRes.status).toBe(403);
+
+    const appA = makeApp({ tenantId: TENANT_A, authMode: "owner-mfa" });
+    const badIndep = await appA.request("/safe/accounts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chainId: CHAIN_ID,
+        safeAddress: SAFE_ADDRESS,
+        signerRoles: [
+          {
+            address: stewardOwner.address,
+            custody: "steward",
+            signerKind: "kms",
+            roles: ["operator", "treasury-officer"],
+          },
+        ],
+        policyConfig: {
+          signerIndependence: {
+            disjointRoles: [["operator", "treasury-officer"]],
+          },
+        },
+      }),
+    });
+    expect(badIndep.status).toBe(422);
+    const badBody = (await badIndep.json()) as { ok: boolean; data?: { violations: unknown[] } };
+    expect(badBody.ok).toBe(false);
+    expect(badBody.data?.violations?.length).toBeGreaterThan(0);
+  });
+
+  test("full hybrid 2-of-3 lifecycle: register -> propose -> Steward + hardware EIP-712 signatures -> packed execTransaction payload", async () => {
+    const appA = makeApp({ tenantId: TENANT_A, userId: USER_A, authMode: "owner-mfa" });
+    const appB = makeApp({ tenantId: TENANT_B, userId: USER_B, authMode: "owner-mfa" });
+
+    const { res: regRes, body: reg } = await registerHybridSafe(appA);
+    expect(regRes.status).toBe(201);
+    expect(reg.ok).toBe(true);
+    expect(reg.data.version).toBe("1.4.1");
+    expect(reg.data.threshold).toBe(2);
+    expect(reg.data.owners).toHaveLength(3);
+    const accountId = reg.data.id as string;
+
+    // Cross-tenant isolation: Tenant B cannot read Tenant A's Safe
+    const crossTenantGet = await appB.request(`/safe/accounts/${accountId}`);
+    expect(crossTenantGet.status).toBe(404);
+
+    // Propose an ERC-20 transfer (operation 0)
+    const transferData = encodeFunctionData({
+      abi: ERC20_ABI,
+      functionName: "transfer",
+      args: [TARGET_ADDRESS, 2_500_000n],
+    });
+    const propRes = await appA.request(`/safe/accounts/${accountId}/proposals`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        to: ERC20_ADDRESS,
+        value: "0",
+        data: transferData,
+        operation: 0,
+        nonce: "7",
+      }),
+    });
+    expect(propRes.status).toBe(201);
+    const prop = (await propRes.json()) as { ok: boolean; data: any };
+    expect(prop.ok).toBe(true);
+    expect(prop.data.status).toBe("pending");
+    expect(prop.data.decodedSummary.kind).toBe("erc20-transfer");
+    expect(prop.data.typedData.primaryType).toBe("SafeTx");
+    const proposalId = prop.data.id as string;
+    const typedData = prop.data.typedData;
+
+    // Delegatecall is rejected when policyConfig.allowDelegateCall is false
+    const delegateRes = await appA.request(`/safe/accounts/${accountId}/proposals`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        to: TARGET_ADDRESS,
+        value: "0",
+        data: "0x",
+        operation: 1,
+        nonce: "8",
+      }),
+    });
+    expect(delegateRes.status).toBe(422);
+
+    const signSafeTx = (account: typeof stewardOwner) =>
+      account.signTypedData({
+        domain: {
+          chainId: Number(typedData.domain.chainId),
+          verifyingContract: typedData.domain.verifyingContract as Hex,
+        },
+        types: typedData.types,
+        primaryType: "SafeTx",
+        message: {
+          ...typedData.message,
+          value: BigInt(typedData.message.value),
+          safeTxGas: BigInt(typedData.message.safeTxGas),
+          baseGas: BigInt(typedData.message.baseGas),
+          gasPrice: BigInt(typedData.message.gasPrice),
+          nonce: BigInt(typedData.message.nonce),
+        },
+      });
+
+    // Reject custody source spoofing (presenting steward owner as external)
+    const sigSteward = await signSafeTx(stewardOwner);
+    const spoofRes = await appA.request(`/safe/proposals/${proposalId}/signatures`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        owner: stewardOwner.address,
+        kind: "eip712",
+        signature: sigSteward,
+        source: "external",
+        signerKind: "hardware",
+      }),
+    });
+    expect(spoofRes.status).toBe(422);
+
+    // Reject non-owner signature
+    const rogueSig = await signSafeTx(rogueSigner);
+    const rogueRes = await appA.request(`/safe/proposals/${proposalId}/signatures`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        owner: rogueSigner.address,
+        kind: "eip712",
+        signature: rogueSig,
+        source: "external",
+        signerKind: "hardware",
+      }),
+    });
+    expect(rogueRes.status).toBe(400);
+
+    // 1st valid signature: Steward KMS co-signer (stays pending because threshold=2 and minExternalSigners=1)
+    const add1 = await appA.request(`/safe/proposals/${proposalId}/signatures`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        owner: stewardOwner.address,
+        kind: "eip712",
+        signature: sigSteward,
+        source: "steward",
+        signerKind: "kms",
+      }),
+    });
+    expect(add1.status).toBe(200);
+    const add1Json = (await add1.json()) as { ok: boolean; data: any };
+    expect(add1Json.data.status).toBe("pending");
+    expect(add1Json.data.readiness.ready).toBe(false);
+
+    // Duplicate signature from same owner fails with 409
+    const dup = await appA.request(`/safe/proposals/${proposalId}/signatures`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        owner: stewardOwner.address,
+        kind: "eip712",
+        signature: sigSteward,
+        source: "steward",
+        signerKind: "kms",
+      }),
+    });
+    expect(dup.status).toBe(409);
+
+    // 2nd valid signature: External hardware co-signer -> quorum + signer independence + live preflight => ready
+    const sigHardware = await signSafeTx(hardwareOwner);
+    const add2 = await appA.request(`/safe/proposals/${proposalId}/signatures`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        owner: hardwareOwner.address,
+        kind: "eip712",
+        signature: sigHardware,
+        source: "external",
+        signerKind: "hardware",
+      }),
+    });
+    expect(add2.status).toBe(200);
+    const add2Json = (await add2.json()) as { ok: boolean; data: any };
+    expect(add2Json.data.status).toBe("ready");
+    expect(add2Json.data.readiness.ready).toBe(true);
+
+    // Fetch packed execution payload
+    const execRes = await appA.request(`/safe/proposals/${proposalId}/execution-payload`, {
+      method: "POST",
+    });
+    expect(execRes.status).toBe(200);
+    const execJson = (await execRes.json()) as { ok: boolean; data: any };
+    expect(execJson.data.to).toBe(SAFE_ADDRESS);
+    expect(execJson.data.safeTxHash).toBe(prop.data.safeTxHash);
+    expect(execJson.data.signers).toHaveLength(2);
+    expect(execJson.data.signers[0].toLowerCase() < execJson.data.signers[1].toLowerCase()).toBe(
+      true,
+    );
+    expect(execJson.data.data).toMatch(/^0x6a761202/);
+
+    // On-chain nonce advance -> execution-payload fails closed with 409
+    mockState.nonce = 8n;
+    const staleExec = await appA.request(`/safe/proposals/${proposalId}/execution-payload`, {
+      method: "POST",
+    });
+    expect(staleExec.status).toBe(409);
+
+    // RPC offline -> execution-payload fails closed with 503
+    mockState.rpcOffline = true;
+    const offlineExec = await appA.request(`/safe/proposals/${proposalId}/execution-payload`, {
+      method: "POST",
+    });
+    expect(offlineExec.status).toBe(503);
+  });
+
+  test("refreshing after on-chain owner drift rejects open proposals and cancel transitions cleanly", async () => {
+    const appA = makeApp({ tenantId: TENANT_A, userId: USER_A, authMode: "owner-mfa" });
+    const { body: reg } = await registerHybridSafe(appA);
+    const accountId = reg.data.id as string;
+
+    const p1Res = await appA.request(`/safe/accounts/${accountId}/proposals`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to: TARGET_ADDRESS, value: "1000", data: "0x", nonce: "7" }),
+    });
+    const p1 = (await p1Res.json()) as { data: { id: string } };
+
+    // Cancel p1
+    const cancelRes = await appA.request(`/safe/proposals/${p1.data.id}/cancel`, {
+      method: "POST",
+    });
+    expect(cancelRes.status).toBe(200);
+    const cancelled = (await cancelRes.json()) as { data: { status: string } };
+    expect(cancelled.data.status).toBe("cancelled");
+
+    // Create p2, then simulate on-chain threshold drift and refresh -> p2 becomes rejected
+    const p2Res = await appA.request(`/safe/accounts/${accountId}/proposals`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to: TARGET_ADDRESS, value: "2000", data: "0x", nonce: "7" }),
+    });
+    const p2 = (await p2Res.json()) as { data: { id: string } };
+
+    mockState.threshold = 3;
+    const refreshRes = await appA.request(`/safe/accounts/${accountId}/refresh`, {
+      method: "POST",
+    });
+    expect(refreshRes.status).toBe(200);
+    const refreshed = (await refreshRes.json()) as {
+      data: { changed: boolean; threshold: number };
+    };
+    expect(refreshed.data.changed).toBe(true);
+    expect(refreshed.data.threshold).toBe(3);
+
+    const p2Get = await appA.request(`/safe/proposals/${p2.data.id}`);
+    const p2After = (await p2Get.json()) as { data: { status: string } };
+    expect(p2After.data.status).toBe("rejected");
+  });
+});

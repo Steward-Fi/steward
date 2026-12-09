@@ -357,6 +357,18 @@ export const EXPECTED_PUBLIC_RELATIONS = [
   },
   {
     "policy_group": "core",
+    "relation_name": "safe_accounts",
+    "relation_kind": "r",
+    "partition_parents": ""
+  },
+  {
+    "policy_group": "core",
+    "relation_name": "safe_proposals",
+    "relation_kind": "r",
+    "partition_parents": ""
+  },
+  {
+    "policy_group": "core",
     "relation_name": "secret_routes",
     "relation_kind": "r",
     "partition_parents": ""
@@ -705,12 +717,32 @@ export const EXPECTED_RLS_POLICY_DEFINITIONS = [
   {
     "policy_group": "capabilities",
     "relation_name": "capabilities",
+    "policy_name": "steward_migration_maintenance",
+    "command": "*",
+    "permissive": true,
+    "roles": "postgres",
+    "using_expression": "true",
+    "check_expression": "true"
+  },
+  {
+    "policy_group": "capabilities",
+    "relation_name": "capabilities",
     "policy_name": "steward_tenant_isolation",
     "command": "*",
     "permissive": true,
     "roles": "PUBLIC",
     "using_expression": "(tenant_id = steward_rls.tenant_id())",
     "check_expression": "(tenant_id = steward_rls.tenant_id())"
+  },
+  {
+    "policy_group": "capabilities",
+    "relation_name": "capability_grants",
+    "policy_name": "steward_migration_maintenance",
+    "command": "*",
+    "permissive": true,
+    "roles": "postgres",
+    "using_expression": "true",
+    "check_expression": "true"
   },
   {
     "policy_group": "capabilities",
@@ -725,12 +757,32 @@ export const EXPECTED_RLS_POLICY_DEFINITIONS = [
   {
     "policy_group": "capabilities",
     "relation_name": "capability_invocations",
+    "policy_name": "steward_migration_maintenance",
+    "command": "*",
+    "permissive": true,
+    "roles": "postgres",
+    "using_expression": "true",
+    "check_expression": "true"
+  },
+  {
+    "policy_group": "capabilities",
+    "relation_name": "capability_invocations",
     "policy_name": "steward_tenant_isolation",
     "command": "*",
     "permissive": true,
     "roles": "PUBLIC",
     "using_expression": "(tenant_id = steward_rls.tenant_id())",
     "check_expression": "(tenant_id = steward_rls.tenant_id())"
+  },
+  {
+    "policy_group": "capabilities",
+    "relation_name": "capability_rate_limit_buckets",
+    "policy_name": "steward_migration_maintenance",
+    "command": "*",
+    "permissive": true,
+    "roles": "postgres",
+    "using_expression": "true",
+    "check_expression": "true"
   },
   {
     "policy_group": "capabilities",
@@ -1081,6 +1133,26 @@ export const EXPECTED_RLS_POLICY_DEFINITIONS = [
     "roles": "PUBLIC",
     "using_expression": "(EXISTS ( SELECT 1\n   FROM agents parent\n  WHERE (((parent.id)::text = (reputation_cache.agent_id)::text) AND ((parent.tenant_id)::text = steward_rls.tenant_id()))))",
     "check_expression": "(EXISTS ( SELECT 1\n   FROM agents parent\n  WHERE (((parent.id)::text = (reputation_cache.agent_id)::text) AND ((parent.tenant_id)::text = steward_rls.tenant_id()))))"
+  },
+  {
+    "policy_group": "core",
+    "relation_name": "safe_accounts",
+    "policy_name": "steward_tenant_isolation",
+    "command": "*",
+    "permissive": true,
+    "roles": "PUBLIC",
+    "using_expression": "((tenant_id)::text = steward_rls.tenant_id())",
+    "check_expression": "((tenant_id)::text = steward_rls.tenant_id())"
+  },
+  {
+    "policy_group": "core",
+    "relation_name": "safe_proposals",
+    "policy_name": "steward_tenant_isolation",
+    "command": "*",
+    "permissive": true,
+    "roles": "PUBLIC",
+    "using_expression": "((tenant_id)::text = steward_rls.tenant_id())",
+    "check_expression": "((tenant_id)::text = steward_rls.tenant_id())"
   },
   {
     "policy_group": "core",

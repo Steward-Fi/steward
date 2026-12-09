@@ -2,6 +2,16 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { createPGLiteDb } from "../pglite";
 
+// Tables created after the 0111 policy gate enable (never force) RLS in their
+// own migration; rls-activate.sql adds FORCE for the whole inventory.
+const POST_GATE_ENABLED_TABLES = new Set([
+  "application_principals",
+  "application_proposals",
+  "safe_accounts",
+  "safe_proposals",
+  "trade_order_recoveries",
+]);
+
 describe("0111 tenant RLS policy installation", () => {
   let client: Awaited<ReturnType<typeof createPGLiteDb>>["client"];
 
@@ -27,20 +37,15 @@ describe("0111 tenant RLS policy installation", () => {
       WHERE n.nspname = 'public' AND p.polname LIKE 'steward_%'
       ORDER BY c.relname, p.polname
     `);
-    const postGateActiveTables = new Set([
-      "trade_order_recoveries",
-      "application_principals",
-      "application_proposals",
-    ]);
-    expect(policies.rows).toHaveLength(78);
+    expect(policies.rows).toHaveLength(80);
     expect(
       policies.rows
-        .filter((row) => !postGateActiveTables.has(row.relname))
+        .filter((row) => !POST_GATE_ENABLED_TABLES.has(row.relname))
         .every((row) => !row.relrowsecurity && !row.relforcerowsecurity),
     ).toBe(true);
     expect(
       policies.rows
-        .filter((row) => postGateActiveTables.has(row.relname))
+        .filter((row) => POST_GATE_ENABLED_TABLES.has(row.relname))
         .map((row) => ({
           relname: row.relname,
           rls: row.relrowsecurity,
@@ -49,6 +54,8 @@ describe("0111 tenant RLS policy installation", () => {
     ).toEqual([
       { relname: "application_principals", rls: true, forced: false },
       { relname: "application_proposals", rls: true, forced: false },
+      { relname: "safe_accounts", rls: true, forced: false },
+      { relname: "safe_proposals", rls: true, forced: false },
       { relname: "trade_order_recoveries", rls: true, forced: false },
     ]);
     expect(
@@ -169,7 +176,7 @@ describe("0111 tenant RLS policy installation", () => {
     );
     expect(bootstrap).toContain("BEGIN;");
     expect(bootstrap).toContain("COMMIT;");
-    expect(inventory).toContain("core 76/78 and optional capabilities 0/0 or 4/4");
+    expect(inventory).toContain("core 78/80 and optional capabilities 0/0 or 4/4");
     expect(inventory).toContain("rls-policy-manifest.sql");
     expect(inventory).toContain("pg_get_expr");
     expect(activate).toContain("\\ir rls-policy-inventory.sql");

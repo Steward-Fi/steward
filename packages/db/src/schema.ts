@@ -3155,6 +3155,117 @@ export const tradeOrderRecoveries = pgTable(
 export type TradeOrderRecoveryRow = typeof tradeOrderRecoveries.$inferSelect;
 export type NewTradeOrderRecoveryRow = typeof tradeOrderRecoveries.$inferInsert;
 
+/**
+ * Safe (v1.4.1+) multisig accounts orchestrated for a tenant. `owners` mirrors
+ * the on-chain owner set; `signerRoles` carries the custody / role / physical
+ * signer map the signer-independence policy evaluates; `policyConfig` holds
+ * that policy's configuration.
+ */
+export type SafeAccountOwnerRow = {
+  address: string;
+  custody: "steward" | "external";
+  signerKind: string;
+  roles: string[];
+  physicalSignerId?: string;
+  label?: string;
+};
+
+export const safeAccounts = pgTable(
+  "safe_accounts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    safeAddress: varchar("safe_address", { length: 42 }).notNull(),
+    chainId: integer("chain_id").notNull(),
+    version: varchar("version", { length: 32 }).notNull(),
+    threshold: integer("threshold").notNull(),
+    owners: jsonb("owners").$type<string[]>().notNull(),
+    signerRoles: jsonb("signer_roles").$type<SafeAccountOwnerRow[]>().notNull().default([]),
+    policyConfig: jsonb("policy_config").$type<Record<string, unknown>>().notNull().default({}),
+    ...timestamps,
+  },
+  (table) => ({
+    tenantSafeUnique: uniqueIndex("safe_accounts_tenant_chain_address_uidx").on(
+      table.tenantId,
+      table.chainId,
+      table.safeAddress,
+    ),
+    tenantIdUnique: uniqueIndex("safe_accounts_tenant_id_uidx").on(table.tenantId, table.id),
+    thresholdCheck: check("safe_accounts_threshold_chk", sql`${table.threshold} >= 1`),
+    chainCheck: check("safe_accounts_chain_id_chk", sql`${table.chainId} > 0`),
+  }),
+);
+
+export type SafeAccountRow = typeof safeAccounts.$inferSelect;
+export type NewSafeAccountRow = typeof safeAccounts.$inferInsert;
+
+export type SafeProposalSignatureRow = {
+  owner: string;
+  kind: "eip712" | "eth_sign" | "contract";
+  signature: string;
+  source: "steward" | "external";
+  signerKind: string;
+  physicalSignerId?: string;
+  addedAt: string;
+};
+
+export const safeProposals = pgTable(
+  "safe_proposals",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    safeAccountId: uuid("safe_account_id").notNull(),
+    safeTxHash: varchar("safe_tx_hash", { length: 66 }).notNull(),
+    nonce: numeric("nonce", { precision: 78, scale: 0 }).notNull(),
+    toAddress: varchar("to_address", { length: 42 }).notNull(),
+    value: numeric("value", { precision: 78, scale: 0 }).notNull(),
+    data: text("data").notNull(),
+    operation: integer("operation").notNull(),
+    safeTxGas: numeric("safe_tx_gas", { precision: 78, scale: 0 }).notNull(),
+    baseGas: numeric("base_gas", { precision: 78, scale: 0 }).notNull(),
+    gasPrice: numeric("gas_price", { precision: 78, scale: 0 }).notNull(),
+    gasToken: varchar("gas_token", { length: 42 }).notNull(),
+    refundReceiver: varchar("refund_receiver", { length: 42 }).notNull(),
+    decodedSummary: jsonb("decoded_summary").$type<Record<string, unknown>>().notNull().default({}),
+    signatures: jsonb("signatures").$type<SafeProposalSignatureRow[]>().notNull().default([]),
+    requiredThreshold: integer("required_threshold").notNull(),
+    status: varchar("status", { length: 16 }).notNull().default("pending"),
+    proposedBy: varchar("proposed_by", { length: 255 }).notNull(),
+    executionTxHash: varchar("execution_tx_hash", { length: 66 }),
+    ...timestamps,
+  },
+  (table) => ({
+    safeAccountFk: foreignKey({
+      columns: [table.tenantId, table.safeAccountId],
+      foreignColumns: [safeAccounts.tenantId, safeAccounts.id],
+      name: "safe_proposals_safe_account_fk",
+    }).onDelete("cascade"),
+    proposalUnique: uniqueIndex("safe_proposals_tenant_account_hash_uidx").on(
+      table.tenantId,
+      table.safeAccountId,
+      table.safeTxHash,
+    ),
+    accountStatusIdx: index("safe_proposals_account_status_idx").on(
+      table.safeAccountId,
+      table.status,
+      table.createdAt,
+    ),
+    statusCheck: check(
+      "safe_proposals_status_chk",
+      sql`${table.status} IN ('pending','ready','executed','cancelled','rejected')`,
+    ),
+    operationCheck: check("safe_proposals_operation_chk", sql`${table.operation} IN (0, 1)`),
+    thresholdCheck: check("safe_proposals_threshold_chk", sql`${table.requiredThreshold} >= 1`),
+  }),
+);
+
+export type SafeProposalRow = typeof safeProposals.$inferSelect;
+export type NewSafeProposalRow = typeof safeProposals.$inferInsert;
+
 export const agentPolicies = pgTable(
   "agent_policies",
   {

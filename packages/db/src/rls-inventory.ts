@@ -46,6 +46,8 @@ export const DIRECT_TENANT_TABLES = [
   "provider_x_credential_lifecycles",
   "proxy_audit_log",
   "refresh_tokens",
+  "safe_accounts",
+  "safe_proposals",
   "secret_routes",
   "secrets",
   "session_signers",
