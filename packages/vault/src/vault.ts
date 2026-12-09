@@ -61,6 +61,12 @@ import {
   parseBitcoinPsbtSigningMetadata,
   signBitcoinPsbt,
 } from "./bitcoin-psbt";
+import {
+  assertChainRpcReady,
+  type RequiredExplicitRpcChains,
+  redactRpcError,
+  resolveEvmRpcUrl,
+} from "./chain-rpc";
 import { allocateEvmNonce, confirmEvmNonce, markEvmNonceDropped } from "./evm-nonce-manager";
 import {
   assertExternalKeyCustodyProviderV1,
@@ -138,6 +144,17 @@ export interface VaultConfig {
   nodeEnvironment?: string;
   rpcUrl?: string;
   chainId?: number;
+  /**
+   * Explicit per-chain EVM endpoints keyed by chain id (STEWARD_EVM_RPC_URL_<id>).
+   * Values usually carry a provider key: never log them.
+   */
+  chainRpcUrls?: Readonly<Record<number, string | undefined>>;
+  /**
+   * Chains that must use an explicit https endpoint from `chainRpcUrls`
+   * (STEWARD_REQUIRE_EXPLICIT_RPC_CHAIN_IDS). No public or RPC_URL fallback
+   * for these chains; signing fails closed before any key is decrypted.
+   */
+  requireExplicitRpcChainIds?: RequiredExplicitRpcChains;
   /** Immutable request-local priority-fee gate; undefined preserves legacy env lookup. */
   solanaPriorityFees?: boolean;
   /** Immutable request-local RPC allowlist; null selects the built-in default. */
@@ -277,6 +294,11 @@ const CHAINS: Record<number, Chain> = {
   42161: arbitrum, // Arbitrum
   84532: baseSepolia, // Base Sepolia
 };
+
+/** EVM chain ids the vault can sign for (keys of the viem chain table). */
+export const SUPPORTED_EVM_CHAIN_IDS: readonly number[] = Object.freeze(
+  Object.keys(CHAINS).map(Number),
+);
 
 // Default public RPC URLs per EVM chain (override with env / VaultConfig.rpcUrl for the active chain)
 const CHAIN_RPCS: Record<number, string> = {
@@ -823,6 +845,31 @@ export class Vault {
       );
   }
 
+  /**
+   * Resolve the EVM endpoint for `chainId`: explicit per-chain config first,
+   * then (only for chains not required to be explicit) the built-in public
+   * default and the tenant-wide `rpcUrl`.
+   */
+  private resolveEvmRpc(chainId: number): string | undefined {
+    return resolveEvmRpcUrl(chainId, this.config, CHAIN_RPCS);
+  }
+
+  /** Every endpoint this vault may hand to a transport (for redaction only). */
+  configuredRpcUrls(): string[] {
+    const urls: string[] = [];
+    if (this.config.rpcUrl) urls.push(this.config.rpcUrl);
+    for (const value of Object.values(this.config.chainRpcUrls ?? {})) {
+      if (typeof value === "string" && value.trim().length > 0) urls.push(value);
+    }
+    for (const value of Object.values(CHAIN_RPCS)) urls.push(value);
+    return urls;
+  }
+
+  /** RPC readiness preflight; see `assertChainRpcReady` in chain-rpc.ts. */
+  assertChainRpcReady(chainId: number): void {
+    assertChainRpcReady(chainId, this.config);
+  }
+
   /** Resolve the Monero backend, or fail closed when Monero is unconfigured. */
   private getMoneroBackend(): MoneroWalletBackend {
     if (!this.moneroBackend) {
@@ -1077,6 +1124,7 @@ export class Vault {
       .insert(transactions)
       .values({
         id: txId,
+        executionRef: request.executionRef,
         agentId: request.agentId,
         status: shouldBroadcast ? (options.status ?? "signed") : "signed",
         toAddress: request.to,
@@ -1741,6 +1789,10 @@ export class Vault {
     options: SignTransactionOptions = {},
   ): Promise<string> {
     const chainId = request.chainId || this.config.chainId || 8453;
+    // RPC readiness preflight BEFORE any key lookup or decrypt. A chain that
+    // requires an explicit endpoint and has none throws here, deterministically,
+    // with no network call, no decrypt and no row write.
+    this.assertChainRpcReady(chainId);
     const venue = resolveSignVenueSelector(request);
     if (venue === "hyperliquid" && !request.walletAddress) {
       throw new Error("Hyperliquid transaction signing requires an authorized wallet assertion");
@@ -1954,7 +2006,7 @@ export class Vault {
         }
         const rpcUrl = isSolana
           ? (this.config.rpcUrl ?? resolveSolanaRpc(chainId))
-          : (CHAIN_RPCS[chainId] ?? this.config.rpcUrl);
+          : this.resolveEvmRpc(chainId);
         let signed;
         let preparedBroadcastHash: string | undefined;
         try {
@@ -2192,7 +2244,7 @@ export class Vault {
         // the target chain (e.g. Steward config pointed at Base but
         // the tx is for BSC), causing RPC-side balance checks to fail
         // with 'total cost exceeds balance' (wrong chain's balance).
-        const rpcUrl = CHAIN_RPCS[chainId] ?? this.config.rpcUrl;
+        const rpcUrl = this.resolveEvmRpc(chainId);
         const client = createWalletClient({
           account,
           chain,
@@ -2299,7 +2351,7 @@ export class Vault {
         });
       } else {
         // Sign without broadcasting - return the serialized signed transaction
-        const rpcUrl = CHAIN_RPCS[chainId] ?? this.config.rpcUrl;
+        const rpcUrl = this.resolveEvmRpc(chainId);
         const publicClient = createPublicClient({
           chain,
           transport: http(rpcUrl),
@@ -2404,11 +2456,16 @@ export class Vault {
     }
 
     const evmAddress = agent.walletAddresses?.evm ?? agent.walletAddress;
-    const rpcUrl = CHAIN_RPCS[resolvedChainId] ?? this.config.rpcUrl;
+    const rpcUrl = this.resolveEvmRpc(resolvedChainId);
     const publicClient = createPublicClient({ chain, transport: http(rpcUrl) });
-    const native = await publicClient.getBalance({
-      address: evmAddress as `0x${string}`,
-    });
+    let native: bigint;
+    try {
+      native = await publicClient.getBalance({
+        address: evmAddress as `0x${string}`,
+      });
+    } catch (error) {
+      throw redactRpcError(error, this.configuredRpcUrls());
+    }
 
     return {
       native,
@@ -2441,9 +2498,13 @@ export class Vault {
 
     const resolvedChainId = chainId ?? this.config.chainId ?? 8453;
     const evmAddress = agent.walletAddresses?.evm ?? agent.walletAddress;
-    const rpcUrl = CHAIN_RPCS[resolvedChainId] ?? this.config.rpcUrl;
+    const rpcUrl = this.resolveEvmRpc(resolvedChainId);
 
-    return fetchTokenBalances(evmAddress, resolvedChainId, tokens, rpcUrl);
+    try {
+      return await fetchTokenBalances(evmAddress, resolvedChainId, tokens, rpcUrl);
+    } catch (error) {
+      throw redactRpcError(error, this.configuredRpcUrls());
+    }
   }
 
   /**
@@ -3902,7 +3963,7 @@ export class Vault {
     if (!/^0x[0-9a-fA-F]{40}$/.test(input.signer) || !/^\d+$/.test(input.nonce)) {
       throw new Error("Malformed EVM signed-artifact evidence");
     }
-    const rpcUrl = CHAIN_RPCS[input.chainId] ?? this.config.rpcUrl;
+    const rpcUrl = this.resolveEvmRpc(input.chainId);
     if (!rpcUrl) throw new Error("No RPC configured for EVM artifact inspection");
     const call = async (method: string, params: unknown[]): Promise<unknown> => {
       const response = await fetch(rpcUrl, {
@@ -4524,7 +4585,7 @@ export class Vault {
     if (isSolana) {
       rpcUrl = SOLANA_RPCS[chainId] ?? SOLANA_RPCS[101];
     } else {
-      rpcUrl = CHAIN_RPCS[chainId] ?? this.config.rpcUrl ?? "";
+      rpcUrl = this.resolveEvmRpc(chainId) ?? "";
     }
 
     if (!rpcUrl) {
@@ -4551,18 +4612,24 @@ export class Vault {
       );
     }
 
-    const response = await fetch(rpcUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: request.method,
-        params: request.params ?? [],
-      }),
-      redirect: "error",
-      signal: AbortSignal.timeout(RPC_PASSTHROUGH_TIMEOUT_MS),
-    });
+    let response: Response;
+    try {
+      response = await fetch(rpcUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: request.method,
+          params: request.params ?? [],
+        }),
+        redirect: "error",
+        signal: AbortSignal.timeout(RPC_PASSTHROUGH_TIMEOUT_MS),
+      });
+    } catch (error) {
+      // Transport errors can name the endpoint; redact before rethrow.
+      throw redactRpcError(error, [...this.configuredRpcUrls(), ...Object.values(SOLANA_RPCS)]);
+    }
     return readBoundedRpcResponse(response);
   }
 

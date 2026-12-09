@@ -1083,6 +1083,7 @@ export const transactions = pgTable(
     agentId: varchar("agent_id", { length: 64 })
       .notNull()
       .references(() => agents.id, { onDelete: "cascade" }),
+    executionRef: varchar("execution_ref", { length: 128 }),
     status: transactionStatusEnum("status").notNull(),
     toAddress: varchar("to_address", { length: 128 }).notNull(),
     value: text("value").notNull(),
@@ -1104,6 +1105,13 @@ export const transactions = pgTable(
     receiptPolledAt: timestamp("receipt_polled_at", { withTimezone: true }),
   },
   (table) => ({
+    executionRefUnique: uniqueIndex("transactions_agent_execution_ref_uidx")
+      .on(table.agentId, table.executionRef)
+      .where(sql`${table.executionRef} IS NOT NULL`),
+    executionRefFormat: check(
+      "transactions_execution_ref_format_chk",
+      sql`char_length(${table.executionRef}) BETWEEN 1 AND 128 AND ${table.executionRef} COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9_.:@-]*$'`,
+    ),
     agentIdIdx: index("transactions_agent_id_idx").on(table.agentId),
     // `value` is a wei amount: must be a non-empty decimal digit string.
     valueIsWei: check("transactions_value_wei_chk", sql`${table.value} ~ '^[0-9]+$'`),
