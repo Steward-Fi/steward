@@ -35,6 +35,7 @@ ARG CACHE_BUST=1
 
 # Copy manifests only — layer-cached until lockfile changes
 COPY package.json bun.lock turbo.json tsconfig.json ./
+COPY patches/ patches/
 
 # Frozen installs require every workspace manifest to match the lockfile,
 # including workspaces that are not compiled into the API image.
@@ -88,6 +89,7 @@ RUN bun install --frozen-lockfile --ignore-scripts
 FROM base AS build
 
 COPY package.json bun.lock turbo.json tsconfig.json ./
+COPY patches/ patches/
 
 # Copy package.json files for workspace resolution — every workspace declared
 # in the root package.json must be present for --frozen-lockfile to succeed.
@@ -208,6 +210,7 @@ ENV STEWARD_BIND_HOST=0.0.0.0
 
 # Install production dependencies only (no dev/build tools)
 COPY package.json bun.lock turbo.json tsconfig.json ./
+COPY patches/ patches/
 
 # Keep the real web importer so the frozen production install cannot rewrite
 # the lockfile to match an invented workspace manifest.

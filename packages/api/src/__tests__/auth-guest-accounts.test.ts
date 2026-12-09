@@ -27,7 +27,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { closeDb, getDb, refreshTokens, tenants, users, userTenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
 const TENANT_ID = "default";
 
@@ -265,6 +265,36 @@ describe("guest upgrade", () => {
       body: JSON.stringify({ method: "email", token: "deadbeef", email: "a@example.test" }),
     });
     expect(bogus.status).toBe(401);
+  });
+
+  it("refuses a default membership promotion without the same verified session subject", async () => {
+    const guest = await mintGuest();
+    const id = guest.user?.id as string;
+    for (const [subject, marker] of [
+      [crypto.randomUUID(), "v1"],
+      [id, ""],
+    ]) {
+      let code: string | undefined;
+      try {
+        await getDb().transaction(async (tx) => {
+          await tx.execute(sql`select set_config('steward.tenant_id', 'default', true),
+            set_config('steward.user_id', ${subject}, true),
+            set_config('steward.verified_guest_upgrade', ${marker}, true)`);
+          await tx
+            .update(users)
+            .set({ isGuest: false, emailVerified: true })
+            .where(eq(users.id, id));
+          await tx
+            .update(userTenants)
+            .set({ role: "member" })
+            .where(and(eq(userTenants.tenantId, TENANT_ID), eq(userTenants.userId, id)));
+        });
+      } catch (error) {
+        const failure = error as { code?: string; cause?: { code?: string } };
+        code = failure.cause?.code ?? failure.code;
+      }
+      expect(code).toBe("23514");
+    }
   });
 
   it("promotes a guest on a verified magic link, then is idempotent on replay", async () => {

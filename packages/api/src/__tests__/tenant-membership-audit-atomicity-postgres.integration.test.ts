@@ -174,7 +174,7 @@ realPostgresDescribe("tenant membership audit atomicity with real PostgreSQL", (
       });
     const pendingResponses = Promise.all([createInvitation(), createInvitation()]);
     try {
-      await waitForAdvisoryWaiters(admin, 1);
+      await waitForBlockedPair(admin, locker);
       await locker`commit`;
       lockerSettled = true;
     } finally {
@@ -229,7 +229,7 @@ realPostgresDescribe("tenant membership audit atomicity with real PostgreSQL", (
       });
     const pending = Promise.all([join(), join()]);
     try {
-      await waitForAdvisoryWaiters(admin, 1);
+      await waitForBlockedPair(admin, locker);
       await locker`commit`;
       lockerSettled = true;
     } finally {
@@ -633,6 +633,25 @@ async function holdTenantLifecycleLock(admin: ReturnType<typeof createDb>, tenan
     hashtextextended(${`tenant_owner_lifecycle_${tenantId}`}, 0)
   )`;
   return locker;
+}
+
+async function waitForBlockedPair(
+  admin: ReturnType<typeof createDb>,
+  locker: Awaited<ReturnType<typeof holdTenantLifecycleLock>>,
+) {
+  const [{ pid }] = await locker`select pg_backend_pid() as pid`;
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const [row] = await admin.client<{ count: number }[]>`
+      with recursive blocked(pid) as (
+        select ${pid}::int
+        union
+        select a.pid from pg_stat_activity a join blocked b on b.pid = any(pg_blocking_pids(a.pid))
+        where a.datname = current_database()
+      ) select count(*)::int as count from blocked where pid <> ${pid}`;
+    if (row?.count === 2) return;
+    await Bun.sleep(10);
+  }
+  throw new Error(`Both mounted requests did not block behind locker ${pid}`);
 }
 
 async function waitForAdvisoryWaiters(admin: ReturnType<typeof createDb>, minimum: number) {

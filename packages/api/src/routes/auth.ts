@@ -9978,6 +9978,10 @@ auth.post("/guest/upgrade", async (c) => {
   // membership role is raised guest -> member only; never auto-escalated to
   // admin/owner, and the tenant is never changed (no cross-tenant escalation).
   await db.transaction(async (tx) => {
+    // Only the tenant-bound verified challenge above may authorize this promotion.
+    await tx.execute(sql`SELECT set_config('steward.user_id', ${userId}, true),
+      set_config('steward.tenant_id', ${tenantId}, true),
+      set_config('steward.verified_guest_upgrade', 'v1', true)`);
     await tx
       .update(users)
       .set({ email, emailVerified: true, isGuest: false, guestExpiresAt: null })
