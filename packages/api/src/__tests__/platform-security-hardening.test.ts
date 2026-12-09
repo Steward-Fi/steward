@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 const apiRoot = join(import.meta.dir, "..");
 const platformSource = readFileSync(join(apiRoot, "routes", "platform.ts"), "utf8");
+const sessionLockSource = readFileSync(join(apiRoot, "services", "session-lock.ts"), "utf8");
 const tenantRoutesSource = readFileSync(join(apiRoot, "routes", "tenants.ts"), "utf8");
 const platformAuthSource = readFileSync(
   join(apiRoot, "..", "..", "auth", "src", "platform.ts"),
@@ -417,8 +418,10 @@ describe("platform security hardening", () => {
   });
 
   it("locks account unlink and transfer last-login checks through mutation", () => {
-    expect(platformSource).toContain("platform_user_account_");
-    expect(platformSource).toContain("pg_advisory_xact_lock");
+    expect(platformSource).toContain("lockPlatformUserAccount(tx, userId)");
+    expect(platformSource).toContain("lockPlatformUserAccount(tx, lockedUserId)");
+    expect(sessionLockSource).toContain("platform_user_account_");
+    expect(sessionLockSource).toContain("pg_advisory_xact_lock");
     expect(platformSource).toContain("lockUserSession(tx, userId)");
     expect(platformSource).toContain("lockUserSessions(tx, [fromUserId, toUserId])");
     expect(platformSource).toContain('action: "user.delete.authorized"');

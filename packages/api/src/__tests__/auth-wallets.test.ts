@@ -94,7 +94,6 @@ async function cleanupCreatedRows(): Promise<void> {
   for (const address of createdEvmAddresses) {
     const tenantId = `eth:${address}`;
     await db.delete(refreshTokens).where(eq(refreshTokens.tenantId, tenantId));
-    await db.delete(userTenants).where(eq(userTenants.tenantId, tenantId));
     await db.delete(tenants).where(eq(tenants.id, tenantId));
     await db.delete(users).where(eq(users.walletAddress, address));
   }
@@ -102,9 +101,6 @@ async function cleanupCreatedRows(): Promise<void> {
   await db
     .delete(refreshTokens)
     .where(eq(refreshTokens.tenantId, `solana:${SOLANA_TEST_KEYPAIR.publicKey}`));
-  await db
-    .delete(userTenants)
-    .where(eq(userTenants.tenantId, `solana:${SOLANA_TEST_KEYPAIR.publicKey}`));
   await db.delete(tenants).where(eq(tenants.id, `solana:${SOLANA_TEST_KEYPAIR.publicKey}`));
   await db.delete(users).where(eq(users.walletAddress, SOLANA_TEST_KEYPAIR.publicKey));
 

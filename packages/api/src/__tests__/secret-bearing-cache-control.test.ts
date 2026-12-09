@@ -96,19 +96,17 @@ beforeAll(async () => {
   process.env.STEWARD_ALLOW_UNSAFE_AUTHORIZATION_SIGNING = "true";
   const { db, client } = await createPGLiteDb("memory://");
   setPGLiteOverride(db, async () => client.close());
-  await getDb()
-    .insert(tenants)
-    .values([
+  await getDb().transaction(async (tx) => {
+    await tx.insert(tenants).values([
       { id: TENANT_ID, name: "Secret cache runtime", apiKeyHash: "hash-runtime" },
       { id: `personal-${USER_ID}`, name: "Personal", apiKeyHash: "hash-personal" },
     ]);
-  await getDb().insert(users).values({ id: USER_ID, email: "secret-cache@example.test" });
-  await getDb()
-    .insert(userTenants)
-    .values([
+    await tx.insert(users).values({ id: USER_ID, email: "secret-cache@example.test" });
+    await tx.insert(userTenants).values([
       { userId: USER_ID, tenantId: TENANT_ID, role: "owner" },
       { userId: USER_ID, tenantId: `personal-${USER_ID}`, role: "owner" },
     ]);
+  });
   await getDb().insert(tenantAppClients).values({
     tenantId: TENANT_ID,
     id: CLIENT_ID,

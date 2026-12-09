@@ -63,6 +63,7 @@ import {
   type TenantOidcProviderConfig,
   type TenantTestAccountConfig,
 } from "@stwd/shared";
+import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import { type KeyStore, Vault } from "@stwd/vault";
 import {
   and,
@@ -80,7 +81,11 @@ import {
 } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 import { deleteAgentAuthority } from "../services/agent-deletion";
-import { withTenantAuditedTransaction, writeAuditEvent } from "../services/audit";
+import {
+  withDeletionAuditedTransaction,
+  withTenantAuditedTransaction,
+  writeAuditEvent,
+} from "../services/audit";
 import {
   type AppVariables,
   continueWithTenantDatabase,
@@ -96,7 +101,11 @@ import {
   withPlatformAuthorityTransaction,
 } from "../services/platform-authority-database";
 import { getPolicyRulesValidationError } from "../services/policy-validation";
-import { lockUserSession, lockUserSessions } from "../services/session-lock";
+import {
+  lockPlatformUserAccount,
+  lockUserSession,
+  lockUserSessions,
+} from "../services/session-lock";
 import { TENANT_DEFAULT_POLICIES_RETIREMENT } from "../services/tenant-policy-retirement";
 import {
   createTenantTestAccountConfig,
@@ -458,7 +467,7 @@ async function lockLinkedAccountIdentity(
 }
 
 function platformIdentityMigrationAllowed(): boolean {
-  return process.env.STEWARD_ALLOW_PLATFORM_IDENTITY_MIGRATION === "true";
+  return runtimeEnvironmentValue("STEWARD_ALLOW_PLATFORM_IDENTITY_MIGRATION") === "true";
 }
 
 function platformIdentityMigrationDisabledResponse(c: Context) {
@@ -614,6 +623,13 @@ function isNonEmptyString(value: unknown): value is string {
 
 function isOptionalString(value: unknown): value is string | undefined {
   return value === undefined || isNonEmptyString(value);
+}
+
+function isOptionalEmailBrandName(value: unknown): value is string | undefined {
+  return (
+    value === undefined ||
+    (isNonEmptyString(value) && value.trim().length <= 100 && !/[\u0000-\u001f\u007f]/.test(value))
+  );
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -1424,13 +1440,13 @@ platform.get("/tenants/:id", async (c) => {
 
 /**
  * PATCH /tenants/:tenantId/email-config
- * Body: { apiKey, from, replyTo?, templateId?, subjectOverride?, templates? }
- *   or template-only: { templateId?, subjectOverride?, replyTo?, templates? }
+ * Body: { apiKey, from, replyTo?, brandName?, templateId?, subjectOverride?, templates? }
+ *   or template-only: { brandName?, templateId?, subjectOverride?, replyTo?, templates? }
  *   (no apiKey)
  *
  * Upserts the tenant-specific email provider config. When `apiKey` is
  * omitted the tenant keeps the platform's global Resend provider and only
- * the branding fields (templateId/subjectOverride/replyTo/templates) are
+ * the branding fields (brandName/templateId/subjectOverride/replyTo/templates) are
  * stored — merged over any existing config so magic-link overrides survive.
  * `templates` carries deployer-supplied raw subject/text/html bodies with
  * {{placeholder}} substitution (see TenantEmailConfig.templates); pass
@@ -1455,6 +1471,7 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
     apiKey: string;
     from: string;
     replyTo?: string;
+    brandName?: string;
     templateId?: string;
     subjectOverride?: string;
     magicLinkBaseUrl?: string;
@@ -1488,6 +1505,7 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
     }
     if (
       !body.templateId &&
+      !body.brandName &&
       !body.subjectOverride &&
       !body.replyTo &&
       !body.magicLinkBaseUrl &&
@@ -1498,7 +1516,7 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
         {
           ok: false,
           error:
-            "Provide apiKey+from for provider config, or at least one of templateId, subjectOverride, replyTo, magicLinkBaseUrl, magicLinkCallbackPath, templates",
+            "Provide apiKey+from for provider config, or at least one of brandName, templateId, subjectOverride, replyTo, magicLinkBaseUrl, magicLinkCallbackPath, templates",
         },
         400,
       );
@@ -1509,6 +1527,7 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
 
   if (
     !isOptionalString(body.replyTo) ||
+    !isOptionalEmailBrandName(body.brandName) ||
     !isOptionalString(body.templateId) ||
     !isOptionalString(body.subjectOverride) ||
     !isOptionalString(body.magicLinkBaseUrl) ||
@@ -1518,7 +1537,7 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
       {
         ok: false,
         error:
-          "replyTo, templateId, subjectOverride, magicLinkBaseUrl, and magicLinkCallbackPath must be non-empty strings",
+          "brandName must be a non-empty single-line string of at most 100 characters; replyTo, templateId, subjectOverride, magicLinkBaseUrl, and magicLinkCallbackPath must be non-empty strings",
       },
       400,
     );
@@ -1561,6 +1580,7 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
         apiKeyEncrypted: JSON.stringify(platformKeyStore().encrypt(body.apiKey.trim())),
         from: body.from.trim(),
         ...(body.replyTo ? { replyTo: body.replyTo.trim() } : {}),
+        ...(body.brandName ? { brandName: body.brandName.trim() } : {}),
         ...(body.templateId ? { templateId: body.templateId.trim() } : {}),
         ...(body.subjectOverride ? { subjectOverride: body.subjectOverride.trim() } : {}),
         ...(body.magicLinkBaseUrl ? { magicLinkBaseUrl: body.magicLinkBaseUrl.trim() } : {}),
@@ -1597,6 +1617,7 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
         // authoritative committed config without clobbering concurrent fields.
         ...(lockedConfig?.emailConfig ?? {}),
         ...(body.replyTo ? { replyTo: body.replyTo.trim() } : {}),
+        ...(body.brandName ? { brandName: body.brandName.trim() } : {}),
         ...(body.templateId ? { templateId: body.templateId.trim() } : {}),
         ...(body.subjectOverride ? { subjectOverride: body.subjectOverride.trim() } : {}),
         ...(body.magicLinkBaseUrl ? { magicLinkBaseUrl: body.magicLinkBaseUrl.trim() } : {}),
@@ -1638,6 +1659,7 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
       provider?: "resend";
       from?: string;
       replyTo?: string;
+      brandName?: string;
       templateId?: string;
       subjectOverride?: string;
       hasApiKey: boolean;
@@ -1648,6 +1670,7 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
       provider: emailConfig.provider,
       from: emailConfig.from,
       replyTo: emailConfig.replyTo,
+      brandName: emailConfig.brandName,
       templateId: emailConfig.templateId,
       subjectOverride: emailConfig.subjectOverride,
       hasApiKey: Boolean(emailConfig.apiKeyEncrypted),
@@ -1687,6 +1710,7 @@ platform.get("/tenants/:tenantId/email-config", async (c) => {
         provider?: "resend";
         from?: string;
         replyTo?: string;
+        brandName?: string;
         templateId?: string;
         subjectOverride?: string;
         magicLinkBaseUrl?: string;
@@ -1703,6 +1727,7 @@ platform.get("/tenants/:tenantId/email-config", async (c) => {
             provider: emailConfig.provider,
             from: emailConfig.from,
             replyTo: emailConfig.replyTo,
+            brandName: emailConfig.brandName,
             templateId: emailConfig.templateId,
             subjectOverride: emailConfig.subjectOverride,
             magicLinkBaseUrl: emailConfig.magicLinkBaseUrl,
@@ -2284,7 +2309,7 @@ platform.delete("/tenants/:id", async (c) => {
 
   const db = getDb();
 
-  const result = await withTenantAuditedTransaction(
+  const result = await withDeletionAuditedTransaction(
     tenantId,
     async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
@@ -2878,14 +2903,14 @@ platform.delete("/tenants/:id/agents/:agentId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found in tenant" }, 404);
   }
 
-  await writeAuditEvent({
+  const authorizationAudit = {
     tenantId,
-    actorType: "platform",
+    actorType: "platform" as const,
     action: "agent.delete.authorized",
     resourceType: "agent",
     resourceId: agentId,
     ...auditCtx(c),
-  });
+  };
 
   let issuedBefore = 0;
   const completionAudit = {
@@ -2900,6 +2925,7 @@ platform.delete("/tenants/:id/agents/:agentId", async (c) => {
   const deletion = await deleteAgentAuthority({
     tenantId,
     agentId,
+    authorizationAudit,
     completionAudit,
     beforeDelete: async () => {
       issuedBefore = await revocationStore.revokeAgentTokens(agentId);
@@ -3883,16 +3909,6 @@ platform.patch("/users/:userId/metadata", async (c) => {
   const metadataError = getPlatformMetadataValidationError(body.customMetadata, "customMetadata");
   if (metadataError) return c.json<ApiResponse>({ ok: false, error: metadataError }, 400);
 
-  await writeAuditEvent({
-    tenantId: PLATFORM_AUDIT_TENANT_ID,
-    actorType: "platform",
-    action: "user.metadata.update.authorized",
-    resourceType: "user",
-    resourceId: userId,
-    metadata: { updatedGlobal: true },
-    ...auditCtx(c),
-  });
-
   const updated = await withPlatformAuthorityDatabase((platformDb) =>
     withTenantAuditedTransactionOnDb(
       platformDb,
@@ -3902,6 +3918,15 @@ platform.patch("/users/:userId/metadata", async (c) => {
         await tx.execute(
           sql`SELECT set_config('steward.tenant_id', ${PLATFORM_AUDIT_TENANT_ID}, true)`,
         );
+        await appendRequiredAudit({
+          tenantId: PLATFORM_AUDIT_TENANT_ID,
+          actorType: "platform",
+          action: "user.metadata.update.authorized",
+          resourceType: "user",
+          resourceId: userId,
+          metadata: { updatedGlobal: true },
+          ...auditCtx(c),
+        });
         const locked = rowsFromExecute<{ id: string }>(
           await tx.execute(sql`SELECT id FROM users WHERE id = ${userId}::uuid FOR UPDATE`),
         )[0];
@@ -3965,9 +3990,7 @@ platform.patch("/users/:userId/deactivate", async (c) => {
         await tx.execute(
           sql`SELECT set_config('steward.tenant_id', ${PLATFORM_AUDIT_TENANT_ID}, true)`,
         );
-        await tx.execute(
-          sql`SELECT pg_advisory_xact_lock(hashtextextended(${"platform_user_account_" + userId}, 0))`,
-        );
+        await lockPlatformUserAccount(tx, userId);
         await lockUserSession(tx, userId);
         await appendRequiredAudit({
           tenantId: PLATFORM_AUDIT_TENANT_ID,
@@ -4055,9 +4078,7 @@ platform.delete("/users/:userId", async (c) => {
         await tx.execute(
           sql`SELECT set_config('steward.tenant_id', ${PLATFORM_AUDIT_TENANT_ID}, true)`,
         );
-        await tx.execute(
-          sql`SELECT pg_advisory_xact_lock(hashtextextended(${"platform_user_account_" + userId}, 0))`,
-        );
+        await lockPlatformUserAccount(tx, userId);
         await appendRequiredAudit({
           tenantId: PLATFORM_AUDIT_TENANT_ID,
           actorType: "platform",
@@ -4118,9 +4139,10 @@ platform.delete("/users/:userId", async (c) => {
   // revocation cache afterward as defense in depth, but never turn an already
   // committed deletion into a misleading 500. Retrying the DELETE is safe.
   await revocationStore.revokeUserTokens(userId, deletionResult).catch((error: unknown) => {
-    console.error("[Platform] Post-delete token cache refresh failed", {
-      errorClass: error instanceof Error ? error.name : typeof error,
-    });
+    console.error(
+      "[Platform] Post-delete token cache refresh failed",
+      redactedThrownDiagnostics(error),
+    );
   });
 
   return c.json<ApiResponse<{ userId: string; deleted: boolean }>>({
@@ -4395,6 +4417,7 @@ platform.delete("/users/:userId/accounts/:provider/:providerAccountId", async (c
     await withPlatformLinkedAccountTransaction(
       PLATFORM_AUDIT_TENANT_ID,
       async (tx, appendRequiredAudit) => {
+        await lockPlatformUserAccount(tx, userId);
         await lockUserSession(tx, userId);
         await lockLinkedAccountIdentity(tx, provider, providerAccountId);
         const [user] = await tx.select().from(users).where(eq(users.id, userId));
@@ -4579,6 +4602,9 @@ platform.post("/users/:userId/accounts/:provider/:providerAccountId/transfer", a
     updated = await withPlatformLinkedAccountTransaction(
       PLATFORM_AUDIT_TENANT_ID,
       async (tx, appendRequiredAudit) => {
+        for (const lockedUserId of [...new Set([fromUserId, toUserId])].sort()) {
+          await lockPlatformUserAccount(tx, lockedUserId);
+        }
         await lockUserSessions(tx, [fromUserId, toUserId]);
         await lockLinkedAccountIdentity(tx, provider, providerAccountId);
         const [lockedFromUser] = await tx.select().from(users).where(eq(users.id, fromUserId));
@@ -5426,6 +5452,8 @@ platform.delete("/tenants/:id/members/:userId", async (c) => {
   let currentMember: { role: string } | undefined;
   try {
     currentMember = await db.transaction(async (tx) => {
+      await lockPlatformUserAccount(tx, userId);
+      await lockUserSession(tx, userId);
       await lockTenantOwnerLifecycle(tx, tenantId);
       const [current] = await tx
         .select({ role: userTenants.role })
@@ -5467,8 +5495,9 @@ platform.delete("/tenants/:id/members/:userId", async (c) => {
   try {
     deleted = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
-      await lockTenantOwnerLifecycle(tx, tenantId);
+      await lockPlatformUserAccount(tx, userId);
       await lockUserSession(tx, userId);
+      await lockTenantOwnerLifecycle(tx, tenantId);
       const [current] = await tx
         .select({ role: userTenants.role })
         .from(userTenants)
@@ -5554,31 +5583,21 @@ platform.patch("/tenants/:id/members/:userId", async (c) => {
     );
   }
 
-  let currentMember: { role: string } | undefined;
-  try {
-    currentMember = await db.transaction(async (tx) => {
-      await lockTenantOwnerLifecycle(tx, tenantId);
-      const [current] = await tx
-        .select({ role: userTenants.role })
-        .from(userTenants)
-        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
-      if (!current) return undefined;
-      if (current.role === "owner" && role !== "owner") {
-        if ((await activeTenantOwnerCount(tx, tenantId, userId)) < 1) {
-          throw new Error("Cannot downgrade the sole tenant owner");
-        }
-      }
-      return current;
-    });
-  } catch (err) {
-    if (err instanceof Error && err.message === "Cannot downgrade the sole tenant owner") {
-      return c.json<ApiResponse>({ ok: false, error: err.message }, 409);
-    }
-    throw err;
-  }
+  const [currentMember] = await db
+    .select({ role: userTenants.role })
+    .from(userTenants)
+    .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
 
   if (!currentMember) {
     return c.json<ApiResponse>({ ok: false, error: "Member not found in tenant" }, 404);
+  }
+  if (currentMember.role === "owner" && role !== "owner") {
+    if ((await activeTenantOwnerCount(db, tenantId, userId)) < 1) {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Cannot downgrade the sole tenant owner" },
+        409,
+      );
+    }
   }
 
   await writeAuditEvent({
@@ -5601,6 +5620,8 @@ platform.patch("/tenants/:id/members/:userId", async (c) => {
   try {
     updated = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
+      await lockPlatformUserAccount(tx, userId);
+      await lockUserSession(tx, userId);
       await lockTenantOwnerLifecycle(tx, tenantId);
       const [current] = await tx
         .select({ role: userTenants.role })

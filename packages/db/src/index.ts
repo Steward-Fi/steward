@@ -16,6 +16,7 @@ export {
   appendAuditEvent,
   appendAuditEventWithinTx,
   redactWebhookSecrets,
+  withDeletionAuditedTransaction,
   withTenantAuditedTransaction,
   withTenantAuditedTransactionOnDb,
   withTenantAuditQueue,
@@ -33,9 +34,11 @@ export {
   DATABASE_DEADLINE_EXCEEDED_MESSAGE,
   DatabaseDeadlineExceededError,
   getDatabaseDriver,
+  getDatabaseIdentity,
   getDatabaseUrl,
   getDb,
   getSql,
+  hasPGLiteOverride,
   hasTenantTransactionDatabase,
   setPGLiteOverride,
   waitUntilRequestDatabaseTask,
@@ -46,7 +49,15 @@ export {
   withTenantTransactionDatabaseDeadline,
 } from "./client";
 export { runMigrations } from "./migrate";
-export { getMigrationExpectation, type MigrationExpectation } from "./migration-status";
+export {
+  assessMigrationLedger,
+  getMigrationExpectation,
+  getMigrationLedgerExpectation,
+  type MigrationExpectation,
+  type MigrationLedgerEntry,
+  type MigrationLedgerExpectation,
+  type MigrationLedgerReadiness,
+} from "./migration-status";
 export { encryptOAuthAccountPlaintextTokens } from "./oauth-token-encryption";
 export {
   getPluginMigrationLedgerExpectation,

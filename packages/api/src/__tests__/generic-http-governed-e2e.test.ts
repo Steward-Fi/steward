@@ -228,11 +228,14 @@ async function seedGeneric() {
     version: 1,
   });
   await db.insert(tenants).values([{ id: G.TENANT, name: "G", apiKeyHash: "hg" }]);
-  await db.insert(users).values([
-    { id: G.GRANTOR, email: "gg@t.test" },
-    { id: G.APPROVER, email: "approverg@t.test" },
-    { id: G.APPROVER2, email: "approverg2@t.test" },
-  ]);
+  await db
+    .insert(users)
+    .values([
+      { id: G.GRANTOR, email: "gg@t.test" },
+      { id: G.APPROVER, email: "approverg@t.test" },
+      { id: G.APPROVER2, email: "approverg2@t.test" },
+    ])
+    .onConflictDoNothing();
   await db.insert(userTenants).values([
     { userId: G.GRANTOR, tenantId: G.TENANT, role: "owner" },
     { userId: G.APPROVER, tenantId: G.TENANT, role: "member" },
@@ -476,7 +479,6 @@ async function wipe() {
   await db.delete(workspaces);
   await db.delete(userTenants);
   await db.delete(agents);
-  await db.delete(users);
   await db.delete(tenants);
 }
 

@@ -128,11 +128,11 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
       await sql`delete from audit_events where tenant_id = ${tenantId}`;
       await sql`delete from audit_chain_heads where tenant_id = ${tenantId}`;
     }
-    if (userIds.size > 0) {
-      await sql`delete from users where id in ${sql([...userIds])}`;
-    }
     for (const tenantId of tenantIds) {
       await sql`delete from tenants where id = ${tenantId}`;
+    }
+    if (userIds.size > 0) {
+      await sql`delete from users where id in ${sql([...userIds])}`;
     }
     for (const userId of userIds) {
       await redis.del(
@@ -160,22 +160,24 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     tenantIds.add(sourceTenantId);
     tenantIds.add(targetTenantId);
     refreshHashes.add(hash);
-    await sql`
-      insert into tenants(id, name, api_key_hash) values
-        (${sourceTenantId}, ${sourceTenantId}, ${`key-${sourceTenantId}`}),
-        (${targetTenantId}, ${targetTenantId}, ${`key-${targetTenantId}`})
-    `;
-    await sql`
-      insert into users(id, email) values
-        (${userId}::uuid, ${`${label}-${suffix}@example.test`}),
-        (${adminId}::uuid, ${`admin-${label}-${suffix}@example.test`})
-    `;
-    await sql`
-      insert into user_tenants(user_id, tenant_id, role) values
-        (${userId}::uuid, ${sourceTenantId}, 'owner'),
-        (${userId}::uuid, ${targetTenantId}, 'member'),
-        (${adminId}::uuid, ${targetTenantId}, 'owner')
-    `;
+    await sql.begin(async (tx) => {
+      await tx`
+        insert into tenants(id, name, api_key_hash) values
+          (${sourceTenantId}, ${sourceTenantId}, ${`key-${sourceTenantId}`}),
+          (${targetTenantId}, ${targetTenantId}, ${`key-${targetTenantId}`})
+      `;
+      await tx`
+        insert into users(id, email) values
+          (${userId}::uuid, ${`${label}-${suffix}@example.test`}),
+          (${adminId}::uuid, ${`admin-${label}-${suffix}@example.test`})
+      `;
+      await tx`
+        insert into user_tenants(user_id, tenant_id, role) values
+          (${userId}::uuid, ${sourceTenantId}, 'owner'),
+          (${userId}::uuid, ${targetTenantId}, 'member'),
+          (${adminId}::uuid, ${targetTenantId}, 'owner')
+      `;
+    });
     await sql`
       insert into refresh_tokens(id, user_id, tenant_id, token_hash, expires_at, created_at)
       values (
@@ -261,18 +263,20 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     `;
   }
 
-  async function auditActions(tenantId: string) {
+  async function auditActions(tenantId: string, userId: string) {
     const rows = await sql<{ action: string }[]>`
-      select action from audit_events where tenant_id = ${tenantId} order by seq
+      select action from audit_events
+      where tenant_id = ${tenantId} and actor_type = 'user' and actor_id = ${userId}
+      order by seq
     `;
     return rows.map((row) => row.action);
   }
 
-  async function expectAuditActions(tenantId: string, expected: string[]) {
+  async function expectAuditActions(tenantId: string, userId: string, expected: string[]) {
     // Concurrent routes append their own audit pairs after releasing the
     // session lock, so cross-request event ordering is intentionally not a
-    // lifecycle guarantee. The exact action multiset is.
-    expect((await auditActions(tenantId)).sort()).toEqual([...expected].sort());
+    // lifecycle guarantee. The fixture user's exact action multiset is.
+    expect((await auditActions(tenantId, userId)).sort()).toEqual([...expected].sort());
   }
 
   test("one concurrent rotation wins, while replay revokes its successor family", async () => {
@@ -296,7 +300,7 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     });
     expect(await liveRefreshRows(session.userId)).toHaveLength(0);
     expect(await redis.get(`revoked-user:${session.userId}:issued-before`)).toMatch(/^\d+$/);
-    await expectAuditActions(session.sourceTenantId, [
+    await expectAuditActions(session.sourceTenantId, session.userId, [
       "auth.refresh",
       "auth.refresh.reuse_detected",
     ]);
@@ -354,7 +358,7 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     expect([rotated.status, revokedAll.status]).toEqual([200, 200]);
     expect(await liveRefreshRows(all.userId)).toHaveLength(0);
     expect(await redis.get(`revoked-user:${all.userId}:issued-before`)).toMatch(/^\d+$/);
-    await expectAuditActions(all.sourceTenantId, [
+    await expectAuditActions(all.sourceTenantId, all.userId, [
       "auth.refresh",
       "auth.sessions.revoke_all.authorized",
       "auth.sessions.revoke_all",
@@ -378,7 +382,7 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     );
     expect([singleRotate.status, singleRevoke.status]).toEqual([200, 200]);
     expect(await liveRefreshRows(single.userId)).toHaveLength(0);
-    await expectAuditActions(single.sourceTenantId, [
+    await expectAuditActions(single.sourceTenantId, single.userId, [
       "auth.refresh",
       "auth.refresh_token.revoke.authorized",
       "auth.refresh_token.revoke",
@@ -482,7 +486,7 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     expect([enableRotate.status, enable.status]).toEqual([200, 200]);
     expect(await liveRefreshRows(session.userId)).toHaveLength(0);
     expect(await redis.get(`revoked-user:${session.userId}:issued-before`)).toMatch(/^\d+$/);
-    await expectAuditActions(session.targetTenantId, [
+    await expectAuditActions(session.targetTenantId, session.userId, [
       "auth.refresh",
       "mfa.enable.authorized",
       "mfa.enabled",
@@ -522,7 +526,7 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
     expect([disableRotate.status, disable.status]).toEqual([200, 200]);
     expect(await liveRefreshRows(session.userId)).toHaveLength(0);
     expect(await redis.get(`auth:mfa:totp:enabled:${session.userId}`)).toBeNull();
-    await expectAuditActions(session.targetTenantId, [
+    await expectAuditActions(session.targetTenantId, session.userId, [
       "auth.refresh",
       "mfa.enable.authorized",
       "mfa.enabled",

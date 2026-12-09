@@ -7,7 +7,7 @@ import {
   createDb,
   tenants,
 } from "@stwd/db";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -42,28 +42,16 @@ realPostgresIt(
     app.onError((_error, c) => c.json({ ok: false, error: "tenant creation failed" }, 500));
 
     async function waitForAuditBarrier(): Promise<void> {
+      const [{ pid }] = await locker`select pg_backend_pid() as pid`;
       for (let attempt = 0; attempt < 200; attempt++) {
         const [waiting] = await admin.client<{ count: string }[]>`
           select count(*)::text as count
           from pg_stat_activity
-          where wait_event = 'advisory' and query ilike '%audit_events%'
+          where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))
+            and wait_event = 'advisory' and query ilike '%audit_events%'
         `;
-        if (waiting?.count !== "0") return;
+        if (Number(waiting?.count) > 0) return;
         if (attempt === 199) throw new Error("tenant route did not reach completion-audit barrier");
-        await Bun.sleep(10);
-      }
-    }
-
-    async function waitForDependentBarrier(applicationName: string): Promise<void> {
-      for (let attempt = 0; attempt < 200; attempt++) {
-        const [waiting] = await admin.client<{ blockers: number[] }[]>`
-          select pg_blocking_pids(pid) as blockers
-          from pg_stat_activity
-          where application_name = ${applicationName} and wait_event_type = 'Lock'
-        `;
-        if (waiting && waiting.blockers.length > 0) return;
-        if (attempt === 199)
-          throw new Error("dependent first use did not block on tenant creation");
         await Bun.sleep(10);
       }
     }
@@ -125,34 +113,49 @@ realPostgresIt(
             .where(eq(auditChainHeads.tenantId, tenantId)),
         ).toHaveLength(0);
 
-        const childUrl = new URL(databaseUrl!);
-        childUrl.searchParams.set("application_name", applicationName);
-        const dependent = Bun.spawn([process.execPath, fixturePath], {
-          cwd: new URL("../../../..", import.meta.url).pathname,
-          env: {
-            ...process.env,
-            DATABASE_URL: childUrl.toString(),
-            TEST_TENANT_ID: tenantId,
-            TEST_AGENT_ID: agentId,
-          },
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        await waitForDependentBarrier(applicationName);
+        const runDependent = async () => {
+          const childUrl = new URL(databaseUrl!);
+          childUrl.searchParams.set("application_name", applicationName);
+          const dependent = Bun.spawn([process.execPath, fixturePath], {
+            cwd: new URL("../../../..", import.meta.url).pathname,
+            env: {
+              ...process.env,
+              DATABASE_URL: childUrl.toString(),
+              TEST_TENANT_ID: tenantId,
+              TEST_AGENT_ID: agentId,
+            },
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const [dependentExit, dependentOutput, dependentError] = await Promise.all([
+            dependent.exited,
+            new Response(dependent.stdout).text(),
+            new Response(dependent.stderr).text(),
+          ]);
+          if (dependentExit !== 0) {
+            throw new Error(`dependent writer exited ${dependentExit}: ${dependentError}`);
+          }
+          const jsonLine = dependentOutput
+            .trim()
+            .split("\n")
+            .findLast((line) => line.trim().startsWith("{"));
+          if (!jsonLine) {
+            throw new Error(`dependent writer produced no JSON output: ${dependentOutput}`);
+          }
+          return JSON.parse(jsonLine) as { ok: boolean; code?: string };
+        };
+
+        // While the completion audit is still uncommitted, PostgreSQL MVCC keeps
+        // the tenant invisible: a dependent agent insert rejects immediately
+        // with FK violation 23503 rather than seeing an unaudited tenant.
+        const whileUncommitted = await runDependent();
+        expect(whileUncommitted).toEqual({ ok: false, code: "23503" });
         expect(await admin.db.select().from(agents).where(eq(agents.id, agentId))).toHaveLength(0);
 
         await locker`select pg_advisory_unlock(${gateKey})`;
         gateLocked = false;
-        const [response, dependentExit, dependentOutput, dependentError] = await Promise.all([
-          createRequest,
-          dependent.exited,
-          new Response(dependent.stdout).text(),
-          new Response(dependent.stderr).text(),
-        ]);
-        if (dependentExit !== 0) {
-          throw new Error(`dependent writer exited ${dependentExit}: ${dependentError}`);
-        }
-        const dependentResult = JSON.parse(dependentOutput) as { ok: boolean; code?: string };
+        const response = await createRequest;
+        const dependentResult = await runDependent();
 
         if (failCompletionAudit) {
           expect(response.status).toBe(500);
@@ -183,7 +186,11 @@ realPostgresIt(
           );
           expect(
             (
-              await admin.db.select().from(auditEvents).where(eq(auditEvents.tenantId, tenantId))
+              await admin.db
+                .select()
+                .from(auditEvents)
+                .where(eq(auditEvents.tenantId, tenantId))
+                .orderBy(asc(auditEvents.seq))
             ).map(({ action }) => action),
           ).toEqual([
             "tenant.create.authorized",

@@ -512,6 +512,11 @@ export function setPGLiteOverride(
   pgliteOverride = { db, close };
 }
 
+/** Whether getDb() is currently backed by the embedded PGLite override. */
+export function hasPGLiteOverride(): boolean {
+  return pgliteOverride !== undefined;
+}
+
 // ─── Request-scoped database propagation ────────────────────────────────────
 
 type RequestDatabase = ReturnType<typeof createDb>["db"];
@@ -760,8 +765,8 @@ export async function withTenantTransactionDatabase<T>(
 
 /**
  * Defer a side effect until the owner of the active tenant transaction has
- * observed a successful outer commit. Returns false when there is no commit
- * owner so callers can perform the side effect immediately.
+ * observed a successful outer commit. Returns false when no commit owner is
+ * present so callers can perform the side effect immediately.
  */
 export function afterTenantTransactionCommit(task: () => void | Promise<void>): boolean {
   const context = tenantTransactionDatabaseStorage.getStore();
@@ -1053,6 +1058,28 @@ function buildGlobalDb(): GlobalDbHandle {
   }
   const { client, db } = createDb();
   return { driver: "postgres-js", client, db };
+}
+
+const databaseIdentityTokens = new WeakMap<object, object>();
+
+/**
+ * Return an opaque WeakMap key identifying the active root database handle
+ * (request-owned transport, PGLite override, or process pool) across nested
+ * tenant-RLS transactions without exposing any queryable capability.
+ */
+export function getDatabaseIdentity(): object {
+  const requestContext = requestDatabaseStorage.getStore();
+  if (requestContext) {
+    assertRequestDatabaseContextActive(requestContext);
+  }
+  const root: object =
+    requestContext?.sourceDb ?? pgliteOverride?.db ?? (globalDb ??= buildGlobalDb()).db;
+  let token = databaseIdentityTokens.get(root);
+  if (!token) {
+    token = {};
+    databaseIdentityTokens.set(root, token);
+  }
+  return token;
 }
 
 export function getDb() {

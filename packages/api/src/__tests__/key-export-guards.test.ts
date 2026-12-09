@@ -84,22 +84,24 @@ beforeAll(async () => {
 
   const db = getDb();
   // api_key_hash is unique per tenant, so fixtures use distinct hashes.
-  await db.insert(tenants).values([
-    { id: TENANT_ID, name: "Key Export Guard Tenant", apiKeyHash: generateApiKey().hash },
-    {
-      id: PERSONAL_TENANT_ID,
-      name: "Key Export Personal Tenant",
-      apiKeyHash: generateApiKey().hash,
-    },
-  ]);
-  await db.insert(users).values([
-    { id: ADMIN_USER_ID, email: `admin-${RUN_ID}@example.test` },
-    { id: WALLET_USER_ID, email: `wallet-${RUN_ID}@example.test` },
-  ]);
-  await db.insert(userTenants).values([
-    { userId: ADMIN_USER_ID, tenantId: TENANT_ID, role: "admin" },
-    { userId: WALLET_USER_ID, tenantId: PERSONAL_TENANT_ID, role: "owner" },
-  ]);
+  await db.transaction(async (tx) => {
+    await tx.insert(tenants).values([
+      { id: TENANT_ID, name: "Key Export Guard Tenant", apiKeyHash: generateApiKey().hash },
+      {
+        id: PERSONAL_TENANT_ID,
+        name: "Key Export Personal Tenant",
+        apiKeyHash: generateApiKey().hash,
+      },
+    ]);
+    await tx.insert(users).values([
+      { id: ADMIN_USER_ID, email: `admin-${RUN_ID}@example.test` },
+      { id: WALLET_USER_ID, email: `wallet-${RUN_ID}@example.test` },
+    ]);
+    await tx.insert(userTenants).values([
+      { userId: ADMIN_USER_ID, tenantId: TENANT_ID, role: "admin" },
+      { userId: WALLET_USER_ID, tenantId: PERSONAL_TENANT_ID, role: "owner" },
+    ]);
+  });
 
   const vault = new Vault({
     masterPassword: process.env.STEWARD_MASTER_PASSWORD!,

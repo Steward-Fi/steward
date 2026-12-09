@@ -17,6 +17,7 @@ import {
 import { PersistentQueue } from "@stwd/webhooks";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
+import { keccak256 } from "viem";
 import { correlationId } from "../middleware/correlation";
 import type { AppVariables } from "../services/context";
 
@@ -31,7 +32,7 @@ const requestId = `intent-recovery-request-${suffix}`;
 const triggerName = `fail_intent_outer_commit_${suffix}`;
 const rlsTriggerName = `require_intent_tenant_context_${suffix}`;
 const deliveryAckTriggerName = `fail_delivery_ack_${suffix}`;
-const txHash = `0x${"71".repeat(32)}`;
+let txHash = `0x${"71".repeat(32)}`;
 
 realPostgres("intent execution recovery (mounted production tenantAuth)", () => {
   let admin: ReturnType<typeof createDb>;
@@ -179,7 +180,11 @@ realPostgres("intent execution recovery (mounted production tenantAuth)", () => 
     originalFetch = globalThis.fetch;
     sendReached = new Promise<void>((resolve) => {
       globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
-        const rpc = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method?: string };
+        const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: number;
+          method?: string;
+          params?: unknown[];
+        };
         let result: unknown = null;
         if (rpc.method === "eth_chainId") result = "0x14a34";
         else if (rpc.method === "eth_getTransactionCount") result = "0x0";
@@ -212,6 +217,10 @@ realPostgres("intent execution recovery (mounted production tenantAuth)", () => 
           };
         } else if (rpc.method === "eth_sendRawTransaction") {
           sendCount++;
+          const rawTx = typeof rpc.params?.[0] === "string" ? rpc.params[0] : undefined;
+          if (rawTx?.startsWith("0x")) {
+            txHash = keccak256(rawTx as `0x${string}`);
+          }
           resolve();
           await new Promise<void>((release) => {
             releaseSend = release;
