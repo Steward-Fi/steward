@@ -51,17 +51,19 @@ async function createFixture(label: string) {
   const concurrent = createDb(databaseUrl!);
   const locker = await admin.client.reserve();
 
-  await admin.db.insert(tenants).values({
-    id: tenantId,
-    name: `Unlink concurrency ${label}`,
-    apiKeyHash: `unlink-concurrency-${suffix}`,
+  await admin.db.transaction(async (tx) => {
+    await tx.insert(tenants).values({
+      id: tenantId,
+      name: `Unlink concurrency ${label}`,
+      apiKeyHash: `unlink-concurrency-${suffix}`,
+    });
+    await tx.insert(users).values({
+      id: userId,
+      email: `${suffix}@example.test`,
+      emailVerified: true,
+    });
+    await tx.insert(userTenants).values({ userId, tenantId, role: "owner" });
   });
-  await admin.db.insert(users).values({
-    id: userId,
-    email: `${suffix}@example.test`,
-    emailVerified: true,
-  });
-  await admin.db.insert(userTenants).values({ userId, tenantId, role: "owner" });
   const [account] = await admin.db
     .insert(accounts)
     .values({ userId, provider: "google", providerAccountId })
@@ -152,7 +154,6 @@ async function cleanupFixture(fixture: Fixture, gateLocked: boolean): Promise<vo
     .where(eq(auditChainHeads.tenantId, fixture.tenantId));
   await fixture.admin.db.delete(refreshTokens).where(eq(refreshTokens.userId, fixture.userId));
   await fixture.admin.db.delete(accounts).where(eq(accounts.userId, fixture.userId));
-  await fixture.admin.db.delete(userTenants).where(eq(userTenants.userId, fixture.userId));
   await fixture.admin.db.delete(tenants).where(eq(tenants.id, fixture.tenantId));
   await fixture.admin.db.delete(users).where(eq(users.id, fixture.userId));
   await Promise.all([fixture.concurrent.client.end(), fixture.admin.client.end()]);

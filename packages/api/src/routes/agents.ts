@@ -1969,7 +1969,7 @@ agentRoutes.delete("/:agentId", async (c) => {
   }
 
   try {
-    await writeAgentAudit(c, {
+    const authorizationAudit = agentAuditEvent(c, {
       tenantId,
       action: "agent.delete.authorized",
       resourceType: "agent",
@@ -1987,6 +1987,7 @@ agentRoutes.delete("/:agentId", async (c) => {
     const deletion = await deleteAgentAuthority({
       tenantId,
       agentId,
+      authorizationAudit,
       completionAudit,
       beforeDelete: async () => {
         issuedBefore = Math.floor(Date.now() / 1000);

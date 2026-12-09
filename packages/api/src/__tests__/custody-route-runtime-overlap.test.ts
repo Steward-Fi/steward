@@ -138,7 +138,19 @@ describe("mounted custody route request authority", () => {
     app.route("/vault", vaultRoutes);
     app.route("/secrets", secretsRoutes);
     app.route("/", userRoutes);
-    await db.insert(tenants).values({ id: TENANT, name: "Custody overlap", apiKeyHash: "hash" });
+    await db.transaction(async (tx) => {
+      await tx.insert(users).values({
+        id: USER,
+        walletAddress: "0x0000000000000000000000000000000000000795",
+        walletChain: "ethereum",
+      });
+      await tx.insert(tenants).values({ id: TENANT, name: "Custody overlap", apiKeyHash: "hash" });
+      await tx.insert(userTenants).values({
+        userId: USER,
+        tenantId: TENANT,
+        role: "owner",
+      });
+    });
     await db.insert(agents).values({
       id: AGENT,
       tenantId: TENANT,
@@ -155,16 +167,6 @@ describe("mounted custody route request authority", () => {
       tenantId: SECRET_TENANT,
       name: "Secret custody overlap agent",
       walletAddress: "0x0000000000000000000000000000000000000796",
-    });
-    await db.insert(users).values({
-      id: USER,
-      walletAddress: "0x0000000000000000000000000000000000000795",
-      walletChain: "ethereum",
-    });
-    await db.insert(userTenants).values({
-      userId: USER,
-      tenantId: TENANT,
-      role: "owner",
     });
     userSessionToken = await createSessionToken(
       "0x0000000000000000000000000000000000000795",

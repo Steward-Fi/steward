@@ -81,7 +81,11 @@ import {
 } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 import { deleteAgentAuthority } from "../services/agent-deletion";
-import { withTenantAuditedTransaction, writeAuditEvent } from "../services/audit";
+import {
+  withDeletionAuditedTransaction,
+  withTenantAuditedTransaction,
+  writeAuditEvent,
+} from "../services/audit";
 import {
   type AppVariables,
   continueWithTenantDatabase,
@@ -2305,7 +2309,7 @@ platform.delete("/tenants/:id", async (c) => {
 
   const db = getDb();
 
-  const result = await withTenantAuditedTransaction(
+  const result = await withDeletionAuditedTransaction(
     tenantId,
     async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
@@ -2899,14 +2903,14 @@ platform.delete("/tenants/:id/agents/:agentId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found in tenant" }, 404);
   }
 
-  await writeAuditEvent({
+  const authorizationAudit = {
     tenantId,
-    actorType: "platform",
+    actorType: "platform" as const,
     action: "agent.delete.authorized",
     resourceType: "agent",
     resourceId: agentId,
     ...auditCtx(c),
-  });
+  };
 
   let issuedBefore = 0;
   const completionAudit = {
@@ -2921,6 +2925,7 @@ platform.delete("/tenants/:id/agents/:agentId", async (c) => {
   const deletion = await deleteAgentAuthority({
     tenantId,
     agentId,
+    authorizationAudit,
     completionAudit,
     beforeDelete: async () => {
       issuedBefore = await revocationStore.revokeAgentTokens(agentId);
@@ -4412,6 +4417,7 @@ platform.delete("/users/:userId/accounts/:provider/:providerAccountId", async (c
     await withPlatformLinkedAccountTransaction(
       PLATFORM_AUDIT_TENANT_ID,
       async (tx, appendRequiredAudit) => {
+        await lockPlatformUserAccount(tx, userId);
         await lockUserSession(tx, userId);
         await lockLinkedAccountIdentity(tx, provider, providerAccountId);
         const [user] = await tx.select().from(users).where(eq(users.id, userId));
@@ -4596,6 +4602,9 @@ platform.post("/users/:userId/accounts/:provider/:providerAccountId/transfer", a
     updated = await withPlatformLinkedAccountTransaction(
       PLATFORM_AUDIT_TENANT_ID,
       async (tx, appendRequiredAudit) => {
+        for (const lockedUserId of [...new Set([fromUserId, toUserId])].sort()) {
+          await lockPlatformUserAccount(tx, lockedUserId);
+        }
         await lockUserSessions(tx, [fromUserId, toUserId]);
         await lockLinkedAccountIdentity(tx, provider, providerAccountId);
         const [lockedFromUser] = await tx.select().from(users).where(eq(users.id, fromUserId));
@@ -5574,33 +5583,21 @@ platform.patch("/tenants/:id/members/:userId", async (c) => {
     );
   }
 
-  let currentMember: { role: string } | undefined;
-  try {
-    currentMember = await db.transaction(async (tx) => {
-      await lockPlatformUserAccount(tx, userId);
-      await lockUserSession(tx, userId);
-      await lockTenantOwnerLifecycle(tx, tenantId);
-      const [current] = await tx
-        .select({ role: userTenants.role })
-        .from(userTenants)
-        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
-      if (!current) return undefined;
-      if (current.role === "owner" && role !== "owner") {
-        if ((await activeTenantOwnerCount(tx, tenantId, userId)) < 1) {
-          throw new Error("Cannot downgrade the sole tenant owner");
-        }
-      }
-      return current;
-    });
-  } catch (err) {
-    if (err instanceof Error && err.message === "Cannot downgrade the sole tenant owner") {
-      return c.json<ApiResponse>({ ok: false, error: err.message }, 409);
-    }
-    throw err;
-  }
+  const [currentMember] = await db
+    .select({ role: userTenants.role })
+    .from(userTenants)
+    .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
 
   if (!currentMember) {
     return c.json<ApiResponse>({ ok: false, error: "Member not found in tenant" }, 404);
+  }
+  if (currentMember.role === "owner" && role !== "owner") {
+    if ((await activeTenantOwnerCount(db, tenantId, userId)) < 1) {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Cannot downgrade the sole tenant owner" },
+        409,
+      );
+    }
   }
 
   await writeAuditEvent({

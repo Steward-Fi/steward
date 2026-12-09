@@ -2523,13 +2523,18 @@ user.post("/me/push-subscriptions", async (c) => {
     .returning();
 
   await writeAuditEvent({
-    tenantId: tenantId ?? personalTenantId(userId),
+    tenantId: personalTenantId(userId),
     actorType: "user",
     actorId: userId,
     action: "user.push_subscription.registered",
     resourceType: "user_push_subscription",
     resourceId: row.id,
-    metadata: { provider: row.provider, platform: row.platform, appId: row.appId },
+    metadata: {
+      provider: row.provider,
+      platform: row.platform,
+      appId: row.appId,
+      ...(tenantId ? { targetTenantId: tenantId } : {}),
+    },
   });
 
   return c.json<ApiResponse<{ subscription: ReturnType<typeof publicPushSubscription> }>>({
@@ -2560,13 +2565,18 @@ user.delete("/me/push-subscriptions/:subscriptionId", async (c) => {
   if (!row) return c.json<ApiResponse>({ ok: false, error: "Push subscription not found" }, 404);
 
   await writeAuditEvent({
-    tenantId: row.tenantId ?? personalTenantId(userId),
+    tenantId: personalTenantId(userId),
     actorType: "user",
     actorId: userId,
     action: "user.push_subscription.revoked",
     resourceType: "user_push_subscription",
     resourceId: row.id,
-    metadata: { provider: row.provider, platform: row.platform, appId: row.appId },
+    metadata: {
+      provider: row.provider,
+      platform: row.platform,
+      appId: row.appId,
+      ...(row.tenantId ? { targetTenantId: row.tenantId } : {}),
+    },
   });
 
   return c.json<ApiResponse<{ subscription: ReturnType<typeof publicPushSubscription> }>>({
@@ -6476,24 +6486,25 @@ user.post("/me/tenants", async (c) => {
 
   const apiKeyPair = generateApiKey();
 
+  const auditTenantId = personalTenantId(userId);
   try {
     await writeUserAudit(c, {
-      tenantId,
+      tenantId: auditTenantId,
       actorType: "user",
       actorId: userId,
       action: "tenant.create.authorized",
       resourceType: "tenant",
       resourceId: tenantId,
-      metadata: { name: body.name.trim(), selfServe: true },
+      metadata: { name: body.name.trim(), selfServe: true, targetTenantId: tenantId },
     });
     await writeUserAudit(c, {
-      tenantId,
+      tenantId: auditTenantId,
       actorType: "user",
       actorId: userId,
       action: "tenant.api_key.create.authorized",
       resourceType: "tenant",
       resourceId: tenantId,
-      metadata: { selfServe: true },
+      metadata: { selfServe: true, targetTenantId: tenantId },
     });
 
     const [tenant] = await db
@@ -6517,22 +6528,22 @@ user.post("/me/tenants", async (c) => {
 
     try {
       await writeUserAudit(c, {
-        tenantId: tenant.id,
+        tenantId: auditTenantId,
         actorType: "user",
         actorId: userId,
         action: "tenant.create",
         resourceType: "tenant",
         resourceId: tenant.id,
-        metadata: { name: tenant.name, selfServe: true },
+        metadata: { name: tenant.name, selfServe: true, targetTenantId: tenant.id },
       });
       await writeUserAudit(c, {
-        tenantId: tenant.id,
+        tenantId: auditTenantId,
         actorType: "user",
         actorId: userId,
         action: "tenant.api_key.create",
         resourceType: "tenant",
         resourceId: tenant.id,
-        metadata: { selfServe: true },
+        metadata: { selfServe: true, targetTenantId: tenant.id },
       });
     } catch (auditErr) {
       await db.delete(tenants).where(eq(tenants.id, tenant.id));
@@ -8231,31 +8242,16 @@ user.delete("/me/tenants/:tenantId/users/:targetUserId", async (c) => {
   }
 
   const db = getDb();
-  let member: { role: string } | null = null;
-  try {
-    member = await db.transaction(async (tx) => {
-      await lockPlatformUserAccount(tx, targetUserId);
-      await lockUserSession(tx, targetUserId);
-      await lockTenantOwnerLifecycle(tx, tenantId);
-      const [current] = await tx
-        .select({ role: userTenants.role })
-        .from(userTenants)
-        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)));
-      if (!current) return null;
-      if (current.role === "owner") {
-        if ((await activeTenantOwnerCount(tx, tenantId, targetUserId)) < 1) {
-          throw new Error("Cannot remove the sole owner");
-        }
-      }
-      return current;
-    });
-  } catch (err) {
-    if (err instanceof Error && err.message === "Cannot remove the sole owner") {
-      return c.json<ApiResponse>({ ok: false, error: err.message }, 409);
-    }
-    throw err;
-  }
+  const [member] = await db
+    .select({ role: userTenants.role })
+    .from(userTenants)
+    .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)));
   if (!member) return c.json<ApiResponse>({ ok: false, error: "User not found in tenant" }, 404);
+  if (member.role === "owner") {
+    if ((await activeTenantOwnerCount(db, tenantId, targetUserId)) < 1) {
+      return c.json<ApiResponse>({ ok: false, error: "Cannot remove the sole owner" }, 409);
+    }
+  }
 
   await writeUserAudit(c, {
     tenantId,

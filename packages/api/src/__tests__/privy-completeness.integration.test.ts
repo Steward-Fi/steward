@@ -56,19 +56,19 @@ describe.skipIf(!process.env.DATABASE_URL)("Privy-competitor integration complet
     process.env.STEWARD_ALLOW_UNSAFE_MESSAGE_SIGNING = "true";
     process.env.STEWARD_ALLOW_USER_UNSAFE_MESSAGE_SIGNING = "true";
 
-    await getDb().insert(users).values({
-      id: USER_ID,
-      email: EMAIL,
-      emailVerified: true,
-      walletAddress: null,
-      walletChain: null,
+    await getDb().transaction(async (tx) => {
+      await tx.insert(users).values({
+        id: USER_ID,
+        email: EMAIL,
+        emailVerified: true,
+        walletAddress: null,
+        walletChain: null,
+      });
+      await tx
+        .insert(tenants)
+        .values({ id: TENANT_ID, name: "Privy Completeness", apiKeyHash: `hash-${TENANT_ID}` });
+      await tx.insert(userTenants).values({ userId: USER_ID, tenantId: TENANT_ID, role: "owner" });
     });
-    await getDb()
-      .insert(tenants)
-      .values({ id: TENANT_ID, name: "Privy Completeness", apiKeyHash: `hash-${TENANT_ID}` });
-    await getDb()
-      .insert(userTenants)
-      .values({ userId: USER_ID, tenantId: TENANT_ID, role: "owner" });
 
     ({ app } = await import("../app"));
     ({ createSessionToken } = await import("../routes/auth"));
@@ -117,17 +117,19 @@ describe.skipIf(!process.env.DATABASE_URL)("Privy-competitor integration complet
     const email = `privy-${label}-${userId}@example.test`;
     fixtureUsers.add(userId);
     fixtureTenants.add(tenantId);
-    await getDb().insert(users).values({
-      id: userId,
-      email,
-      emailVerified: true,
-      walletAddress: null,
-      walletChain: null,
+    await getDb().transaction(async (tx) => {
+      await tx.insert(users).values({
+        id: userId,
+        email,
+        emailVerified: true,
+        walletAddress: null,
+        walletChain: null,
+      });
+      await tx
+        .insert(tenants)
+        .values({ id: tenantId, name: `Privy ${label}`, apiKeyHash: `hash-${tenantId}` });
+      await tx.insert(userTenants).values({ userId, tenantId, role: "owner" });
     });
-    await getDb()
-      .insert(tenants)
-      .values({ id: tenantId, name: `Privy ${label}`, apiKeyHash: `hash-${tenantId}` });
-    await getDb().insert(userTenants).values({ userId, tenantId, role: "owner" });
     return { userId, tenantId, email };
   }
 
@@ -536,7 +538,7 @@ describe.skipIf(!process.env.DATABASE_URL)("Privy-competitor integration complet
     });
     expect(replayClaim.status).toBe(409);
     await expect(json<{ error: string }>(replayClaim)).resolves.toMatchObject({
-      error: "Invalid or already claimed wallet token",
+      error: "Claim token is already bound to another wallet",
     });
 
     const expiringPregenerated = await app.request("/agents/pregenerated", {

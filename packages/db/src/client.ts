@@ -1060,6 +1060,28 @@ function buildGlobalDb(): GlobalDbHandle {
   return { driver: "postgres-js", client, db };
 }
 
+const databaseIdentityTokens = new WeakMap<object, object>();
+
+/**
+ * Return an opaque WeakMap key identifying the active root database handle
+ * (request-owned transport, PGLite override, or process pool) across nested
+ * tenant-RLS transactions without exposing any queryable capability.
+ */
+export function getDatabaseIdentity(): object {
+  const requestContext = requestDatabaseStorage.getStore();
+  if (requestContext) {
+    assertRequestDatabaseContextActive(requestContext);
+  }
+  const root: object =
+    requestContext?.sourceDb ?? pgliteOverride?.db ?? (globalDb ??= buildGlobalDb()).db;
+  let token = databaseIdentityTokens.get(root);
+  if (!token) {
+    token = {};
+    databaseIdentityTokens.set(root, token);
+  }
+  return token;
+}
+
 export function getDb() {
   const tenantContext = tenantTransactionDatabaseStorage.getStore();
   if (tenantContext) {

@@ -50,15 +50,17 @@ describe("user wallet additional signers API", () => {
       await client.close();
     });
 
-    await getDb()
-      .insert(tenants)
-      .values({ id: PERSONAL_TENANT_ID, name: "User Wallet Signers", apiKeyHash: "hash" });
-    await getDb()
-      .insert(users)
-      .values({ id: USER_ID, walletAddress: USER_ADDRESS, walletChain: "ethereum" });
-    await getDb()
-      .insert(userTenants)
-      .values({ userId: USER_ID, tenantId: PERSONAL_TENANT_ID, role: "owner" });
+    await getDb().transaction(async (tx) => {
+      await tx
+        .insert(tenants)
+        .values({ id: PERSONAL_TENANT_ID, name: "User Wallet Signers", apiKeyHash: "hash" });
+      await tx
+        .insert(users)
+        .values({ id: USER_ID, walletAddress: USER_ADDRESS, walletChain: "ethereum" });
+      await tx
+        .insert(userTenants)
+        .values({ userId: USER_ID, tenantId: PERSONAL_TENANT_ID, role: "owner" });
+    });
     await getDb()
       .insert(agents)
       .values([

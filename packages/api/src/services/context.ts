@@ -20,6 +20,7 @@ import {
   conditionSetItems,
   conditionSets,
   getDatabaseDriver,
+  getDatabaseIdentity,
   getDb,
   hasTenantTransactionDatabase,
   inArray,
@@ -383,7 +384,7 @@ export async function _withVaultOverrideForTests<T>(
   replacement: Vault,
   callback: () => T | Promise<T>,
 ): Promise<T> {
-  const database = getDb() as object;
+  const database = getDatabaseIdentity();
   vaultInstanceOverrides.set(database, replacement);
   try {
     return await callback();
@@ -394,10 +395,13 @@ export async function _withVaultOverrideForTests<T>(
 
 export const vault: Vault = new Proxy({} as Vault, {
   get(_target, property) {
-    const overrides = vaultMethodOverrides.get(getDb() as object);
+    const database = getDatabaseIdentity();
+    const overrides = vaultMethodOverrides.get(database);
     if (overrides?.has(property)) return overrides.get(property);
-    const active = (vaultInstanceOverrides.get(getDb() as object) ??
-      activeVault()) as unknown as Record<PropertyKey, unknown>;
+    const active = (vaultInstanceOverrides.get(database) ?? activeVault()) as unknown as Record<
+      PropertyKey,
+      unknown
+    >;
     const value = active[property];
     return typeof value === "function"
       ? (value as (...args: unknown[]) => unknown).bind(active)
@@ -408,7 +412,7 @@ export const vault: Vault = new Proxy({} as Vault, {
   // request-safe and prevents one suite from lending provider authority to
   // another suite.
   set(_target, property, value) {
-    const database = getDb() as object;
+    const database = getDatabaseIdentity();
     let overrides = vaultMethodOverrides.get(database);
     if (!overrides) {
       overrides = new Map();

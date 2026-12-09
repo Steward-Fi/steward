@@ -30,7 +30,6 @@ import {
   secretRoutes,
   secrets,
   tenants,
-  users,
   userTenants,
   workspaces,
   writeAuditEvent,
@@ -75,7 +74,6 @@ async function wipe() {
     secrets,
     workspaces,
     userTenants,
-    users,
     tenants,
   ]) {
     await db.delete(t);

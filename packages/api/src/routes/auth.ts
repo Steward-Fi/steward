@@ -3074,23 +3074,27 @@ export function getPhoneAuth(): PhoneAuth {
 }
 
 function buildTwilioVerifyProviderFromEnvironment(
-  env: NodeJS.ProcessEnv = process.env,
+  env?: NodeJS.ProcessEnv,
 ): TwilioVerifyProvider | undefined {
-  const verifyConfigured =
-    env.TWILIO_VERIFY_SERVICE_SID !== undefined ||
-    env.TWILIO_VERIFY_TOKEN_TTL_SECONDS !== undefined;
+  const readEnv = (key: string): string | undefined =>
+    env ? env[key] : runtimeEnvironmentValue(key);
+  const serviceSid = readEnv("TWILIO_VERIFY_SERVICE_SID");
+  const tokenTtlRaw = readEnv("TWILIO_VERIFY_TOKEN_TTL_SECONDS");
+  const verifyConfigured = serviceSid !== undefined || tokenTtlRaw !== undefined;
   if (!verifyConfigured) return undefined;
   return new TwilioVerifyProvider({
-    accountSid: env.TWILIO_ACCOUNT_SID ?? "",
-    authToken: env.TWILIO_AUTH_TOKEN ?? "",
-    serviceSid: env.TWILIO_VERIFY_SERVICE_SID ?? "",
-    tokenTtlSeconds: Number(env.TWILIO_VERIFY_TOKEN_TTL_SECONDS),
+    accountSid: readEnv("TWILIO_ACCOUNT_SID") ?? "",
+    authToken: readEnv("TWILIO_AUTH_TOKEN") ?? "",
+    serviceSid: serviceSid ?? "",
+    tokenTtlSeconds: Number(tokenTtlRaw),
   });
 }
 
 /** Fail app construction before health/readiness can accept malformed Verify config. */
-export function validatePhoneAuthProviderEnvironment(env: NodeJS.ProcessEnv = process.env): void {
-  if (env.SMS_PROVIDER === "mock" && env.NODE_ENV !== "production") return;
+export function validatePhoneAuthProviderEnvironment(env?: NodeJS.ProcessEnv): void {
+  const smsProvider = env ? env.SMS_PROVIDER : runtimeEnvironmentValue("SMS_PROVIDER");
+  const nodeEnv = env ? env.NODE_ENV : runtimeEnvironmentValue("NODE_ENV");
+  if (smsProvider === "mock" && nodeEnv !== "production") return;
   buildTwilioVerifyProviderFromEnvironment(env);
 }
 
@@ -9974,6 +9978,10 @@ auth.post("/guest/upgrade", async (c) => {
   // membership role is raised guest -> member only; never auto-escalated to
   // admin/owner, and the tenant is never changed (no cross-tenant escalation).
   await db.transaction(async (tx) => {
+    // Only the tenant-bound verified challenge above may authorize this promotion.
+    await tx.execute(sql`SELECT set_config('steward.user_id', ${userId}, true),
+      set_config('steward.tenant_id', ${tenantId}, true),
+      set_config('steward.verified_guest_upgrade', 'v1', true)`);
     await tx
       .update(users)
       .set({ email, emailVerified: true, isGuest: false, guestExpiresAt: null })

@@ -45,21 +45,19 @@ describe("mounted user-wallet signing hardening", () => {
 
     const { db, client } = await createPGLiteDb("memory://");
     setPGLiteOverride(db, async () => client.close());
-    await getDb()
-      .insert(tenants)
-      .values({
+    await getDb().transaction(async (tx) => {
+      await tx.insert(tenants).values({
         id: TENANT_ID,
         name: "Mounted User Wallet Signing",
         apiKeyHash: `hash-${USER_ID}`,
       });
-    await getDb().insert(users).values({
-      id: USER_ID,
-      walletAddress: USER_ADDRESS,
-      walletChain: "ethereum",
+      await tx.insert(users).values({
+        id: USER_ID,
+        walletAddress: USER_ADDRESS,
+        walletChain: "ethereum",
+      });
+      await tx.insert(userTenants).values({ userId: USER_ID, tenantId: TENANT_ID, role: "owner" });
     });
-    await getDb()
-      .insert(userTenants)
-      .values({ userId: USER_ID, tenantId: TENANT_ID, role: "owner" });
     await getDb()
       .insert(agents)
       .values([
