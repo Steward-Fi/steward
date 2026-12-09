@@ -162,6 +162,7 @@ import {
 } from "../services/auth-abuse";
 import { defaultAuthTenantId } from "../services/default-auth-tenant";
 import { verifyEip1271 } from "../services/eip1271";
+import { canonicalHttpsRequestOrigin } from "../services/magic-link-url";
 import {
   isAllowedOidcClientSecretEnvForTenant,
   normalizeOidcProviders,
@@ -2556,7 +2557,10 @@ async function loadTenantEmailConfig(tenantId: string): Promise<TenantEmailConfi
   return (await authTenantConfigSubject(tenantId))?.email_config ?? null;
 }
 
-async function createEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
+async function createEmailAuthForTenant(
+  tenantId: string,
+  overrides?: { magicLinkOrigin?: string },
+): Promise<EmailAuth> {
   const emailConfig = await loadTenantEmailConfig(tenantId);
 
   // Per-tenant magic-link override: when a tenant supplies its own
@@ -2564,7 +2568,13 @@ async function createEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
   // lands on the tenant's app (e.g. https://waifu.fun/auth/email/verify)
   // instead of Steward's built-in callback (which redirects to
   // EMAIL_AUTH_REDIRECT_BASE_URL and is hard-defaulted to elizacloud.ai).
-  const magicLinkBaseUrl = emailConfig?.magicLinkBaseUrl;
+  // A validated, allowlisted request origin (see
+  // resolveAllowlistedMagicLinkOrigin) may replace the stored base, but only
+  // for tenants that already opted into app-hosted callbacks; the tenant's
+  // callback path is kept either way.
+  const magicLinkBaseUrl = emailConfig?.magicLinkBaseUrl
+    ? (overrides?.magicLinkOrigin ?? emailConfig.magicLinkBaseUrl)
+    : undefined;
   const callbackPath = magicLinkBaseUrl
     ? emailConfig?.magicLinkCallbackPath || "/auth/email/verify"
     : undefined; // let EmailAuth fall through to its DEFAULT_CALLBACK
@@ -2624,20 +2634,20 @@ async function createEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
   });
 }
 
-export async function getEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
+function cachedEmailAuth(cacheKey: string, create: () => Promise<EmailAuth>): Promise<EmailAuth> {
   const requestIdentity = runtimeEnvironmentIdentity();
-  if (!requestIdentity) return createEmailAuthForTenant(tenantId);
+  if (!requestIdentity) return create();
 
   let tenants = _emailAuthByRequest.get(requestIdentity);
-  const cached = tenants?.get(tenantId);
+  const cached = tenants?.get(cacheKey);
   if (cached && Date.now() - cached.createdAt < EMAIL_AUTH_REQUEST_CACHE_TTL_MS) {
     return cached.pending;
   }
-  if (cached && tenants) retireEmailAuthCacheEntry(tenants, tenantId, cached);
+  if (cached && tenants) retireEmailAuthCacheEntry(tenants, cacheKey, cached);
 
   let entry: EmailAuthRequestCacheEntry;
-  const pending = createEmailAuthForTenant(tenantId).catch((error) => {
-    if (tenants?.get(tenantId) === entry) tenants.delete(tenantId);
+  const pending = create().catch((error) => {
+    if (tenants?.get(cacheKey) === entry) tenants.delete(cacheKey);
     throw error;
   });
   if (!tenants) {
@@ -2645,21 +2655,115 @@ export async function getEmailAuthForTenant(tenantId: string): Promise<EmailAuth
     _emailAuthByRequest.set(requestIdentity, tenants);
   }
   const retirementTimer = setTimeout(() => {
-    if (tenants) retireEmailAuthCacheEntry(tenants, tenantId, entry);
+    if (tenants) retireEmailAuthCacheEntry(tenants, cacheKey, entry);
   }, EMAIL_AUTH_REQUEST_CACHE_TTL_MS);
   // A request-local cache deadline must not keep a Node/Bun process alive.
   retirementTimer.unref?.();
   entry = { createdAt: Date.now(), pending, retirementTimer };
-  tenants.set(tenantId, entry);
+  tenants.set(cacheKey, entry);
   return pending;
+}
+
+/**
+ * Origin-specific cache entries are keyed `${tenantId}\u0000${origin}`. NUL
+ * cannot appear in a tenant id (TENANT_ID_RE) or in a serialized origin, so
+ * the prefix match in invalidateEmailAuthForTenant cannot cross tenants.
+ */
+const EMAIL_AUTH_ORIGIN_KEY_SEPARATOR = "\u0000";
+
+function emailAuthOriginCacheKey(tenantId: string, origin: string): string {
+  return `${tenantId}${EMAIL_AUTH_ORIGIN_KEY_SEPARATOR}${origin}`;
+}
+
+export async function getEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
+  return cachedEmailAuth(tenantId, () => createEmailAuthForTenant(tenantId));
+}
+
+/**
+ * Pick the origin a magic link should be built against for THIS request.
+ *
+ * A tenant can serve one Steward tenant from several web origins, while
+ * `magicLinkBaseUrl` is a single value. Without this, a user who starts
+ * sign-in on origin B receives a link that lands on origin A; the callback
+ * verifies but the session is stored under A and B never sees it.
+ *
+ * Returns the request origin only when ALL of these hold, otherwise null
+ * (callers then use the stored `magicLinkBaseUrl` unchanged):
+ *   - the tenant already has a stored `magicLinkBaseUrl` (tenants on Steward's
+ *     own callback are never redirected to an app origin),
+ *   - the `Origin` header is an https bare origin in canonical form (no path,
+ *     query, fragment, userinfo, or non-canonical spelling),
+ *   - it equals a trimmed entry of the tenant's `allowedOrigins`. A wildcard
+ *     entry never makes an arbitrary origin a valid link target, and http
+ *     entries (loopback development origins) never match.
+ * A failed tenant-config read is not evidence that an origin is trusted, so
+ * lookup errors also return null.
+ */
+async function resolveAllowlistedMagicLinkOrigin(
+  tenantId: string,
+  rawRequestOrigin: string | undefined,
+): Promise<string | null> {
+  const requestOrigin = canonicalHttpsRequestOrigin(rawRequestOrigin);
+  if (!requestOrigin) return null;
+
+  let config: AuthTenantConfigSubject | null;
+  try {
+    config = await authTenantConfigSubject(tenantId);
+  } catch (error) {
+    console.error(
+      "[auth] Failed to load tenant config for magic-link origin; using configured base URL:",
+      redactedThrownDiagnostics(error),
+    );
+    return null;
+  }
+
+  const storedBase = config?.email_config?.magicLinkBaseUrl;
+  if (!storedBase) return null;
+
+  const allowlisted = (config?.allowed_origins ?? []).some(
+    (entry) => typeof entry === "string" && entry.trim() !== "*" && entry.trim() === requestOrigin,
+  );
+  if (!allowlisted) return null;
+
+  let storedOrigin: string | null = null;
+  try {
+    storedOrigin = new URL(storedBase).origin;
+  } catch {
+    storedOrigin = null;
+  }
+  // Same origin as the stored base: share the tenant's ordinary EmailAuth.
+  if (storedOrigin === requestOrigin) return null;
+  return requestOrigin;
+}
+
+/**
+ * EmailAuth for `POST /auth/email/send`: identical to getEmailAuthForTenant
+ * unless resolveAllowlistedMagicLinkOrigin approves the request origin, in
+ * which case links are built against that origin. Instances are cached per
+ * {tenant, origin} so concurrent origins never share or clobber an instance.
+ */
+export async function getEmailAuthForTenantOrigin(
+  tenantId: string,
+  requestOrigin: string | undefined,
+): Promise<EmailAuth> {
+  const origin = await resolveAllowlistedMagicLinkOrigin(tenantId, requestOrigin);
+  if (!origin) return getEmailAuthForTenant(tenantId);
+  return cachedEmailAuth(emailAuthOriginCacheKey(tenantId, origin), () =>
+    createEmailAuthForTenant(tenantId, { magicLinkOrigin: origin }),
+  );
 }
 
 export function invalidateEmailAuthForTenant(tenantId: string): void {
   const identity = runtimeEnvironmentIdentity();
   if (!identity) return;
   const tenants = _emailAuthByRequest.get(identity);
-  const cached = tenants?.get(tenantId);
-  if (cached && tenants) retireEmailAuthCacheEntry(tenants, tenantId, cached);
+  if (!tenants) return;
+  const originPrefix = `${tenantId}${EMAIL_AUTH_ORIGIN_KEY_SEPARATOR}`;
+  for (const [key, cached] of [...tenants]) {
+    if (key === tenantId || key.startsWith(originPrefix)) {
+      retireEmailAuthCacheEntry(tenants, key, cached);
+    }
+  }
 }
 
 export function clearEmailAuthTenantCacheForTests(): void {
@@ -9751,7 +9855,9 @@ auth.post("/email/send", async (c) => {
       429,
     );
   }
-  const emailAuth = await getEmailAuthForTenant(resolvedTenantId);
+  // Build the link against the origin the user is actually on when that
+  // origin is allowlisted for the tenant (see resolveAllowlistedMagicLinkOrigin).
+  const emailAuth = await getEmailAuthForTenantOrigin(resolvedTenantId, c.req.header("origin"));
   let sent: Awaited<ReturnType<EmailAuth["sendMagicLink"]>>;
   try {
     sent = await emailAuth.sendMagicLink(email, { tenantId: resolvedTenantId });
