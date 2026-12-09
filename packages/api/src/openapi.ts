@@ -7060,6 +7060,56 @@ export function getOpenApiSpec() {
           },
         },
       },
+      "/user/me/wallet/step-up/challenge": {
+        post: {
+          tags: ["Wallets"],
+          summary:
+            "Create a digest-bound WebAuthn step-up challenge for a sensitive hosted wallet action",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["action"],
+            properties: {
+              action: {
+                type: "string",
+                enum: ["sign_transaction", "wallet_export", "recovery_change", "transfer"],
+              },
+              walletIndex: { type: "integer", minimum: 0, maximum: 255 },
+              chainId: { type: "integer", minimum: 1 },
+              target: stringSchema,
+              asset: stringSchema,
+              amount: stringSchema,
+              data: stringSchema,
+              dataHash: stringSchema,
+              nonce: stringSchema,
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/user/me/wallet/step-up/verify": {
+        post: {
+          tags: ["Wallets"],
+          summary:
+            "Verify a digest-bound WebAuthn step-up assertion and issue a single-use step-up token",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["challengeId", "response"],
+            properties: {
+              challengeId: stringSchema,
+              response: metadataSchema,
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            ...errorResponses(),
+          },
+        },
+      },
     },
   } as const);
 }

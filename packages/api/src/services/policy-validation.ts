@@ -278,6 +278,15 @@ function validatePolicyConfig(policy: PolicyRule): string | null {
 
     case "contract-allowlist":
       if (
+        config.blockUnlimitedApprovals !== undefined &&
+        typeof config.blockUnlimitedApprovals !== "boolean"
+      ) {
+        return "contract-allowlist.blockUnlimitedApprovals must be a boolean";
+      }
+      if (config.maxApprovalAmount !== undefined && !isWeiString(config.maxApprovalAmount)) {
+        return "contract-allowlist.maxApprovalAmount must be a uint256 decimal string";
+      }
+      if (
         !Array.isArray(config.contracts) ||
         config.contracts.length === 0 ||
         !config.contracts.every((contract) => {
