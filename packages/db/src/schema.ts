@@ -447,6 +447,22 @@ export const tenantSamlAssertionReplays = pgTable(
 export type TenantSsoDomainRow = typeof tenantSsoDomains.$inferSelect;
 export type NewTenantSsoDomainRow = typeof tenantSsoDomains.$inferInsert;
 
+/** Persisted protected signer governance posture (migration 0126). */
+export interface AgentProtectedConfig {
+  version: 1;
+  pinnedAdminByChain: Record<string, string>;
+  officerUserIds: string[];
+  requiredApprovals: number;
+  reviewDigestPolicy: "required";
+}
+
+/** One distinct officer vote on a protected agent approval (migration 0126). */
+export interface AgentProtectedOfficerApproval {
+  userId: string;
+  approvedAt: string;
+  reviewDigest: string;
+}
+
 export const agents = pgTable(
   "agents",
   {
@@ -460,6 +476,13 @@ export const agents = pgTable(
     erc8004TokenId: varchar("erc8004_token_id", { length: 255 }),
     ownerUserId: uuid("owner_user_id"),
     walletType: varchar("wallet_type", { length: 32 }).default("agent"),
+    // Migration 0126 protected signer. A protected agent is approval-gated and
+    // carries an immutable governance posture (pinned per-chain admins, officer
+    // set, M-of-N threshold). The CHECK constraint
+    // `agents_protected_config_shape` (raw SQL) requires protected_config to be
+    // a JSON object exactly when is_protected is true.
+    isProtected: boolean("is_protected").notNull().default(false),
+    protectedConfig: jsonb("protected_config").$type<AgentProtectedConfig | null>(),
     ...timestamps,
   },
   (table) => ({
@@ -1358,6 +1381,15 @@ export const approvalQueue = pgTable(
     quorumThreshold: integer("quorum_threshold"),
     quorumEligibleUserIds: uuid("quorum_eligible_user_ids").array().notNull().default([]),
     quorumApprovalsCount: integer("quorum_approvals_count").notNull().default(0),
+    // ── Migration 0126 protected signer arm ──
+    // `review_digest` binds the exact call parameters an officer reviewed
+    // (tenant, agent, chain, to, value, data). `officer_approvals` is the
+    // append-only list of distinct officer votes cast against that digest.
+    reviewDigest: text("review_digest"),
+    officerApprovals: jsonb("officer_approvals")
+      .$type<AgentProtectedOfficerApproval[]>()
+      .notNull()
+      .default([]),
   },
   (table) => ({
     txIdUniqueIdx: uniqueIndex("approval_queue_tx_id_idx").on(table.txId),

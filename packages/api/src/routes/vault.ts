@@ -37,14 +37,17 @@ import {
 } from "@stwd/shared";
 import {
   assertMoneroAddress,
+  assertPinnedAdminForChain,
   assertSolanaPriorityFeeWithinCap,
   BackendBindingMismatchError,
+  computeProtectedReviewDigest,
   type DerivedSolanaPolicyFields,
   deriveSolanaPolicyFields,
   detectSolanaPolicyConflicts,
   ENTRY_POINT_V07,
   type ExportPrivateKeyResult,
   ExternalBroadcastOutcomeUnknownError,
+  evaluateOfficerApprovalStep,
   executionClaimDigestForGovernedSolanaParsedSign,
   executionPayloadDigestForGovernedSolanaNativeSign,
   executionPayloadDigestForGovernedSolanaParsedSign,
@@ -60,8 +63,11 @@ import {
   MoneroRelayOutcomeUnknownError,
   MoneroRelayRejectedError,
   normalizedSolanaMessageDigest,
+  type ProtectedOfficerApproval,
+  ProtectedSignerError,
   packUserOperation,
   parseMoneroWalletScope,
+  parseProtectedOfficerApprovals,
   parseSolanaTransaction,
   readEip7702Delegation,
   resolveSolanaLookupTables,
@@ -71,6 +77,11 @@ import {
 } from "@stwd/vault";
 import { and, desc, eq, inArray, type SQL, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
+import {
+  loadProtectedAgentPosture,
+  mapProtectedSignerErrorStatus,
+  rejectIfProtectedAgent,
+} from "../middleware/protected-agent";
 import { isRedisAvailable, isRedisConfigured } from "../middleware/redis";
 import { enforceRateLimit, recordVaultSpend } from "../middleware/redis-enforcement";
 import { type AuditEventInput, writeAuditEvent } from "../services/audit";
@@ -2540,6 +2551,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedPosture = await loadProtectedAgentPosture(tenantId, agentId);
 
   const signerAuthorization = await requireSignerPermission(
     c,
@@ -2575,7 +2587,40 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
   if (!isNonEmptyString(request.value) || !isUint256DecimalString(request.value)) {
     return c.json<ApiResponse>({ ok: false, error: "'value' must be a uint256 wei string" }, 400);
   }
-  if (hasCalldata(request.data) && !allowUnsafeContractCallSigning()) {
+
+  const resolvedChainId = request.chainId || resolveRuntimeChainId(8453);
+  let protectedReviewDigest: string | null = null;
+  if (protectedPosture.isProtected) {
+    if (protectedPosture.configInvalid || !protectedPosture.protectedConfig) {
+      return c.json<ApiResponse & { code: string }>(
+        {
+          ok: false,
+          code: "PROTECTED_CONFIG_INVALID",
+          error: "Protected signer configuration is invalid",
+        },
+        403,
+      );
+    }
+    try {
+      assertPinnedAdminForChain(protectedPosture.protectedConfig, resolvedChainId, request.to);
+      protectedReviewDigest = computeProtectedReviewDigest({
+        tenantId,
+        agentId,
+        chainId: resolvedChainId,
+        to: request.to,
+        value: request.value,
+        data: request.data ?? "0x",
+      });
+    } catch (error) {
+      if (error instanceof ProtectedSignerError) {
+        return c.json<ApiResponse & { code: string }>(
+          { ok: false, code: error.code, error: error.message },
+          mapProtectedSignerErrorStatus(error.code),
+        );
+      }
+      throw error;
+    }
+  } else if (hasCalldata(request.data) && !allowUnsafeContractCallSigning()) {
     return c.json<ApiResponse>(
       {
         ok: false,
@@ -2586,7 +2631,6 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
     );
   }
 
-  const resolvedChainId = request.chainId || resolveRuntimeChainId(8453);
   // RPC readiness first: the native-transfer guard below already talks to the
   // chain, so a missing explicit endpoint must surface as a clean 503 here.
   const rpcPreflight = chainRpcPreflightResponse(c, resolvedChainId, agentId);
@@ -2833,10 +2877,13 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
       aggregations,
     });
 
-    if (!evaluation.approved) {
+    if (!evaluation.approved || protectedPosture.isProtected) {
       const txId = crypto.randomUUID();
 
-      if (evaluation.requiresManualApproval) {
+      if (
+        evaluation.requiresManualApproval ||
+        (evaluation.approved && protectedPosture.isProtected)
+      ) {
         await db.transaction(async (tx) => {
           await tx.insert(transactions).values({
             executionRef: request.executionRef,
@@ -2860,9 +2907,12 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
               walletAddress: signRequest.walletAddress,
             }),
           });
-          await tx
-            .insert(approvalQueue)
-            .values(approvalQueueValues(c, agentId, txId, signerAuthorization.auth));
+          await tx.insert(approvalQueue).values({
+            ...approvalQueueValues(c, agentId, txId, signerAuthorization.auth),
+            ...(protectedReviewDigest
+              ? { reviewDigest: protectedReviewDigest, officerApprovals: [] }
+              : {}),
+          });
         });
 
         await writeVaultAudit(c, {
@@ -2878,6 +2928,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
             value: signRequest.value,
             ...signerAuthAuditMetadata(signerAuthorization.auth),
             policyResults: evaluation.results,
+            ...(protectedReviewDigest ? { reviewDigest: protectedReviewDigest } : {}),
           },
         });
 
@@ -2899,6 +2950,13 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
               txId,
               results: evaluation.results,
               status: "pending_approval",
+              ...(protectedPosture.isProtected && protectedPosture.protectedConfig
+                ? {
+                    reviewDigest: protectedReviewDigest,
+                    requiredApprovals: protectedPosture.protectedConfig.requiredApprovals,
+                    approvalsRecorded: 0,
+                  }
+                : {}),
             },
           },
           202,
@@ -3485,6 +3543,8 @@ vaultRoutes.post("/:agentId/actions/send-calls", async (c) => {
   const agentId = c.req.param("agentId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Batch call signing");
+  if (protectedBlock) return protectedBlock;
   const signerAuthorization = await requireSignerPermission(
     c,
     tenantId,
@@ -3803,6 +3863,8 @@ vaultRoutes.post("/:agentId/actions/transfer", async (c) => {
   const agentId = c.req.param("agentId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Transfer action");
+  if (protectedBlock) return protectedBlock;
   const signerAuthorization = await requireSignerPermission(
     c,
     tenantId,
@@ -4959,6 +5021,10 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedPosture = await loadProtectedAgentPosture(tenantId, agentId);
+  const approveBody = protectedPosture.isProtected
+    ? await safeJsonParse<{ reviewDigest?: unknown }>(c)
+    : null;
 
   const [transaction] = await db
     .select({
@@ -4969,6 +5035,8 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
         requestedById: approvalQueue.requestedById,
         resolvedByType: approvalQueue.resolvedByType,
         resolvedById: approvalQueue.resolvedById,
+        reviewDigest: approvalQueue.reviewDigest,
+        officerApprovals: approvalQueue.officerApprovals,
       },
     })
     .from(transactions)
@@ -4983,7 +5051,51 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
   const pendingApproval = transaction.approval;
   const transactionRow = transaction.transaction;
   const approverPrincipal = approvalPrincipal(c, agentId);
-  if (isSameApprovalPrincipal(pendingApproval, approverPrincipal)) {
+  if (protectedPosture.isProtected) {
+    if (protectedPosture.configInvalid || !protectedPosture.protectedConfig) {
+      return c.json<ApiResponse & { code: string }>(
+        {
+          ok: false,
+          code: "PROTECTED_CONFIG_INVALID",
+          error: "Protected signer configuration is invalid",
+        },
+        403,
+      );
+    }
+    try {
+      assertPinnedAdminForChain(
+        protectedPosture.protectedConfig,
+        transactionRow.chainId,
+        transactionRow.toAddress,
+      );
+      const recomputedDigest = computeProtectedReviewDigest({
+        tenantId,
+        agentId,
+        chainId: transactionRow.chainId,
+        to: transactionRow.toAddress,
+        value: transactionRow.value,
+        data: transactionRow.data ?? "0x",
+      });
+      if (pendingApproval.reviewDigest !== recomputedDigest) {
+        return c.json<ApiResponse & { code: string }>(
+          {
+            ok: false,
+            code: "REVIEW_DIGEST_MISMATCH",
+            error: "Stored review digest does not match pending transaction payload",
+          },
+          409,
+        );
+      }
+    } catch (error) {
+      if (error instanceof ProtectedSignerError) {
+        return c.json<ApiResponse & { code: string }>(
+          { ok: false, code: error.code, error: error.message },
+          mapProtectedSignerErrorStatus(error.code),
+        );
+      }
+      throw error;
+    }
+  } else if (isSameApprovalPrincipal(pendingApproval, approverPrincipal)) {
     return c.json<ApiResponse>(
       {
         ok: false,
@@ -5211,7 +5323,93 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
     let completedTxHash: string | null = null;
     let approvedSolanaExecutionToken: string | null = null;
     let approvedSolanaActionPayload: Record<string, unknown> | null = null;
+    let protectedFinalApprovals: ProtectedOfficerApproval[] | null = null;
     try {
+      if (protectedPosture.isProtected && protectedPosture.protectedConfig) {
+        const [freshApproval] = await db
+          .select({
+            status: approvalQueue.status,
+            reviewDigest: approvalQueue.reviewDigest,
+            officerApprovals: approvalQueue.officerApprovals,
+            requestedByType: approvalQueue.requestedByType,
+            requestedById: approvalQueue.requestedById,
+          })
+          .from(approvalQueue)
+          .where(and(eq(approvalQueue.txId, txId), eq(approvalQueue.agentId, agentId)))
+          .limit(1);
+        if (!freshApproval || freshApproval.status !== "pending") {
+          return c.json<ApiResponse>(
+            { ok: false, error: "Transaction already processed or not found" },
+            409,
+          );
+        }
+        const step = evaluateOfficerApprovalStep({
+          config: protectedPosture.protectedConfig,
+          proposerUserId:
+            freshApproval.requestedByType === "user" ? freshApproval.requestedById : null,
+          existingApprovals: parseProtectedOfficerApprovals(freshApproval.officerApprovals),
+          approverUserId: c.get("userId"),
+          suppliedReviewDigest: approveBody?.reviewDigest,
+          expectedReviewDigest: freshApproval.reviewDigest,
+          now: resolvedAt,
+        });
+        if (!step.ok) {
+          return c.json<ApiResponse & { code: string }>(
+            { ok: false, code: step.code, error: step.error },
+            mapProtectedSignerErrorStatus(step.code),
+          );
+        }
+        if (!step.satisfied) {
+          const updated = await db
+            .update(approvalQueue)
+            .set({ officerApprovals: step.approvals })
+            .where(
+              and(
+                eq(approvalQueue.txId, txId),
+                eq(approvalQueue.agentId, agentId),
+                eq(approvalQueue.status, "pending"),
+              ),
+            )
+            .returning({ id: approvalQueue.id });
+          if (updated.length === 0) {
+            return c.json<ApiResponse>(
+              { ok: false, error: "Transaction already processed or not found" },
+              409,
+            );
+          }
+          await writeVaultAudit(c, {
+            tenantId,
+            actorType: "user",
+            actorId,
+            action: "vault.approve.officer_vote_recorded",
+            resourceType: "transaction",
+            resourceId: txId,
+            metadata: {
+              agentId,
+              reviewDigest: freshApproval.reviewDigest,
+              approvalsRecorded: step.approvals.length,
+              requiredApprovals: protectedPosture.protectedConfig.requiredApprovals,
+              remaining: step.remaining,
+            },
+          });
+          return c.json<ApiResponse>(
+            {
+              ok: true,
+              data: {
+                txId,
+                status: "pending",
+                approvalsRecorded: step.approvals.length,
+                requiredApprovals: protectedPosture.protectedConfig.requiredApprovals,
+                remaining: step.remaining,
+                reviewDigest: freshApproval.reviewDigest,
+                officerApprovals: step.approvals,
+              },
+            },
+            200,
+          );
+        }
+        protectedFinalApprovals = step.approvals;
+      }
       const requestedBroadcast = transferPayload
         ? transferPayload.broadcast
         : sendCallsPayload
@@ -5504,6 +5702,7 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
                 resolvedBy: `${approverPrincipal.type}:${approverPrincipal.id}`,
                 resolvedByType: approverPrincipal.type,
                 resolvedById: approverPrincipal.id,
+                ...(protectedFinalApprovals ? { officerApprovals: protectedFinalApprovals } : {}),
               })
               .where(
                 and(
@@ -6381,6 +6580,8 @@ vaultRoutes.get("/:agentId/pending", async (c) => {
       queueId: approvalQueue.id,
       status: approvalQueue.status,
       requestedAt: approvalQueue.requestedAt,
+      reviewDigest: approvalQueue.reviewDigest,
+      officerApprovals: approvalQueue.officerApprovals,
       transaction: transactions,
     })
     .from(approvalQueue)
@@ -6403,6 +6604,8 @@ vaultRoutes.get("/:agentId/pending", async (c) => {
         queueId: entry.queueId,
         status: entry.status,
         requestedAt: entry.requestedAt,
+        reviewDigest: entry.reviewDigest,
+        officerApprovals: entry.officerApprovals,
         transaction: toTxRecord(entry.transaction),
       })),
       limit,
@@ -7121,6 +7324,8 @@ vaultRoutes.post("/:agentId/sign-message", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Message signing");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<{ message: string }>(c);
   if (!body) {
@@ -11757,6 +11962,8 @@ vaultRoutes.post("/:agentId/sign-solana", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Solana signing");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<{
     transaction: string;
@@ -12949,6 +13156,8 @@ vaultRoutes.post("/:agentId/import/init", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Key import");
+  if (protectedBlock) return protectedBlock;
 
   const session = await createEncryptedImportSession({
     tenantId,
@@ -13000,6 +13209,8 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Key import");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<{
     importSessionId?: unknown;
@@ -13229,6 +13440,8 @@ vaultRoutes.post("/:agentId/export", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Private key export");
+  if (protectedBlock) return protectedBlock;
 
   try {
     await writeAuditEvent({

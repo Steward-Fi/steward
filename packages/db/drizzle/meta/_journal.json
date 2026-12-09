@@ -729,6 +729,13 @@
       "when": 1787600100000,
       "tag": "0125_transactions_execution_ref",
       "breakpoints": true
+    },
+    {
+      "idx": 127,
+      "version": "7",
+      "when": 1787600200000,
+      "tag": "0126_agents_protected_signer",
+      "breakpoints": true
     }
   ]
 }
