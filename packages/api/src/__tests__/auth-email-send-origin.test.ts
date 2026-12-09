@@ -308,8 +308,8 @@ describe("POST /auth/email/send allowlisted request origin", () => {
       // Links from the two origins stay on their own origins.
       const secondEmail = freshEmail("cache-second");
       const thirdEmail = freshEmail("cache-third");
-      expect((await linkFor(secondEmail, SECOND_ORIGIN)).startsWith(SECOND_ORIGIN)).toBe(true);
-      expect((await linkFor(thirdEmail, THIRD_ORIGIN)).startsWith(THIRD_ORIGIN)).toBe(true);
+      expect(new URL(await linkFor(secondEmail, SECOND_ORIGIN)).origin).toBe(SECOND_ORIGIN);
+      expect(new URL(await linkFor(thirdEmail, THIRD_ORIGIN)).origin).toBe(THIRD_ORIGIN);
       expect(auth.emailAuthRequestCacheSizeForTests()).toBe(3);
     });
   });
