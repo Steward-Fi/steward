@@ -11,6 +11,7 @@ export * from "./execution-payload.js";
 export * from "./generic-http-provider-action.js";
 export * from "./google-provider-action.js";
 export * from "./google-provider-action.js";
+export * from "./governed-dispatch-auth.js";
 export * from "./oauth-token.js";
 export type { PriceOracle } from "./price-oracle.js";
 export { createPriceOracle } from "./price-oracle.js";
@@ -34,7 +35,11 @@ export * from "./slack-provider-action.js";
 // ─── Token Registry & Price Oracle ───
 export * from "./tokens.js";
 // ─── Per-request app context shape (shared so plugins can type routes) ───
-export type { AppVariables, VerifiedAgentPrincipal } from "./types/app-variables.js";
+export type {
+  ApplicationPrincipalContext,
+  AppVariables,
+  VerifiedAgentPrincipal,
+} from "./types/app-variables.js";
 // ─── Lean-core + opt-in-plugin contract ───
 export type {
   AdapterContribution,
@@ -486,8 +491,10 @@ export interface AggregationConditionConfig {
  * addresses to EVM format).
  */
 export interface ContractAllowlistConfig {
+  chainIds?: number[];
   contracts: Array<{
     address: string;
+    chainId?: number;
     selectors: string[];
     constraints?: Record<
       string,
@@ -603,6 +610,8 @@ export type TxStatus =
   | "retired";
 
 export interface SignRequest {
+  /** Optional caller reference scoped to this agent. */
+  executionRef?: string;
   agentId: string;
   tenantId: string;
   to: string;

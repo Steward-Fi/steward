@@ -9,6 +9,8 @@ export const DIRECT_TENANT_TABLES = [
   "agent_registrations",
   "agent_signers",
   "agents",
+  "application_principals",
+  "application_proposals",
   "audit_archives",
   "audit_chain_heads",
   "audit_checkpoints",

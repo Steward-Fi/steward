@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+- Add offline JWKS and JWT verification helpers (`verifyStewardToken`, `createJwksVerifier`) for institutional self-hosted deployments.
+- Add attended officer approval CLI (`steward-approve`) for digest-bound protected-signer approvals.
+
 ### Security (BREAKING)
 - `authProxyUrl` now enforces its documented same-origin, credential-free URL contract, refuses redirects, and rejects protocol-relative/query/fragment destinations before any refresh token can be deposited.
 - Production auth-proxy custody now uses a `__Host-` refresh cookie, preventing sibling subdomains from shadowing the host-only session with a parent-domain cookie.

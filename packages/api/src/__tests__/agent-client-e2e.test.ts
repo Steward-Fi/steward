@@ -274,12 +274,11 @@ beforeAll(async () => {
       return apiApp.request(path, init as RequestInit);
     }
     if (url.startsWith(PROXY_URL) && proxyApp) {
-      const path = url.slice(PROXY_URL.length) || "/";
       proxyRequest = {
         headers: new Headers(init?.headers),
         bodyText: typeof init?.body === "string" ? init.body : null,
       };
-      return proxyApp.request(path, init as RequestInit);
+      return proxyApp.request(url, init as RequestInit);
     }
     return realFetch(input as RequestInfo, init);
   }) as typeof fetch;
@@ -357,7 +356,7 @@ describe("A3 agent-client E2E (real API, seeded p256 signer)", () => {
     // The API→proxy leg really is signed; dev-mode test plumbing must not make
     // this happy path vacuous by allowing an unsigned request through.
     expect(proxyRequest).not.toBeNull();
-    expect(proxyRequest!.headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+    expect(proxyRequest!.headers.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
     expect(proxyRequest!.headers.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
     expect(proxyRequest!.bodyText).not.toContain(FAKE_PAT);
     // the agent-visible response body never contains the PAT.

@@ -9,6 +9,7 @@ import { invalidateCache } from "@stwd/redis";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { Hono } from "hono";
+import { rejectIfProtectedAgent } from "../middleware/protected-agent";
 import { isRedisAvailable } from "../middleware/redis";
 import { withTenantAuditedTransaction, writeAuditEvent } from "../services/audit";
 import {
@@ -838,6 +839,16 @@ policiesStandaloneRoutes.post("/:id/assign", async (c) => {
     );
   }
 
+  for (const agentId of uniqueAgentIds) {
+    const protectedBlock = await rejectIfProtectedAgent(
+      c,
+      tenantId,
+      agentId,
+      "Policy template assignment",
+    );
+    if (protectedBlock) return protectedBlock;
+  }
+
   const previousPolicies = await snapshotAgentPolicies(uniqueAgentIds);
   const actor = policyAuditActor(c, tenantId);
   await writeAuditEvent({
@@ -1068,6 +1079,7 @@ policiesStandaloneRoutes.post("/simulate", async (c) => {
       recentTxCount1h: liveStats?.recentTxCount1h ?? 0,
       spentToday: liveStats?.spentToday ?? 0n,
       spentThisWeek: liveStats?.spentThisWeek ?? 0n,
+      solanaUsdHistory: liveStats?.solanaUsdHistory,
       additionalUsdSpentTodayMicros: liveStats?.additionalUsdSpentTodayMicros ?? 0n,
       additionalUsdSpentThisWeekMicros: liveStats?.additionalUsdSpentThisWeekMicros ?? 0n,
       priceOracle,

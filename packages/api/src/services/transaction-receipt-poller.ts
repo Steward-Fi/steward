@@ -528,6 +528,7 @@ export async function pollBroadcastTransactionReceipts(
   const rows = await db
     .select({
       id: transactions.id,
+      executionRef: transactions.executionRef,
       agentId: transactions.agentId,
       tenantId: agents.tenantId,
       status: transactions.status,

@@ -1,0 +1,22 @@
+{
+  "name": "@stwd/invariants",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Formal protocol models (Quint), ITF trace replay, and audit-log invariant checks for Steward",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "check:quint": "for f in quint/*.qnt; do quint typecheck \"$f\" && quint run --invariant=inv --seed=0x5157 --max-samples=300 --max-steps=20 \"$f\" && quint test --match=Test \"$f\" || exit 1; done",
+    "check:replay": "bun src/replay/itf-replay.ts"
+  },
+  "dependencies": {
+    "@stwd/policy-engine": "workspace:*",
+    "@stwd/shared": "workspace:*",
+    "@stwd/trade-sessions": "workspace:*"
+  },
+  "devDependencies": {
+    "@informalsystems/quint": "0.33.1"
+  }
+}

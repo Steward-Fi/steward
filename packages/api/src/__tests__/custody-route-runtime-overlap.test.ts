@@ -71,6 +71,9 @@ const baseAuthority = {
   STEWARD_AUDIT_HMAC_KEY: "custody-runtime-overlap-audit-hmac-key-with-enough-entropy",
   STEWARD_JWT_SECRET: JWT_SECRET,
   STEWARD_PGLITE_MEMORY: "true",
+  // Request-local Worker authority on in-memory auth stores, acknowledged the
+  // way a single-instance deployment must be.
+  STEWARD_ALLOW_MEMORY_AUTH_STORES: "true",
 };
 
 async function overlap(

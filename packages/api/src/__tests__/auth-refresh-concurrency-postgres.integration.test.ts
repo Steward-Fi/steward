@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { unlink } from "node:fs/promises";
 import { generateTotp, signAccessToken, verifyToken } from "@stwd/auth";
 import { createDb } from "@stwd/db";
+import { KeyStore } from "@stwd/vault";
 import Redis from "ioredis";
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -200,6 +201,18 @@ describeWithServices("refresh lifecycle across real PostgreSQL/Redis replicas", 
       mfaVerifiedAt: Date.now(),
       mfaMethod: "totp",
     });
+    // Login-time session claims, encrypted the way the API's MFA store keeps
+    // them. A cross-tenant refresh requires this recent step-up.
+    await redis.set(
+      `auth:mfa:refresh:claims:${hash}`,
+      JSON.stringify(
+        new KeyStore(masterPassword).encrypt(
+          JSON.stringify({ authMethod: "email", mfaVerifiedAt: Date.now(), mfaMethod: "totp" }),
+        ),
+      ),
+      "PX",
+      24 * 60 * 60 * 1000,
+    );
     return {
       userId,
       adminId,

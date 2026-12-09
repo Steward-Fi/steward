@@ -637,6 +637,8 @@ const SECRET_BEARING_RESPONSE_PATTERNS = [
   // recovery setup returns the one-time BIP39 mnemonic ("shown once, not
   // stored"), so its body must never land in the idempotency store either.
   /^\/user\/me\/wallet\/recovery\/setup$/, // POST …/recovery/setup — one-time BIP39 mnemonic
+  // Application principal creation returns the one-time `apk_` credential.
+  /^\/application-principals\/?$/, // POST /application-principals — one-time apk_ key
 ];
 
 function isSecretBearingResponseReplaySuppressedPath(pathname: string): boolean {
@@ -687,6 +689,13 @@ export function idempotencyMiddleware(options?: { store?: IdempotencyStore; ttlM
       recordIdempotencyMetric(metricsTenantId, "invalidKeys");
       return c.json<ApiResponse>({ ok: false, error: "Invalid Idempotency-Key header" }, 400);
     }
+    // Application proposals bind Idempotency-Key durably in PostgreSQL via
+    // application_proposals_idempotency_uidx. Let the database state machine
+    // enforce idempotent replay and digest-conflict 409s directly.
+    if (/^\/application\/proposals\/?$/.test(c.req.path)) {
+      return next();
+    }
+
     // Solana broadcast requests bind this key to their durable transaction row.
     // Let that database state machine serve every auth mode consistently,
     // including recovery after a process dies while this cache says processing.
