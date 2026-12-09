@@ -1,6 +1,7 @@
 export type {
   AwsKmsEvmRpc,
   AwsKmsExternalKeyCustodyOptions,
+  AwsKmsPreparedTransaction,
   AwsKmsSigningClientLike,
 } from "./aws-kms-external-custody";
 export {
@@ -34,23 +35,33 @@ export {
 } from "./eip7702-auth";
 export { allocateEvmNonce } from "./evm-nonce-manager";
 export type {
+  ExternalKeyCustodyCapabilities,
+  ExternalKeyCustodyContractVersion,
   ExternalKeyCustodyProvider,
   ExternalKeyHandleDescriptor,
   ExternalKeyHandleExportRequest,
   ExternalKeyHandleImportRequest,
   ExternalKeyHandleRegistration,
   ExternalKeySigningAvailability,
+  ExternalKeySignMessageRequest,
+  ExternalKeySignMessageResult,
   ExternalKeySignTransactionRequest,
   ExternalKeySignTransactionResult,
+  ExternalKeySignTypedDataRequest,
+  ExternalKeySignTypedDataResult,
 } from "./external-key-custody";
 export {
+  assertExternalKeyCustodyProvider,
   assertExternalKeyCustodyProviderV1,
   assertNoExternalPrivateKeyMaterial,
   EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION,
+  EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION_V2,
   ExternalBroadcastOutcomeUnknownError,
   externalKeyCustodyUnavailableError,
+  externalKeyMessageSigningUnavailableError,
   externalKeyPrivateExportUnavailableError,
   externalKeySigningUnavailableError,
+  externalKeyTypedDataSigningUnavailableError,
   FailClosedExternalKeyCustodyProvider,
   InMemoryExternalKeyCustodyProvider,
   normalizeExternalKeyHandleRegistration,
@@ -59,11 +70,17 @@ export {
 export type {
   ExternalKeyCustodyV1ConformanceResult,
   ExternalKeyCustodyV1ConformanceSubject,
+  ExternalKeyCustodyV2ConformanceResult,
 } from "./external-key-custody-conformance";
-export { runExternalKeyCustodyV1Conformance } from "./external-key-custody-conformance";
+export {
+  runExternalKeyCustodyV1Conformance,
+  runExternalKeyCustodyV2Conformance,
+} from "./external-key-custody-conformance";
 export type {
   ExecutionAuthorizationConsumeCallback,
+  GovernedSignMessageOptions,
   GovernedSignTransactionOptions,
+  GovernedSignTypedDataOptions,
   GovernedSolanaNativeSignOptions,
   GovernedSolanaParsedEffects,
   GovernedSolanaParsedExecutionClaim,
@@ -72,8 +89,11 @@ export type {
 } from "./governed-vault";
 export {
   executionClaimDigestForGovernedSolanaParsedSign,
+  executionPayloadDigestForGovernedEvmSign,
+  executionPayloadDigestForGovernedMessage,
   executionPayloadDigestForGovernedSolanaNativeSign,
   executionPayloadDigestForGovernedSolanaParsedSign,
+  executionPayloadDigestForGovernedTypedData,
   GovernedVault,
   GovernedVaultError,
 } from "./governed-vault";
@@ -130,6 +150,16 @@ export {
   parsePiconeroAmount,
   serializeMoneroKeyPayload,
 } from "./monero";
+export type {
+  Pkcs11EvmRpc,
+  Pkcs11ExternalKeyCustodyOptions,
+  Pkcs11SigningSessionLike,
+} from "./pkcs11-external-custody";
+export {
+  decodePkcs11EcdsaSignature,
+  PKCS11_EXTERNAL_CUSTODY_PROVIDER_ID,
+  Pkcs11ExternalKeyCustodyProvider,
+} from "./pkcs11-external-custody";
 export type { MatchedRoute } from "./route-matcher";
 export {
   findMatchingRoute,
@@ -213,6 +243,11 @@ export {
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from "./solana-instructions";
+export type { ThresholdExternalKeyCustodyOptions } from "./threshold-external-custody";
+export {
+  THRESHOLD_EXTERNAL_CUSTODY_PROVIDER_ID,
+  ThresholdExternalKeyCustodyProvider,
+} from "./threshold-external-custody";
 export type { TokenBalance, TokenDef } from "./tokens";
 export { COMMON_TOKENS, ERC20_ABI, getTokenBalances } from "./tokens";
 export type { UserWalletRestoreResult, UserWalletResult } from "./user-wallet";

@@ -5,25 +5,33 @@ import {
   createPublicClient,
   getAddress,
   type Hex,
+  hashMessage,
+  hashTypedData,
   http,
   isAddress,
   isHex,
   keccak256,
   recoverAddress,
   serializeTransaction,
+  type TransactionSerializableEIP1559,
   type TransactionSerializableLegacy,
 } from "viem";
 import { publicKeyToAddress } from "viem/accounts";
 import type {
+  ExternalKeyCustodyCapabilities,
   ExternalKeyCustodyProvider,
   ExternalKeyHandleImportRequest,
   ExternalKeyHandleRegistration,
+  ExternalKeySignMessageRequest,
+  ExternalKeySignMessageResult,
   ExternalKeySignTransactionRequest,
   ExternalKeySignTransactionResult,
+  ExternalKeySignTypedDataRequest,
+  ExternalKeySignTypedDataResult,
 } from "./external-key-custody";
 import {
   assertNoExternalPrivateKeyMaterial,
-  EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION,
+  EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION_V2,
   ExternalBroadcastOutcomeUnknownError,
 } from "./external-key-custody";
 
@@ -75,12 +83,16 @@ export interface AwsKmsExternalCredentials {
   sessionToken?: string;
 }
 
+export type AwsKmsPreparedTransaction =
+  | TransactionSerializableLegacy
+  | TransactionSerializableEIP1559;
+
 export interface AwsKmsEvmRpc {
   getChainId(): Promise<number>;
   prepareTransaction(
     request: ExternalKeySignTransactionRequest,
     address: Address,
-  ): Promise<TransactionSerializableLegacy>;
+  ): Promise<AwsKmsPreparedTransaction>;
   broadcast(serializedTransaction: Hex): Promise<Hex>;
   /** Best-effort, read-only reconciliation after an ambiguous broadcast. */
   hasTransaction?(transactionHash: Hex): Promise<boolean>;
@@ -93,6 +105,7 @@ export interface AwsKmsExternalKeyCustodyOptions {
   rpcFactory?: (rpcUrl: string) => AwsKmsEvmRpc;
   maxGasLimit?: bigint;
   maxGasPriceWei?: bigint;
+  maxPriorityFeePerGasWei?: bigint;
   maxTotalFeeWei?: bigint;
   requestTimeoutMs?: number;
 }
@@ -230,6 +243,19 @@ function assertEvmRequest(request: ExternalKeySignTransactionRequest): void {
   if (request.gasLimit !== undefined && BigInt(request.gasLimit) <= 0n) {
     throw new Error("AWS KMS external custody gasLimit must be positive");
   }
+  if (request.maxFeePerGas !== undefined && BigInt(request.maxFeePerGas) <= 0n) {
+    throw new Error("AWS KMS external custody maxFeePerGas must be positive");
+  }
+  if (request.maxPriorityFeePerGas !== undefined && BigInt(request.maxPriorityFeePerGas) < 0n) {
+    throw new Error("AWS KMS external custody maxPriorityFeePerGas cannot be negative");
+  }
+  if (
+    request.maxFeePerGas !== undefined &&
+    request.maxPriorityFeePerGas !== undefined &&
+    BigInt(request.maxPriorityFeePerGas) > BigInt(request.maxFeePerGas)
+  ) {
+    throw new Error("AWS KMS external custody maxPriorityFeePerGas cannot exceed maxFeePerGas");
+  }
   if (request.nonce !== undefined && (!Number.isSafeInteger(request.nonce) || request.nonce < 0)) {
     throw new Error("AWS KMS external custody nonce must be a non-negative safe integer");
   }
@@ -349,6 +375,44 @@ function defaultRpcFactory(rpcUrl: string, timeoutMs: number): AwsKmsEvmRpc {
       const gas = request.gasLimit
         ? BigInt(request.gasLimit)
         : await client.estimateGas({ account: address, to, value, data });
+      if (request.txType !== "legacy") {
+        if (request.maxFeePerGas !== undefined) {
+          const maxFeePerGas = BigInt(request.maxFeePerGas);
+          const maxPriorityFeePerGas =
+            request.maxPriorityFeePerGas !== undefined ? BigInt(request.maxPriorityFeePerGas) : 0n;
+          return {
+            type: "eip1559",
+            chainId: request.chainId,
+            to,
+            value,
+            data,
+            nonce,
+            gas,
+            maxFeePerGas,
+            maxPriorityFeePerGas,
+          };
+        }
+        try {
+          const fees = await client.estimateFeesPerGas();
+          if (fees.maxFeePerGas !== undefined && fees.maxPriorityFeePerGas !== undefined) {
+            return {
+              type: "eip1559",
+              chainId: request.chainId,
+              to,
+              value,
+              data,
+              nonce,
+              gas,
+              maxFeePerGas: fees.maxFeePerGas,
+              maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+            };
+          }
+        } catch {
+          if (request.txType === "eip1559") {
+            throw new Error("AWS KMS EVM RPC does not support EIP-1559 fee estimation");
+          }
+        }
+      }
       const gasPrice = await client.getGasPrice();
       return {
         type: "legacy",
@@ -377,7 +441,13 @@ function defaultRpcFactory(rpcUrl: string, timeoutMs: number): AwsKmsEvmRpc {
 
 export class AwsKmsExternalKeyCustodyProvider implements ExternalKeyCustodyProvider {
   readonly id = "external-custody:aws-kms";
-  readonly contractVersion = EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION;
+  readonly contractVersion = EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION_V2;
+  readonly capabilities: ExternalKeyCustodyCapabilities = {
+    eip1559: true,
+    typedData: true,
+    signMessage: true,
+    rawDigest: false,
+  };
 
   private readonly clientIsInjected: boolean;
   private client?: AwsKmsSigningClientLike;
@@ -386,6 +456,7 @@ export class AwsKmsExternalKeyCustodyProvider implements ExternalKeyCustodyProvi
   private readonly rpcFactory: (rpcUrl: string) => AwsKmsEvmRpc;
   private readonly maxGasLimit?: bigint;
   private readonly maxGasPriceWei?: bigint;
+  private readonly maxPriorityFeePerGasWei?: bigint;
   private readonly maxTotalFeeWei?: bigint;
   private readonly requestTimeoutMs: number;
 
@@ -403,14 +474,23 @@ export class AwsKmsExternalKeyCustodyProvider implements ExternalKeyCustodyProvi
       options.rpcFactory ?? ((rpcUrl) => defaultRpcFactory(rpcUrl, this.requestTimeoutMs));
     this.maxGasLimit = options.maxGasLimit;
     this.maxGasPriceWei = options.maxGasPriceWei;
+    this.maxPriorityFeePerGasWei = options.maxPriorityFeePerGasWei;
     this.maxTotalFeeWei = options.maxTotalFeeWei;
   }
 
   static fromEnv(): AwsKmsExternalKeyCustodyProvider {
+    const rawPriorityCap = process.env.STEWARD_EXTERNAL_CUSTODY_AWS_MAX_PRIORITY_FEE_WEI?.trim();
     return new AwsKmsExternalKeyCustodyProvider({
       region: process.env.STEWARD_EXTERNAL_CUSTODY_AWS_REGION,
       maxGasLimit: positiveBigIntEnv("STEWARD_EXTERNAL_CUSTODY_AWS_MAX_GAS_LIMIT"),
       maxGasPriceWei: positiveBigIntEnv("STEWARD_EXTERNAL_CUSTODY_AWS_MAX_GAS_PRICE_WEI"),
+      ...(rawPriorityCap
+        ? {
+            maxPriorityFeePerGasWei: positiveBigIntEnv(
+              "STEWARD_EXTERNAL_CUSTODY_AWS_MAX_PRIORITY_FEE_WEI",
+            ),
+          }
+        : {}),
       maxTotalFeeWei: positiveBigIntEnv("STEWARD_EXTERNAL_CUSTODY_AWS_MAX_TOTAL_FEE_WEI"),
     });
   }
@@ -490,8 +570,18 @@ export class AwsKmsExternalKeyCustodyProvider implements ExternalKeyCustodyProvi
       rpc.prepareTransaction(request, expectedAddress),
       "RPC transaction preparation",
     );
-    if (transaction.type !== undefined && transaction.type !== "legacy") {
-      throw new Error("AWS KMS reference custody supports legacy EIP-155 transactions only");
+    if (
+      transaction.type !== undefined &&
+      transaction.type !== "legacy" &&
+      transaction.type !== "eip1559"
+    ) {
+      throw new Error("AWS KMS external custody supports legacy and EIP-1559 transactions only");
+    }
+    if (request.txType === "legacy" && transaction.type === "eip1559") {
+      throw new Error("AWS KMS RPC returned EIP-1559 transaction when legacy was requested");
+    }
+    if (request.txType === "eip1559" && transaction.type !== "eip1559") {
+      throw new Error("AWS KMS RPC returned non-EIP-1559 transaction when EIP-1559 was requested");
     }
     if (transaction.chainId !== request.chainId) {
       throw new Error("AWS KMS RPC prepared a transaction for the wrong chainId");
@@ -517,61 +607,79 @@ export class AwsKmsExternalKeyCustodyProvider implements ExternalKeyCustodyProvi
     if (!transaction.gas || transaction.gas <= 0n || transaction.gas > this.maxGasLimit) {
       throw new Error("AWS KMS RPC prepared a transaction above the configured gas limit maximum");
     }
-    if (
-      !transaction.gasPrice ||
-      transaction.gasPrice <= 0n ||
-      transaction.gasPrice > this.maxGasPriceWei
-    ) {
-      throw new Error("AWS KMS RPC prepared a transaction above the configured gas price maximum");
-    }
-    if (transaction.gas * transaction.gasPrice > this.maxTotalFeeWei) {
-      throw new Error("AWS KMS RPC prepared a transaction above the configured total fee maximum");
+    if (transaction.type === "eip1559") {
+      const maxFeePerGas = transaction.maxFeePerGas;
+      const maxPriorityFeePerGas = transaction.maxPriorityFeePerGas;
+      if (!maxFeePerGas || maxFeePerGas <= 0n || maxFeePerGas > this.maxGasPriceWei) {
+        throw new Error(
+          "AWS KMS RPC prepared an EIP-1559 transaction above the configured maxFeePerGas maximum",
+        );
+      }
+      if (
+        maxPriorityFeePerGas === undefined ||
+        maxPriorityFeePerGas < 0n ||
+        maxPriorityFeePerGas > maxFeePerGas
+      ) {
+        throw new Error("AWS KMS RPC prepared an EIP-1559 transaction with invalid priority fee");
+      }
+      if (
+        this.maxPriorityFeePerGasWei !== undefined &&
+        maxPriorityFeePerGas > this.maxPriorityFeePerGasWei
+      ) {
+        throw new Error(
+          "AWS KMS RPC prepared an EIP-1559 transaction above the configured maxPriorityFeePerGas maximum",
+        );
+      }
+      if (request.maxFeePerGas !== undefined && maxFeePerGas !== BigInt(request.maxFeePerGas)) {
+        throw new Error("AWS KMS RPC prepared an EIP-1559 transaction with the wrong maxFeePerGas");
+      }
+      if (
+        request.maxPriorityFeePerGas !== undefined &&
+        maxPriorityFeePerGas !== BigInt(request.maxPriorityFeePerGas)
+      ) {
+        throw new Error(
+          "AWS KMS RPC prepared an EIP-1559 transaction with the wrong maxPriorityFeePerGas",
+        );
+      }
+      if (transaction.gas * maxFeePerGas > this.maxTotalFeeWei) {
+        throw new Error(
+          "AWS KMS RPC prepared an EIP-1559 transaction above the configured total fee maximum",
+        );
+      }
+    } else {
+      if (
+        !transaction.gasPrice ||
+        transaction.gasPrice <= 0n ||
+        transaction.gasPrice > this.maxGasPriceWei
+      ) {
+        throw new Error(
+          "AWS KMS RPC prepared a transaction above the configured gas price maximum",
+        );
+      }
+      if (transaction.gas * transaction.gasPrice > this.maxTotalFeeWei) {
+        throw new Error(
+          "AWS KMS RPC prepared a transaction above the configured total fee maximum",
+        );
+      }
     }
 
     const unsigned = serializeTransaction(transaction);
     const digest = keccak256(unsigned);
-    const response = (await this.sendKms(
-      await this.createSignCommand({
-        KeyId: request.handle.keyId,
-        Message: hexToBytes(digest),
-        MessageType: "DIGEST",
-        SigningAlgorithm: "ECDSA_SHA_256",
-      }),
-    )) as AwsSignOutput;
-    if (!response.Signature) throw new Error("AWS KMS Sign did not return Signature");
-    if (response.KeyId !== request.handle.keyId) {
-      throw new Error("AWS KMS Sign returned a different canonical KeyId");
-    }
-    if (response.SigningAlgorithm !== "ECDSA_SHA_256") {
-      throw new Error("AWS KMS Sign returned an unexpected signing algorithm");
-    }
-
-    const decoded = decodeAwsKmsEcdsaSignature(response.Signature);
-    const normalizedS = decoded.s > SECP256K1_HALF_ORDER ? SECP256K1_ORDER - decoded.s : decoded.s;
-    const r = unsignedBigIntToHex(decoded.r);
-    const s = unsignedBigIntToHex(normalizedS);
-    let yParity: 0 | 1 | undefined;
-    for (const candidate of [0, 1] as const) {
-      const recovered = getAddress(
-        await recoverAddress({ hash: digest, signature: { r, s, yParity: candidate } }),
-      );
-      if (recovered === expectedAddress) {
-        yParity = candidate;
-        break;
-      }
-    }
-    if (yParity === undefined) {
-      throw new Error(
-        "AWS KMS signature does not recover to the registered external wallet address",
-      );
-    }
-    const serialized = serializeTransaction(transaction, {
-      r,
-      s,
-      // Legacy EIP-155 serialization consumes v (27/28) and derives the
-      // chain-bound value itself. yParity above remains the recovery proof.
-      v: yParity === 0 ? 27n : 28n,
-    });
+    const { r, s, yParity } = await this.signDigestForAddress(
+      request.handle.keyId,
+      digest,
+      expectedAddress,
+    );
+    const serialized =
+      transaction.type === "eip1559"
+        ? serializeTransaction(transaction, { r, s, yParity })
+        : serializeTransaction(transaction, {
+            r,
+            s,
+            // Legacy EIP-155 serialization consumes v (27/28) and derives the
+            // chain-bound value itself. yParity above remains the recovery proof.
+            v: yParity === 0 ? 27n : 28n,
+          });
     const expectedTransactionHash = keccak256(serialized);
     let result: Hex = serialized;
     if (request.broadcast) {
@@ -609,6 +717,133 @@ export class AwsKmsExternalKeyCustodyProvider implements ExternalKeyCustodyProvi
       }
     }
     return { result, broadcast: request.broadcast };
+  }
+
+  async signTypedData(
+    request: ExternalKeySignTypedDataRequest,
+  ): Promise<ExternalKeySignTypedDataResult> {
+    assertNoExternalPrivateKeyMaterial(request);
+    if (request.chainFamily !== "evm") {
+      throw new Error("AWS KMS external custody EIP-712 signing supports EVM wallets only");
+    }
+    if (request.handle.providerId !== AWS_PROVIDER_ID || !request.handle.keyId.trim()) {
+      throw new Error(`AWS KMS external custody handle providerId must be ${AWS_PROVIDER_ID}`);
+    }
+    assertHandleRegion(request.handle.region, this.region);
+    assertCanonicalKmsKeyArn(request.handle.keyId, this.region);
+    if (!isAddress(request.address)) {
+      throw new Error("AWS KMS external custody requires a valid EVM address");
+    }
+    const expectedAddress = getAddress(request.address);
+    const resolvedIdentity = await this.resolveSigningIdentity(request.handle.keyId);
+    if (resolvedIdentity.keyId !== request.handle.keyId) {
+      throw new Error("AWS KMS external custody handle is not pinned to the canonical KMS KeyId");
+    }
+    if (resolvedIdentity.address !== expectedAddress) {
+      throw new Error(
+        "AWS KMS public key no longer matches the registered external wallet address",
+      );
+    }
+
+    const digest = hashTypedData({
+      domain: {
+        name: request.domain.name,
+        version: request.domain.version,
+        chainId: request.domain.chainId,
+        verifyingContract: request.domain.verifyingContract as Address | undefined,
+        salt: request.domain.salt as Hex | undefined,
+      },
+      types: request.types as Record<string, Array<{ name: string; type: string }>>,
+      primaryType: request.primaryType,
+      message: request.value,
+    });
+
+    const { r, s, yParity } = await this.signDigestForAddress(
+      request.handle.keyId,
+      digest,
+      expectedAddress,
+    );
+    const vHex = yParity === 0 ? "1b" : "1c";
+    const signature: Hex = `0x${r.slice(2)}${s.slice(2)}${vHex}`;
+    return { signature, digest, signerAddress: expectedAddress };
+  }
+
+  async signMessage(request: ExternalKeySignMessageRequest): Promise<ExternalKeySignMessageResult> {
+    assertNoExternalPrivateKeyMaterial(request);
+    if (request.chainFamily !== "evm") {
+      throw new Error("AWS KMS external custody message signing supports EVM wallets only");
+    }
+    if (request.handle.providerId !== AWS_PROVIDER_ID || !request.handle.keyId.trim()) {
+      throw new Error(`AWS KMS external custody handle providerId must be ${AWS_PROVIDER_ID}`);
+    }
+    assertHandleRegion(request.handle.region, this.region);
+    assertCanonicalKmsKeyArn(request.handle.keyId, this.region);
+    if (!isAddress(request.address)) {
+      throw new Error("AWS KMS external custody requires a valid EVM address");
+    }
+    const expectedAddress = getAddress(request.address);
+    const resolvedIdentity = await this.resolveSigningIdentity(request.handle.keyId);
+    if (resolvedIdentity.keyId !== request.handle.keyId) {
+      throw new Error("AWS KMS external custody handle is not pinned to the canonical KMS KeyId");
+    }
+    if (resolvedIdentity.address !== expectedAddress) {
+      throw new Error(
+        "AWS KMS public key no longer matches the registered external wallet address",
+      );
+    }
+
+    const digest = hashMessage(request.message);
+    const { r, s, yParity } = await this.signDigestForAddress(
+      request.handle.keyId,
+      digest,
+      expectedAddress,
+    );
+    const vHex = yParity === 0 ? "1b" : "1c";
+    const signature: Hex = `0x${r.slice(2)}${s.slice(2)}${vHex}`;
+    return { signature, signerAddress: expectedAddress };
+  }
+
+  private async signDigestForAddress(
+    keyId: string,
+    digest: Hex,
+    expectedAddress: Address,
+  ): Promise<{ r: Hex; s: Hex; yParity: 0 | 1 }> {
+    const response = (await this.sendKms(
+      await this.createSignCommand({
+        KeyId: keyId,
+        Message: hexToBytes(digest),
+        MessageType: "DIGEST",
+        SigningAlgorithm: "ECDSA_SHA_256",
+      }),
+    )) as AwsSignOutput;
+    if (!response.Signature) throw new Error("AWS KMS Sign did not return Signature");
+    if (response.KeyId !== keyId) {
+      throw new Error("AWS KMS Sign returned a different canonical KeyId");
+    }
+    if (response.SigningAlgorithm !== "ECDSA_SHA_256") {
+      throw new Error("AWS KMS Sign returned an unexpected signing algorithm");
+    }
+
+    const decoded = decodeAwsKmsEcdsaSignature(response.Signature);
+    const normalizedS = decoded.s > SECP256K1_HALF_ORDER ? SECP256K1_ORDER - decoded.s : decoded.s;
+    const r = unsignedBigIntToHex(decoded.r);
+    const s = unsignedBigIntToHex(normalizedS);
+    let yParity: 0 | 1 | undefined;
+    for (const candidate of [0, 1] as const) {
+      const recovered = getAddress(
+        await recoverAddress({ hash: digest, signature: { r, s, yParity: candidate } }),
+      );
+      if (recovered === expectedAddress) {
+        yParity = candidate;
+        break;
+      }
+    }
+    if (yParity === undefined) {
+      throw new Error(
+        "AWS KMS signature does not recover to the registered external wallet address",
+      );
+    }
+    return { r, s, yParity };
   }
 
   private async resolveSigningIdentity(

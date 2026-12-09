@@ -3,8 +3,11 @@ import {
   canonicalJsonStringify,
   type ExecutionAuthorization,
   normalizeEvmExecutionPayload,
+  normalizeEvmTypedDataExecutionPayload,
+  normalizeMessageExecutionPayload,
   type SignRequest,
   type SignSolanaTransactionRequest,
+  type SignTypedDataRequest,
 } from "@stwd/shared";
 import { createGovernedParsedSolanaSigningGrant } from "./governed-solana-signing";
 import { normalizedSolanaMessageDigest } from "./solana";
@@ -15,7 +18,7 @@ export type ExecutionAuthorizationConsumeCallback = (
   expected: {
     tenantId: string;
     agentId: string;
-    capability: "wallet.sign_transaction";
+    capability: "wallet.sign_transaction" | "wallet.sign_typed_data" | "wallet.sign_message";
     backend: "local-vault" | "external-custody";
     backendIdentityDigest?: string;
     payloadDigest: string;
@@ -38,6 +41,16 @@ export class GovernedVaultError extends Error {
 }
 
 export interface GovernedSignTransactionOptions extends SignTransactionOptions {
+  executionAuthorization?: ExecutionAuthorization;
+  executionPayloadDigest?: string;
+}
+
+export interface GovernedSignTypedDataOptions {
+  executionAuthorization?: ExecutionAuthorization;
+  executionPayloadDigest?: string;
+}
+
+export interface GovernedSignMessageOptions {
   executionAuthorization?: ExecutionAuthorization;
   executionPayloadDigest?: string;
 }
@@ -193,6 +206,23 @@ export function executionPayloadDigestForGovernedEvmSign(request: SignRequest): 
     .digest("hex");
 }
 
+export function executionPayloadDigestForGovernedTypedData(request: SignTypedDataRequest): string {
+  return createHash("sha256")
+    .update(canonicalJsonStringify(normalizeEvmTypedDataExecutionPayload(request)))
+    .digest("hex");
+}
+
+export function executionPayloadDigestForGovernedMessage(input: {
+  tenantId: string;
+  agentId: string;
+  message: string;
+  venue?: string | null;
+}): string {
+  return createHash("sha256")
+    .update(canonicalJsonStringify(normalizeMessageExecutionPayload(input)))
+    .digest("hex");
+}
+
 export class GovernedVault {
   constructor(
     private readonly rawVault: Vault,
@@ -264,6 +294,104 @@ export class GovernedVault {
     return this.rawVault.signTransaction(request, {
       ...rawOptions,
       expectedBackend: options.executionAuthorization.backend as "local-vault" | "external-custody",
+      expectedBackendIdentityDigest: options.executionAuthorization.backendIdentityDigest,
+    });
+  }
+
+  async signTypedDataAuthorized(
+    request: SignTypedDataRequest,
+    options: GovernedSignTypedDataOptions,
+  ): Promise<string> {
+    if (!options.executionAuthorization) {
+      throw new GovernedVaultError(
+        "Execution authorization is required for governed EIP-712 typed-data signing",
+        "missing_authorization",
+      );
+    }
+    if (!options.executionPayloadDigest) {
+      throw new GovernedVaultError(
+        "Execution payload digest is required for governed EIP-712 typed-data signing",
+        "missing_payload_digest",
+      );
+    }
+    const requestPayloadDigest = executionPayloadDigestForGovernedTypedData(request);
+    if (options.executionPayloadDigest !== requestPayloadDigest) {
+      throw new GovernedVaultError(
+        "Execution payload digest does not match governed EIP-712 typed-data request",
+        "payload_digest_mismatch",
+      );
+    }
+    const backend = options.executionAuthorization.backend;
+    if (backend !== "local-vault" && backend !== "external-custody") {
+      throw new GovernedVaultError("Unsupported custody backend", "authorization_rejected");
+    }
+    try {
+      await this.consumeExecutionAuthorization(options.executionAuthorization, {
+        tenantId: request.tenantId,
+        agentId: request.agentId,
+        capability: "wallet.sign_typed_data",
+        backend,
+        backendIdentityDigest: options.executionAuthorization.backendIdentityDigest,
+        payloadDigest: options.executionPayloadDigest,
+      });
+    } catch (error) {
+      if (error instanceof GovernedVaultError) throw error;
+      const message =
+        error instanceof Error ? error.message : "Execution authorization was rejected";
+      throw new GovernedVaultError(message, "authorization_rejected");
+    }
+
+    return this.rawVault.signTypedData(request, {
+      expectedBackend: backend,
+      expectedBackendIdentityDigest: options.executionAuthorization.backendIdentityDigest,
+    });
+  }
+
+  async signMessageAuthorized(
+    input: { tenantId: string; agentId: string; message: string; venue?: string | null },
+    options: GovernedSignMessageOptions,
+  ): Promise<string> {
+    if (!options.executionAuthorization) {
+      throw new GovernedVaultError(
+        "Execution authorization is required for governed message signing",
+        "missing_authorization",
+      );
+    }
+    if (!options.executionPayloadDigest) {
+      throw new GovernedVaultError(
+        "Execution payload digest is required for governed message signing",
+        "missing_payload_digest",
+      );
+    }
+    const requestPayloadDigest = executionPayloadDigestForGovernedMessage(input);
+    if (options.executionPayloadDigest !== requestPayloadDigest) {
+      throw new GovernedVaultError(
+        "Execution payload digest does not match governed message signing request",
+        "payload_digest_mismatch",
+      );
+    }
+    const backend = options.executionAuthorization.backend;
+    if (backend !== "local-vault" && backend !== "external-custody") {
+      throw new GovernedVaultError("Unsupported custody backend", "authorization_rejected");
+    }
+    try {
+      await this.consumeExecutionAuthorization(options.executionAuthorization, {
+        tenantId: input.tenantId,
+        agentId: input.agentId,
+        capability: "wallet.sign_message",
+        backend,
+        backendIdentityDigest: options.executionAuthorization.backendIdentityDigest,
+        payloadDigest: options.executionPayloadDigest,
+      });
+    } catch (error) {
+      if (error instanceof GovernedVaultError) throw error;
+      const message =
+        error instanceof Error ? error.message : "Execution authorization was rejected";
+      throw new GovernedVaultError(message, "authorization_rejected");
+    }
+
+    return this.rawVault.signMessage(input.tenantId, input.agentId, input.message, {
+      expectedBackend: backend,
       expectedBackendIdentityDigest: options.executionAuthorization.backendIdentityDigest,
     });
   }
