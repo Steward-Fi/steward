@@ -19,7 +19,7 @@
  * `--diff <base>` restricts the scan to files changed in `<base>...HEAD` plus
  * uncommitted changes, and ignores the baseline (new work must be clean).
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 export interface HygieneViolation {
@@ -171,10 +171,20 @@ export function scanRepository(
   for (const rel of listCandidateFiles(root, opts.diffBase)) {
     if (SKIP_FILES.has(rel.split("/").pop() ?? "") || SKIP_EXT.test(rel)) continue;
     const full = join(root, rel);
-    if (!existsSync(full)) continue;
-    const st = statSync(full);
-    if (!st.isFile() || st.size > MAX_BYTES) continue;
-    const content = readFileSync(full, "utf8");
+    let fd: number;
+    try {
+      fd = openSync(full, "r");
+    } catch {
+      continue;
+    }
+    let content: string;
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.size > MAX_BYTES) continue;
+      content = readFileSync(fd, "utf8");
+    } finally {
+      closeSync(fd);
+    }
     if (content.includes("\0")) continue;
     filesScanned += 1;
     for (const v of scanContent(rel, content)) {

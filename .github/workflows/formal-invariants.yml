@@ -34,6 +34,9 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Build workspace dependencies for ITF replay
+        run: bun run --filter @stwd/shared --filter @stwd/policy-engine --filter @stwd/trade-sessions build
+
       - name: Install Quint Rust evaluator (v0.7.1)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
