@@ -63,3 +63,6 @@ web/test-results/
 /test-results/
 .claude/
 artifacts/
+
+# ─── Verification gate receipts ────────────────────────────────────────────────
+.runs/
