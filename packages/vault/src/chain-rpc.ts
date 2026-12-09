@@ -178,6 +178,14 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 /**
  * Redact every configured endpoint from `text` by exact match (the full URL,
  * its host, path, query and credential-length path/query fragments, plain and
@@ -193,10 +201,11 @@ export function redactRpcEndpoints(
     if (typeof raw !== "string") continue;
     const trimmed = raw.trim();
     if (trimmed.length === 0) continue;
-    literals.push(trimmed, trimmed.replace(/\/+$/, ""));
+    literals.push(trimmed, stripTrailingSlashes(trimmed));
     try {
       const parsed = new URL(trimmed);
-      literals.push(parsed.toString(), parsed.toString().replace(/\/+$/, ""));
+      const parsedString = parsed.toString();
+      literals.push(parsedString, stripTrailingSlashes(parsedString));
       if (parsed.host.length > 0) literals.push(parsed.host);
       if (parsed.username.length >= 4) literals.push(parsed.username);
       if (parsed.password.length >= 4) literals.push(parsed.password);

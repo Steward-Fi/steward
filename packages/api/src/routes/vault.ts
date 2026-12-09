@@ -12712,7 +12712,7 @@ vaultRoutes.post("/:agentId/rpc", async (c) => {
     const requestId = c.get("requestId") || "unknown";
     if (isChainRpcNotConfiguredError(e)) {
       console.error(
-        `[${requestId}] RPC passthrough failed for agent ${agentId}: endpoint not configured for chainId ${chainId}`,
+        `[${requestId}] RPC passthrough failed for agent ${agentId}: endpoint not configured for chainId ${body.chainId}`,
       );
       return c.json<ApiResponse>(
         { ok: false, error: publicChainRpcNotConfiguredMessage(e.chainId) },
