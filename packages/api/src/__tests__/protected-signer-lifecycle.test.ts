@@ -1,0 +1,438 @@
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { signAccessToken } from "@stwd/auth";
+import {
+  approvalQueue,
+  getDb,
+  runMigrations,
+  tenants,
+  transactions,
+  users,
+  userTenants,
+} from "@stwd/db";
+import { GovernedVault, Vault } from "@stwd/vault";
+import { eq, inArray } from "drizzle-orm";
+import {
+  cleanupAgentBehaviorTestDatabase,
+  setupAgentBehaviorTestDatabase,
+  USING_REAL_POSTGRES,
+} from "./agent-behavior-test-database";
+
+const unique = crypto.randomUUID();
+const TEST_TENANT = `test-protected-${unique}`;
+const OFFICER_1_ID = crypto.randomUUID();
+const OFFICER_2_ID = crypto.randomUUID();
+const OFFICER_3_ID = crypto.randomUUID();
+const NON_OFFICER_ADMIN_ID = crypto.randomUUID();
+
+const PINNED_ADMIN_BASE = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
+const WRONG_ADMIN_ADDR = "0x9999999999999999999999999999999999999999";
+
+let app: { request: (input: string | Request, init?: RequestInit) => Promise<Response> };
+let officer1Token: string;
+let officer2Token: string;
+let officer3Token: string;
+let nonOfficerAdminToken: string;
+let protectedAgentId: string;
+let queuedTxId: string;
+let queuedReviewDigest: string;
+let restoreRpc: (() => void) | undefined;
+let restoreGovernedSign: (() => void) | undefined;
+let governedSignCalls = 0;
+
+async function makeAdminToken(userId: string, address: string): Promise<string> {
+  return signAccessToken({
+    address,
+    userId,
+    tenantId: TEST_TENANT,
+    mfaVerifiedAt: Date.now(),
+  } as never);
+}
+
+function authedHeaders(token: string, extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token}`,
+    "X-Steward-Tenant": TEST_TENANT,
+    "Content-Type": "application/json",
+    ...extra,
+  };
+}
+
+beforeAll(async () => {
+  await setupAgentBehaviorTestDatabase();
+  if (USING_REAL_POSTGRES) {
+    await runMigrations();
+  }
+
+  process.env.STEWARD_MASTER_PASSWORD ||= "test-master-password-protected-signer";
+  process.env.STEWARD_JWT_SECRET ||= "test-jwt-secret-protected-signer-32bytes-minimum";
+  process.env.STEWARD_AUDIT_HMAC_KEY ||=
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  process.env.STEWARD_EXECUTION_AUTH_SECRET ||= "1".repeat(64);
+
+  const [{ Hono }, contextModule, { agentRoutes }, { approvalRoutes }, { vaultRoutes }] =
+    await Promise.all([
+      import("hono"),
+      import("../services/context"),
+      import("../routes/agents"),
+      import("../routes/approvals"),
+      import("../routes/vault"),
+    ]);
+
+  const { tenantAuth } = contextModule;
+
+  const rpcSpy = spyOn(Vault.prototype, "rpcPassthrough").mockResolvedValue({
+    jsonrpc: "2.0",
+    id: 1,
+    result: "0x",
+  } as Awaited<ReturnType<Vault["rpcPassthrough"]>>);
+  restoreRpc = () => rpcSpy.mockRestore();
+
+  const governedSignSpy = spyOn(
+    GovernedVault.prototype,
+    "signTransactionAuthorized",
+  ).mockImplementation(async () => {
+    governedSignCalls += 1;
+    return `0x${"cd".repeat(32)}`;
+  });
+  restoreGovernedSign = () => governedSignSpy.mockRestore();
+
+  const testApp = new Hono();
+  testApp.use("/agents", (c, next) => tenantAuth(c, next));
+  testApp.use("/agents/*", (c, next) => tenantAuth(c, next));
+  testApp.use("/vault/*", (c, next) => tenantAuth(c, next));
+  testApp.use("/approvals", (c, next) => tenantAuth(c, next));
+  testApp.use("/approvals/*", (c, next) => tenantAuth(c, next));
+  testApp.route("/agents", agentRoutes);
+  testApp.route("/vault", vaultRoutes);
+  testApp.route("/approvals", approvalRoutes);
+  app = testApp;
+
+  const db = getDb();
+  await db.insert(tenants).values({
+    id: TEST_TENANT,
+    name: "Protected Signer Test Tenant",
+    apiKeyHash: `unused-${unique}`,
+  });
+
+  await db.insert(users).values([
+    {
+      id: OFFICER_1_ID,
+      email: `officer1-${unique}@example.com`,
+      walletAddress: "0x0000000000000000000000000000000000000101",
+    },
+    {
+      id: OFFICER_2_ID,
+      email: `officer2-${unique}@example.com`,
+      walletAddress: "0x0000000000000000000000000000000000000102",
+    },
+    {
+      id: OFFICER_3_ID,
+      email: `officer3-${unique}@example.com`,
+      walletAddress: "0x0000000000000000000000000000000000000103",
+    },
+    {
+      id: NON_OFFICER_ADMIN_ID,
+      email: `non-officer-${unique}@example.com`,
+      walletAddress: "0x0000000000000000000000000000000000000104",
+    },
+  ]);
+
+  await db.insert(userTenants).values([
+    { userId: OFFICER_1_ID, tenantId: TEST_TENANT, role: "admin" },
+    { userId: OFFICER_2_ID, tenantId: TEST_TENANT, role: "admin" },
+    { userId: OFFICER_3_ID, tenantId: TEST_TENANT, role: "admin" },
+    { userId: NON_OFFICER_ADMIN_ID, tenantId: TEST_TENANT, role: "admin" },
+  ]);
+
+  officer1Token = await makeAdminToken(OFFICER_1_ID, "0x0000000000000000000000000000000000000101");
+  officer2Token = await makeAdminToken(OFFICER_2_ID, "0x0000000000000000000000000000000000000102");
+  officer3Token = await makeAdminToken(OFFICER_3_ID, "0x0000000000000000000000000000000000000103");
+  nonOfficerAdminToken = await makeAdminToken(
+    NON_OFFICER_ADMIN_ID,
+    "0x0000000000000000000000000000000000000104",
+  );
+});
+
+afterAll(async () => {
+  restoreGovernedSign?.();
+  restoreRpc?.();
+  const db = getDb();
+  if (protectedAgentId) {
+    await db.delete(approvalQueue).where(eq(approvalQueue.agentId, protectedAgentId));
+    await db.delete(transactions).where(eq(transactions.agentId, protectedAgentId));
+  }
+  await cleanupAgentBehaviorTestDatabase(TEST_TENANT);
+  if (USING_REAL_POSTGRES) {
+    await db
+      .delete(users)
+      .where(inArray(users.id, [OFFICER_1_ID, OFFICER_2_ID, OFFICER_3_ID, NON_OFFICER_ADMIN_ID]));
+  }
+});
+
+describe("Protected Signer API lifecycle", () => {
+  it("rejects protected fields on generic POST /agents and invalid configs on POST /agents/protected", async () => {
+    const genericRes = await app.request("/agents", {
+      method: "POST",
+      headers: authedHeaders(officer1Token),
+      body: JSON.stringify({ name: "Sneaky Agent", isProtected: true }),
+    });
+    expect(genericRes.status).toBe(400);
+
+    const invalidRes = await app.request("/agents/protected", {
+      method: "POST",
+      headers: authedHeaders(officer1Token),
+      body: JSON.stringify({
+        name: "Invalid Protected",
+        pinnedAdminByChain: { "8453": PINNED_ADMIN_BASE },
+        officerUserIds: [OFFICER_1_ID],
+        requiredApprovals: 2,
+      }),
+    });
+    expect(invalidRes.status).toBe(400);
+    const invalidJson = (await invalidRes.json()) as { ok: boolean; code?: string };
+    expect(invalidJson.ok).toBe(false);
+    expect(invalidJson.code).toBe("PROTECTED_CONFIG_INVALID");
+  });
+
+  it("creates a 2-of-3 protected signer via POST /agents/protected and exposes posture on GET", async () => {
+    const createRes = await app.request("/agents/protected", {
+      method: "POST",
+      headers: authedHeaders(officer1Token),
+      body: JSON.stringify({
+        name: "Treasury Admin Signer",
+        pinnedAdminByChain: { "8453": PINNED_ADMIN_BASE },
+        officerUserIds: [OFFICER_1_ID, OFFICER_2_ID, OFFICER_3_ID],
+        requiredApprovals: 2,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      ok: boolean;
+      data: {
+        id: string;
+        isProtected: boolean;
+        protectedConfig: {
+          pinnedAdminByChain: Record<string, string>;
+          officerUserIds: string[];
+          requiredApprovals: number;
+          reviewDigestPolicy: string;
+        };
+      };
+    };
+    expect(created.ok).toBe(true);
+    expect(created.data.isProtected).toBe(true);
+    expect(created.data.protectedConfig.pinnedAdminByChain["8453"]).toBe(
+      PINNED_ADMIN_BASE.toLowerCase(),
+    );
+    expect(created.data.protectedConfig.requiredApprovals).toBe(2);
+    protectedAgentId = created.data.id;
+
+    const getRes = await app.request(`/agents/${protectedAgentId}`, {
+      method: "GET",
+      headers: authedHeaders(officer1Token),
+    });
+    expect(getRes.status).toBe(200);
+    const fetched = (await getRes.json()) as { ok: boolean; data: { isProtected?: boolean } };
+    expect(fetched.data.isProtected).toBe(true);
+  });
+
+  it("blocks destructive and privilege-altering mutations with 403 PROTECTED_AGENT_IMMUTABLE", async () => {
+    const deleteRes = await app.request(`/agents/${protectedAgentId}`, {
+      method: "DELETE",
+      headers: authedHeaders(officer1Token),
+    });
+    expect(deleteRes.status).toBe(403);
+    expect(((await deleteRes.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+
+    const policyRes = await app.request(`/agents/${protectedAgentId}/policies`, {
+      method: "PUT",
+      headers: authedHeaders(officer1Token),
+      body: JSON.stringify([]),
+    });
+    expect(policyRes.status).toBe(403);
+    expect(((await policyRes.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+
+    const tokenRes = await app.request(`/agents/${protectedAgentId}/token`, {
+      method: "POST",
+      headers: authedHeaders(officer1Token),
+      body: JSON.stringify({ expiresIn: "1h" }),
+    });
+    expect(tokenRes.status).toBe(403);
+    expect(((await tokenRes.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+
+    const signerRes = await app.request(`/agents/${protectedAgentId}/signers`, {
+      method: "POST",
+      headers: authedHeaders(officer1Token),
+      body: JSON.stringify({ name: "Extra Signer" }),
+    });
+    expect(signerRes.status).toBe(403);
+    expect(((await signerRes.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+
+    const quorumRes = await app.request(`/agents/${protectedAgentId}/key-quorums`, {
+      method: "POST",
+      headers: authedHeaders(officer1Token),
+      body: JSON.stringify({ name: "Extra Quorum", threshold: 1 }),
+    });
+    expect(quorumRes.status).toBe(403);
+    expect(((await quorumRes.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+  });
+
+  it("rejects unpinned chains and mismatched admin targets on POST /vault/:agentId/sign", async () => {
+    const unpinnedRes = await app.request(`/vault/${protectedAgentId}/sign`, {
+      method: "POST",
+      headers: authedHeaders(officer1Token, { "Idempotency-Key": `unpinned-${unique}` }),
+      body: JSON.stringify({
+        chainId: 1,
+        to: PINNED_ADMIN_BASE,
+        value: "0",
+        data: "0x12345678",
+      }),
+    });
+    expect(unpinnedRes.status).toBe(403);
+    expect(((await unpinnedRes.json()) as { code?: string }).code).toBe("PROTECTED_CHAIN_UNPINNED");
+
+    const mismatchRes = await app.request(`/vault/${protectedAgentId}/sign`, {
+      method: "POST",
+      headers: authedHeaders(officer1Token, { "Idempotency-Key": `mismatch-${unique}` }),
+      body: JSON.stringify({
+        chainId: 8453,
+        to: WRONG_ADMIN_ADDR,
+        value: "0",
+        data: "0x12345678",
+      }),
+    });
+    expect(mismatchRes.status).toBe(403);
+    expect(((await mismatchRes.json()) as { code?: string }).code).toBe("PROTECTED_ADMIN_MISMATCH");
+    expect(governedSignCalls).toBe(0);
+  });
+
+  it("queues pinned admin calldata calls with a bound reviewDigest and never auto-signs", async () => {
+    const signRes = await app.request(`/vault/${protectedAgentId}/sign`, {
+      method: "POST",
+      headers: authedHeaders(officer1Token, { "Idempotency-Key": `pinned-call-${unique}` }),
+      body: JSON.stringify({
+        chainId: 8453,
+        to: PINNED_ADMIN_BASE,
+        value: "0",
+        data: "0xa9059cbb0000000000000000000000001111111111111111111111111111111111111111",
+        broadcast: false,
+      }),
+    });
+    expect(signRes.status).toBe(202);
+    const body = (await signRes.json()) as {
+      ok: boolean;
+      data: {
+        txId: string;
+        status: string;
+        reviewDigest: string;
+        requiredApprovals: number;
+        approvalsRecorded: number;
+      };
+    };
+    expect(body.ok).toBe(false);
+    expect(body.data.status).toBe("pending_approval");
+    expect(body.data.reviewDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(body.data.requiredApprovals).toBe(2);
+    expect(body.data.approvalsRecorded).toBe(0);
+    expect(governedSignCalls).toBe(0);
+
+    queuedTxId = body.data.txId;
+    queuedReviewDigest = body.data.reviewDigest;
+
+    // Verify reviewDigest is exposed on GET /approvals
+    const listRes = await app.request("/approvals?status=pending", {
+      method: "GET",
+      headers: authedHeaders(officer2Token),
+    });
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      ok: boolean;
+      data: Array<{ txId: string; reviewDigest?: string; isProtected?: boolean }>;
+    };
+    const match = listBody.data.find((row) => row.txId === queuedTxId);
+    expect(match?.reviewDigest).toBe(queuedReviewDigest);
+    expect(match?.isProtected).toBe(true);
+  });
+
+  it("enforces officer eligibility, SoD, digest binding, duplicate rejection, and 2-of-3 threshold execution", async () => {
+    // 1. Ineligible admin rejected
+    const ineligibleRes = await app.request(`/vault/${protectedAgentId}/approve/${queuedTxId}`, {
+      method: "POST",
+      headers: authedHeaders(nonOfficerAdminToken),
+      body: JSON.stringify({ reviewDigest: queuedReviewDigest }),
+    });
+    expect(ineligibleRes.status).toBe(403);
+    expect(((await ineligibleRes.json()) as { code?: string }).code).toBe("OFFICER_NOT_ELIGIBLE");
+
+    // 2. Proposer self-approval rejected (officer1 proposed the tx)
+    const selfRes = await app.request(`/vault/${protectedAgentId}/approve/${queuedTxId}`, {
+      method: "POST",
+      headers: authedHeaders(officer1Token),
+      body: JSON.stringify({ reviewDigest: queuedReviewDigest }),
+    });
+    expect(selfRes.status).toBe(403);
+    expect(((await selfRes.json()) as { code?: string }).code).toBe(
+      "OFFICER_SELF_APPROVAL_FORBIDDEN",
+    );
+
+    // 3. Wrong review digest rejected
+    const badDigestRes = await app.request(`/vault/${protectedAgentId}/approve/${queuedTxId}`, {
+      method: "POST",
+      headers: authedHeaders(officer2Token),
+      body: JSON.stringify({ reviewDigest: `sha256:${"0".repeat(64)}` }),
+    });
+    expect(badDigestRes.status).toBe(409);
+    expect(((await badDigestRes.json()) as { code?: string }).code).toBe("REVIEW_DIGEST_MISMATCH");
+
+    // 4. First distinct eligible officer vote records approval without executing
+    const vote1Res = await app.request(`/vault/${protectedAgentId}/approve/${queuedTxId}`, {
+      method: "POST",
+      headers: authedHeaders(officer2Token),
+      body: JSON.stringify({ reviewDigest: queuedReviewDigest }),
+    });
+    expect(vote1Res.status).toBe(200);
+    const vote1 = (await vote1Res.json()) as {
+      ok: boolean;
+      data: { status: string; approvalsRecorded: number; remaining: number };
+    };
+    expect(vote1.ok).toBe(true);
+    expect(vote1.data.status).toBe("pending");
+    expect(vote1.data.approvalsRecorded).toBe(1);
+    expect(vote1.data.remaining).toBe(1);
+    expect(governedSignCalls).toBe(0);
+
+    // 5. Duplicate vote from same officer rejected
+    const dupRes = await app.request(`/vault/${protectedAgentId}/approve/${queuedTxId}`, {
+      method: "POST",
+      headers: authedHeaders(officer2Token),
+      body: JSON.stringify({ reviewDigest: queuedReviewDigest }),
+    });
+    expect(dupRes.status).toBe(409);
+    expect(((await dupRes.json()) as { code?: string }).code).toBe("OFFICER_DUPLICATE_APPROVAL");
+    expect(governedSignCalls).toBe(0);
+
+    // 6. Second distinct eligible officer meets 2-of-3 threshold and executes once
+    const vote2Res = await app.request(`/vault/${protectedAgentId}/approve/${queuedTxId}`, {
+      method: "POST",
+      headers: authedHeaders(officer3Token),
+      body: JSON.stringify({ reviewDigest: queuedReviewDigest }),
+    });
+    expect(vote2Res.status).toBe(200);
+    const vote2 = (await vote2Res.json()) as {
+      ok: boolean;
+      data: { signedTx?: string; txHash?: string };
+    };
+    expect(vote2.ok).toBe(true);
+    expect(vote2.data.signedTx ?? vote2.data.txHash).toBe(`0x${"cd".repeat(32)}`);
+    expect(governedSignCalls).toBe(1);
+
+    // 7. Replay after approval fails closed (409) without double execution
+    const replayRes = await app.request(`/vault/${protectedAgentId}/approve/${queuedTxId}`, {
+      method: "POST",
+      headers: authedHeaders(officer3Token),
+      body: JSON.stringify({ reviewDigest: queuedReviewDigest }),
+    });
+    expect(replayRes.status).toBe(409);
+    expect(governedSignCalls).toBe(1);
+  });
+});

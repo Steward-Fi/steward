@@ -2,11 +2,15 @@ import { createRequire } from "node:module";
 import { runtimeEnvironmentIdentity, runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import {
   AwsKmsExternalKeyCustodyProvider,
+  chainRpcConfigFromEnv,
   createMoneroBackendFromEnv,
   KeyStore,
   type KeyStoreDomain,
   KmsEnvelopeKeystore,
+  REQUIRE_EXPLICIT_RPC_CHAIN_IDS_ENV,
+  type RequiredExplicitRpcChains,
   SecretVault,
+  SUPPORTED_EVM_CHAIN_IDS,
   Vault,
 } from "@stwd/vault";
 import { resolveRuntimeChainId } from "./custody-runtime";
@@ -100,6 +104,10 @@ export interface CustodyAuthority {
   readonly localCustodyAcknowledged: boolean;
   readonly rpcUrl: string;
   readonly chainId: number;
+  /** STEWARD_EVM_RPC_URL_<chainId> values. Secret-bearing: never log. */
+  readonly chainRpcUrls: Readonly<Record<number, string | undefined>>;
+  /** STEWARD_REQUIRE_EXPLICIT_RPC_CHAIN_IDS. */
+  readonly requireExplicitRpcChainIds: RequiredExplicitRpcChains;
   readonly solanaPriorityFees: boolean;
   readonly vaultRpcAllowlist?: string;
   readonly moneroWalletRpcUrl?: string;
@@ -326,6 +334,35 @@ function resolveMasterPassword(options: ConfiguredVaultOptions): string {
 }
 
 /** Resolve and freeze the complete custody root from this request's authority. */
+/**
+ * Explicit per-chain RPC configuration. A malformed
+ * STEWARD_REQUIRE_EXPLICIT_RPC_CHAIN_IDS fails closed for every EVM chain
+ * (signing then requires an explicit https endpoint) instead of silently
+ * disabling the requirement or crashing unrelated custody paths.
+ */
+function resolveExplicitChainRpcConfig(defaultChainId: number): {
+  chainRpcUrls: Readonly<Record<number, string | undefined>>;
+  requireExplicitRpcChainIds: RequiredExplicitRpcChains;
+} {
+  const chainIds = [...SUPPORTED_EVM_CHAIN_IDS, defaultChainId];
+  try {
+    const config = chainRpcConfigFromEnv(runtimeRaw, chainIds);
+    return {
+      chainRpcUrls: Object.freeze(config.chainRpcUrls),
+      requireExplicitRpcChainIds: config.requireExplicitRpcChainIds,
+    };
+  } catch {
+    const fallback = chainRpcConfigFromEnv(
+      (name) => (name === REQUIRE_EXPLICIT_RPC_CHAIN_IDS_ENV ? undefined : runtimeRaw(name)),
+      chainIds,
+    );
+    return {
+      chainRpcUrls: Object.freeze(fallback.chainRpcUrls),
+      requireExplicitRpcChainIds: "all",
+    };
+  }
+}
+
 export function resolveCustodyAuthority(options: ConfiguredVaultOptions = {}): CustodyAuthority {
   const mode = configuredMode();
   assertProductionCustodyAcknowledged(mode);
@@ -360,6 +397,7 @@ export function resolveCustodyAuthority(options: ConfiguredVaultOptions = {}): C
     localCustodyAcknowledged: localCustodyAcknowledged(),
     rpcUrl: runtimeRaw("RPC_URL") ?? "https://sepolia.base.org",
     chainId,
+    ...resolveExplicitChainRpcConfig(chainId),
     solanaPriorityFees: runtimeRaw("STEWARD_SOLANA_PRIORITY_FEES") !== "0",
     vaultRpcAllowlist: runtimeRaw("STEWARD_VAULT_RPC_ALLOWLIST"),
     moneroWalletRpcUrl: runtimeRaw("STEWARD_MONERO_WALLET_RPC_URL"),
@@ -426,6 +464,8 @@ function createVaultForAuthority(authority: CustodyAuthority): Vault {
     allowLegacyKeystoreDecryptFallback: authority.allowLegacyKeystoreDecryptFallback,
     rpcUrl: authority.rpcUrl,
     chainId: authority.chainId,
+    chainRpcUrls: authority.chainRpcUrls,
+    requireExplicitRpcChainIds: authority.requireExplicitRpcChainIds,
     solanaPriorityFees: authority.solanaPriorityFees,
     rpcPassthroughAllowlist: authority.vaultRpcAllowlist ?? null,
     ...(moneroBackend ? { moneroBackend } : {}),

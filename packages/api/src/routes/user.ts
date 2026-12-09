@@ -80,18 +80,20 @@ import {
   redactedThrownDiagnostics,
   type SignRequest,
   type TenantAuthAbuseConfig,
+  type TenantFeatureFlags,
 } from "@stwd/shared";
 import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import {
   applyUserWalletDefaults,
+  buildUserWalletDefaultPolicies,
   generateMnemonic,
   getUserWallet,
+  isNonExportableUserWallet,
   isValidMnemonic,
   normalizeUserWalletIndex,
   provisionRecoverableUserWallet,
   provisionUserWallet,
   restoreRecoverableUserWallet,
-  USER_WALLET_DEFAULT_POLICIES,
   Vault,
 } from "@stwd/vault";
 import bs58 from "bs58";
@@ -106,6 +108,7 @@ import {
 import {
   continueWithTenantDatabase,
   priceOracle,
+  redactRpcMessage,
   sanitizeErrorMessage,
   setNoStoreHeaders,
   verifySessionToken,
@@ -122,6 +125,16 @@ import { lockPlatformUserAccount, lockUserSession } from "../services/session-lo
 import { createSignerCredentialHash, verifySignerCredential } from "../services/signer-credentials";
 import { getConfiguredVault } from "../services/vault-factory";
 import { redactWalletMetadataSecrets } from "../services/wallet-metadata";
+import {
+  computeCalldataHash,
+  computeStepUpActionDigest,
+  createDigestBoundStepUpChallenge,
+  initWebAuthnStepUpStore,
+  type StepUpActionKind,
+  tryConsumeDigestBoundStepUpToken,
+  verifyDigestBoundStepUpAssertion,
+  WebAuthnStepUpError,
+} from "../services/webauthn-step-up";
 import { dispatchWebhook } from "../services/webhook-dispatch";
 import {
   assertAllowedOAuthRedirectUri,
@@ -222,6 +235,7 @@ export function initUserLinkChallengeStores(backend: StoreBackend): void {
     backend: new NamespacedStoreBackend(backend, "user-link-oauth"),
     ttlMs: OAUTH_LINK_CHALLENGE_TTL_MS,
   });
+  initWebAuthnStepUpStore(backend);
   if (supersededBackend instanceof MemoryBackend && supersededBackend !== backend) {
     supersededBackend.destroy();
   }
@@ -1101,6 +1115,54 @@ async function readPersonalTenantMfaPolicy(tenantId: string): Promise<TenantMfaP
     .from(tenantConfigs)
     .where(eq(tenantConfigs.tenantId, tenantId));
   return (row?.authAbuseConfig as TenantAuthAbuseConfigWithMfa | undefined)?.mfa ?? {};
+}
+
+async function readEffectiveHostedWalletFeatureFlags(
+  userPersonalTenantId: string,
+  sessionTenantId?: string,
+): Promise<TenantFeatureFlags> {
+  const tenantIds = [
+    ...new Set([userPersonalTenantId, ...(sessionTenantId ? [sessionTenantId] : [])]),
+  ];
+  const rows = await getDb()
+    .select({ featureFlags: tenantConfigs.featureFlags })
+    .from(tenantConfigs)
+    .where(inArray(tenantConfigs.tenantId, tenantIds));
+
+  let walletExportPolicy: TenantFeatureFlags["walletExportPolicy"];
+  let requireDigestBoundStepUp = false;
+  let stepUpValueThresholdWei: string | undefined;
+
+  for (const row of rows) {
+    const flags = (row.featureFlags ?? {}) as TenantFeatureFlags;
+    if (flags.walletExportPolicy === "deny") {
+      walletExportPolicy = "deny";
+    } else if (flags.walletExportPolicy === "audited-step-up" && walletExportPolicy !== "deny") {
+      walletExportPolicy = "audited-step-up";
+    } else if (flags.walletExportPolicy === "allow" && walletExportPolicy === undefined) {
+      walletExportPolicy = "allow";
+    }
+    if (flags.requireDigestBoundStepUp === true) {
+      requireDigestBoundStepUp = true;
+    }
+    if (
+      typeof flags.stepUpValueThresholdWei === "string" &&
+      /^\d+$/.test(flags.stepUpValueThresholdWei)
+    ) {
+      if (
+        stepUpValueThresholdWei === undefined ||
+        BigInt(flags.stepUpValueThresholdWei) < BigInt(stepUpValueThresholdWei)
+      ) {
+        stepUpValueThresholdWei = flags.stepUpValueThresholdWei;
+      }
+    }
+  }
+
+  return {
+    ...(walletExportPolicy ? { walletExportPolicy } : {}),
+    ...(requireDigestBoundStepUp ? { requireDigestBoundStepUp } : {}),
+    ...(stepUpValueThresholdWei !== undefined ? { stepUpValueThresholdWei } : {}),
+  };
 }
 
 function tenantMfaMaxAgeMs(
@@ -3979,13 +4041,15 @@ user.get("/me/account", async (c) => {
       getMonthlySpend(wallet.id),
       activeVault.getBalance(personalTenant, wallet.id, chainId).catch((error: unknown) => ({
         unavailable: true as const,
-        reason: error instanceof Error ? error.message : "Balance unavailable",
+        reason: redactRpcMessage(error instanceof Error ? error.message : "Balance unavailable"),
       })),
       activeVault
         .getTokenBalances(personalTenant, wallet.id, chainId, customTokens)
         .catch((error) => ({
           unavailable: true as const,
-          reason: error instanceof Error ? error.message : "Token balances unavailable",
+          reason: redactRpcMessage(
+            error instanceof Error ? error.message : "Token balances unavailable",
+          ),
         })),
       readTenantGasSponsorshipConfig(personalTenant),
     ]);
@@ -4555,7 +4619,7 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
         if (!adoptedAgent) throw new Error("Claim target authority no longer matches lifecycle");
         await tx.delete(policies).where(eq(policies.agentId, targetAgentId));
         await tx.insert(policies).values(
-          USER_WALLET_DEFAULT_POLICIES.map((policy) => ({
+          buildUserWalletDefaultPolicies().map((policy) => ({
             id:
               walletIndex.value === 0
                 ? `${policy.id}-${userId}`
@@ -5582,6 +5646,54 @@ user.post("/me/wallet/sign", async (c) => {
   const tenantId = `personal-${userId}`;
   const agentId = wallet.id;
   const chainId = signBody.chainId ?? resolveRuntimeChainId(84532);
+
+  // Enforce digest-bound WebAuthn step-up when tenant institutional policy requires it.
+  const walletFlags = await readEffectiveHostedWalletFeatureFlags(tenantId, session.tenantId);
+  const thresholdTriggered =
+    walletFlags.stepUpValueThresholdWei !== undefined &&
+    BigInt(signBody.value) >= BigInt(walletFlags.stepUpValueThresholdWei);
+  if (walletFlags.requireDigestBoundStepUp || thresholdTriggered) {
+    const expectedActionDigest = computeStepUpActionDigest({
+      tenantId,
+      userId,
+      agentId,
+      action: "sign_transaction",
+      chainId,
+      target: getAddress(signBody.to),
+      amount: signBody.value,
+      dataHash: computeCalldataHash((signBody as { data?: string }).data),
+    });
+    const rawStepUpToken = (body as { stepUpToken?: unknown }).stepUpToken;
+    const stepUpToken =
+      c.req.header("X-Steward-Step-Up-Token") ??
+      (typeof rawStepUpToken === "string" ? rawStepUpToken : undefined);
+    const stepUpResult = await tryConsumeDigestBoundStepUpToken({
+      token: stepUpToken,
+      userId,
+      tenantId,
+      agentId,
+      expectedActionDigest,
+    });
+    if (!stepUpResult.ok) {
+      await writeUserAudit(c, {
+        tenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "user.wallet.sign.step_up_rejected",
+        resourceType: "wallet",
+        resourceId: agentId,
+        metadata: { code: stepUpResult.code, chainId, actionDigest: expectedActionDigest },
+      });
+      return c.json<ApiResponse<{ code: string; actionDigest: string }>>(
+        {
+          ok: false,
+          error: stepUpResult.message,
+          data: { code: stepUpResult.code, actionDigest: expectedActionDigest },
+        },
+        stepUpResult.status,
+      );
+    }
+  }
   let codeResponse: Awaited<ReturnType<Vault["rpcPassthrough"]>>;
   try {
     codeResponse = await vault.rpcPassthrough({
@@ -5642,7 +5754,7 @@ user.post("/me/wallet/sign", async (c) => {
   const storedPolicies = await db.select().from(policies).where(eq(policies.agentId, agentId));
 
   const policySet: PolicyRule[] =
-    storedPolicies.length > 0 ? storedPolicies.map(toPolicyRule) : USER_WALLET_DEFAULT_POLICIES;
+    storedPolicies.length > 0 ? storedPolicies.map(toPolicyRule) : buildUserWalletDefaultPolicies();
 
   let completedResult: { txId: string; txHash: string } | undefined;
 
@@ -5851,7 +5963,7 @@ user.get("/me/wallet/policies", async (c) => {
     // No wallet yet — return the defaults so the user can preview them
     return c.json<ApiResponse<PolicyRule[]>>({
       ok: true,
-      data: USER_WALLET_DEFAULT_POLICIES,
+      data: buildUserWalletDefaultPolicies(),
     });
   }
 
@@ -5859,7 +5971,7 @@ user.get("/me/wallet/policies", async (c) => {
   const storedPolicies = await db.select().from(policies).where(eq(policies.agentId, wallet.id));
 
   const activePolicies: PolicyRule[] =
-    storedPolicies.length > 0 ? storedPolicies.map(toPolicyRule) : USER_WALLET_DEFAULT_POLICIES;
+    storedPolicies.length > 0 ? storedPolicies.map(toPolicyRule) : buildUserWalletDefaultPolicies();
 
   return c.json<ApiResponse<PolicyRule[]>>({ ok: true, data: activePolicies });
 });
@@ -6284,6 +6396,151 @@ user.post("/me/wallet/import/submit", async (c) => {
   }
 });
 
+// ─── POST /me/wallet/step-up/challenge & /verify ──────────────────────────────
+
+const ALLOWED_STEP_UP_ACTIONS: ReadonlySet<StepUpActionKind> = new Set([
+  "sign_transaction",
+  "wallet_export",
+  "recovery_change",
+  "transfer",
+]);
+
+user.post("/me/wallet/step-up/challenge", async (c) => {
+  setNoStoreHeaders(c);
+  const personalSessionResponse = requirePersonalUserSession(c);
+  if (personalSessionResponse) return personalSessionResponse;
+
+  const userId = c.get("userId");
+  const body = await safeJsonParse<Record<string, unknown>>(c);
+  if (!body || typeof body !== "object") {
+    return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
+  }
+  const action = body.action;
+  if (typeof action !== "string" || !ALLOWED_STEP_UP_ACTIONS.has(action as StepUpActionKind)) {
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error: "action must be one of sign_transaction, wallet_export, recovery_change, transfer",
+      },
+      400,
+    );
+  }
+  const walletIndex = parseUserWalletIndexSelector(body.walletIndex, body.wallet_index);
+  if (!walletIndex.ok) {
+    return c.json<ApiResponse>({ ok: false, error: walletIndex.error }, 400);
+  }
+
+  let vault: Vault;
+  try {
+    vault = getVault();
+  } catch {
+    return c.json<ApiResponse>({ ok: false, error: "Vault not configured" }, 503);
+  }
+
+  const wallet = await getUserWallet(vault, userId, undefined, walletIndex.value);
+  if (!wallet) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "No wallet found — call POST /me/wallet first to provision" },
+      404,
+    );
+  }
+
+  const personalTenant = `personal-${userId}`;
+  const chainId =
+    typeof body.chainId === "number" && Number.isSafeInteger(body.chainId) && body.chainId > 0
+      ? body.chainId
+      : undefined;
+  const target =
+    typeof body.target === "string" && isValidAddress(body.target)
+      ? getAddress(body.target)
+      : undefined;
+  const asset = typeof body.asset === "string" && body.asset.trim() ? body.asset.trim() : undefined;
+  const amount =
+    typeof body.amount === "string" && /^\d+$/.test(body.amount) ? body.amount : undefined;
+  const dataHash =
+    typeof body.data === "string"
+      ? computeCalldataHash(body.data)
+      : typeof body.dataHash === "string" && /^[a-fA-F0-9]{64}$/.test(body.dataHash)
+        ? body.dataHash.toLowerCase()
+        : action === "sign_transaction"
+          ? computeCalldataHash(undefined)
+          : undefined;
+  const nonce = typeof body.nonce === "string" && body.nonce.trim() ? body.nonce.trim() : undefined;
+
+  try {
+    const challenge = await createDigestBoundStepUpChallenge({
+      binding: {
+        tenantId: personalTenant,
+        userId,
+        agentId: wallet.id,
+        action: action as StepUpActionKind,
+        chainId,
+        target,
+        asset,
+        amount,
+        dataHash,
+        nonce,
+      },
+      requestOrigin: c.req.header("origin") ?? undefined,
+    });
+    return c.json<ApiResponse<typeof challenge>>({ ok: true, data: challenge });
+  } catch (error) {
+    if (error instanceof WebAuthnStepUpError) {
+      return c.json<ApiResponse>({ ok: false, error: error.message }, error.status);
+    }
+    console.error("[UserWallet] step-up challenge failed", redactedThrownDiagnostics(error));
+    return c.json<ApiResponse>({ ok: false, error: "Internal server error" }, 500);
+  }
+});
+
+user.post("/me/wallet/step-up/verify", async (c) => {
+  setNoStoreHeaders(c);
+  const personalSessionResponse = requirePersonalUserSession(c);
+  if (personalSessionResponse) return personalSessionResponse;
+
+  const userId = c.get("userId");
+  const body = await safeJsonParse<{ challengeId?: unknown; response?: unknown }>(c);
+  if (!body || typeof body !== "object") {
+    return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
+  }
+  if (typeof body.challengeId !== "string" || !body.challengeId.trim()) {
+    return c.json<ApiResponse>({ ok: false, error: "challengeId is required" }, 400);
+  }
+  if (!body.response || typeof body.response !== "object" || Array.isArray(body.response)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "WebAuthn assertion response is required" },
+      400,
+    );
+  }
+
+  const personalTenant = `personal-${userId}`;
+  try {
+    const result = await verifyDigestBoundStepUpAssertion({
+      userId,
+      tenantId: personalTenant,
+      challengeId: body.challengeId,
+      response: body.response as { id?: unknown; [key: string]: unknown },
+      requestOrigin: c.req.header("origin") ?? undefined,
+    });
+    await writeUserAudit(c, {
+      tenantId: personalTenant,
+      actorType: "user",
+      actorId: userId,
+      action: "user.wallet.step_up.verified",
+      resourceType: "user",
+      resourceId: userId,
+      metadata: { actionDigest: result.actionDigest },
+    });
+    return c.json<ApiResponse<typeof result>>({ ok: true, data: result });
+  } catch (error) {
+    if (error instanceof WebAuthnStepUpError) {
+      return c.json<ApiResponse>({ ok: false, error: error.message }, error.status);
+    }
+    console.error("[UserWallet] step-up verify failed", redactedThrownDiagnostics(error));
+    return c.json<ApiResponse>({ ok: false, error: "Internal server error" }, 500);
+  }
+});
+
 // ─── POST /me/wallet/export ────────────────────────────────────────────────────
 
 user.post("/me/wallet/export", async (c) => {
@@ -6346,6 +6603,91 @@ user.post("/me/wallet/export", async (c) => {
   }
 
   const personalTenantId = `personal-${userId}`;
+  const session = c.get("userSession");
+  const walletFlags = await readEffectiveHostedWalletFeatureFlags(
+    personalTenantId,
+    session.tenantId,
+  );
+
+  // Enforce non-exportable institutional wallet custody tier BEFORE touching key material.
+  if (await isNonExportableUserWallet(wallet.id)) {
+    await writeUserAudit(c, {
+      tenantId: personalTenantId,
+      actorType: "user",
+      actorId: userId,
+      action: "user.wallet.private_key_export.blocked",
+      resourceType: "wallet",
+      resourceId: wallet.id,
+      metadata: { reason: "non_exportable_wallet_tier", walletIndex: walletIndex.value },
+    });
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error: "Private key export is disabled for this institutional non-exportable wallet tier",
+      },
+      403,
+    );
+  }
+
+  // Enforce per-tenant hosted wallet key-export policy BEFORE touching key material.
+  if (walletFlags.walletExportPolicy === "deny") {
+    await writeUserAudit(c, {
+      tenantId: personalTenantId,
+      actorType: "user",
+      actorId: userId,
+      action: "user.wallet.private_key_export.blocked",
+      resourceType: "wallet",
+      resourceId: wallet.id,
+      metadata: { reason: "tenant_export_policy_denied", walletIndex: walletIndex.value },
+    });
+    return c.json<ApiResponse>(
+      { ok: false, error: "Private key export is disabled by tenant wallet export policy" },
+      403,
+    );
+  }
+
+  if (walletFlags.walletExportPolicy === "audited-step-up") {
+    const expectedActionDigest = computeStepUpActionDigest({
+      tenantId: personalTenantId,
+      userId,
+      agentId: wallet.id,
+      action: "wallet_export",
+    });
+    const stepUpToken =
+      c.req.header("X-Steward-Step-Up-Token") ??
+      (typeof body?.stepUpToken === "string" ? body.stepUpToken : undefined);
+    const stepUpResult = await tryConsumeDigestBoundStepUpToken({
+      token: stepUpToken,
+      userId,
+      tenantId: personalTenantId,
+      agentId: wallet.id,
+      expectedActionDigest,
+    });
+    if (!stepUpResult.ok) {
+      await writeUserAudit(c, {
+        tenantId: personalTenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "user.wallet.private_key_export.blocked",
+        resourceType: "wallet",
+        resourceId: wallet.id,
+        metadata: {
+          reason: "tenant_export_step_up_failed",
+          code: stepUpResult.code,
+          actionDigest: expectedActionDigest,
+          walletIndex: walletIndex.value,
+        },
+      });
+      return c.json<ApiResponse<{ code: string; actionDigest: string }>>(
+        {
+          ok: false,
+          error: stepUpResult.message,
+          data: { code: stepUpResult.code, actionDigest: expectedActionDigest },
+        },
+        stepUpResult.status,
+      );
+    }
+  }
 
   try {
     await writeUserAudit(c, {

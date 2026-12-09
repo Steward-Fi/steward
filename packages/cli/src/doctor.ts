@@ -2,15 +2,26 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ApiError, StewardApiClient } from "./api";
 import { describeSecret } from "./format";
+import { institutionalChecks } from "./institutional";
 
 export type DoctorCheck = {
   name: string;
   ok: boolean;
   detail: string;
+  /** Passing check that still deserves operator attention. */
+  warning?: boolean;
 };
 
 export type DoctorOptions = {
   strict?: boolean;
+  /**
+   * Institutional self-hosting profile. Adds static production invariants
+   * (Postgres, key strength, explicit origins, pinned JWT, distributed rate
+   * limits, explicit RPC) and fails the run on any violation. Without
+   * `strict`, live API probes are skipped so this works as a pre-deploy gate
+   * before the API is running.
+   */
+  institutional?: boolean;
   envPath?: string;
   api?: StewardApiClient;
 };
@@ -130,6 +141,13 @@ export async function runDoctor(
         "mint/claim and STEWARD_AUDIT_SIGNING_KEY for /evidence. Missing either " +
         "fails closed at dispatch/evidence, never a silent pass.",
     });
+  }
+
+  if (options.institutional) {
+    checks.push(...institutionalChecks(env));
+    if (!options.strict) {
+      return { ok: checks.every((check) => check.ok), checks };
+    }
   }
 
   const api = options.api ?? new StewardApiClient({ baseUrl: env.STEWARD_API_URL });

@@ -132,8 +132,10 @@ if [ "$SIGNED" = "yes" ]; then
   # Canonical form MUST match packages/proxy/src/middleware/auth.ts:
   #   version, METHOD, path+search, tenantId, agentId, timestamp, expiresAt,
   #   idempotencyKey, sha256(body)  (joined by \n). expiresAt empty here.
-  CANONICAL="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s' \
-    "steward-proxy-request-signature-v1" \
+  AUTHORITY="${PROXY_URL#*://}"
+  AUTHORITY="${AUTHORITY%%/*}"
+  CANONICAL="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s' \
+    "steward-proxy-request-signature-v2" \
     "POST" \
     "${SIGNED_PATH}" \
     "$TENANT_ID" \
@@ -141,7 +143,7 @@ if [ "$SIGNED" = "yes" ]; then
     "$TS" \
     "" \
     "$IDEMPOTENCY_KEY" \
-    "$BODY_HASH")"
+    "$BODY_HASH" "$(printf '%s' "$AUTHORITY" | tr '[:upper:]' '[:lower:]')")"
 
   SIG_HEX="$(hmac_hex "$CANONICAL" "$STEWARD_PROXY_REQUEST_SIGNING_SECRET")"
 
@@ -152,7 +154,7 @@ if [ "$SIGNED" = "yes" ]; then
     -H "content-type: application/json" \
     -H "idempotency-key: ${IDEMPOTENCY_KEY}" \
     -H "x-steward-request-timestamp: ${TS}" \
-    -H "x-steward-signature: v1=${SIG_HEX}" \
+    -H "x-steward-signature: v2=${SIG_HEX}" \
     --data "$BODY" \
     "${PROXY_URL}${SIGNED_PATH}" 2>/dev/null || echo "000")"
 

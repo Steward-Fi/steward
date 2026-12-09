@@ -230,12 +230,24 @@ describe("Worker request-local security authority", () => {
   it("generation-scopes cached auth clients instead of retaining a weak first invocation", () => {
     expect(
       withRuntimeEnvironment(
-        { STEWARD_RUNTIME: "workers", NODE_ENV: "test", SMS_PROVIDER: "mock" },
+        {
+          STEWARD_RUNTIME: "workers",
+          NODE_ENV: "test",
+          SMS_PROVIDER: "mock",
+          STEWARD_ALLOW_MEMORY_AUTH_STORES: "true",
+        },
         getPhoneAuth,
       ),
     ).toBeDefined();
     expect(() =>
-      withRuntimeEnvironment({ STEWARD_RUNTIME: "workers", NODE_ENV: "production" }, getPhoneAuth),
+      withRuntimeEnvironment(
+        {
+          STEWARD_RUNTIME: "workers",
+          NODE_ENV: "production",
+          STEWARD_ALLOW_MEMORY_AUTH_STORES: "true",
+        },
+        getPhoneAuth,
+      ),
     ).toThrow("SMS provider not configured");
   });
 

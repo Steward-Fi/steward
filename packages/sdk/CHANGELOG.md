@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- Add offline JWKS and JWT verification helpers (`verifyStewardToken`, `createJwksVerifier`) for institutional self-hosted deployments.
+- Add attended officer approval CLI (`steward-approve`) for digest-bound protected-signer approvals.
 - Offline-verifiable receipts (`steward.receipt.v1`): `signStewardReceipt` (EdDSA/Ed25519 or ES256/P-256 detached JWS over canonical payload bytes), `verifyStewardReceipt`, and `verifyStewardReceiptBundle`. They verify against a caller-supplied JWK, JWKS, or pinned PEM with zero network calls and fail closed on unknown schema, a tampered field or digest, an unknown/ambiguous `kid`, a wrong key, unexpected JWS header members, a key outside its validity window at `verifyAt`, duplicate approvers, approvals bound to a different request digest, an unmet quorum, a cyclic authority chain, or a mismatched RFC 3161 imprint. Also adds `attachRfc3161Checkpoint`, `buildStewardReceiptBundle`, and the shared receipt types and redaction helpers.
 - `steward-verify-receipt` bin: `--receipt <path> --jwks <path> [--json] [--strict-quorum <n>] [--verify-at <iso>]`. Exits 0 when valid, 1 when invalid, 2 on a usage or input error.
 - `jose` moves from devDependencies to dependencies (it is used at runtime by the receipt verifier).
@@ -18,6 +20,7 @@
 - `StewardClient`, `StewardAuth`, and `AgentClient` constructors now REJECT a plaintext non-loopback `baseUrl` (fail closed, SEC-048). These clients transmit platform keys, app secrets, bearer tokens, and HMAC-signed credentials, which must never travel cleartext off-loopback — the CLI has always enforced this. `http://localhost`/`127.0.0.1`/`[::1]` stay allowed for local development; operators on trusted private networks can opt out with the new `allowInsecureBaseUrl: true` config (warns loudly at construction). Previously-working insecure configs must pass the flag or switch to HTTPS.
 - `/accounts` and `/global-wallet` mutations are now HMAC-signed when `requestSigningSecret` is configured, aligning the request-signing prefix list with all eight other SDKs (SEC-049). Servers that enforce signatures on these routes previously saw unsigned mutations from this SDK.
 ### Added
+- Add typed institutional client namespaces on `StewardClient` (`safe`, `protectedSigners`, `applicationPrincipals`, and `hostedWallets`) plus `executionRef` / EIP-1559 custody extensions on `signTransaction`, `signTypedData`, and `signMessage`, with full bigint-safe JSON serialization and zero Node.js runtime imports.
 - Add the public `listAgentsPage({ limit, offset })` API with typed
   `{ agents, limit, offset }` metadata. The historical `listAgents()` and
   `getTransactionHistory()` array APIs now exhaust stable, bounded server pages

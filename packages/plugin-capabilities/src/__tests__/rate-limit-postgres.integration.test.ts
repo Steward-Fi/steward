@@ -13,6 +13,7 @@ import {
 import { sql } from "drizzle-orm";
 import { migrate as postgresMigrate } from "drizzle-orm/postgres-js/migrator";
 import { CAPABILITY_INVOKE_RATE_LIMIT, enforceCapabilityRateLimit } from "../rate-limit";
+import { CapabilityStore } from "../store";
 
 const databaseUrl = process.env.DATABASE_URL;
 const realPostgresIt = databaseUrl && !process.env.STEWARD_PGLITE_MEMORY ? it : it.skip;
@@ -88,6 +89,41 @@ afterAll(async () => {
   if (savedDatabaseUrl === undefined) delete process.env.DATABASE_URL;
   else process.env.DATABASE_URL = savedDatabaseUrl;
 });
+
+realPostgresIt(
+  "charges concurrent hourly dispatch reservations but not rejected traffic",
+  async () => {
+    const connections = Array.from({ length: 6 }, () => createDb(testDatabaseUrl, { max: 1 }));
+    try {
+      const stores = connections.map(({ db }) => new CapabilityStore(db));
+      const identity = {
+        tenantId: crypto.randomUUID(),
+        agentId: crypto.randomUUID(),
+        capabilityId: crypto.randomUUID(),
+      };
+      for (const decision of ["deny", "approval", "error"] as const)
+        await stores[0].recordInvocation({ ...identity, decision });
+      const reserve = (store: CapabilityStore) =>
+        store.reserveInvocation(
+          identity.tenantId,
+          identity.agentId,
+          identity.capabilityId,
+          (n) => n < 2,
+        );
+      const ids = (await Promise.all(stores.map(reserve))).filter(
+        (id): id is string => id !== null,
+      );
+      expect(ids).toHaveLength(2);
+      expect(await reserve(stores[0])).toBeNull();
+      await stores[0].finishInvocation(ids[0], "deny");
+      await stores[1].finishInvocation(ids[1], "dispatch_error");
+      expect(await reserve(stores[2])).not.toBeNull();
+      expect(await reserve(stores[3])).toBeNull();
+    } finally {
+      await Promise.all(connections.map(({ client }) => client.end()));
+    }
+  },
+);
 
 realPostgresIt(
   "serializes the exact boundary across independent connections and survives restart",

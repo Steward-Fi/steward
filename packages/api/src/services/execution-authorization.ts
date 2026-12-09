@@ -13,9 +13,14 @@ import {
   type ExecutionCapability,
   loadExecutionAuthV2Keys,
   type NormalizedEvmExecutionPayload,
+  type NormalizedMessageExecutionPayload,
+  type NormalizedTypedDataExecutionPayload,
   normalizeEvmExecutionPayload,
+  normalizeEvmTypedDataExecutionPayload,
+  normalizeMessageExecutionPayload,
   type PolicyRule,
   type SignRequest,
+  type SignTypedDataRequest,
 } from "@stwd/shared";
 
 // V2 signing crypto lives in @stwd/shared (pure, no DB) so the separate
@@ -71,6 +76,34 @@ export function executionPayloadForEvmSign(request: SignRequest): NormalizedEvmE
 
 export function executionPayloadDigestForEvmSign(request: SignRequest): string {
   return sha256Hex(executionPayloadForEvmSign(request));
+}
+
+export function executionPayloadForTypedData(
+  request: SignTypedDataRequest,
+): NormalizedTypedDataExecutionPayload {
+  return normalizeEvmTypedDataExecutionPayload(request);
+}
+
+export function executionPayloadDigestForTypedData(request: SignTypedDataRequest): string {
+  return sha256Hex(executionPayloadForTypedData(request));
+}
+
+export function executionPayloadForMessage(input: {
+  tenantId: string;
+  agentId: string;
+  message: string;
+  venue?: string | null;
+}): NormalizedMessageExecutionPayload {
+  return normalizeMessageExecutionPayload(input);
+}
+
+export function executionPayloadDigestForMessage(input: {
+  tenantId: string;
+  agentId: string;
+  message: string;
+  venue?: string | null;
+}): string {
+  return sha256Hex(executionPayloadForMessage(input));
 }
 
 export async function policyRevisionHashForAgent(agentId: string): Promise<string> {
