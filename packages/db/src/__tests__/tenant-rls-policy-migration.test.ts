@@ -169,7 +169,7 @@ describe("0111 tenant RLS policy installation", () => {
     );
     expect(bootstrap).toContain("BEGIN;");
     expect(bootstrap).toContain("COMMIT;");
-    expect(inventory).toContain("core 74/76 and optional capabilities 0/0 or 4/4");
+    expect(inventory).toContain("core 76/78 and optional capabilities 0/0 or 4/4");
     expect(inventory).toContain("rls-policy-manifest.sql");
     expect(inventory).toContain("pg_get_expr");
     expect(activate).toContain("\\ir rls-policy-inventory.sql");
