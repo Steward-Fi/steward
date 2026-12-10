@@ -5,8 +5,9 @@
  * records the action taken and every nondeterministic pick per state) and
  * replays every concrete step against real Steward workspace code:
  *
- * - `policy_approval_lifecycle.qnt` -> `@stwd/policy-engine` (`PolicyEngine`)
- * - `trading_session_policy.qnt`    -> `@stwd/trade-sessions` (`checkOrderAllowed`)
+ * - `policy_approval_lifecycle.qnt`  -> `@stwd/policy-engine` (`PolicyEngine`)
+ * - `trading_session_policy.qnt`     -> `@stwd/trade-sessions` (`checkOrderAllowed`)
+ * - `credential_proxy_capability.qnt` -> `@stwd/proxy` + `@stwd/plugin-capabilities` (in-memory PGLite)
  *
  * State and verdict parity is asserted after EVERY transition.
  *
@@ -18,6 +19,11 @@
  *
  * The gate's `itf-mutant` target inverts the exit code: the mutant run must FAIL.
  */
+import {
+  CREDENTIAL_PROXY_MUTANTS,
+  type CredentialProxyMutant,
+  replayCredentialProxyCapability,
+} from "./credential-proxy-capability-adapter";
 import { generateMbtTraces, type ItfTrace, ReplayDivergence } from "./itf";
 import { POLICY_MUTANTS, type PolicyMutant, replayPolicyApproval } from "./policy-approval-adapter";
 import {
@@ -26,12 +32,19 @@ import {
   type TradingMutant,
 } from "./trading-session-adapter";
 
-export type ReplayMutant = PolicyMutant | TradingMutant;
+export type ReplayMutant = PolicyMutant | TradingMutant | CredentialProxyMutant;
 
-export const ALL_MUTANTS: readonly ReplayMutant[] = [...POLICY_MUTANTS, ...TRADING_MUTANTS];
+export const ALL_MUTANTS: readonly ReplayMutant[] = [
+  ...POLICY_MUTANTS,
+  ...TRADING_MUTANTS,
+  ...CREDENTIAL_PROXY_MUTANTS,
+];
 
 export interface ReplaySummary {
-  readonly protocol: "policy_approval_lifecycle" | "trading_session_policy";
+  readonly protocol:
+    | "policy_approval_lifecycle"
+    | "trading_session_policy"
+    | "credential_proxy_capability";
   readonly seed: string;
   readonly traces: number;
   readonly stepsReplayed: number;
@@ -43,6 +56,7 @@ export interface ReplayOptions {
   readonly seed?: string;
   readonly policyTraces?: number;
   readonly tradingTraces?: number;
+  readonly credentialProxyTraces?: number;
   readonly maxSteps?: number;
 }
 
@@ -69,17 +83,27 @@ const REQUIRED_TRADING_OUTCOMES = [
   "settle:filled",
   "settle:released",
 ];
+const REQUIRED_CREDENTIAL_PROXY_OUTCOMES = [
+  "invoke:signature_rejected",
+  "invoke:grant_rejected",
+  "invoke:quota_exhausted",
+  "invoke:dispatched",
+  "readSecret:readback_denied",
+  "tick:tick",
+];
 
 interface TraceCorpus {
   readonly policy: readonly ItfTrace[];
   readonly trading: readonly ItfTrace[];
+  readonly credentialProxy: readonly ItfTrace[];
 }
 
-/** Generates the live MBT trace corpus for both replayed protocols. */
+/** Generates the live MBT trace corpus for all replayed protocols. */
 export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
   const seed = opts.seed ?? DEFAULT_SEED;
   const maxSteps = opts.maxSteps ?? 25;
   const tradingTraces = opts.tradingTraces ?? 600;
+  const credentialProxyTraces = opts.credentialProxyTraces ?? 40;
   return {
     policy: generateMbtTraces({
       spec: "policy_approval_lifecycle.qnt",
@@ -104,6 +128,23 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         step: "orderStep",
       }),
     ],
+    credentialProxy: [
+      // Full step: exercises tick/grant-expiry, readSecret, and mixed rejections.
+      ...generateMbtTraces({
+        spec: "credential_proxy_capability.qnt",
+        seed,
+        traces: Math.ceil(credentialProxyTraces / 2),
+        maxSteps: 16,
+      }),
+      // Invoke-focused step: drives traces deep into dispatch and quota exhaustion.
+      ...generateMbtTraces({
+        spec: "credential_proxy_capability.qnt",
+        seed,
+        traces: Math.ceil(credentialProxyTraces / 2),
+        maxSteps: 35,
+        step: "invokeStep",
+      }),
+    ],
   };
 }
 
@@ -113,6 +154,10 @@ function isPolicyMutant(m: ReplayMutant): m is PolicyMutant {
 
 function isTradingMutant(m: ReplayMutant): m is TradingMutant {
   return m === "none" || (TRADING_MUTANTS as readonly string[]).includes(m);
+}
+
+function isCredentialProxyMutant(m: ReplayMutant): m is CredentialProxyMutant {
+  return m === "none" || (CREDENTIAL_PROXY_MUTANTS as readonly string[]).includes(m);
 }
 
 function assertCoverage(protocol: string, outcomes: Record<string, number>, required: string[]) {
@@ -154,6 +199,24 @@ export async function replayCorpus(
       protocol: "trading_session_policy",
       seed,
       traces: corpus.trading.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
+  if (isCredentialProxyMutant(mutant)) {
+    const res = await replayCredentialProxyCapability(corpus.credentialProxy, mutant);
+    if (mutant === "none") {
+      assertCoverage(
+        "credential_proxy_capability",
+        res.outcomes,
+        REQUIRED_CREDENTIAL_PROXY_OUTCOMES,
+      );
+    }
+    summaries.push({
+      protocol: "credential_proxy_capability",
+      seed,
+      traces: corpus.credentialProxy.length,
       stepsReplayed: res.steps,
       mutant,
       outcomes: res.outcomes,

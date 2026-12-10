@@ -12,9 +12,16 @@
     "check:replay": "bun src/replay/itf-replay.ts"
   },
   "dependencies": {
+    "@stwd/auth": "workspace:*",
+    "@stwd/db": "workspace:*",
+    "@stwd/plugin-capabilities": "workspace:*",
     "@stwd/policy-engine": "workspace:*",
+    "@stwd/proxy": "workspace:*",
     "@stwd/shared": "workspace:*",
-    "@stwd/trade-sessions": "workspace:*"
+    "@stwd/trade-sessions": "workspace:*",
+    "@stwd/vault": "workspace:*",
+    "drizzle-orm": "^0.45.2",
+    "hono": "^4.12.34"
   },
   "devDependencies": {
     "@informalsystems/quint": "0.33.1"

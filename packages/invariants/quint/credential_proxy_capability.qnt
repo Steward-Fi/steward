@@ -1,5 +1,5 @@
 // covered_files: packages/proxy/src/middleware/auth.ts, packages/plugin-capabilities/src/invoke.ts, packages/plugin-capabilities/src/store.ts
-// last_checked_sha: 0c85efa0
+// last_checked_sha: ae5eed3
 //
 // Protocol: zero-readback credential proxy for capability invocations.
 //
@@ -87,6 +87,16 @@ module credential_proxy_capability {
       readSecret(a),
       all { now < 6, tick },
     }
+  }
+
+  // Invoke-focused step (no clock advance): drives traces deep into the
+  // dispatch and quota-exhaustion paths for model-based replay (`--step=invokeStep`).
+  action invokeStep = {
+    nondet a = AGENTS.oneOf()
+    nondet v = Set(1, 2).oneOf()
+    nondet sh = HOSTS.oneOf()
+    nondet th = HOSTS.oneOf()
+    invoke(a, v, sh, th)
   }
 
   // Safety: quota consumed equals dispatches (denies never consume), never above
