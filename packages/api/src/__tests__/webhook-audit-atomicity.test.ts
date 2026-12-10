@@ -4,8 +4,19 @@
  *
  * Every case drives the real `/webhooks` routes against an in-memory PGLite
  * database and compares complete row snapshots. Audits are failed by a database
- * trigger, so the rollback observed here is the transaction's own and not a
- * compensating write. Nothing here inspects route source text.
+ * trigger, and three test-only probes separate a real rollback from a
+ * compensating write:
+ *
+ * - a witness table that every guarded mutation writes a request-tagged row to
+ *   inside its own transaction. The completion-audit trigger requires that row
+ *   to be visible before it raises, and the test then requires zero committed
+ *   witness rows. A route that committed first and compensated afterwards would
+ *   leave its witness row behind.
+ * - nontransactional sequences that count attempted audit inserts and attempted
+ *   delivery updates, so "nothing changed" cannot hide a write that was undone.
+ * - complete row snapshots before and after.
+ *
+ * Nothing here inspects route source text.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import {
@@ -18,6 +29,7 @@ import {
   webhookDeliveries,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { decryptWebhookSecret, isEncryptedWebhookSecret } from "@stwd/webhooks";
 import { asc, eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { AppVariables } from "../services/context";
@@ -30,6 +42,10 @@ const OTHER_TENANT_ID = `webhook-atomic-other-${suffix}`;
 const USER_ID = crypto.randomUUID();
 const FAIL_FN = `fail_webhook_audit_${suffix}`;
 const AUTH_ORDER_FN = `require_webhook_auth_order_${suffix}`;
+const WITNESS_TABLE = `webhook_tx_witness_${suffix}`;
+const AUDIT_ATTEMPT_SEQ = `webhook_audit_attempt_${suffix}_seq`;
+const DELIVERY_UPDATE_ATTEMPT_SEQ = `webhook_delivery_update_attempt_${suffix}_seq`;
+const REQ_TAG_GUC = "app.webhook_req_tag";
 const MUTATED_ENV = [
   "STEWARD_PGLITE_MEMORY",
   "STEWARD_MASTER_PASSWORD",
@@ -44,8 +60,9 @@ let otherTenantApp: Hono<{ Variables: AppVariables }>;
 
 let triggerFiresBaseline = 0;
 
-async function readTriggerFireCount(): Promise<number> {
-  const res = await getDb().execute(sql.raw(`SELECT last_value, is_called FROM ${FAIL_FN}_seq`));
+/** Sequences do not roll back, so this counts attempts across aborted transactions. */
+async function readSequence(name: string): Promise<number> {
+  const res = await getDb().execute(sql.raw(`SELECT last_value, is_called FROM ${name}`));
   const rows =
     (res as unknown as { rows?: Array<{ last_value?: string | number; is_called?: boolean }> })
       .rows ?? [];
@@ -53,12 +70,42 @@ async function readTriggerFireCount(): Promise<number> {
   return row?.is_called ? Number(row.last_value ?? 0) : 0;
 }
 
+async function readTriggerFireCount(): Promise<number> {
+  return readSequence(`${FAIL_FN}_seq`);
+}
+
+/** Attempted audit inserts (any tenant) and attempted delivery updates, rolled back or not. */
+async function readWriteAttempts(): Promise<{ auditInserts: number; deliveryUpdates: number }> {
+  return {
+    auditInserts: await readSequence(AUDIT_ATTEMPT_SEQ),
+    deliveryUpdates: await readSequence(DELIVERY_UPDATE_ATTEMPT_SEQ),
+  };
+}
+
+/** Witness rows that survived to a committed state for one request. */
+async function committedWitnessCount(reqTag: string): Promise<number> {
+  const res = await getDb().execute(
+    sql.raw(`SELECT count(*)::int AS n FROM ${WITNESS_TABLE} WHERE req_tag = '${reqTag}'`),
+  );
+  const rows = (res as unknown as { rows?: Array<{ n?: string | number }> }).rows ?? [];
+  return Number(rows[0]?.n ?? 0);
+}
+
 /**
  * Make the audit_events insert trigger reject exactly these actions.
- * When `requireVisibleSql` is provided, the trigger first asserts that the
- * intended mutation is ALREADY visible inside the transaction before raising,
- * proving the subsequent snapshot equality is a real transaction rollback.
- * A non-transactional Postgres sequence records that the trigger fired across rollbacks.
+ *
+ * When `requireVisibleSql` is provided the rejected action is a completion
+ * audit, and the trigger refuses to count itself as fired unless, inside the
+ * failing transaction, both hold:
+ *   1. the intended mutation is already visible, and
+ *   2. the mutation trigger's request-tagged witness row is visible.
+ * The caller then asserts that no witness row for that request is committed.
+ * Visible-then-absent is only possible if the mutation ran uncommitted and was
+ * rolled back by its own transaction; a commit followed by a compensating write
+ * would leave the witness row committed.
+ *
+ * Nontransactional sequences record that the trigger fired, and every audit
+ * insert attempt, across rollbacks.
  */
 async function rejectAuditActions(actions: string[], requireVisibleSql?: string): Promise<void> {
   triggerFiresBaseline = await readTriggerFireCount();
@@ -66,11 +113,11 @@ async function rejectAuditActions(actions: string[], requireVisibleSql?: string)
     .map((action) => `'${action}'`)
     .join(",");
   const visibilityGuard = requireVisibleSql
-    ? `IF NOT (${requireVisibleSql}) THEN RAISE EXCEPTION 'mutation not visible before completion audit'; END IF; `
+    ? `IF NOT (${requireVisibleSql}) THEN RAISE EXCEPTION 'mutation not visible before completion audit'; END IF; IF NOT EXISTS (SELECT 1 FROM ${WITNESS_TABLE} WHERE req_tag = NULLIF(current_setting('${REQ_TAG_GUC}', true), '')) THEN RAISE EXCEPTION 'mutation witness not visible before completion audit'; END IF; `
     : "";
   await getDb().execute(
     sql.raw(
-      `CREATE OR REPLACE FUNCTION ${FAIL_FN}() RETURNS trigger AS $$ BEGIN IF NEW.tenant_id = '${TENANT_ID}' AND NEW.action IN (${list}) THEN ${visibilityGuard}PERFORM nextval('${FAIL_FN}_seq'); RAISE EXCEPTION 'forced webhook audit failure'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`,
+      `CREATE OR REPLACE FUNCTION ${FAIL_FN}() RETURNS trigger AS $$ BEGIN PERFORM nextval('${AUDIT_ATTEMPT_SEQ}'); IF NEW.tenant_id = '${TENANT_ID}' AND NEW.action IN (${list}) THEN ${visibilityGuard}PERFORM nextval('${FAIL_FN}_seq'); RAISE EXCEPTION 'forced webhook audit failure'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`,
     ),
   );
 }
@@ -133,6 +180,9 @@ async function call(
   body?: unknown,
 ) {
   await armAuthPrecedesMutationGuard();
+  // Tag this request so the mutation trigger's witness rows are attributable.
+  const reqTag = crypto.randomUUID();
+  await getDb().execute(sql`SELECT set_config(${REQ_TAG_GUC}, ${reqTag}, false)`);
   try {
     const response = await target.request(path, {
       method,
@@ -142,8 +192,10 @@ async function call(
     return {
       status: response.status,
       json: (await response.json()) as { ok: boolean; error?: string; data?: Record<string, any> },
+      reqTag,
     };
   } finally {
+    await getDb().execute(sql`SELECT set_config(${REQ_TAG_GUC}, '', false)`);
     await disarmAuthPrecedesMutationGuard();
   }
 }
@@ -168,6 +220,14 @@ async function snapshot() {
       .orderBy(asc(webhookDeliveries.createdAt), asc(webhookDeliveries.id)),
     audits: audits.map((row) => row.action),
   };
+}
+
+async function otherTenantAuditCount(): Promise<number> {
+  const rows = await getDb()
+    .select({ id: auditEvents.id })
+    .from(auditEvents)
+    .where(eq(auditEvents.tenantId, OTHER_TENANT_ID));
+  return rows.length;
 }
 
 function uniqueUrl(): string {
@@ -226,6 +286,9 @@ beforeAll(async () => {
       { id: OTHER_TENANT_ID, name: "Webhook other", apiKeyHash: `hash-${OTHER_TENANT_ID}` },
     ]);
   await getDb().execute(sql.raw(`CREATE SEQUENCE ${FAIL_FN}_seq`));
+  await getDb().execute(sql.raw(`CREATE SEQUENCE ${AUDIT_ATTEMPT_SEQ}`));
+  await getDb().execute(sql.raw(`CREATE SEQUENCE ${DELIVERY_UPDATE_ATTEMPT_SEQ}`));
+  await getDb().execute(sql.raw(`CREATE TABLE ${WITNESS_TABLE} (req_tag text)`));
   await rejectAuditActions([]);
   await getDb().execute(
     sql.raw(
@@ -240,7 +303,12 @@ beforeAll(async () => {
         prior_count int;
         curr_count int;
         row_tenant text;
+        witness_tag text;
       BEGIN
+        -- Count every delivery update attempt, whether or not it later rolls back.
+        IF TG_TABLE_NAME = 'webhook_deliveries' AND TG_OP = 'UPDATE' THEN
+          PERFORM nextval('${DELIVERY_UPDATE_ATTEMPT_SEQ}');
+        END IF;
         IF current_setting('app.enforce_webhook_auth_order', true) IS DISTINCT FROM '1' THEN
           RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
         END IF;
@@ -262,6 +330,11 @@ beforeAll(async () => {
           IF curr_count <= prior_count THEN
             RAISE EXCEPTION 'authorization audit % missing before % on %', req_action, TG_OP, TG_TABLE_NAME;
           END IF;
+        END IF;
+        -- Record a request-tagged witness row in the mutation's own transaction.
+        witness_tag := NULLIF(current_setting('${REQ_TAG_GUC}', true), '');
+        IF witness_tag IS NOT NULL THEN
+          INSERT INTO ${WITNESS_TABLE} (req_tag) VALUES (witness_tag);
         END IF;
         RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
       END;
@@ -298,13 +371,21 @@ afterAll(async () => {
       sql.raw(`DROP TRIGGER IF EXISTS ${AUTH_ORDER_FN}_deliveries_trigger ON webhook_deliveries`),
     );
     await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS ${AUTH_ORDER_FN}()`));
-    await closeDb();
+    await getDb().execute(sql.raw(`DROP TABLE IF EXISTS ${WITNESS_TABLE}`));
+    await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${AUDIT_ATTEMPT_SEQ}`));
+    await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${DELIVERY_UPDATE_ATTEMPT_SEQ}`));
   } finally {
-    for (const [name, value] of originalEnv) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
+    // This suite owns the in-memory database, so it is closed even when a
+    // DROP above fails; a failed cleanup must not leak the override.
+    try {
+      await closeDb();
+    } finally {
+      for (const [name, value] of originalEnv) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      __resetAuditHmacKeyCacheForTests();
     }
-    __resetAuditHmacKeyCacheForTests();
   }
 });
 
@@ -326,6 +407,9 @@ describe("webhook create is atomic with its required audits", () => {
       expect(failed.status).toBe(500);
       expect(failed.json.data).toBeUndefined();
       expect(await didRejectTriggerFire()).toBe(true);
+      // The witness was visible in-transaction (for the completion audit) and
+      // is not committed: a true rollback, not post-commit compensation.
+      expect(await committedWitnessCount(failed.reqTag)).toBe(0);
       expect(await snapshot()).toEqual(before);
     });
   }
@@ -336,12 +420,18 @@ describe("webhook create is atomic with its required audits", () => {
     const created = await call(app, "POST", "/webhooks", { url, events: ["tx.signed"] });
     expect(created.status).toBe(201);
     expect(created.json.data?.secret).toMatch(/^whsec_[0-9a-f]{64}$/);
+    // Positive control: a committed mutation keeps its witness row.
+    expect(await committedWitnessCount(created.reqTag)).toBe(1);
     const after = await snapshot();
     expect(after.webhooks).toHaveLength(before.webhooks.length + 1);
     const stored = after.webhooks.find((row) => row.id === created.json.data?.id);
     expect(stored).toMatchObject({ url, events: ["tx.signed"], enabled: true });
-    // The signing secret is stored encrypted, never as returned to the caller.
-    expect(stored?.secret).not.toBe(created.json.data?.secret);
+    // The signing secret is stored encrypted, never as returned to the caller,
+    // and decrypts with the route's own codec to exactly the returned plaintext.
+    const storedSecret = String(stored?.secret);
+    expect(storedSecret).not.toBe(created.json.data?.secret);
+    expect(isEncryptedWebhookSecret(storedSecret)).toBe(true);
+    expect(decryptWebhookSecret(storedSecret)).toBe(created.json.data?.secret);
     expect(after.audits.slice(before.audits.length)).toEqual([
       "webhook.create.authorized",
       "webhook.create",
@@ -378,6 +468,9 @@ describe("webhook update is atomic with its required audits", () => {
       });
       expect(failed.status).toBe(500);
       expect(await didRejectTriggerFire()).toBe(true);
+      // The witness was visible in-transaction (for the completion audit) and
+      // is not committed: a true rollback, not post-commit compensation.
+      expect(await committedWitnessCount(failed.reqTag)).toBe(0);
       expect(await snapshot()).toEqual(before);
     });
   }
@@ -387,6 +480,7 @@ describe("webhook update is atomic with its required audits", () => {
     const before = await snapshot();
     const updated = await call(app, "PUT", `/webhooks/${id}`, { enabled: false, maxRetries: 3 });
     expect(updated.status).toBe(200);
+    expect(await committedWitnessCount(updated.reqTag)).toBe(1);
     expect(updated.json.data).toMatchObject({ id, enabled: false, maxRetries: 3 });
     expect(updated.json.data).not.toHaveProperty("secret");
     const after = await snapshot();
@@ -426,6 +520,9 @@ describe("webhook delete is atomic with its required audits", () => {
       const failed = await call(app, "DELETE", `/webhooks/${id}`);
       expect(failed.status).toBe(500);
       expect(await didRejectTriggerFire()).toBe(true);
+      // The witness was visible in-transaction (for the completion audit) and
+      // is not committed: a true rollback, not post-commit compensation.
+      expect(await committedWitnessCount(failed.reqTag)).toBe(0);
       // No snapshot re-insert: the original row, secret, and timestamps survive.
       expect(await snapshot()).toEqual(before);
     });
@@ -436,6 +533,7 @@ describe("webhook delete is atomic with its required audits", () => {
     const before = await snapshot();
     const deleted = await call(app, "DELETE", `/webhooks/${id}`);
     expect(deleted.status).toBe(200);
+    expect(await committedWitnessCount(deleted.reqTag)).toBe(1);
     const after = await snapshot();
     expect(after.webhooks.some((row) => row.id === id)).toBe(false);
     expect(after.audits.slice(before.audits.length)).toEqual([
@@ -471,6 +569,9 @@ describe("manual delivery retry is atomic with its required audits", () => {
       const failed = await call(app, "POST", `/webhooks/deliveries/${deliveryId}/retry`);
       expect(failed.status).toBe(500);
       expect(await didRejectTriggerFire()).toBe(true);
+      // The witness was visible in-transaction (for the completion audit) and
+      // is not committed: a true rollback, not post-commit compensation.
+      expect(await committedWitnessCount(failed.reqTag)).toBe(0);
       // Status, next attempt time, and last error are the originals, not a
       // reconstruction from an in-memory snapshot.
       expect(await snapshot()).toEqual(before);
@@ -483,6 +584,7 @@ describe("manual delivery retry is atomic with its required audits", () => {
     const before = await snapshot();
     const retried = await call(app, "POST", `/webhooks/deliveries/${deliveryId}/retry`);
     expect(retried.status).toBe(200);
+    expect(await committedWitnessCount(retried.reqTag)).toBe(1);
     expect(retried.json.data).toMatchObject({ id: deliveryId, status: "pending", attempts: 2 });
     expect(retried.json.data).not.toHaveProperty("payload");
     expect(retried.json.data).not.toHaveProperty("secret");
@@ -518,13 +620,26 @@ describe("manual delivery retry is atomic with its required audits", () => {
       [orphaned, 409],
       [crypto.randomUUID(), 404],
     ];
+    // Snapshot equality alone cannot rule out an audit or update that was
+    // attempted and then undone, so each rejection must also leave the
+    // nontransactional attempt counters untouched.
     for (const [deliveryId, status] of cases) {
+      const attemptsBefore = await readWriteAttempts();
       const response = await call(app, "POST", `/webhooks/deliveries/${deliveryId}/retry`);
       expect(response.status).toBe(status);
+      expect(await readWriteAttempts()).toEqual(attemptsBefore);
+      expect(await committedWitnessCount(response.reqTag)).toBe(0);
     }
-    expect(
-      (await call(otherTenantApp, "POST", `/webhooks/deliveries/${exhausted}/retry`)).status,
-    ).toBe(404);
+
+    const foreignAuditsBefore = await otherTenantAuditCount();
+    const attemptsBeforeForeign = await readWriteAttempts();
+    const foreign = await call(otherTenantApp, "POST", `/webhooks/deliveries/${exhausted}/retry`);
+    expect(foreign.status).toBe(404);
+    expect(await readWriteAttempts()).toEqual(attemptsBeforeForeign);
+    expect(await committedWitnessCount(foreign.reqTag)).toBe(0);
+    // The requesting tenant wrote no audit for a delivery it does not own.
+    expect(await otherTenantAuditCount()).toBe(foreignAuditsBefore);
+    expect(foreignAuditsBefore).toBe(0);
     expect(await snapshot()).toEqual(before);
   });
 });
