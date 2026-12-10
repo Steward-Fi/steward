@@ -20,3 +20,21 @@ Quint simulations or replaying the existing adapters does not resolve these diff
   successful submission observed after revoke. The model's `settle` instead
   releases every pending order after revoke. Model in-flight venue outcomes and
   replay the settlement path, not only the local admission decision.
+
+## Approval coverage
+
+`policy_approval_lifecycle.qnt` tracks `routes/vault.ts` for changes to digest
+binding, evaluation of the current policy set under the per-agent spend lock,
+and single-use execution. In the ordinary EVM path the digest is recomputed
+from the queued request; the model's `presented` represents the candidate
+binding, not a required HTTP field. Replay calls the real policy engine, but
+simulates approval orchestration. It does not exercise route authentication,
+MFA, custody identity, database locking, or the protected-officer protocol.
+
+## Interpreting the checker in a shallow checkout
+
+The seven remaining file-level warnings here are not seven source changes.
+Three name shallow boundary `5d5f5349`: `auth/src/session.ts`,
+`trade-sessions/src/index.ts` and `vault/src/local-evm-broadcast.ts` have
+identical contents at the old and new review points. The remaining four
+warnings still span all three models listed above.
