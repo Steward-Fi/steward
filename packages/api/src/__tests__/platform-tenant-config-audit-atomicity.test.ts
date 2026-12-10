@@ -85,7 +85,7 @@ async function rejectAuditActions(actions: string[], requireVisibleSql?: string)
     .map((action) => `'${action}'`)
     .join(",");
   const visibilityGuard = requireVisibleSql
-    ? `IF NOT (${requireVisibleSql}) THEN RAISE EXCEPTION 'mutation not visible before completion audit'; END IF; `
+    ? `IF current_setting('app.last_platform_config_xid', true) IS DISTINCT FROM pg_current_xact_id()::text THEN RAISE EXCEPTION 'completion audit did not share transaction with tenant_configs write'; END IF; IF NOT (${requireVisibleSql}) THEN RAISE EXCEPTION 'mutation not visible before completion audit'; END IF; `
     : "";
   await getDb().execute(
     sql.raw(
@@ -341,6 +341,7 @@ beforeAll(async () => {
         IF curr_count <= prior_count THEN
           RAISE EXCEPTION 'authorization audit % missing before % on tenant_configs', req_action, TG_OP;
         END IF;
+        PERFORM set_config('app.last_platform_config_xid', pg_current_xact_id()::text, true);
         RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
       END;
       $$ LANGUAGE plpgsql
