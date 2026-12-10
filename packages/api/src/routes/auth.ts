@@ -6442,11 +6442,15 @@ auth.post("/test/token", async (c) => {
     if (!authResult.ok) {
       return c.json<ApiResponse>({ ok: false, error: authResult.error }, authResult.status);
     }
-    const testActorId =
+    const rawTestActorId =
       typeof authResult.response.user === "object" &&
       authResult.response.user !== null &&
       "id" in authResult.response.user
-        ? String(authResult.response.user.id)
+        ? authResult.response.user.id
+        : null;
+    const testActorId =
+      typeof rawTestActorId === "string" && rawTestActorId.trim().length > 0
+        ? rawTestActorId.trim()
         : null;
     const testLoginAudit = {
       actorType: "user" as const,

@@ -347,21 +347,6 @@ async function handleAuthorize(c: Context<{ Variables: AppVariables }>) {
     amr: amrFromSession(session),
   };
   try {
-    const created = await getAuthChallengeStore().setIfNotExists(
-      codeKey(code),
-      JSON.stringify(stored),
-      OIDC_AUTHORIZATION_CODE_TTL_MS,
-    );
-    if (!created) return oidcError(c, "server_error", "Authorization code collision", 500);
-  } catch (err) {
-    console.error(
-      "[oidc-provider] authorization code store failed",
-      redactedThrownDiagnostics(err),
-    );
-    return oidcError(c, "temporarily_unavailable", "Authorization store unavailable", 503);
-  }
-
-  try {
     await withVerifiedAuthTenant(session.tenantId, session.userId, () =>
       writeAuditEvent({
         tenantId: session.tenantId,
@@ -380,11 +365,23 @@ async function handleAuthorize(c: Context<{ Variables: AppVariables }>) {
       }),
     );
   } catch (err) {
-    await getAuthChallengeStore()
-      .consume(codeKey(code))
-      .catch(() => null);
     console.error("[oidc-provider] authorize audit failed", redactedThrownDiagnostics(err));
     return oidcError(c, "server_error", "Audit logging failed", 500);
+  }
+
+  try {
+    const created = await getAuthChallengeStore().setIfNotExists(
+      codeKey(code),
+      JSON.stringify(stored),
+      OIDC_AUTHORIZATION_CODE_TTL_MS,
+    );
+    if (!created) return oidcError(c, "server_error", "Authorization code collision", 500);
+  } catch (err) {
+    console.error(
+      "[oidc-provider] authorization code store failed",
+      redactedThrownDiagnostics(err),
+    );
+    return oidcError(c, "temporarily_unavailable", "Authorization store unavailable", 503);
   }
 
   const redirect = new URL(redirectUri);
