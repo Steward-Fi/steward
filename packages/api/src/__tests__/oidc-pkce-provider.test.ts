@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { closeDb, getDb, tenants, users, userTenants } from "@stwd/db";
+import { auditEvents, closeDb, getDb, tenants, users, userTenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { and, eq } from "drizzle-orm";
 import {
   createLocalJWKSet,
   decodeProtectedHeader,
@@ -441,5 +442,78 @@ describe("downstream OIDC provider: authorization code + S256 PKCE", () => {
     } finally {
       process.env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS = original;
     }
+  });
+
+  it("writes verified-tenant RLS audit events on authorize and token exchange", async () => {
+    const verifier = newVerifier();
+    const { code } = await mintCode(verifier);
+    const tokenRes = await token({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: REDIRECT_URI,
+      client_id: CLIENT_ID,
+      code_verifier: verifier,
+    });
+    expect(tokenRes.status).toBe(200);
+
+    const rows = await getDb()
+      .select({ action: auditEvents.action, actorId: auditEvents.actorId })
+      .from(auditEvents)
+      .where(and(eq(auditEvents.tenantId, TENANT_ID), eq(auditEvents.actorId, userId)));
+    const actions = rows.map((r) => r.action);
+    expect(actions).toContain("auth.oidc_provider.authorize");
+    expect(actions).toContain("auth.oidc_provider.token");
+  });
+
+  it("rejects authorize when the session user is not an active member of the tenant", async () => {
+    const { createSessionToken } = await import("../routes/auth");
+    const outsiderId = randomUUID();
+    await getDb().insert(users).values({ id: outsiderId, email: "outsider@example.test" });
+    const outsiderToken = await createSessionToken("0xoutsider", TENANT_ID, {
+      userId: outsiderId,
+      email: "outsider@example.test",
+      authMethod: "passkey",
+    });
+
+    const response = await authorize(authorizeParams(s256(newVerifier())), {
+      token: outsiderToken,
+    });
+    // verifySessionToken fails closed with 401 login_required when membership is absent.
+    expect(response.status).toBe(401);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toBe("login_required");
+  });
+
+  it("rejects token exchange if tenant membership was revoked after authorize", async () => {
+    const { createSessionToken } = await import("../routes/auth");
+    const revokedUserId = randomUUID();
+    await getDb().insert(users).values({ id: revokedUserId, email: "revoked@example.test" });
+    await getDb().insert(userTenants).values({ userId: revokedUserId, tenantId: TENANT_ID });
+    const revokedToken = await createSessionToken("0xrevoked", TENANT_ID, {
+      userId: revokedUserId,
+      email: "revoked@example.test",
+      authMethod: "passkey",
+    });
+
+    const verifier = newVerifier();
+    const authRes = await authorize(authorizeParams(s256(verifier)), { token: revokedToken });
+    expect(authRes.status).toBe(200);
+    const { code } = (await authRes.json()) as { code: string };
+
+    // Remove tenant membership before token exchange.
+    await getDb()
+      .delete(userTenants)
+      .where(and(eq(userTenants.userId, revokedUserId), eq(userTenants.tenantId, TENANT_ID)));
+
+    const tokenRes = await token({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: REDIRECT_URI,
+      client_id: CLIENT_ID,
+      code_verifier: verifier,
+    });
+    expect(tokenRes.status).toBe(403);
+    const body = (await tokenRes.json()) as { error: string };
+    expect(body.error).toBe("access_denied");
   });
 });

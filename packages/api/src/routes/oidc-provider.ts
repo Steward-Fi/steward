@@ -40,7 +40,15 @@ import {
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import { type Context, Hono } from "hono";
-import { checkAuthRateLimit, getAuthChallengeStore, verifySessionToken } from "./auth";
+import { writeAuditEvent } from "../services/audit";
+import type { AppVariables } from "../services/context";
+import {
+  checkAuthRateLimit,
+  getAuthChallengeStore,
+  isActiveTenantMember,
+  verifySessionToken,
+  withVerifiedAuthTenant,
+} from "./auth";
 
 export const OIDC_AUTHORIZATION_CODE_TTL_MS = 120 * 1000;
 export const OIDC_TOKEN_EXPIRY_SECONDS = 900;
@@ -263,14 +271,14 @@ function amrFromSession(payload: { authMethod?: string; mfaVerifiedAt?: number }
   return amr.size ? [...amr] : ["unknown"];
 }
 
-export const oidcProviderRoutes = new Hono();
+export const oidcProviderRoutes = new Hono<{ Variables: AppVariables }>();
 
 oidcProviderRoutes.use("*", async (c, next) => {
   setNoStore(c);
   await next();
 });
 
-async function handleAuthorize(c: Context) {
+async function handleAuthorize(c: Context<{ Variables: AppVariables }>) {
   const authHeader = c.req.header("Authorization");
   if (!authHeader?.startsWith("Bearer ")) {
     return oidcError(c, "login_required", "An authenticated Steward session is required", 401);
@@ -278,6 +286,9 @@ async function handleAuthorize(c: Context) {
   const session = await verifySessionToken(authHeader.slice(7));
   if (!session?.userId || !session.tenantId) {
     return oidcError(c, "login_required", "Invalid or expired Steward session", 401);
+  }
+  if (!(await isActiveTenantMember(session.userId, session.tenantId))) {
+    return oidcError(c, "access_denied", "User is not an active member of this tenant", 403);
   }
 
   const params = await readParams(c);
@@ -348,6 +359,32 @@ async function handleAuthorize(c: Context) {
       redactedThrownDiagnostics(err),
     );
     return oidcError(c, "temporarily_unavailable", "Authorization store unavailable", 503);
+  }
+
+  try {
+    await withVerifiedAuthTenant(session.tenantId, session.userId, () =>
+      writeAuditEvent({
+        tenantId: session.tenantId,
+        actorType: "user",
+        actorId: session.userId,
+        action: "auth.oidc_provider.authorize",
+        resourceType: "session",
+        metadata: {
+          clientId,
+          scope,
+          amr: stored.amr,
+        },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      }),
+    );
+  } catch (err) {
+    await getAuthChallengeStore()
+      .consume(codeKey(code))
+      .catch(() => null);
+    console.error("[oidc-provider] authorize audit failed", redactedThrownDiagnostics(err));
+    return oidcError(c, "server_error", "Audit logging failed", 500);
   }
 
   const redirect = new URL(redirectUri);
@@ -427,6 +464,9 @@ oidcProviderRoutes.post("/token", async (c) => {
   if (!constantTimeEqual(computed, stored.codeChallenge)) {
     return oidcError(c, "invalid_grant", "PKCE verification failed", 400);
   }
+  if (!(await isActiveTenantMember(stored.userId, stored.tenantId))) {
+    return oidcError(c, "access_denied", "User is not an active member of this tenant", 403);
+  }
 
   if (!isAsymmetricIdentityJwtConfigured()) {
     return oidcError(c, "temporarily_unavailable", "Identity signing is not configured", 503);
@@ -460,6 +500,23 @@ oidcProviderRoutes.post("/token", async (c) => {
       OIDC_TOKEN_EXPIRY,
       issuer,
       stored.clientId,
+    );
+    await withVerifiedAuthTenant(stored.tenantId, stored.userId, () =>
+      writeAuditEvent({
+        tenantId: stored.tenantId,
+        actorType: "user",
+        actorId: stored.userId,
+        action: "auth.oidc_provider.token",
+        resourceType: "session",
+        metadata: {
+          clientId: stored.clientId,
+          scope: stored.scope,
+          amr: stored.amr,
+        },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      }),
     );
     return c.json({
       access_token: accessToken,

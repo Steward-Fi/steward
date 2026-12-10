@@ -182,7 +182,7 @@ import { dispatchWebhook } from "../services/webhook-dispatch";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-async function withVerifiedAuthTenant<T>(
+export async function withVerifiedAuthTenant<T>(
   tenantId: string,
   subject: string,
   callback: () => Promise<T>,
@@ -911,7 +911,7 @@ export async function createSessionToken(
   return signAccessToken({ address, tenantId, ...extra }, expiresIn);
 }
 
-async function isActiveTenantMember(userId: string, tenantId: string): Promise<boolean> {
+export async function isActiveTenantMember(userId: string, tenantId: string): Promise<boolean> {
   return withVerifiedAuthTenant(tenantId, userId, async () => {
     const [row] = await getDb()
       .select({ userId: users.id })
@@ -3110,6 +3110,19 @@ function dispatchUserAuthenticated(tenantId: string, userId: string, authMethod?
     userId,
     ...(authMethod ? { authMethod } : {}),
   });
+}
+
+async function writeVerifiedAuthAudit(
+  tenantId: string,
+  subject: string,
+  event: Omit<Parameters<typeof writeAuditEvent>[0], "tenantId">,
+): Promise<void> {
+  await withVerifiedAuthTenant(tenantId, subject, () =>
+    writeAuditEvent({
+      tenantId,
+      ...event,
+    }),
+  );
 }
 
 async function writeAuthLoginAudit(
@@ -6429,22 +6442,29 @@ auth.post("/test/token", async (c) => {
     if (!authResult.ok) {
       return c.json<ApiResponse>({ ok: false, error: authResult.error }, authResult.status);
     }
-    await writeAuditEvent({
-      tenantId,
-      actorType: "user",
-      actorId:
-        typeof authResult.response.user === "object" &&
-        authResult.response.user !== null &&
-        "id" in authResult.response.user
-          ? String(authResult.response.user.id)
-          : null,
+    const testActorId =
+      typeof authResult.response.user === "object" &&
+      authResult.response.user !== null &&
+      "id" in authResult.response.user
+        ? String(authResult.response.user.id)
+        : null;
+    const testLoginAudit = {
+      actorType: "user" as const,
+      actorId: testActorId,
       action: "auth.test_account.login",
       resourceType: "session",
       metadata: { method: "email" },
       ipAddress: c.req.header("x-forwarded-for") ?? null,
       userAgent: c.req.header("user-agent") ?? null,
-      requestId: null,
-    });
+      requestId: c.get("requestId") ?? null,
+    };
+    if (testActorId) {
+      await writeVerifiedAuthAudit(tenantId, testActorId, testLoginAudit);
+    } else {
+      await withPreAuthTenant(tenantId, "test-account-login-audit", () =>
+        writeAuditEvent({ tenantId, ...testLoginAudit }),
+      );
+    }
     return authExchangeJson(c, authResult.response);
   }
 
@@ -6473,9 +6493,9 @@ auth.post("/test/token", async (c) => {
       email: "",
       walletAddress: user.walletAddress,
     },
+    c,
   );
-  await writeAuditEvent({
-    tenantId,
+  await writeVerifiedAuthAudit(tenantId, user.id, {
     actorType: "user",
     actorId: user.id,
     action: "auth.test_account.login",
@@ -6483,7 +6503,7 @@ auth.post("/test/token", async (c) => {
     metadata: { method: "phone" },
     ipAddress: c.req.header("x-forwarded-for") ?? null,
     userAgent: c.req.header("user-agent") ?? null,
-    requestId: null,
+    requestId: c.get("requestId") ?? null,
   });
   return authExchangeJson(c, response);
 });
@@ -7459,8 +7479,7 @@ auth.post("/device/verify", async (c) => {
           approvedAt: Date.now(),
         };
   await saveDeviceAuthorizationRecordByHash(deviceCodeHash, next);
-  await writeAuditEvent({
-    tenantId: record.tenantId,
+  await writeVerifiedAuthAudit(record.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: action === "deny" ? "auth.device.deny" : "auth.device.approve",
@@ -7761,8 +7780,7 @@ auth.post("/mfa/totp/verify", async (c) => {
       enabledAt: new Date().toISOString(),
       lastAcceptedStep: totpStepForDrift(result.drift),
     };
-    await writeAuditEvent({
-      tenantId: session.payload.tenantId,
+    await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
       actorType: "user",
       actorId: session.payload.userId,
       action: "mfa.enable.authorized",
@@ -7780,8 +7798,7 @@ auth.post("/mfa/totp/verify", async (c) => {
       session.payload.userId,
     );
     const { issuedBefore } = await revokeUserRefreshSessions(session.payload.userId);
-    await writeAuditEvent({
-      tenantId: session.payload.tenantId,
+    await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
       actorType: "user",
       actorId: session.payload.userId,
       action: "mfa.enabled",
@@ -8046,8 +8063,7 @@ auth.post("/mfa/recovery-codes/regenerate", async (c) => {
   }
   await clearTotpVerifyFailures(attemptScope);
 
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.recovery_codes.regenerate.authorized",
@@ -8063,8 +8079,7 @@ auth.post("/mfa/recovery-codes/regenerate", async (c) => {
     lastAcceptedStep: verified.acceptedStep,
   });
   const recoveryCodes = await generateRecoveryCodes(getRecoveryCodeStore(), session.payload.userId);
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.recovery_codes.regenerate",
@@ -8217,8 +8232,7 @@ auth.post("/mfa/sms/verify", async (c) => {
   }
   await clearSmsVerifyFailures(pending.phone, pendingPurpose);
 
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.enable.authorized",
@@ -8235,8 +8249,7 @@ auth.post("/mfa/sms/verify", async (c) => {
   });
   await getMfaBackend().delete(mfaKey("sms:pending", session.payload.userId));
   const { issuedBefore } = await revokeUserRefreshSessions(session.payload.userId);
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.enabled",
@@ -8701,8 +8714,7 @@ auth.post("/mfa/sms/unenroll", async (c) => {
   }
   await clearSmsVerifyFailures(smsMfa.phone, otpPurpose);
 
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.disable.authorized",
@@ -8715,8 +8727,7 @@ auth.post("/mfa/sms/unenroll", async (c) => {
   });
   await getMfaBackend().delete(mfaKey("sms:enabled", session.payload.userId));
   const { issuedBefore } = await revokeUserRefreshSessions(session.payload.userId);
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.disabled",
@@ -8772,8 +8783,7 @@ auth.post("/mfa/totp/unenroll", async (c) => {
   }
   await clearTotpVerifyFailures(attemptScope);
 
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.disable.authorized",
@@ -8787,8 +8797,7 @@ auth.post("/mfa/totp/unenroll", async (c) => {
   await getMfaBackend().delete(mfaKey("totp:enabled", session.payload.userId));
   await getMfaBackend().delete(mfaKey("recovery", session.payload.userId));
   const { issuedBefore } = await revokeUserRefreshSessions(session.payload.userId);
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.disabled",
@@ -8830,9 +8839,8 @@ auth.post("/logout", async (c) => {
       };
       if (typeof payload.jti === "string" && typeof payload.exp === "number") {
         if (payload.tenantId) {
-          await writeAuditEvent({
-            tenantId: payload.tenantId,
-            actorType: "user",
+          const logoutAuthEvent = {
+            actorType: "user" as const,
             actorId: payload.userId ?? null,
             action: "auth.logout.authorized",
             resourceType: "session",
@@ -8840,7 +8848,15 @@ auth.post("/logout", async (c) => {
             ipAddress: c.req.header("x-forwarded-for") ?? null,
             userAgent: c.req.header("user-agent") ?? null,
             requestId: c.get("requestId") ?? null,
-          });
+          };
+          if (payload.userId) {
+            await writeVerifiedAuthAudit(payload.tenantId, payload.userId, logoutAuthEvent);
+          } else {
+            const logoutTenantId = payload.tenantId;
+            await withPreAuthTenant(logoutTenantId, "auth-logout-authorized-audit", () =>
+              writeAuditEvent({ tenantId: logoutTenantId, ...logoutAuthEvent }),
+            );
+          }
         }
         await revocationStore.revokeToken(payload.jti, payload.exp);
         auditCtx = {
@@ -8867,9 +8883,8 @@ auth.post("/logout", async (c) => {
     }
   }
   if (auditCtx.tenantId) {
-    await writeAuditEvent({
-      tenantId: auditCtx.tenantId,
-      actorType: "user",
+    const logoutEvent = {
+      actorType: "user" as const,
       actorId: auditCtx.userId ?? null,
       action: "auth.logout",
       resourceType: "session",
@@ -8877,7 +8892,15 @@ auth.post("/logout", async (c) => {
       ipAddress: c.req.header("x-forwarded-for") ?? null,
       userAgent: c.req.header("user-agent") ?? null,
       requestId: c.get("requestId") ?? null,
-    });
+    };
+    if (auditCtx.userId) {
+      await writeVerifiedAuthAudit(auditCtx.tenantId, auditCtx.userId, logoutEvent);
+    } else {
+      const logoutTenantId = auditCtx.tenantId;
+      await withPreAuthTenant(logoutTenantId, "auth-logout-audit", () =>
+        writeAuditEvent({ tenantId: logoutTenantId, ...logoutEvent }),
+      );
+    }
   }
   return c.json<ApiResponse>({ ok: true });
 });
@@ -9011,8 +9034,7 @@ auth.post("/revoke", async (c) => {
   });
   const existing = revoked[0];
   if (existing) {
-    await writeAuditEvent({
-      tenantId: existing.tenantId,
+    await writeVerifiedAuthAudit(existing.tenantId, existing.userId, {
       actorType: "user",
       actorId: existing.userId,
       action: "auth.refresh_token.revoke.authorized",
@@ -9024,8 +9046,7 @@ auth.post("/revoke", async (c) => {
     });
   }
   for (const revokedToken of revoked) {
-    await writeAuditEvent({
-      tenantId: revokedToken.tenantId,
+    await writeVerifiedAuthAudit(revokedToken.tenantId, revokedToken.userId, {
       actorType: "user",
       actorId: revokedToken.userId,
       action: "auth.refresh_token.revoke",
@@ -9060,8 +9081,7 @@ auth.delete("/sessions", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Token does not contain userId" }, 400);
   }
 
-  await writeAuditEvent({
-    tenantId: payload.tenantId,
+  await writeVerifiedAuthAudit(payload.tenantId, payload.userId, {
     actorType: "user",
     actorId: payload.userId,
     action: "auth.sessions.revoke_all.authorized",
@@ -9076,8 +9096,7 @@ auth.delete("/sessions", async (c) => {
     await revocationStore.revokeToken(payload.jti, payload.exp);
   }
 
-  await writeAuditEvent({
-    tenantId: payload.tenantId,
+  await writeVerifiedAuthAudit(payload.tenantId, payload.userId, {
     actorType: "user",
     actorId: payload.userId,
     action: "auth.sessions.revoke_all",
@@ -10448,8 +10467,7 @@ auth.post("/guest", async (c) => {
   const token = await createSessionToken(walletAddress ?? "", tenantId, sessionClaims);
   const refreshToken = await createRefreshToken(guest.id, tenantId, sessionClaims);
 
-  await writeAuditEvent({
-    tenantId,
+  await writeVerifiedAuthAudit(tenantId, guest.id, {
     actorType: "user",
     actorId: guest.id,
     action: "auth.guest.created",
@@ -10492,8 +10510,7 @@ auth.delete("/guest", async (c) => {
     );
   }
 
-  await writeAuditEvent({
-    tenantId,
+  await writeVerifiedAuthAudit(tenantId, userId, {
     actorType: "user",
     actorId: userId,
     action: "auth.guest.delete.authorized",
@@ -10671,8 +10688,7 @@ auth.post("/guest/upgrade", async (c) => {
   const token = await createSessionToken(user.walletAddress ?? "", tenantId, sessionClaims);
   const refreshToken = await createRefreshToken(userId, tenantId, sessionClaims);
 
-  await writeAuditEvent({
-    tenantId,
+  await writeVerifiedAuthAudit(tenantId, userId, {
     actorType: "user",
     actorId: userId,
     action: "auth.guest.upgraded",
