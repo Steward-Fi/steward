@@ -12,18 +12,26 @@ until an operator completes every gate in this runbook and runs the atomic
 activation script. Application predicates remain the production boundary before
 that point.
 
-Tables added after that gate create their own policy and run `ENABLE ROW LEVEL
-SECURITY`, without `FORCE`, in the migration that creates them:
-`trade_order_recoveries` (`0121`), `application_principals` and
+Later migrations are not uniform. Seven tables create their own policy and run
+`ENABLE ROW LEVEL SECURITY`, without `FORCE`, in the migration that creates
+them: `trade_order_recoveries` (`0121`), `application_principals` and
 `application_proposals` (`0127`), `safe_accounts` and `safe_proposals`
 (`0128`), and `delegation_grants` and `delegation_budget_reservations`
 (`0129`). `ENABLE` already applies to non-owner roles such as the application
-login. `FORCE` additionally binds the owning migration role, and
-`rls-activate.sql` promotes the whole inventory to enabled and forced. New
-migrations must follow the same rule: `ENABLE`, never `FORCE`.
-`retained_user_provider_evidence` (`0123`) is the one exception: it is enabled
-and forced in its migration and carries no tenant policy, so it is reachable
-only through bootstrap functions.
+login. `FORCE` additionally binds the owning migration role. New migrations
+must follow the same rule: `ENABLE`, never `FORCE`.
+
+Migration `0114_durable_wallet_claim_account_audit` is different. It creates
+`digital_asset_account_wallet_lifecycles` and
+`pregenerated_wallet_claim_lifecycles` with a tenant policy each and no
+`ENABLE`, so those two policies are inert until activation, like the `0111`
+surface. `retained_user_provider_evidence` (`0123`) is the other exception: it
+is enabled and forced in its migration and carries no tenant policy, so it is
+reachable only through bootstrap functions.
+
+`rls-activate.sql` enables and forces the policy-bearing relations, meaning
+every relation that has at least one policy definition in the generated
+manifest. It does not touch the relations that carry no policy.
 
 Migrations `0110` and `0111` are both in the journal on `develop`, which
 currently runs through `0129`, so the original landing-order restriction
@@ -76,10 +84,23 @@ Request middleware reaches the helper through
 The auth router has two private wrappers in `packages/api/src/routes/auth.ts`
 for flows that run before that middleware exists: `withVerifiedAuthTenant`
 (tenant plus an already verified user id) and `withPreAuthTenant` (tenant only,
-for public auth flows). Both mint a `tenantContextFromAuthenticatedPrincipal`,
-open one `withTenantRlsTransaction`, and reuse a tenant transaction that is
-already bound for the same tenant instead of nesting. Neither wrapper checks
-tenant membership; callers must establish that first.
+for public auth flows). Both mint a `tenantContextFromAuthenticatedPrincipal`
+and open one `withTenantRlsTransaction` unless a tenant transaction is already
+bound. `withVerifiedAuthTenant` reuses the bound transaction only when it has
+the same tenant and the same user id. `withPreAuthTenant` compares the tenant
+only. In both, a bound transaction that does not match throws
+`RLS_TENANT_DATABASE_CONTEXT_MISMATCH` instead of nesting or rebinding.
+
+Neither wrapper checks tenant membership. For `withVerifiedAuthTenant`, the
+user id is verified but its membership in that tenant is not: the membership
+check itself (`isActiveTenantMember`) runs inside the wrapper, so callers must
+establish membership before trusting anything else read there. For
+`withPreAuthTenant` there is no user yet, and the tenant id comes from the
+unauthenticated request, for example the `:tenantId` segment of the SAML routes
+after a syntax check. That context only scopes rows to the named tenant. It is
+not proof that the caller has any authority over it, so its callbacks are
+limited to SAML configuration reads, SAML request and replay state, and
+authorization audit writes.
 
 The helper checks out one transaction connection, executes
 `set_config('steward.tenant_id', tenant_id, true)`, verifies the value, runs the
@@ -144,7 +165,7 @@ runtime schemas. It currently pins 29 `steward_bootstrap` functions, all
 SECURITY DEFINER, all owned by the bootstrap role, and all with
 `search_path=pg_catalog`. Seventeen are `sql` and twelve are `plpgsql`. Each
 entry also pins the result type, volatility, an MD5 of the function body, and
-which login may execute it. No function is executable by both logins.
+which login may execute it. No bootstrap function is executable by both logins.
 
 Executable by the application login only (18):
 `agent_subject`, `agent_tenant_subject`, `app_client_subject`,
@@ -165,7 +186,9 @@ Executable by the platform login only (11):
 
 The same manifest pins the two non-definer `steward_rls` helpers
 (`tenant_id()` and `user_id()`) that policies call to read the
-transaction-local context.
+transaction-local context. `steward_rls.tenant_id()` is the one function
+executable by both logins; `steward_rls.user_id()` is executable by the
+application login only.
 
 Adding, removing, or changing a bootstrap function is an allowlist change, not
 only a migration. Bootstrap function identities are pinned outside the
@@ -290,9 +313,24 @@ required at exactly 80 policy-bearing relations and 82 policies; the two extra
 policies are the second policy on each hybrid table, `approval_queue` and
 `user_push_subscriptions`. The capabilities plugin is an optional group of four
 relations (`capabilities`, `capability_grants`, `capability_invocations`, and
-`capability_rate_limit_buckets`): the inventory gate in
-`scripts/postgres/rls-policy-inventory.sql` accepts it only as none or all
-four, stated there as "core 80/82 and optional capabilities 0/0 or 4/4".
+`capability_rate_limit_buckets`). The group is dropped from the expected set
+when none of its relations exist and required as a whole when any one does.
+
+The manifest and the inventory gate currently disagree about that group. The
+generated manifest pins eight capabilities policy definitions: one
+`steward_tenant_isolation` and one `steward_migration_maintenance` per
+relation, the latter recorded with the role name of the generator's local
+database (`postgres`). The count check in
+`scripts/postgres/rls-policy-inventory.sql` accepts the group only at zero
+relations and zero policies or at four and four, stated there as "core 80/82
+and optional capabilities 0/0 or 4/4". With the plugin installed it therefore
+sees four relations and eight policies and raises that exception, so
+`rls-activate.sql` fails closed. The live policy comparisons in that script and
+in `packages/db/src/rls-deployment-safety.ts` also skip installed policies
+named `steward_migration_maintenance`, so the four maintenance definitions have
+no live counterpart to match. Core-only databases are unaffected. Treat
+activation with the capabilities plugin installed as blocked until the
+manifest and the gate are reconciled.
 
 After all residual code paths and exact deployment-role tests pass, activate in
 one maintenance transaction:
@@ -303,8 +341,9 @@ psql "$STEWARD_MIGRATION_DATABASE_URL" \
   -f scripts/postgres/rls-activate.sql
 ```
 
-The script enables and forces every inventoried Steward relation and adds an
-explicit all-row policy only for the named `NOBYPASSRLS` migration role. It
+The script enables and forces every policy-bearing Steward relation and adds an
+explicit all-row policy on each one, granted only to the named `NOBYPASSRLS`
+migration role. It
 aborts on any missing/extra public relation or partition edge, or any drift in
 policy name, command, roles, permissiveness, `USING`, or `WITH CHECK`.
 
