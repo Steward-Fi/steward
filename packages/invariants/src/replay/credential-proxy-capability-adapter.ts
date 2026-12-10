@@ -360,16 +360,23 @@ class CredentialProxyRuntime {
       });
     });
 
-    // Route StewardProxyClient's outbound proxy fetch into the in-process real
-    // proxyApp (mirrors packages/plugin-capabilities/src/__tests__/invoke-e2e.test.ts).
-    const origFetch = runtime.realFetch;
+    // Route StewardProxyClient's outbound proxy fetch strictly into the in-process
+    // real proxyApp; fail closed on any other origin so no credential-bearing
+    // request can ever leave the test process.
+    const expectedProxyOrigin = new URL(PROXY_URL).origin;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.startsWith(PROXY_URL)) {
+      let parsedOrigin: string;
+      try {
+        parsedOrigin = new URL(url).origin;
+      } catch {
+        throw new Error("[credential_proxy_capability] replay fetch rejected malformed URL");
+      }
+      if (parsedOrigin === expectedProxyOrigin) {
         return runtime.proxyApp.request(url, init);
       }
-      return origFetch(input, init);
+      throw new Error("[credential_proxy_capability] replay fetch rejected unexpected origin");
     }) as typeof fetch;
 
     return runtime;
