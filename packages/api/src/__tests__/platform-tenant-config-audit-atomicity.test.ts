@@ -5,7 +5,7 @@
  * Every case drives the real `/platform/tenants/:tenantId/*` routes, including
  * platform-key authentication, scope checks, and the tenant database binding
  * middleware, against an in-memory PGLite database and compares complete row
- * snapshots. Three database-side guards make the proof behavioral:
+ * snapshots. Five database-side guards make the proof behavioral:
  *
  * 1. An `audit_events` trigger rejects a chosen audit action. A Postgres
  *    sequence (non-transactional, so it survives rollback) records that the
@@ -15,6 +15,12 @@
  *    unchanged snapshot afterwards is a real rollback and not a skipped write.
  * 3. A `tenant_configs` trigger asserts that the route's `*.authorized` audit
  *    exists before any insert, update, or delete of the tenant's config row.
+ * 4. A nontransactional sequence counts every attempted `audit_events` insert,
+ *    so a rejected request is shown to have attempted no audit at all rather
+ *    than one that was written and rolled back.
+ * 5. A nontransactional sequence counts every row write attempted against the
+ *    other tenant's `tenant_configs`, `audit_events`, and `audit_chain_heads`,
+ *    so isolation cannot be satisfied by same-value or cancelling writes.
  *
  * Observed contract on these routes: the `*.authorized` audit is appended in
  * the request-level tenant transaction before the audited mutation unit opens.
@@ -25,7 +31,7 @@
  *
  * Nothing here inspects route source text.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import {
   __resetAuditHmacKeyCacheForTests,
   auditChainHeads,
@@ -39,8 +45,6 @@ import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { asc, eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 
-setDefaultTimeout(30_000);
-
 const suffix = crypto.randomUUID().replaceAll("-", "");
 const TENANT_ID = `platform-config-atomic-${suffix}`;
 const OTHER_TENANT_ID = `platform-config-other-${suffix}`;
@@ -48,6 +52,11 @@ const MISSING_TENANT_ID = `platform-config-missing-${suffix}`;
 const PLATFORM_KEY = `platform-config-atomic-key-${suffix}`;
 const FAIL_FN = `fail_platform_config_audit_${suffix}`;
 const AUTH_ORDER_FN = `require_platform_config_auth_order_${suffix}`;
+const AUDIT_ATTEMPT_SEQ = `platform_config_audit_attempt_${suffix}_seq`;
+// The "a0_" prefix sorts this trigger ahead of other BEFORE row triggers, so an
+// attempt is counted even if a later trigger would reject the write.
+const OTHER_WRITE_FN = `a0_platform_config_other_write_${suffix}`;
+const OTHER_WRITE_TABLES = ["tenant_configs", "audit_events", "audit_chain_heads"] as const;
 const EMAIL_FROM = "Atomic <login@atomic.example.com>";
 const MUTATED_ENV = [
   "NODE_ENV",
@@ -74,6 +83,16 @@ async function readSequence(name: string): Promise<number> {
   return row?.is_called ? Number(row.last_value ?? 0) : 0;
 }
 
+/** Attempted audit_events inserts for any tenant, rolled back or not. */
+async function readAuditAttempts(): Promise<number> {
+  return readSequence(AUDIT_ATTEMPT_SEQ);
+}
+
+/** Attempted row writes against the other tenant's guarded tables, rolled back or not. */
+async function readOtherTenantWriteAttempts(): Promise<number> {
+  return readSequence(`${OTHER_WRITE_FN}_seq`);
+}
+
 /**
  * Make the audit_events insert trigger reject exactly these actions for the
  * tenant under test. With `requireVisibleSql`, the trigger first asserts that
@@ -89,7 +108,7 @@ async function rejectAuditActions(actions: string[], requireVisibleSql?: string)
     : "";
   await getDb().execute(
     sql.raw(
-      `CREATE OR REPLACE FUNCTION ${FAIL_FN}() RETURNS trigger AS $$ BEGIN IF NEW.tenant_id = '${TENANT_ID}' AND NEW.action IN (${list}) THEN ${visibilityGuard}PERFORM nextval('${FAIL_FN}_seq'); RAISE EXCEPTION 'forced platform tenant config audit failure'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`,
+      `CREATE OR REPLACE FUNCTION ${FAIL_FN}() RETURNS trigger AS $$ BEGIN PERFORM nextval('${AUDIT_ATTEMPT_SEQ}'); IF NEW.tenant_id = '${TENANT_ID}' AND NEW.action IN (${list}) THEN ${visibilityGuard}PERFORM nextval('${FAIL_FN}_seq'); RAISE EXCEPTION 'forced platform tenant config audit failure'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`,
     ),
   );
 }
@@ -311,6 +330,8 @@ beforeAll(async () => {
 
   await getDb().execute(sql.raw(`CREATE SEQUENCE ${FAIL_FN}_seq`));
   await getDb().execute(sql.raw(`CREATE SEQUENCE ${AUTH_ORDER_FN}_seq`));
+  await getDb().execute(sql.raw(`CREATE SEQUENCE ${AUDIT_ATTEMPT_SEQ}`));
+  await getDb().execute(sql.raw(`CREATE SEQUENCE ${OTHER_WRITE_FN}_seq`));
   await rejectAuditActions([]);
   await getDb().execute(
     sql.raw(
@@ -352,6 +373,29 @@ beforeAll(async () => {
       `CREATE TRIGGER ${AUTH_ORDER_FN}_trigger BEFORE INSERT OR UPDATE OR DELETE ON tenant_configs FOR EACH ROW EXECUTE FUNCTION ${AUTH_ORDER_FN}()`,
     ),
   );
+  // Row triggers fire for same-value updates too, so this counts writes that a
+  // before/after snapshot comparison cannot see.
+  await getDb().execute(
+    sql.raw(`
+      CREATE OR REPLACE FUNCTION ${OTHER_WRITE_FN}() RETURNS trigger AS $$
+      BEGIN
+        IF TG_OP <> 'INSERT' AND OLD.tenant_id = '${OTHER_TENANT_ID}' THEN
+          PERFORM nextval('${OTHER_WRITE_FN}_seq');
+        ELSIF TG_OP <> 'DELETE' AND NEW.tenant_id = '${OTHER_TENANT_ID}' THEN
+          PERFORM nextval('${OTHER_WRITE_FN}_seq');
+        END IF;
+        RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+      END;
+      $$ LANGUAGE plpgsql
+    `),
+  );
+  for (const table of OTHER_WRITE_TABLES) {
+    await getDb().execute(
+      sql.raw(
+        `CREATE TRIGGER ${OTHER_WRITE_FN}_trigger BEFORE INSERT OR UPDATE OR DELETE ON ${table} FOR EACH ROW EXECUTE FUNCTION ${OTHER_WRITE_FN}()`,
+      ),
+    );
+  }
 
   const { platformRoutes } = await import("../routes/platform");
   app = new Hono();
@@ -373,13 +417,26 @@ afterAll(async () => {
     );
     await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS ${AUTH_ORDER_FN}()`));
     await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${AUTH_ORDER_FN}_seq`));
-    await closeDb();
-  } finally {
-    for (const [name, value] of originalEnv) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
+    await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${AUDIT_ATTEMPT_SEQ}`));
+    for (const table of OTHER_WRITE_TABLES) {
+      await getDb().execute(
+        sql.raw(`DROP TRIGGER IF EXISTS ${OTHER_WRITE_FN}_trigger ON ${table}`),
+      );
     }
-    __resetAuditHmacKeyCacheForTests();
+    await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS ${OTHER_WRITE_FN}()`));
+    await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${OTHER_WRITE_FN}_seq`));
+  } finally {
+    // This suite owns the in-memory database, so it is closed even when a
+    // DROP above fails; a failed cleanup must not leak the override.
+    try {
+      await closeDb();
+    } finally {
+      for (const [name, value] of originalEnv) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      __resetAuditHmacKeyCacheForTests();
+    }
   }
 });
 
@@ -447,8 +504,10 @@ describe("platform tenant-config rejections write neither config nor audit", () 
     const before = await snapshot();
     for (const testCase of CASES) {
       const path = testCase.path.replace(TENANT_ID, MISSING_TENANT_ID);
+      const auditAttemptsBefore = await readAuditAttempts();
       const missing = await call(testCase.method, path, null, testCase.body);
       expect(missing.status, testCase.name).toBe(404);
+      expect(await readAuditAttempts(), testCase.name).toBe(auditAttemptsBefore);
       expect(await snapshot(MISSING_TENANT_ID), testCase.name).toEqual({
         configs: [],
         chainHeads: [],
@@ -461,14 +520,22 @@ describe("platform tenant-config rejections write neither config nor audit", () 
   it("rejects an invalid join mode and unsafe OIDC providers before any audit", async () => {
     await seedConfig({ joinMode: "invite", oidcProviders: [] });
     const before = await snapshot();
+    // Snapshot equality cannot rule out an audit that was attempted and then
+    // rolled back, so each rejection must also attempt zero audit inserts.
+    let auditAttemptsBefore = await readAuditAttempts();
     const badJoinMode = await call("PATCH", `/tenants/${TENANT_ID}/join-mode`, null, {
       joinMode: "everyone",
     });
     expect(badJoinMode.status).toBe(400);
+    expect(await readAuditAttempts()).toBe(auditAttemptsBefore);
+    expect(await didMutationGuardFire()).toBe(false);
+    auditAttemptsBefore = await readAuditAttempts();
     const badProviders = await call("PUT", `/tenants/${TENANT_ID}/oidc-providers`, null, {
       providers: [{ ...oidcProvider("unsafe-idp"), jwksUri: "http://127.0.0.1/jwks.json" }],
     });
     expect(badProviders.status).toBe(400);
+    expect(await readAuditAttempts()).toBe(auditAttemptsBefore);
+    expect(await didMutationGuardFire()).toBe(false);
     expect(await snapshot()).toEqual(before);
   });
 
@@ -481,8 +548,11 @@ describe("platform tenant-config rejections write neither config nor audit", () 
     });
     try {
       for (const testCase of CASES) {
+        const auditAttemptsBefore = await readAuditAttempts();
         const denied = await call(testCase.method, testCase.path, null, testCase.body);
         expect(denied.status, testCase.name).toBe(403);
+        expect(await readAuditAttempts(), testCase.name).toBe(auditAttemptsBefore);
+        expect(await didMutationGuardFire(), testCase.name).toBe(false);
       }
     } finally {
       process.env.STEWARD_PLATFORM_KEY_SCOPES = previousScopes;
@@ -494,9 +564,25 @@ describe("platform tenant-config rejections write neither config nor audit", () 
     const otherBefore = await snapshot(OTHER_TENANT_ID);
     for (const testCase of CASES) {
       await testCase.seed();
+      const otherWritesBefore = await readOtherTenantWriteAttempts();
+      const auditAttemptsBefore = await readAuditAttempts();
       const ok = await call(testCase.method, testCase.path, testCase.authorized, testCase.body);
       expect(ok.status, testCase.name).toBe(200);
+      // Zero attempted row writes per request, so no same-value or cancelling
+      // write reached the other tenant's config, audits, or chain head.
+      expect(await readOtherTenantWriteAttempts(), testCase.name).toBe(otherWritesBefore);
+      // Positive control: the same request did write its own two audits.
+      expect(await readAuditAttempts(), testCase.name).toBe(auditAttemptsBefore + 2);
     }
     expect(await snapshot(OTHER_TENANT_ID)).toEqual(otherBefore);
+
+    // Positive control: the counter does see a same-value write that leaves
+    // the snapshot unchanged, so the zero deltas above are not vacuous.
+    const controlBefore = await readOtherTenantWriteAttempts();
+    await getDb()
+      .update(tenantConfigs)
+      .set({ joinMode: sql`${tenantConfigs.joinMode}` })
+      .where(eq(tenantConfigs.tenantId, OTHER_TENANT_ID));
+    expect(await readOtherTenantWriteAttempts()).toBe(controlBefore + 1);
   });
 });

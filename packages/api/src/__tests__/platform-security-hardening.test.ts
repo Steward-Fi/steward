@@ -271,9 +271,11 @@ describe("platform security hardening", () => {
   // Commit-or-rollback atomicity of these routes with their required audits is
   // proven behaviorally against mounted routes with database triggers in
   // platform-tenant-config-audit-atomicity.test.ts (#716). PGLite is a single
-  // connection and cannot observe row locks, so the FOR UPDATE row lock and the
-  // absence of the retired compensation helpers stay asserted from source here.
-  it("locks the platform-managed tenant config row and keeps compensation helpers retired", () => {
+  // connection and cannot observe row locks, so this is a source check only: it
+  // asserts that each route's source contains a FOR UPDATE clause and that the
+  // retired compensation helpers are absent. It does not prove that the lock
+  // blocks a concurrent writer; that needs a multi-connection Postgres test.
+  it("declares FOR UPDATE in each platform tenant-config route source and keeps compensation helpers retired", () => {
     expect(platformSource).not.toContain("snapshotPlatformTenantConfigRow");
     expect(platformSource).not.toContain("restorePlatformTenantConfigRow");
     for (const marker of [
