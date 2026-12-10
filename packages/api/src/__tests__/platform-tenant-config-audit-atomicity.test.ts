@@ -522,6 +522,7 @@ describe("platform tenant-config rejections write neither config nor audit", () 
       const auditAttemptsBefore = await readAuditAttempts();
       const missing = await call(testCase.method, path, null, testCase.body);
       expect(missing.status, testCase.name).toBe(404);
+      expect(await didMutationGuardFire(), testCase.name).toBe(false);
       expect(await readAuditAttempts(), testCase.name).toBe(auditAttemptsBefore);
       expect(await snapshot(MISSING_TENANT_ID), testCase.name).toEqual({
         configs: [],
