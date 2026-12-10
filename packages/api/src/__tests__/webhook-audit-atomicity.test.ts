@@ -29,6 +29,7 @@ const TENANT_ID = `webhook-atomic-${suffix}`;
 const OTHER_TENANT_ID = `webhook-atomic-other-${suffix}`;
 const USER_ID = crypto.randomUUID();
 const FAIL_FN = `fail_webhook_audit_${suffix}`;
+const AUTH_ORDER_FN = `require_webhook_auth_order_${suffix}`;
 const MUTATED_ENV = [
   "STEWARD_PGLITE_MEMORY",
   "STEWARD_MASTER_PASSWORD",
@@ -41,16 +42,69 @@ const originalEnv = new Map(MUTATED_ENV.map((name) => [name, process.env[name]])
 let app: Hono<{ Variables: AppVariables }>;
 let otherTenantApp: Hono<{ Variables: AppVariables }>;
 
-/** Make the audit_events insert trigger reject exactly these actions. */
-async function rejectAuditActions(actions: string[]): Promise<void> {
+let triggerFiresBaseline = 0;
+
+async function readTriggerFireCount(): Promise<number> {
+  const res = await getDb().execute(sql.raw(`SELECT last_value, is_called FROM ${FAIL_FN}_seq`));
+  const rows =
+    (res as unknown as { rows?: Array<{ last_value?: string | number; is_called?: boolean }> })
+      .rows ?? [];
+  const row = rows[0];
+  return row?.is_called ? Number(row.last_value ?? 0) : 0;
+}
+
+/**
+ * Make the audit_events insert trigger reject exactly these actions.
+ * When `requireVisibleSql` is provided, the trigger first asserts that the
+ * intended mutation is ALREADY visible inside the transaction before raising,
+ * proving the subsequent snapshot equality is a real transaction rollback.
+ * A non-transactional Postgres sequence records that the trigger fired across rollbacks.
+ */
+async function rejectAuditActions(actions: string[], requireVisibleSql?: string): Promise<void> {
+  triggerFiresBaseline = await readTriggerFireCount();
   const list = (actions.length > 0 ? actions : ["__reject_nothing__"])
     .map((action) => `'${action}'`)
     .join(",");
+  const visibilityGuard = requireVisibleSql
+    ? `IF NOT (${requireVisibleSql}) THEN RAISE EXCEPTION 'mutation not visible before completion audit'; END IF; `
+    : "";
   await getDb().execute(
     sql.raw(
-      `CREATE OR REPLACE FUNCTION ${FAIL_FN}() RETURNS trigger AS $$ BEGIN IF NEW.tenant_id = '${TENANT_ID}' AND NEW.action IN (${list}) THEN RAISE EXCEPTION 'forced webhook audit failure'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`,
+      `CREATE OR REPLACE FUNCTION ${FAIL_FN}() RETURNS trigger AS $$ BEGIN IF NEW.tenant_id = '${TENANT_ID}' AND NEW.action IN (${list}) THEN ${visibilityGuard}PERFORM nextval('${FAIL_FN}_seq'); RAISE EXCEPTION 'forced webhook audit failure'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`,
     ),
   );
+}
+
+async function didRejectTriggerFire(): Promise<boolean> {
+  return (await readTriggerFireCount()) > triggerFiresBaseline;
+}
+
+/**
+ * Snapshot current per-action authorization audit counts into session GUCs so
+ * the mutation trigger proves each route writes its *.authorized audit BEFORE
+ * inserting/updating/deleting webhook_configs or webhook_deliveries.
+ */
+async function armAuthPrecedesMutationGuard(): Promise<void> {
+  const db = getDb();
+  const actions = [
+    "webhook.create.authorized",
+    "webhook.update.authorized",
+    "webhook.delete.authorized",
+    "webhook_delivery.retry.authorized",
+  ];
+  for (const action of actions) {
+    const rows = await db
+      .select({ id: auditEvents.id })
+      .from(auditEvents)
+      .where(sql`${auditEvents.tenantId} = ${TENANT_ID} AND ${auditEvents.action} = ${action}`);
+    const guc = `app.prior_${action.replaceAll(".", "_")}`;
+    await db.execute(sql`SELECT set_config(${guc}, ${String(rows.length)}, false)`);
+  }
+  await db.execute(sql`SELECT set_config('app.enforce_webhook_auth_order', '1', false)`);
+}
+
+async function disarmAuthPrecedesMutationGuard(): Promise<void> {
+  await getDb().execute(sql`SELECT set_config('app.enforce_webhook_auth_order', '0', false)`);
 }
 
 async function mount(tenantId: string) {
@@ -78,15 +132,20 @@ async function call(
   path: string,
   body?: unknown,
 ) {
-  const response = await target.request(path, {
-    method,
-    headers: { "content-type": "application/json" },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  return {
-    status: response.status,
-    json: (await response.json()) as { ok: boolean; error?: string; data?: Record<string, any> },
-  };
+  await armAuthPrecedesMutationGuard();
+  try {
+    const response = await target.request(path, {
+      method,
+      headers: { "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return {
+      status: response.status,
+      json: (await response.json()) as { ok: boolean; error?: string; data?: Record<string, any> },
+    };
+  } finally {
+    await disarmAuthPrecedesMutationGuard();
+  }
 }
 
 async function snapshot() {
@@ -166,10 +225,57 @@ beforeAll(async () => {
       { id: TENANT_ID, name: "Webhook atomicity", apiKeyHash: `hash-${TENANT_ID}` },
       { id: OTHER_TENANT_ID, name: "Webhook other", apiKeyHash: `hash-${OTHER_TENANT_ID}` },
     ]);
+  await getDb().execute(sql.raw(`CREATE SEQUENCE ${FAIL_FN}_seq`));
   await rejectAuditActions([]);
   await getDb().execute(
     sql.raw(
       `CREATE TRIGGER ${FAIL_FN}_trigger BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION ${FAIL_FN}()`,
+    ),
+  );
+  await getDb().execute(
+    sql.raw(`
+      CREATE OR REPLACE FUNCTION ${AUTH_ORDER_FN}() RETURNS trigger AS $$
+      DECLARE
+        req_action text;
+        prior_count int;
+        curr_count int;
+        row_tenant text;
+      BEGIN
+        IF current_setting('app.enforce_webhook_auth_order', true) IS DISTINCT FROM '1' THEN
+          RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+        END IF;
+        row_tenant := CASE WHEN TG_OP = 'DELETE' THEN OLD.tenant_id ELSE NEW.tenant_id END;
+        IF row_tenant IS DISTINCT FROM '${TENANT_ID}' THEN
+          RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+        END IF;
+        IF TG_TABLE_NAME = 'webhook_configs' THEN
+          IF TG_OP = 'INSERT' THEN req_action := 'webhook.create.authorized';
+          ELSIF TG_OP = 'UPDATE' THEN req_action := 'webhook.update.authorized';
+          ELSIF TG_OP = 'DELETE' THEN req_action := 'webhook.delete.authorized';
+          END IF;
+        ELSIF TG_TABLE_NAME = 'webhook_deliveries' AND TG_OP = 'UPDATE' AND NEW.webhook_config_id IS NOT NULL THEN
+          req_action := 'webhook_delivery.retry.authorized';
+        END IF;
+        IF req_action IS NOT NULL THEN
+          prior_count := COALESCE(NULLIF(current_setting('app.prior_' || replace(req_action, '.', '_'), true), ''), '0')::int;
+          SELECT count(*) INTO curr_count FROM audit_events WHERE tenant_id = '${TENANT_ID}' AND action = req_action;
+          IF curr_count <= prior_count THEN
+            RAISE EXCEPTION 'authorization audit % missing before % on %', req_action, TG_OP, TG_TABLE_NAME;
+          END IF;
+        END IF;
+        RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+      END;
+      $$ LANGUAGE plpgsql
+    `),
+  );
+  await getDb().execute(
+    sql.raw(
+      `CREATE TRIGGER ${AUTH_ORDER_FN}_configs_trigger BEFORE INSERT OR UPDATE OR DELETE ON webhook_configs FOR EACH ROW EXECUTE FUNCTION ${AUTH_ORDER_FN}()`,
+    ),
+  );
+  await getDb().execute(
+    sql.raw(
+      `CREATE TRIGGER ${AUTH_ORDER_FN}_deliveries_trigger BEFORE UPDATE ON webhook_deliveries FOR EACH ROW EXECUTE FUNCTION ${AUTH_ORDER_FN}()`,
     ),
   );
   app = await mount(TENANT_ID);
@@ -184,6 +290,14 @@ afterAll(async () => {
   try {
     await getDb().execute(sql.raw(`DROP TRIGGER IF EXISTS ${FAIL_FN}_trigger ON audit_events`));
     await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS ${FAIL_FN}()`));
+    await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${FAIL_FN}_seq`));
+    await getDb().execute(
+      sql.raw(`DROP TRIGGER IF EXISTS ${AUTH_ORDER_FN}_configs_trigger ON webhook_configs`),
+    );
+    await getDb().execute(
+      sql.raw(`DROP TRIGGER IF EXISTS ${AUTH_ORDER_FN}_deliveries_trigger ON webhook_deliveries`),
+    );
+    await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS ${AUTH_ORDER_FN}()`));
     await closeDb();
   } finally {
     for (const [name, value] of originalEnv) {
@@ -198,13 +312,20 @@ describe("webhook create is atomic with its required audits", () => {
   for (const failing of ["webhook.create.authorized", "webhook.create"]) {
     it(`leaves no webhook and no audit when ${failing} cannot be written`, async () => {
       const before = await snapshot();
-      await rejectAuditActions([failing]);
+      const url = uniqueUrl();
+      await rejectAuditActions(
+        [failing],
+        failing === "webhook.create"
+          ? `EXISTS (SELECT 1 FROM webhook_configs WHERE tenant_id = '${TENANT_ID}' AND url = '${url}')`
+          : undefined,
+      );
       const failed = await call(app, "POST", "/webhooks", {
-        url: uniqueUrl(),
+        url,
         events: ["tx.signed"],
       });
       expect(failed.status).toBe(500);
       expect(failed.json.data).toBeUndefined();
+      expect(await didRejectTriggerFire()).toBe(true);
       expect(await snapshot()).toEqual(before);
     });
   }
@@ -242,14 +363,21 @@ describe("webhook update is atomic with its required audits", () => {
     it(`leaves the stored row untouched when ${failing} cannot be written`, async () => {
       const id = await createWebhook();
       const before = await snapshot();
-      await rejectAuditActions([failing]);
+      const nextUrl = uniqueUrl();
+      await rejectAuditActions(
+        [failing],
+        failing === "webhook.update"
+          ? `EXISTS (SELECT 1 FROM webhook_configs WHERE id = '${id}' AND url = '${nextUrl}' AND enabled = false AND max_retries = 9)`
+          : undefined,
+      );
       const failed = await call(app, "PUT", `/webhooks/${id}`, {
-        url: uniqueUrl(),
+        url: nextUrl,
         enabled: false,
         events: ["tx.denied"],
         maxRetries: 9,
       });
       expect(failed.status).toBe(500);
+      expect(await didRejectTriggerFire()).toBe(true);
       expect(await snapshot()).toEqual(before);
     });
   }
@@ -289,9 +417,15 @@ describe("webhook delete is atomic with its required audits", () => {
       const id = await createWebhook();
       await insertDelivery(id);
       const before = await snapshot();
-      await rejectAuditActions([failing]);
+      await rejectAuditActions(
+        [failing],
+        failing === "webhook.delete"
+          ? `NOT EXISTS (SELECT 1 FROM webhook_configs WHERE id = '${id}')`
+          : undefined,
+      );
       const failed = await call(app, "DELETE", `/webhooks/${id}`);
       expect(failed.status).toBe(500);
+      expect(await didRejectTriggerFire()).toBe(true);
       // No snapshot re-insert: the original row, secret, and timestamps survive.
       expect(await snapshot()).toEqual(before);
     });
@@ -328,9 +462,15 @@ describe("manual delivery retry is atomic with its required audits", () => {
       const id = await createWebhook();
       const deliveryId = await insertDelivery(id);
       const before = await snapshot();
-      await rejectAuditActions([failing]);
+      await rejectAuditActions(
+        [failing],
+        failing === "webhook_delivery.retry"
+          ? `EXISTS (SELECT 1 FROM webhook_deliveries WHERE id = '${deliveryId}' AND status = 'pending' AND last_error IS NULL)`
+          : undefined,
+      );
       const failed = await call(app, "POST", `/webhooks/deliveries/${deliveryId}/retry`);
       expect(failed.status).toBe(500);
+      expect(await didRejectTriggerFire()).toBe(true);
       // Status, next attempt time, and last error are the originals, not a
       // reconstruction from an in-memory snapshot.
       expect(await snapshot()).toEqual(before);
