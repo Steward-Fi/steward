@@ -5,7 +5,7 @@ description: "Encrypted wallet management for AI agents — AES-256-GCM encrypti
 
 # Wallet Vault
 
-The Wallet Vault is Steward's encrypted key storage system. It generates, stores, and manages private keys for AI agents — providing signing capabilities without ever exposing raw keys.
+The Wallet Vault is Steward's encrypted key storage system. It generates, stores, and manages private keys for AI agents, providing signing capabilities without exposing raw keys during normal signing (except through explicit break-glass export).
 
 ## How It Works
 
@@ -17,7 +17,7 @@ const agent = await steward.createWallet("trading-agent", "Trading Agent");
 // → Solana address: 7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU
 ```
 
-The private keys are immediately encrypted with AES-256-GCM and stored as ciphertext. In the built-in keystore modes, signing decrypts them in process memory for that call. The reference is dropped afterward, but JavaScript strings cannot be reliably zeroed in place. The exception is break-glass export: `Vault.exportPrivateKey` decrypts the agent's keys and returns the plaintext to its caller. It requires an explicit `{ breakGlass: true, actorId }` authorization, logs every call, and refuses agents that have an external-custody wallet. The tenant route `POST /vault/:agentId/export` additionally requires a tenant admin session, a recent MFA step-up, and writes audit events before and after. See `docs/security/custody-posture.md` for where plaintext exists in each mode.
+The private keys are immediately encrypted with AES-256-GCM and stored as ciphertext. In the built-in keystore modes, signing decrypts them in process memory for that call. The reference is dropped afterward, but JavaScript strings cannot be reliably zeroed in place. The exception is break-glass export: `Vault.exportPrivateKey` decrypts the agent's keys and returns the plaintext to its caller. It requires an explicit `{ breakGlass: true, actorId }` authorization (rejecting missing authorization or a blank actor before emitting its `console.warn` invocation log), and refuses agents that have an external-custody wallet. The tenant route `POST /vault/:agentId/export` additionally requires a tenant admin session, a recent MFA step-up, and writes route-level audit events before and after. See `docs/security/custody-posture.md` for where plaintext exists in each mode.
 
 ## Encryption Architecture
 
@@ -30,7 +30,7 @@ STEWARD_MASTER_PASSWORD + STEWARD_KDF_SALT
                             └── AAD: tenantId + agentId + chainFamily + name + venue + version
 ```
 
-Wallet keys deliberately stay on the unlabeled legacy root: `Vault` constructs its `KeyStore` with no domain so wallet ciphertext written before domain separation existed stays decryptable. The [Secret Vault](/concepts/secret-vault) is the labeled one. It mixes the `secret-vault` label into the scrypt salt, so its root is independent of the wallet root even though both start from the same master password.
+Wallet keys deliberately stay on the unlabeled legacy root: `Vault` constructs its `KeyStore` with no domain so wallet ciphertext written before domain separation existed stays decryptable. The [Secret Vault](/concepts/secret-vault) is the labeled one: new writes mix the `secret-vault` label into the scrypt salt so its root is independent of the wallet root, while reads can also fall back to the unlabeled legacy root if explicitly enabled (`packages/vault/src/secret-vault.ts`, separate from the local no-AAD fallback below).
 
 This is the default local `KeyStore` (`packages/vault/src/keystore.ts`), the same primitive the Secret Vault uses. Each encrypted key is stored with:
 - **Ciphertext**: the encrypted private key
@@ -42,7 +42,7 @@ The record context is authenticated as AES-GCM additional authenticated data, so
 
 There is one exception, for ciphertext written before context binding existed. If the context-bound decrypt fails and the legacy fallback is enabled, the local `KeyStore` retries with no AAD, which also accepts a copied row. The configured API vault enables that fallback only when `NODE_ENV` is not `production` and `STEWARD_ALLOW_LEGACY_KEYSTORE_DECRYPT_FALLBACK=true`; the environment flag cannot turn it on in production. Code that constructs `Vault` or `KeyStore` directly can still pass the option explicitly, so embedders must not set it in production. Use it only to re-encrypt legacy rows.
 
-Operators can replace local wrapping with an envelope backend (`STEWARD_KMS_PROVIDER=aws` or `pkcs11`), where a random per-record data key encrypts the private key and AWS KMS or an operator-supplied PKCS#11 adapter wraps that data key. Wallets can also be registered against an external custody provider, in which case Steward never holds the private key and writes no encrypted key row. It stores a wallet row with the public address, chain family, venue, and purpose, plus external-key metadata: provider id, key id, optional key version and region, registration time, signing availability, a fixed `exportablePrivateKey: false` marker, and any provider-returned metadata, which is rejected if it contains private key material. See `docs/security/custody-posture.md` and `docs/security/external-custody.md`.
+Operators can replace local wrapping with an envelope backend (`STEWARD_KMS_PROVIDER=aws` or `pkcs11`), where a random per-record data key encrypts the private key and AWS KMS or an operator-supplied PKCS#11 adapter wraps that data key. Wallets can also be registered against an external custody provider, in which case Steward never holds the private key and writes no encrypted key row. It stores a wallet row with the public address, chain family, venue, and purpose, plus external-key metadata: provider id, key id, optional key version and region, registration time, signing availability, a fixed `exportablePrivateKey: false` marker, and any provider-returned metadata. Providers must never return private key material; Steward checks metadata object field names against a denylist (`assertNoExternalPrivateKeyMaterial`) and rejects recognized private-material field names. See `docs/security/custody-posture.md` and `docs/security/external-custody.md`.
 
 ## Supported Chains
 
@@ -120,7 +120,7 @@ const result = await fetch("http://localhost:3200/vault/my-agent/import", {
 ```
 
 <Warning>
-  Key import requires **tenant-level authentication** (not agent tokens). The imported key is immediately encrypted and the plaintext is discarded. Never store private keys in environment variables or logs.
+  Key import is disabled by default and requires explicit server enablement (`STEWARD_ALLOW_PRIVATE_KEY_IMPORT=true` and `STEWARD_ALLOW_VAULT_PRIVATE_KEY_IMPORT=true`), a **tenant admin session with recent MFA** (not a bare API key or agent token), and is forbidden for protected signer agents. The imported key is immediately encrypted and the plaintext is discarded. Never store private keys in environment variables or logs.
 </Warning>
 
 ## Multi-Wallet Addresses

@@ -73,9 +73,10 @@ validation in this runbook has passed against the exact release being deployed.
 
 ## Non-forgeable context boundary
 
-Only verified JWT/API-key/app-secret middleware may mint
-`tenantContextFromAuthenticatedPrincipal`. A route parameter, header, JSON
-field, or provider payload must never be passed directly to the RLS helper.
+Authenticated request middleware and the auth router's own narrow pre-auth
+wrappers mint `tenantContextFromAuthenticatedPrincipal` (as detailed below).
+Ordinary route handlers must never pass a raw route parameter, header, JSON
+field, or provider payload directly to the RLS helper.
 Background workers must first enumerate tenant ids using a maintenance path,
 then mint one `tenantContextForInternalJob` and one transaction per tenant.
 
@@ -349,16 +350,21 @@ policy name, command, roles, permissiveness, `USING`, or `WITH CHECK`.
 
 ## Rollback
 
-Rollback is an operator action using the migration role, never a permission
-granted to the API. Stop API/workers, retain application-layer tenant
-predicates, disable RLS on the complete activated table set in one audited
-maintenance transaction, roll back the application to pre-RLS transaction
-plumbing, and restart. Do not selectively disable one policy while routine
-traffic continues. Preserve the catalog snapshot, migration id, actor, time,
-and incident reason in the audit record.
+Rollback is an operator action using the migration role (never the application
+login in `$DATABASE_URL`), and never a permission granted to the API. Stop
+API/workers, retain application-layer tenant predicates, restore the
+pre-activation RLS flags in one audited maintenance transaction, roll back the
+application to pre-RLS transaction plumbing, and restart. Do not selectively
+disable one policy while routine traffic continues. Preserve the catalog
+snapshot, migration id, actor, time, and incident reason in the audit record.
 
-The atomic database step is:
+Note that `scripts/postgres/rls-rollback.sql` disables RLS on every
+RLS-enabled or forced table in `public` (including `retained_user_provider_evidence`
+from migration `0123` and the seven tables already enabled before activation), so
+it is broader than an exact inverse of `rls-activate.sql`. Only run it with the
+migration credential if you intentionally want all `public` RLS disabled, or use
+a targeted maintenance script that restores the exact pre-activation flags:
 
 ```bash
-psql "$DATABASE_URL" -f scripts/postgres/rls-rollback.sql
+psql "$MIGRATION_DATABASE_URL" -f scripts/postgres/rls-rollback.sql
 ```
