@@ -358,13 +358,16 @@ application to pre-RLS transaction plumbing, and restart. Do not selectively
 disable one policy while routine traffic continues. Preserve the catalog
 snapshot, migration id, actor, time, and incident reason in the audit record.
 
-Note that `scripts/postgres/rls-rollback.sql` disables RLS on every
-RLS-enabled or forced table in `public` (including `retained_user_provider_evidence`
-from migration `0123` and the seven tables already enabled before activation), so
-it is broader than an exact inverse of `rls-activate.sql`. Only run it with the
-migration credential if you intentionally want all `public` RLS disabled, or use
-a targeted maintenance script that restores the exact pre-activation flags:
+Note that `scripts/postgres/rls-rollback.sql` includes the same policy-inventory
+gate as activation before changing any flags (so the capabilities manifest
+mismatch noted above blocks the stock rollback script as well), and then
+disables RLS on every RLS-enabled or forced table in `public` (including
+`retained_user_provider_evidence` from migration `0123` and the seven tables
+already enabled before activation), so it is broader than an exact inverse of
+`rls-activate.sql`. Only run it with the migration credential if you
+intentionally want all `public` RLS disabled, or use a targeted maintenance
+script that restores the exact pre-activation flags:
 
 ```bash
-psql "$MIGRATION_DATABASE_URL" -f scripts/postgres/rls-rollback.sql
+psql "${STEWARD_MIGRATION_DATABASE_URL:?migration URL required}" -f scripts/postgres/rls-rollback.sql
 ```

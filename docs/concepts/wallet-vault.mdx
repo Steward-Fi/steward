@@ -30,7 +30,7 @@ STEWARD_MASTER_PASSWORD + STEWARD_KDF_SALT
                             └── AAD: tenantId + agentId + chainFamily + name + venue + version
 ```
 
-Wallet keys deliberately stay on the unlabeled legacy root: `Vault` constructs its `KeyStore` with no domain so wallet ciphertext written before domain separation existed stays decryptable. The [Secret Vault](/concepts/secret-vault) is the labeled one: new writes mix the `secret-vault` label into the scrypt salt so its root is independent of the wallet root, while reads can also fall back to the unlabeled legacy root if explicitly enabled (`packages/vault/src/secret-vault.ts`, separate from the local no-AAD fallback below).
+Wallet keys deliberately stay on the unlabeled legacy root: `Vault` constructs its `KeyStore` with no domain so wallet ciphertext written before domain separation existed stays decryptable. The [Secret Vault](/concepts/secret-vault) is the labeled one: new writes mix the `secret-vault` label into the scrypt salt so its root is independent of the wallet root, while reads can also fall back to the unlabeled legacy root (`packages/vault/src/secret-vault.ts`, enabled by default outside production and requiring explicit opt-in in production via `packages/api/src/services/vault-factory.ts`, separate from the local no-AAD fallback below).
 
 This is the default local `KeyStore` (`packages/vault/src/keystore.ts`), the same primitive the Secret Vault uses. Each encrypted key is stored with:
 - **Ciphertext**: the encrypted private key
@@ -105,11 +105,12 @@ console.log(result.txHash); // "0x8d7592b..."
 For agents that already have keys (e.g., migrating from another system), you can import private keys:
 
 ```typescript
-// Import requires tenant-level authentication
+// Plaintext key import requires an authenticated tenant-admin session with recent MFA
 const result = await fetch("http://localhost:3200/vault/my-agent/import", {
   method: "POST",
   headers: {
-    "X-Steward-Key": "your-tenant-api-key",
+    Authorization: "Bearer <tenant-admin-session-token-with-recent-mfa>",
+    "X-Steward-Tenant": "your-tenant-id",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -120,7 +121,7 @@ const result = await fetch("http://localhost:3200/vault/my-agent/import", {
 ```
 
 <Warning>
-  Key import is disabled by default and requires explicit server enablement (`STEWARD_ALLOW_PRIVATE_KEY_IMPORT=true` and `STEWARD_ALLOW_VAULT_PRIVATE_KEY_IMPORT=true`), a **tenant admin session with recent MFA** (not a bare API key or agent token), and is forbidden for protected signer agents. The imported key is immediately encrypted and the plaintext is discarded. Never store private keys in environment variables or logs.
+  Key import is disabled by default and requires explicit server enablement (`STEWARD_ALLOW_PRIVATE_KEY_IMPORT=true` and `STEWARD_ALLOW_VAULT_PRIVATE_KEY_IMPORT=true`) plus a **tenant admin session with recent MFA** (a bare tenant API key or agent token is rejected). The encrypted import flow (`/import/init` and `/import/submit`) also explicitly rejects protected signer agents. The imported key is immediately encrypted and the plaintext is discarded. Never store private keys in environment variables or logs.
 </Warning>
 
 ## Multi-Wallet Addresses
