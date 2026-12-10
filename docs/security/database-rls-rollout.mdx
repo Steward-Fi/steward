@@ -5,17 +5,38 @@ description: "SEC-169 activation design, bootstrap boundary, runtime requirement
 
 # PostgreSQL tenant RLS rollout
 
-Migration `0111_tenant_rls_policy_install` installs the complete current policy
-and bootstrap-function surface, but intentionally leaves RLS disabled. Routine
-production enforcement is not active until an operator completes every gate in
-this runbook and runs the atomic activation script. Application predicates
-remain the production boundary before that point.
+Migration `0111_tenant_rls_policy_install` installs the policy and
+bootstrap-function surface that existed at that point and intentionally leaves
+RLS disabled on those relations. Routine production enforcement is not active
+until an operator completes every gate in this runbook and runs the atomic
+activation script. Application predicates remain the production boundary before
+that point.
 
-Landing order is strict: merge the database-capability membrane repair in PR
-#590, then the agent-deletion migrations through `0110` in PR #595, then
-restack this RLS series and land `0111`. Do not copy the membrane delta into
-this series. The aggregate tree must pass the real-Postgres gate below after
-that final restack.
+Later migrations are not uniform. Seven tables create their own policy and run
+`ENABLE ROW LEVEL SECURITY`, without `FORCE`, in the migration that creates
+them: `trade_order_recoveries` (`0121`), `application_principals` and
+`application_proposals` (`0127`), `safe_accounts` and `safe_proposals`
+(`0128`), and `delegation_grants` and `delegation_budget_reservations`
+(`0129`). `ENABLE` already applies to non-owner roles such as the application
+login. `FORCE` additionally binds the owning migration role. New migrations
+must follow the same rule: `ENABLE`, never `FORCE`.
+
+Migration `0114_durable_wallet_claim_account_audit` is different. It creates
+`digital_asset_account_wallet_lifecycles` and
+`pregenerated_wallet_claim_lifecycles` with a tenant policy each and no
+`ENABLE`, so those two policies are inert until activation, like the `0111`
+surface. `retained_user_provider_evidence` (`0123`) is the other exception: it
+is enabled and forced in its migration and carries no tenant policy, so it is
+reachable only through bootstrap functions.
+
+`rls-activate.sql` enables and forces the policy-bearing relations, meaning
+every relation that has at least one policy definition in the generated
+manifest. It does not touch the relations that carry no policy.
+
+Migrations `0110` and `0111` are both in the journal on `develop`, which
+currently runs through `0129`, so the original landing-order restriction
+between those two series no longer applies. The aggregate tree must still pass
+the real-Postgres gate below for the exact release being activated.
 
 Authenticated tenant, dashboard, user-wallet, and global-wallet middleware now
 own one `withTenantRlsTransaction` and bind its transaction into downstream
@@ -47,17 +68,40 @@ Pre-context auth discovery, tenant configuration, cross-tenant refresh
 rotation, system-tenant creation, and deactivated-user retention now use
 fixed-shape bootstrap functions.
 
-Do not run `rls-activate.sql` in production until the prerequisite stack has
-landed, this branch has been restacked on the final exact base, and the full
-aggregate validation has passed again.
+Do not run `rls-activate.sql` in production until the full aggregate
+validation in this runbook has passed against the exact release being deployed.
 
 ## Non-forgeable context boundary
 
-Only verified JWT/API-key/app-secret middleware may mint
-`tenantContextFromAuthenticatedPrincipal`. A route parameter, header, JSON
-field, or provider payload must never be passed directly to the RLS helper.
+Authenticated request middleware and the auth router's own narrow pre-auth
+wrappers mint `tenantContextFromAuthenticatedPrincipal` (as detailed below).
+Ordinary route handlers must never pass a raw route parameter, header, JSON
+field, or provider payload directly to the RLS helper.
 Background workers must first enumerate tenant ids using a maintenance path,
 then mint one `tenantContextForInternalJob` and one transaction per tenant.
+
+Request middleware reaches the helper through
+`withAuthenticatedTenantDatabase` in `packages/api/src/services/context.ts`.
+The auth router has two private wrappers in `packages/api/src/routes/auth.ts`
+for flows that run before that middleware exists: `withVerifiedAuthTenant`
+(tenant plus an already verified user id) and `withPreAuthTenant` (tenant only,
+for public auth flows). Both mint a `tenantContextFromAuthenticatedPrincipal`
+and open one `withTenantRlsTransaction` unless a tenant transaction is already
+bound. `withVerifiedAuthTenant` reuses the bound transaction only when it has
+the same tenant and the same user id. `withPreAuthTenant` compares the tenant
+only. In both, a bound transaction that does not match throws
+`RLS_TENANT_DATABASE_CONTEXT_MISMATCH` instead of nesting or rebinding.
+
+Neither wrapper checks tenant membership. For `withVerifiedAuthTenant`, the
+user id is verified but its membership in that tenant is not: the membership
+check itself (`isActiveTenantMember`) runs inside the wrapper, so callers must
+establish membership before trusting anything else read there. For
+`withPreAuthTenant` there is no user yet, and the tenant id comes from the
+unauthenticated request, for example the `:tenantId` segment of the SAML routes
+after a syntax check. That context only scopes rows to the named tenant. It is
+not proof that the caller has any authority over it, so its callbacks are
+limited to SAML configuration reads, SAML request and replay state, and
+authorization audit writes.
 
 The helper checks out one transaction connection, executes
 `set_config('steward.tenant_id', tenant_id, true)`, verifies the value, runs the
@@ -92,7 +136,8 @@ separate HTTP statements.
 
 Authentication necessarily reads before tenant context exists. Activation must
 create a separate, NOLOGIN-owned `steward_bootstrap` schema containing only
-fixed-shape, SQL-language SECURITY DEFINER functions for these lookups:
+fixed-shape SECURITY DEFINER functions. The four credential lookups below show
+the pattern:
 
 | Function | Input accepted only after | Narrow result |
 | --- | --- | --- |
@@ -106,13 +151,55 @@ application relation, use no dynamic SQL, select explicit columns, return at
 most the rows needed for credential verification, and be owned by a role that
 the application cannot assume. Do not put `public` or any application-writable
 schema on a SECURITY DEFINER search path. Revoke `CREATE` on schema `public`
-and all bootstrap schema/function privileges from `PUBLIC`; grant EXECUTE only
-to the NO-BYPASS application role. No general-purpose bootstrap query or
+and all bootstrap schema/function privileges from `PUBLIC`; for those four
+credential-lookup functions, grant EXECUTE only to the NO-BYPASS application
+role (see the exact application vs platform split in the allowlist below). No general-purpose bootstrap query or
 arbitrary tenant setter is permitted.
 
 After a bootstrap credential is verified, the application mints the trusted
 context and starts a tenant transaction. Bootstrap output is not itself tenant
 authority.
+
+### Function allowlist
+
+`packages/db/src/rls-function-manifest.ts` is the checked-in ABI for the
+runtime schemas. It currently pins 29 `steward_bootstrap` functions, all
+SECURITY DEFINER, all owned by the bootstrap role, and all with
+`search_path=pg_catalog`. Seventeen are `sql` and twelve are `plpgsql`. Each
+entry also pins the result type, volatility, an MD5 of the function body, and
+which login may execute it. No bootstrap function is executable by both logins.
+
+Executable by the application login only (18):
+`agent_subject`, `agent_tenant_subject`, `app_client_subject`,
+`auth_app_clients_subject`, `auth_refresh_subject`,
+`auth_rotate_refresh_token`, `auth_sso_discovery_subject`,
+`auth_sso_domain_subject`, `auth_tenant_config_subject`, `auth_tenant_subject`,
+`ensure_default_membership`, `ensure_default_tenant`,
+`ensure_platform_tenant`, `ensure_system_tenant`, `session_subject`,
+`tenant_api_key_subject`, `tenant_set_user_deactivation`, and
+`user_token_revocation_subject`.
+
+Executable by the platform login only (11):
+`platform_delete_user`, `platform_personal_tenant_delete`,
+`platform_provision_user`, `platform_revoke_user_refresh_tokens`,
+`platform_set_user_deactivation`, `platform_stats`, `platform_tenants`,
+`platform_user_identity`, `platform_user_tenant_ids`,
+`retention_delete_deactivated_users`, and `tenant_ids_for_internal_job`.
+
+The same manifest pins the two non-definer `steward_rls` helpers
+(`tenant_id()` and `user_id()`) that policies call to read the
+transaction-local context. `steward_rls.tenant_id()` is the one function
+executable by both logins; `steward_rls.user_id()` is executable by the
+application login only.
+
+Adding, removing, or changing a bootstrap function is an allowlist change, not
+only a migration. Bootstrap function identities are pinned outside the
+migration itself in `packages/db/src/rls-function-manifest.ts`,
+`scripts/postgres/rls-function-manifest.sql`,
+`scripts/postgres/rls-bootstrap.sql`, `scripts/postgres/rls-activate.sql`,
+the executable-function lists in `packages/db/src/rls-deployment-safety.ts`,
+and the exact migration object inventory in `packages/db/src/migrate.ts`.
+Review all of them for any such change. Prefer not to add one.
 
 ## Policy inventory
 
@@ -141,6 +228,10 @@ a Drizzle table is added without classification.
 - Global user identity tables remain outside tenant RLS because one user can
   belong to several tenants. Tenant-owned access must join through the RLS
   protected `user_tenants` table. `registry_index` is a public-chain cache.
+  The generated manifest currently lists eight core relations with no tenant
+  policy: `accounts`, `auth_kv_store`, `authenticators`, `registry_index`,
+  `retained_user_provider_evidence`, `sessions`, `user_identity_subjects`, and
+  `users`.
 
 Partitioned tables require policies on the parent plus an activation assertion
 over `pg_partition_tree`. The catalog gate must also reject every non-inventory
@@ -219,36 +310,69 @@ and the capabilities plugin migrations, then refreshes the committed exact relat
 manifest. Run it for every schema or policy change and commit both generated
 outputs. Production startup and `/ready` compare the live role, ownership,
 relation/partition graph, and policy definitions to this manifest before
-serving. Core is always required at exactly 71 protected relations and 73
-policies. If any capabilities relation is installed, all three capabilities
-relations and all three exact policies are required and activated as one group.
+serving. The manifest currently pins 88 core public relations. Core is always
+required at exactly 80 policy-bearing relations and 82 policies; the two extra
+policies are the second policy on each hybrid table, `approval_queue` and
+`user_push_subscriptions`. The capabilities plugin is an optional group of four
+relations (`capabilities`, `capability_grants`, `capability_invocations`, and
+`capability_rate_limit_buckets`). The group is dropped from the expected set
+when none of its relations exist and required as a whole when any one does.
+
+The manifest and the inventory gate currently disagree about that group. The
+generated manifest pins eight capabilities policy definitions: one
+`steward_tenant_isolation` and one `steward_migration_maintenance` per
+relation, the latter recorded with the role name of the generator's local
+database (`postgres`). The count check in
+`scripts/postgres/rls-policy-inventory.sql` accepts the group only at zero
+relations and zero policies or at four and four, stated there as "core 80/82
+and optional capabilities 0/0 or 4/4". With the plugin installed it therefore
+sees four relations and eight policies and raises that exception, so
+`rls-activate.sql` fails closed. The live policy comparisons in that script and
+in `packages/db/src/rls-deployment-safety.ts` also skip installed policies
+named `steward_migration_maintenance`, so the four maintenance definitions have
+no live counterpart to match. Core-only databases are unaffected. Treat
+activation with the capabilities plugin installed as blocked until the
+manifest and the gate are reconciled.
 
 After all residual code paths and exact deployment-role tests pass, activate in
 one maintenance transaction:
 
 ```bash
-psql "$STEWARD_MIGRATION_DATABASE_URL" \
+psql "${STEWARD_MIGRATION_DATABASE_URL:?migration URL required}" \
   -v steward_migration_role=steward_migrator \
   -f scripts/postgres/rls-activate.sql
 ```
 
-The script enables and forces every inventoried Steward relation and adds an
-explicit all-row policy only for the named `NOBYPASSRLS` migration role. It
+The script enables and forces every policy-bearing Steward relation and adds an
+explicit all-row policy on each one, granted only to the named `NOBYPASSRLS`
+migration role. It
 aborts on any missing/extra public relation or partition edge, or any drift in
 policy name, command, roles, permissiveness, `USING`, or `WITH CHECK`.
 
 ## Rollback
 
-Rollback is an operator action using the migration role, never a permission
-granted to the API. Stop API/workers, retain application-layer tenant
-predicates, disable RLS on the complete activated table set in one audited
-maintenance transaction, roll back the application to pre-RLS transaction
-plumbing, and restart. Do not selectively disable one policy while routine
-traffic continues. Preserve the catalog snapshot, migration id, actor, time,
-and incident reason in the audit record.
+Rollback is an operator action using the migration role (never the application
+login in `$DATABASE_URL`), and never a permission granted to the API. Stop
+API/workers, retain application-layer tenant predicates, restore the
+pre-activation RLS flags in one audited maintenance transaction, roll back the
+application to pre-RLS transaction plumbing, and restart. Do not selectively
+disable one policy while routine traffic continues. Preserve the catalog
+snapshot, migration id, actor, time, and incident reason in the audit record.
 
-The atomic database step is:
+Note that `scripts/postgres/rls-rollback.sql` includes the same policy-inventory
+gate as activation before changing any flags (so the capabilities manifest
+mismatch noted above blocks the stock rollback script as well), and then
+disables RLS on every RLS-enabled or forced table in `public` (including
+`retained_user_provider_evidence` from migration `0123` and the seven tables
+already enabled before activation), so it is broader than an exact inverse of
+`rls-activate.sql`. Run the stock script with the migration credential only if you intentionally
+want all `public` RLS disabled:
 
 ```bash
-psql "$DATABASE_URL" -f scripts/postgres/rls-rollback.sql
+# Disables RLS across every RLS-enabled/forced table in public
+psql "${STEWARD_MIGRATION_DATABASE_URL:?migration URL required}" -f scripts/postgres/rls-rollback.sql
 ```
+
+If you instead need to preserve the pre-activation flags on `retained_user_provider_evidence`
+and the seven tables already enabled before activation, run a targeted
+maintenance script that restores only the flags changed by activation.
