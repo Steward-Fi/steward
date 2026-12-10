@@ -337,7 +337,7 @@ After all residual code paths and exact deployment-role tests pass, activate in
 one maintenance transaction:
 
 ```bash
-psql "$STEWARD_MIGRATION_DATABASE_URL" \
+psql "${STEWARD_MIGRATION_DATABASE_URL:?migration URL required}" \
   -v steward_migration_role=steward_migrator \
   -f scripts/postgres/rls-activate.sql
 ```
@@ -364,10 +364,14 @@ mismatch noted above blocks the stock rollback script as well), and then
 disables RLS on every RLS-enabled or forced table in `public` (including
 `retained_user_provider_evidence` from migration `0123` and the seven tables
 already enabled before activation), so it is broader than an exact inverse of
-`rls-activate.sql`. Only run it with the migration credential if you
-intentionally want all `public` RLS disabled, or use a targeted maintenance
-script that restores the exact pre-activation flags:
+`rls-activate.sql`. Run the stock script with the migration credential only if you intentionally
+want all `public` RLS disabled:
 
 ```bash
+# Disables RLS across every RLS-enabled/forced table in public
 psql "${STEWARD_MIGRATION_DATABASE_URL:?migration URL required}" -f scripts/postgres/rls-rollback.sql
 ```
+
+If you instead need to preserve the pre-activation flags on `retained_user_provider_evidence`
+and the seven tables already enabled before activation, run a targeted
+maintenance script that restores only the flags changed by activation.
