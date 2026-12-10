@@ -6,6 +6,9 @@
   "main": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./context": "./src/context.ts",
+    "./invoke": "./src/invoke.ts",
+    "./schema": "./src/schema.ts",
     "./store": "./src/store.ts"
   },
   "scripts": {

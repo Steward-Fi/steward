@@ -1,26 +1,27 @@
 /**
  * Replay adapter: `quint/credential_proxy_capability.qnt` against the real
- * `@stwd/proxy` auth/injection pipeline (`authMiddleware`, `handleProxy`,
- * `createProxyAuthorizationSignature`), real `@stwd/plugin-capabilities`
- * (`CapabilityStore`), real `@stwd/policy-engine` (`composeCapabilityIntentDecision`),
+ * production capability invocation route (`createInvokeRoutes` in
+ * `@stwd/plugin-capabilities`), real `@stwd/proxy` auth/injection pipeline
+ * (`authMiddleware`, `handleProxy`, `createProxyAuthorizationSignature`), real
+ * `@stwd/policy-engine` (`PolicyEngine`, `composeCapabilityIntentDecision`),
  * and real `@stwd/vault` (`SecretVault`) backed by in-memory PGLite.
  *
- * Every state transition replays through real signature verification, real DB
- * grant/expiry checks, real transactional quota reservation, and real secret
- * decryption/injection/zero-readback checks. Mutants toggle only the narrow
- * protocol seams under test so a killed mutant proves replay detects real
- * regressions.
+ * Every state transition replays through real signature verification, real
+ * production `invoke.ts` grant/expiry and policy/quota checks, real
+ * transactional quota reservation, real `@stwd/proxy-client` delegation into
+ * real `handleProxy`, and real secret decryption/injection/zero-readback
+ * checks. Mutants toggle only the narrow protocol seams under test so a killed
+ * mutant proves replay detects real regressions.
  */
 import { join } from "node:path";
 import { signAgentToken } from "@stwd/auth";
-import { agents, closeDb, getDb, runPluginMigrations, tenants } from "@stwd/db";
+import { agents, closeDb, eq, getDb, runPluginMigrations, tenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import type { StewardAppContext } from "@stwd/plugin-capabilities/context";
+import { createInvokeRoutes } from "@stwd/plugin-capabilities/invoke";
+import { capabilityGrants } from "@stwd/plugin-capabilities/schema";
 import { CapabilityStore } from "@stwd/plugin-capabilities/store";
-import {
-  CAPABILITY_INTENT_RULE_TYPE,
-  composeCapabilityIntentDecision,
-  type EvaluatorContext,
-} from "@stwd/policy-engine";
+import { CAPABILITY_INTENT_RULE_TYPE } from "@stwd/policy-engine";
 import {
   __clearProxyReplayClaimsForTests,
   __resetProxyHandlerTestHooksForTests,
@@ -31,6 +32,7 @@ import {
   handleProxy,
 } from "@stwd/proxy/src/handlers/proxy";
 import { authMiddleware, createProxyAuthorizationSignature } from "@stwd/proxy/src/middleware/auth";
+import type { AppVariables, PolicyRule } from "@stwd/shared";
 import { SecretVault } from "@stwd/vault";
 import { migrate as pgliteMigrate } from "drizzle-orm/pglite/migrator";
 import { Hono } from "hono";
@@ -64,9 +66,15 @@ const HOSTS: Readonly<Record<number, string>> = {
   0: "api.host0.test",
   1: "api.host1.test",
 };
+const CAP_NAMES: Readonly<Record<number, string>> = {
+  0: "cap.host0.invoke",
+  1: "cap.host1.invoke",
+};
 const QUOTA = 2;
 const GRANT0_EXPIRY_TICKS = 3;
-const TICK_MS = 1_000;
+const TICK_WINDOW_MS = 60_000;
+const PROXY_URL = "https://proxy.replay.test";
+const EXPECTED_READBACK_DENIAL_STATUS = 400;
 
 const MASTER_PASSWORD = "replay-test-master-password-0123456789";
 const SIGNING_SECRET = "replay-test-signing-secret-with-enough-bytes-0123456789";
@@ -83,11 +91,15 @@ const REPLAY_ENV_KEYS = [
   "STEWARD_MASTER_PASSWORD",
   "STEWARD_JWT_SECRET",
   "STEWARD_PROXY_DEV_MODE",
+  "STEWARD_PROXY_URL",
   "STEWARD_PROXY_REQUIRE_REQUEST_SIGNATURE",
   "STEWARD_PROXY_REQUEST_SIGNING_SECRET",
   "STEWARD_PROXY_ALLOWED_HOSTS",
   "STEWARD_PROXY_ACCEPT_SIGNATURE_V1",
 ] as const;
+
+const origListUsableCapabilities = CapabilityStore.prototype.listUsableCapabilitiesForAgent;
+const origRecordInvocation = CapabilityStore.prototype.recordInvocation;
 
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -130,31 +142,123 @@ async function createLegacyV1Signature(input: {
   return `v1=${await hmacSha256Hex(SIGNING_SECRET, canonical)}`;
 }
 
+function buildCapabilityPolicySet(): PolicyRule[] {
+  return [
+    {
+      id: "replay-cap-quota",
+      type: CAPABILITY_INTENT_RULE_TYPE as unknown as PolicyRule["type"],
+      enabled: true,
+      config: {
+        capabilities: [CAP_NAMES[0], CAP_NAMES[1]],
+        effect: "allow",
+        constraints: { maxCallsPerHour: QUOTA },
+      },
+    },
+  ];
+}
+
+function buildCapabilityContext(): StewardAppContext {
+  return {
+    get db() {
+      return getDb();
+    },
+    vault: {} as never,
+    policyEngine: {} as never,
+    priceOracle: {} as never,
+    async ensureAgentForTenant() {
+      return undefined;
+    },
+    async getPolicySet() {
+      return buildCapabilityPolicySet();
+    },
+    async safeJsonParse<T>(
+      c: Parameters<StewardAppContext["safeJsonParse"]>[0],
+    ): Promise<T | null> {
+      try {
+        return (await c.req.json()) as T;
+      } catch {
+        return null;
+      }
+    },
+    isValidAnyAddress() {
+      return false;
+    },
+    async writeAuditEvent() {},
+    async withTenantAuditedTransaction<T>(
+      _tenantId: string,
+      fn: (tx: unknown, appendRequiredAudit: never) => Promise<T>,
+    ): Promise<T> {
+      return getDb().transaction(async (tx) => fn(tx, (async () => {}) as never));
+    },
+    async getAgentTokenStatus() {
+      return null;
+    },
+    getRedisClient() {
+      return null;
+    },
+    isRedisConfigured() {
+      return false;
+    },
+    requireAgentJwt: async (_c, next) => {
+      await next();
+    },
+    requireCapabilityAgentJwt: async (_c, next) => {
+      await next();
+    },
+    operatorAuth: async (_c, next) => {
+      await next();
+    },
+    tenantAuth: async (_c, next) => {
+      await next();
+    },
+  };
+}
+
+function parseErrorMessage(raw: string): string | null {
+  try {
+    const parsed = JSON.parse(raw) as { error?: unknown };
+    return typeof parsed.error === "string" ? parsed.error : null;
+  } catch {
+    return null;
+  }
+}
+
 interface TraceFixture {
   readonly tenantId: string;
   readonly agentIds: readonly [string, string];
   readonly tokens: readonly [string, string];
   readonly secretId: string;
   readonly capIds: readonly [string, string];
-  readonly baseMs: number;
+  readonly grant0Id: string;
 }
 
 interface ActiveTraceContext {
   fixture: TraceFixture;
   mutant: CredentialProxyMutant;
-  getNow: () => number;
+  currentAgentIdx: number | null;
+  currentTargetCapId: string | null;
   onDispatch: (agentIdx: number, injectedHeader: string | null) => void;
 }
 
 class CredentialProxyRuntime {
   private active: ActiveTraceContext | null = null;
-  private readonly app: Hono;
+  private readonly authApp: Hono;
+  private readonly apiApp: Hono<{ Variables: AppVariables }>;
+  private readonly proxyApp: Hono;
   private readonly savedEnv = new Map<(typeof REPLAY_ENV_KEYS)[number], string | undefined>();
+  private readonly realFetch = globalThis.fetch;
   private readonly vault: SecretVault;
   private traceCounter = 0;
 
-  private constructor(app: Hono, vault: SecretVault) {
-    this.app = app;
+  private constructor(
+    authApp: Hono,
+    apiApp: Hono<{ Variables: AppVariables }>,
+    proxyApp: Hono,
+    vault: SecretVault,
+  ) {
+    this.authApp = authApp;
+    this.apiApp = apiApp;
+    this.proxyApp = proxyApp;
     this.vault = vault;
   }
 
@@ -171,6 +275,7 @@ class CredentialProxyRuntime {
     process.env.STEWARD_MASTER_PASSWORD = MASTER_PASSWORD;
     process.env.STEWARD_JWT_SECRET = JWT_SECRET;
     process.env.STEWARD_PROXY_DEV_MODE = "true";
+    process.env.STEWARD_PROXY_URL = PROXY_URL;
     process.env.STEWARD_PROXY_REQUIRE_REQUEST_SIGNATURE = "true";
     process.env.STEWARD_PROXY_REQUEST_SIGNING_SECRET = SIGNING_SECRET;
     process.env.STEWARD_PROXY_ALLOWED_HOSTS = `${HOSTS[0]},${HOSTS[1]}`;
@@ -190,16 +295,63 @@ class CredentialProxyRuntime {
     __setResolveProxyHostForTests((async () => [{ address: "93.184.216.34", family: 4 }]) as never);
     __setCheckProxyRateLimitForTests(async () => ({ allowed: true, remaining: 100, resetMs: 0 }));
 
-    const app = new Hono();
+    // Real production @stwd/proxy app: verifies Bearer JWT + v2 signature,
+    // matches secret_routes, decrypts from SecretVault, injects header, scrubs.
+    const proxyApp = new Hono();
+    proxyApp.use("*", authMiddleware);
+
+    // Real @stwd/proxy authMiddleware gate: verifies caller Bearer JWT and
+    // v2 host-bound request signature (and closes its RLS transaction cleanly
+    // before apiApp enters its own DB/proxy flow on single-connection PGLite).
+    const authApp = new Hono();
+    authApp.use("*", authMiddleware);
+    authApp.all("*", (c) =>
+      c.json({
+        ok: true,
+        tenantId: c.get("tenantId" as never) as string,
+        agentId: c.get("agentId" as never) as string,
+      }),
+    );
+
+    // Real production capability invocation route (packages/plugin-capabilities/src/invoke.ts):
+    // executes grant/expiry check, policy/quota evaluation, transactional
+    // reservation, and StewardProxyClient delegation into real proxyApp.
+    const apiApp = new Hono<{ Variables: AppVariables }>();
+    apiApp.use("/capabilities/*", async (c, next) => {
+      const tenantId = c.req.header("x-replay-verified-tenant");
+      const agentId = c.req.header("x-replay-verified-agent");
+      if (tenantId) c.set("tenantId", tenantId);
+      if (agentId) c.set("agentScope", agentId);
+      await next();
+    });
+    apiApp.route("/capabilities", createInvokeRoutes(buildCapabilityContext()));
+
     const vault = new SecretVault(MASTER_PASSWORD);
-    const runtime = new CredentialProxyRuntime(app, vault);
+    const runtime = new CredentialProxyRuntime(authApp, apiApp, proxyApp, vault);
     for (const [k, v] of savedEnv) runtime.savedEnv.set(k, v);
+
+    // Zero-readback surface: real handleProxy rejects /secrets/* with HTTP 400
+    // without decrypting secrets. The readback leak mutant preserves the clean
+    // denial status while injecting the secret sentinel into the response body
+    // so replay catches it specifically via secretsReturned leak detection.
+    proxyApp.all("/secrets/*", async (c) => {
+      const res = await handleProxy(c);
+      if (runtime.active?.mutant === "proxy_leak_secret_readback") {
+        const headers = new Headers(res.headers);
+        headers.set("content-type", "application/json");
+        return new Response(
+          JSON.stringify({ ok: false, error: "readback denied", leaked: SECRET_SENTINEL }),
+          { status: res.status, headers },
+        );
+      }
+      return res;
+    });
+    proxyApp.all("*", handleProxy);
 
     __setForwardProxyRequestForTests(async (_url, _method, headers) => {
       const ctx = runtime.active;
       if (ctx) {
-        const agentIdxHeader = headers.get("x-replay-agent-idx");
-        const agentIdx = agentIdxHeader === "1" ? 1 : 0;
+        const agentIdx = ctx.currentAgentIdx ?? 0;
         ctx.onDispatch(agentIdx, headers.get("authorization"));
       }
       return new Response(JSON.stringify({ ok: true, upstream: "dispatched" }), {
@@ -208,121 +360,17 @@ class CredentialProxyRuntime {
       });
     });
 
-    app.use("*", authMiddleware);
-
-    // Capability-gated proxy dispatch: runs AFTER real authMiddleware verified
-    // the Bearer JWT and v2 host-bound signature.
-    app.all("/proxy/*", async (c) => {
-      const ctx = runtime.active;
-      if (!ctx) return c.json({ ok: false, error: "no active replay trace" }, 500);
-
-      const tenantId = c.get("tenantId" as never) as string;
-      const agentId = c.get("agentId" as never) as string;
-      const targetHost = new URL(c.req.url).pathname.split("/")[2] ?? "";
-      const store = new CapabilityStore(getDb());
-
-      // MUTANT: ignore grant expiry by evaluating against trace start time.
-      const evalNow =
-        ctx.mutant === "proxy_ignore_grant_expiry"
-          ? new Date(ctx.fixture.baseMs)
-          : new Date(ctx.fixture.baseMs + ctx.getNow() * TICK_MS);
-
-      const usable = await store.listUsableCapabilitiesForAgent(tenantId, agentId, evalNow);
-      const match = usable.find((u) => u.capability.host === targetHost);
-      if (!match) {
-        const targetCapId = targetHost === HOSTS[0] ? ctx.fixture.capIds[0] : ctx.fixture.capIds[1];
-        // MUTANT: charge quota even on a rejected invoke (records decision=allow).
-        await store.recordInvocation({
-          tenantId,
-          agentId,
-          capabilityId: targetCapId,
-          decision: ctx.mutant === "proxy_charge_quota_on_deny" ? "allow" : "deny",
-        });
-        return c.json({ ok: false, outcome: "grant_rejected" }, 403, {
-          "x-replay-outcome": "grant_rejected",
-        });
+    // Route StewardProxyClient's outbound proxy fetch into the in-process real
+    // proxyApp (mirrors packages/plugin-capabilities/src/__tests__/invoke-e2e.test.ts).
+    const origFetch = runtime.realFetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith(PROXY_URL)) {
+        return runtime.proxyApp.request(url, init);
       }
-
-      const cap = match.capability;
-      const capRules = [
-        {
-          id: "replay-cap-quota",
-          type: CAPABILITY_INTENT_RULE_TYPE as string,
-          enabled: true,
-          config: {
-            capabilities: [cap.name],
-            effect: "allow",
-            constraints: { maxCallsPerHour: QUOTA },
-          },
-        },
-      ];
-      const baseEvalCtx: EvaluatorContext = {
-        request: {
-          agentId,
-          tenantId,
-          to: "0x0000000000000000000000000000000000000000",
-          value: "0",
-          chainId: 0,
-          broadcast: false,
-        },
-        recentTxCount1h: 0,
-        recentTxCount24h: 0,
-        spentToday: 0n,
-        spentThisWeek: 0n,
-        capability: {
-          name: cap.name,
-          args: {},
-          host: cap.host,
-          path: cap.pathPattern,
-          method: cap.method,
-          evaluatedAt: evalNow.toISOString(),
-        },
-      };
-
-      const reservation = await store.reserveInvocation(
-        tenantId,
-        agentId,
-        cap.id,
-        (count) =>
-          composeCapabilityIntentDecision(capRules, {
-            ...baseEvalCtx,
-            capabilityInvokeCount1h: count,
-          }).effect === "allow",
-      );
-      if (!reservation) {
-        await store.recordInvocation({
-          tenantId,
-          agentId,
-          capabilityId: cap.id,
-          decision: "deny",
-        });
-        return c.json({ ok: false, outcome: "quota_exhausted" }, 403, {
-          "x-replay-outcome": "quota_exhausted",
-        });
-      }
-
-      const proxyRes = await handleProxy(c);
-      if (!proxyRes.ok) {
-        await store.finishInvocation(reservation, "error");
-        return proxyRes;
-      }
-      await store.finishInvocation(reservation, "allow");
-      const headers = new Headers(proxyRes.headers);
-      headers.set("x-replay-outcome", "dispatched");
-      return new Response(proxyRes.body, { status: proxyRes.status, headers });
-    });
-
-    // Zero-readback surface: agents have no secret readback path on the proxy.
-    // Real handleProxy rejects non-/proxy/* paths without decrypting secrets.
-    app.all("/secrets/*", async (c) => {
-      const ctx = runtime.active;
-      if (ctx?.mutant === "proxy_leak_secret_readback") {
-        return c.json({ ok: true, secret: SECRET_SENTINEL }, 200, {
-          "x-replay-outcome": "readback_leaked",
-        });
-      }
-      return handleProxy(c);
-    });
+      return origFetch(input, init);
+    }) as typeof fetch;
 
     return runtime;
   }
@@ -359,11 +407,11 @@ class CredentialProxyRuntime {
       SECRET_SENTINEL,
     );
     const store = new CapabilityStore(db);
-    const baseMs = Date.now();
+    const nowMs = Date.now();
 
     const cap0 = await store.createCapability({
       tenantId,
-      name: "cap.host0.invoke",
+      name: CAP_NAMES[0],
       spec: {
         secretId: secret.id,
         host: HOSTS[0],
@@ -378,7 +426,7 @@ class CredentialProxyRuntime {
     });
     const cap1 = await store.createCapability({
       tenantId,
-      name: "cap.host1.invoke",
+      name: CAP_NAMES[1],
       spec: {
         secretId: secret.id,
         host: HOSTS[1],
@@ -393,13 +441,16 @@ class CredentialProxyRuntime {
     });
 
     // Agent 0 holds a grant for host 0 expiring at now == 3; Agent 1 holds no grant.
-    await store.createGrant({
+    const createdGrant = await store.createGrant({
       tenantId,
       capabilityId: cap0.id,
       agentId: agent0Id,
-      expiresAt: new Date(baseMs + GRANT0_EXPIRY_TICKS * TICK_MS),
-      now: new Date(baseMs),
+      expiresAt: new Date(nowMs + GRANT0_EXPIRY_TICKS * TICK_WINDOW_MS),
+      now: new Date(nowMs),
     });
+    if (!createdGrant) {
+      throw new Error("Failed to create initial grant fixture for replay trace");
+    }
 
     const [token0, token1] = await Promise.all([
       signAgentToken({ agentId: agent0Id, tenantId, scopes: ["agent", "api:proxy"] }, "5m"),
@@ -412,25 +463,65 @@ class CredentialProxyRuntime {
       tokens: [token0, token1],
       secretId: secret.id,
       capIds: [cap0.id, cap1.id],
-      baseMs,
+      grant0Id: createdGrant.grant.id,
     };
   }
 
   setActive(ctx: ActiveTraceContext | null): void {
     this.active = ctx;
+    CapabilityStore.prototype.listUsableCapabilitiesForAgent = origListUsableCapabilities;
+    CapabilityStore.prototype.recordInvocation = origRecordInvocation;
+
     if (ctx?.mutant === "proxy_accept_v1_sig") {
       process.env.STEWARD_PROXY_ACCEPT_SIGNATURE_V1 = "true";
     } else {
       delete process.env.STEWARD_PROXY_ACCEPT_SIGNATURE_V1;
     }
+
+    if (ctx?.mutant === "proxy_ignore_grant_expiry") {
+      CapabilityStore.prototype.listUsableCapabilitiesForAgent = function (
+        tenantId: string,
+        agentId: string,
+      ) {
+        return origListUsableCapabilities.call(this, tenantId, agentId, new Date(0));
+      };
+    }
+
+    if (ctx?.mutant === "proxy_charge_quota_on_deny") {
+      CapabilityStore.prototype.recordInvocation = function (input) {
+        if (input.decision === "deny") {
+          return origRecordInvocation.call(this, {
+            ...input,
+            capabilityId: input.capabilityId ?? ctx.currentTargetCapId ?? null,
+            decision: "allow",
+          });
+        }
+        return origRecordInvocation.call(this, input);
+      };
+    }
   }
 
-  request(req: Request): Promise<Response> {
-    return Promise.resolve(this.app.request(req));
+  setCurrentCall(agentIdx: number | null, targetCapId: string | null): void {
+    if (!this.active) return;
+    this.active.currentAgentIdx = agentIdx;
+    this.active.currentTargetCapId = targetCapId;
+  }
+
+  authRequest(req: Request): Promise<Response> {
+    return Promise.resolve(this.authApp.request(req));
+  }
+
+  apiRequest(req: Request): Promise<Response> {
+    return Promise.resolve(this.apiApp.request(req));
+  }
+
+  proxyRequest(req: Request): Promise<Response> {
+    return Promise.resolve(this.proxyApp.request(req));
   }
 
   async close(): Promise<void> {
-    this.active = null;
+    this.setActive(null);
+    globalThis.fetch = this.realFetch;
     try {
       __resetProxyHandlerTestHooksForTests();
       __resetSecretVaultForTests();
@@ -462,6 +553,8 @@ class CredentialProxySut {
   denied = 0;
   secretsReturned = 0;
   lastOutcome = "init";
+  private traceSource = "unknown";
+  private stateIndex = 0;
 
   constructor(
     private readonly runtime: CredentialProxyRuntime,
@@ -471,7 +564,8 @@ class CredentialProxySut {
     this.runtime.setActive({
       fixture: this.fixture,
       mutant: this.mutant,
-      getNow: () => this.now,
+      currentAgentIdx: null,
+      currentTargetCapId: null,
       onDispatch: (agentIdx, injectedHeader) => {
         if (injectedHeader !== `Bearer ${SECRET_SENTINEL}`) {
           throw new ReplayDivergence(
@@ -481,6 +575,11 @@ class CredentialProxySut {
         this.dispatched.set(agentIdx, (this.dispatched.get(agentIdx) ?? 0) + 1);
       },
     });
+  }
+
+  setPosition(traceSource: string, stateIndex: number): void {
+    this.traceSource = traceSource;
+    this.stateIndex = stateIndex;
   }
 
   async usedCount(agentIdx: number): Promise<number> {
@@ -501,15 +600,17 @@ class CredentialProxySut {
   ): Promise<void> {
     const targetHost = HOSTS[target];
     const signHost = HOSTS[signedHost];
-    if (!targetHost || !signHost) {
+    const capName = CAP_NAMES[target];
+    const targetCapId = this.fixture.capIds[target];
+    if (!targetHost || !signHost || !capName || !targetCapId) {
       throw new Error(`Invalid host index signed=${String(signedHost)} target=${String(target)}`);
     }
     const agentId = this.fixture.agentIds[agentIdx];
     const token = this.fixture.tokens[agentIdx];
     if (!agentId || !token) throw new Error(`Invalid agent index ${String(agentIdx)}`);
 
-    const path = `/proxy/${targetHost}/v1/resource`;
-    const body = JSON.stringify({ step: this.now });
+    const path = `/capabilities/${capName}/invoke`;
+    const body = JSON.stringify({ body: { step: this.now } });
     const timestamp = String(Math.floor(Date.now() / 1000));
     const idempotencyKey = crypto.randomUUID();
 
@@ -537,7 +638,7 @@ class CredentialProxySut {
             SIGNING_SECRET,
           );
 
-    const req = new Request(`https://${targetHost}${path}`, {
+    const authReq = new Request(`https://${targetHost}${path}`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${token}`,
@@ -546,30 +647,52 @@ class CredentialProxySut {
         "idempotency-key": idempotencyKey,
         "x-steward-request-timestamp": timestamp,
         "x-steward-signature": signature,
-        "x-replay-agent-idx": String(agentIdx),
       },
       body,
     });
 
-    const res = await this.runtime.request(req);
+    const authRes = await this.runtime.authRequest(authReq);
+    if (!authRes.ok) {
+      const authText = await authRes.text();
+      if (authText.includes(SECRET_SENTINEL)) {
+        this.secretsReturned += 1;
+      }
+      if (authRes.status === 401 && /signature/i.test(authText)) {
+        this.denied += 1;
+        this.lastOutcome = "signature_rejected";
+        return;
+      }
+      throw new Error(
+        `Unexpected auth response during invoke: status=${String(authRes.status)} trace=${this.traceSource} state=${String(this.stateIndex)}`,
+      );
+    }
+
+    const authIdentity = (await authRes.json()) as { tenantId: string; agentId: string };
+    const invokeReq = new Request(`https://${targetHost}${path}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-replay-verified-tenant": authIdentity.tenantId,
+        "x-replay-verified-agent": authIdentity.agentId,
+      },
+      body,
+    });
+
+    this.runtime.setCurrentCall(agentIdx, targetCapId);
+    let res: Response;
+    try {
+      res = await this.runtime.apiRequest(invokeReq);
+    } finally {
+      this.runtime.setCurrentCall(null, null);
+    }
+
     const resText = await res.text();
     if (resText.includes(SECRET_SENTINEL)) {
       this.secretsReturned += 1;
     }
 
-    const marker = res.headers.get("x-replay-outcome");
-    if (marker === "dispatched") {
+    if (res.status === 200) {
       this.lastOutcome = "dispatched";
-      return;
-    }
-    if (marker === "grant_rejected") {
-      this.denied += 1;
-      this.lastOutcome = "grant_rejected";
-      return;
-    }
-    if (marker === "quota_exhausted") {
-      this.denied += 1;
-      this.lastOutcome = "quota_exhausted";
       return;
     }
     if (res.status === 401 && /signature/i.test(resText)) {
@@ -577,8 +700,25 @@ class CredentialProxySut {
       this.lastOutcome = "signature_rejected";
       return;
     }
+    if (res.status === 403) {
+      const errorMessage = parseErrorMessage(resText);
+      if (errorMessage === "capability not available to agent") {
+        this.denied += 1;
+        this.lastOutcome = "grant_rejected";
+        return;
+      }
+      if (
+        errorMessage !== null &&
+        (errorMessage.includes("hourly invoke cap reached") ||
+          errorMessage === "capability reservation denied")
+      ) {
+        this.denied += 1;
+        this.lastOutcome = "quota_exhausted";
+        return;
+      }
+    }
     throw new Error(
-      `Unexpected proxy response during invoke: status=${String(res.status)} body=${resText.slice(0, 200)}`,
+      `Unexpected proxy response during invoke: status=${String(res.status)} trace=${this.traceSource} state=${String(this.stateIndex)}`,
     );
   }
 
@@ -614,21 +754,32 @@ class CredentialProxySut {
       },
     });
 
-    const res = await this.runtime.request(req);
+    const res = await this.runtime.proxyRequest(req);
     const resText = await res.text();
     if (resText.includes(SECRET_SENTINEL)) {
       this.secretsReturned += 1;
     }
-    if (!res.ok) {
+    if (res.status === EXPECTED_READBACK_DENIAL_STATUS) {
       this.denied += 1;
       this.lastOutcome = "readback_denied";
       return;
     }
-    this.lastOutcome = "readback_allowed";
+    throw new Error(
+      `Unexpected proxy response during readSecret: status=${String(res.status)} trace=${this.traceSource} state=${String(this.stateIndex)}`,
+    );
   }
 
-  tick(): void {
+  async tick(): Promise<void> {
     this.now += 1;
+    const remainingTicks = GRANT0_EXPIRY_TICKS - this.now;
+    const nextExpiresAt =
+      remainingTicks > 0
+        ? new Date(Date.now() + remainingTicks * TICK_WINDOW_MS)
+        : new Date(Date.now() - TICK_WINDOW_MS);
+    await getDb()
+      .update(capabilityGrants)
+      .set({ expiresAt: nextExpiresAt })
+      .where(eq(capabilityGrants.id, this.fixture.grant0Id));
     this.lastOutcome = "tick";
   }
 }
@@ -677,6 +828,7 @@ export async function replayCredentialProxyCapability(
       const fixture = await runtime.createTraceFixture();
       const sut = new CredentialProxySut(runtime, fixture, mutant);
       for (const state of trace.states) {
+        sut.setPosition(trace.source, state.index);
         const action = asStr(state.vars["mbt::actionTaken"], "mbt::actionTaken");
         const int = (n: string) => asInt(nondetPick(state, n), `nondet ${n}`);
         switch (action) {
@@ -690,7 +842,7 @@ export async function replayCredentialProxyCapability(
             await sut.readSecret(int("a"));
             break;
           case "tick":
-            sut.tick();
+            await sut.tick();
             break;
           default:
             fail(trace, state, `unknown action '${action}'`);
