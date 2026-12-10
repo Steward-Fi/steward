@@ -444,6 +444,36 @@ async function readBoundedRpcResponse(response: Response): Promise<RpcResponse> 
   return parsed as RpcResponse;
 }
 
+/**
+ * Venues whose typed-data signatures authorize venue-side trading as the
+ * agent. Their route layer approves a session against one specific wallet, so
+ * the vault refuses to sign for them unless the caller asserts that wallet and
+ * it still matches the scoped wallet row and key under the custody lock.
+ */
+const TYPED_DATA_WALLET_ASSERTION_VENUES: Readonly<Record<string, string>> = Object.freeze({
+  hyperliquid: "Hyperliquid",
+  polymarket: "Polymarket",
+});
+
+/**
+ * Normalize an optional authorized-wallet assertion. Absent stays absent;
+ * a present value must be a string with non-whitespace content, and the
+ * trimmed form is what callers compare against. A blank assertion throws
+ * instead of being treated as "not supplied", so a caller that lost its
+ * session wallet can never silently downgrade to an unbound signature.
+ */
+export function normalizeExpectedWalletAddress(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw new Error("Typed-data wallet assertion must be a string address");
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    throw new Error("Typed-data wallet assertion must not be empty or whitespace");
+  }
+  return trimmed;
+}
+
 export function resolveSignVenueSelector(request: Pick<SignRequest, "venue">): string | null {
   return request.venue ?? null;
 }
@@ -3374,8 +3404,19 @@ export class Vault {
   ): Promise<string> {
     const db = getDb();
 
-    if (request.venue === "hyperliquid" && !request.expectedWalletAddress) {
-      throw new Error("Hyperliquid typed-data signing requires an authorized wallet assertion");
+    // Normalize the authorized-wallet assertion once, before any store access.
+    // A supplied-but-blank assertion is a caller bug that must never degrade
+    // into "no assertion": it fails closed here for every venue, and only the
+    // trimmed address is used by the locked comparisons below.
+    const expectedWalletAddress = normalizeExpectedWalletAddress(request.expectedWalletAddress);
+    const assertionVenueLabel =
+      request.venue && Object.hasOwn(TYPED_DATA_WALLET_ASSERTION_VENUES, request.venue)
+        ? TYPED_DATA_WALLET_ASSERTION_VENUES[request.venue]
+        : undefined;
+    if (assertionVenueLabel && !expectedWalletAddress) {
+      throw new Error(
+        `${assertionVenueLabel} typed-data signing requires an authorized wallet assertion`,
+      );
     }
 
     // These guards use their established stores/connections. Run them before
@@ -3456,8 +3497,8 @@ export class Vault {
           throw new BackendBindingMismatchError("external-custody", "external-custody", true);
         }
         if (
-          request.expectedWalletAddress &&
-          walletRow.address.toLowerCase() !== request.expectedWalletAddress.toLowerCase()
+          expectedWalletAddress &&
+          walletRow.address.toLowerCase() !== expectedWalletAddress.toLowerCase()
         ) {
           throw new Error("Typed-data signer no longer matches the authorized wallet");
         }
@@ -3530,9 +3571,9 @@ export class Vault {
 
       const account = privateKeyToAccount(secretKey as `0x${string}`);
       if (
-        request.expectedWalletAddress &&
-        (walletRow?.address.toLowerCase() !== request.expectedWalletAddress.toLowerCase() ||
-          account.address.toLowerCase() !== request.expectedWalletAddress.toLowerCase())
+        expectedWalletAddress &&
+        (walletRow?.address.toLowerCase() !== expectedWalletAddress.toLowerCase() ||
+          account.address.toLowerCase() !== expectedWalletAddress.toLowerCase())
       ) {
         throw new Error("Typed-data signer no longer matches the authorized wallet");
       }
