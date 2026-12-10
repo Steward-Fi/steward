@@ -45,6 +45,8 @@ const AUTH_ORDER_FN = `require_webhook_auth_order_${suffix}`;
 const WITNESS_TABLE = `webhook_tx_witness_${suffix}`;
 const AUDIT_ATTEMPT_SEQ = `webhook_audit_attempt_${suffix}_seq`;
 const DELIVERY_UPDATE_ATTEMPT_SEQ = `webhook_delivery_update_attempt_${suffix}_seq`;
+const CONFIG_STMT_FN = `count_webhook_config_stmt_${suffix}`;
+const DELIVERY_STMT_FN = `count_webhook_delivery_stmt_${suffix}`;
 const REQ_TAG_GUC = "app.webhook_req_tag";
 const MUTATED_ENV = [
   "STEWARD_PGLITE_MEMORY",
@@ -74,11 +76,18 @@ async function readTriggerFireCount(): Promise<number> {
   return readSequence(`${FAIL_FN}_seq`);
 }
 
-/** Attempted audit inserts (any tenant) and attempted delivery updates, rolled back or not. */
-async function readWriteAttempts(): Promise<{ auditInserts: number; deliveryUpdates: number }> {
+/** Attempted audit inserts (any tenant) and write statements on webhook tables, rolled back or not. */
+async function readWriteAttempts(): Promise<{
+  auditInserts: number;
+  deliveryUpdates: number;
+  configStatements: number;
+  deliveryStatements: number;
+}> {
   return {
     auditInserts: await readSequence(AUDIT_ATTEMPT_SEQ),
     deliveryUpdates: await readSequence(DELIVERY_UPDATE_ATTEMPT_SEQ),
+    configStatements: await readSequence(`${CONFIG_STMT_FN}_seq`),
+    deliveryStatements: await readSequence(`${DELIVERY_STMT_FN}_seq`),
   };
 }
 
@@ -351,6 +360,30 @@ beforeAll(async () => {
       `CREATE TRIGGER ${AUTH_ORDER_FN}_deliveries_trigger BEFORE UPDATE ON webhook_deliveries FOR EACH ROW EXECUTE FUNCTION ${AUTH_ORDER_FN}()`,
     ),
   );
+  // Statement-level counters fire even when a WHERE predicate matches 0 rows,
+  // proving rejected requests fail BEFORE issuing any write statement.
+  await getDb().execute(sql.raw(`CREATE SEQUENCE ${CONFIG_STMT_FN}_seq`));
+  await getDb().execute(sql.raw(`CREATE SEQUENCE ${DELIVERY_STMT_FN}_seq`));
+  await getDb().execute(
+    sql.raw(
+      `CREATE OR REPLACE FUNCTION ${CONFIG_STMT_FN}() RETURNS trigger AS $$ BEGIN PERFORM nextval('${CONFIG_STMT_FN}_seq'); RETURN NULL; END; $$ LANGUAGE plpgsql`,
+    ),
+  );
+  await getDb().execute(
+    sql.raw(
+      `CREATE OR REPLACE FUNCTION ${DELIVERY_STMT_FN}() RETURNS trigger AS $$ BEGIN PERFORM nextval('${DELIVERY_STMT_FN}_seq'); RETURN NULL; END; $$ LANGUAGE plpgsql`,
+    ),
+  );
+  await getDb().execute(
+    sql.raw(
+      `CREATE TRIGGER ${CONFIG_STMT_FN}_trigger BEFORE INSERT OR UPDATE OR DELETE ON webhook_configs FOR EACH STATEMENT EXECUTE FUNCTION ${CONFIG_STMT_FN}()`,
+    ),
+  );
+  await getDb().execute(
+    sql.raw(
+      `CREATE TRIGGER ${DELIVERY_STMT_FN}_trigger BEFORE UPDATE ON webhook_deliveries FOR EACH STATEMENT EXECUTE FUNCTION ${DELIVERY_STMT_FN}()`,
+    ),
+  );
   app = await mount(TENANT_ID);
   otherTenantApp = await mount(OTHER_TENANT_ID);
 });
@@ -371,6 +404,16 @@ afterAll(async () => {
       sql.raw(`DROP TRIGGER IF EXISTS ${AUTH_ORDER_FN}_deliveries_trigger ON webhook_deliveries`),
     );
     await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS ${AUTH_ORDER_FN}()`));
+    await getDb().execute(
+      sql.raw(`DROP TRIGGER IF EXISTS ${CONFIG_STMT_FN}_trigger ON webhook_configs`),
+    );
+    await getDb().execute(
+      sql.raw(`DROP TRIGGER IF EXISTS ${DELIVERY_STMT_FN}_trigger ON webhook_deliveries`),
+    );
+    await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS ${CONFIG_STMT_FN}()`));
+    await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS ${DELIVERY_STMT_FN}()`));
+    await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${CONFIG_STMT_FN}_seq`));
+    await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${DELIVERY_STMT_FN}_seq`));
     await getDb().execute(sql.raw(`DROP TABLE IF EXISTS ${WITNESS_TABLE}`));
     await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${AUDIT_ATTEMPT_SEQ}`));
     await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${DELIVERY_UPDATE_ATTEMPT_SEQ}`));
@@ -496,12 +539,12 @@ describe("webhook update is atomic with its required audits", () => {
   it("returns 404 without mutation or audit for another tenant's webhook", async () => {
     const id = await createWebhook();
     const before = await snapshot();
+    const attemptsBefore = await readWriteAttempts();
     const foreign = await call(otherTenantApp, "PUT", `/webhooks/${id}`, { enabled: false });
     expect(foreign.status).toBe(404);
+    expect(await readWriteAttempts()).toEqual(attemptsBefore);
     expect(await snapshot()).toEqual(before);
-    expect(
-      await getDb().select().from(auditEvents).where(eq(auditEvents.tenantId, OTHER_TENANT_ID)),
-    ).toHaveLength(0);
+    expect(await otherTenantAuditCount()).toBe(0);
   });
 });
 
@@ -549,7 +592,10 @@ describe("webhook delete is atomic with its required audits", () => {
   it("returns 404 without mutation for another tenant's webhook", async () => {
     const id = await createWebhook();
     const before = await snapshot();
+    const attemptsBefore = await readWriteAttempts();
     expect((await call(otherTenantApp, "DELETE", `/webhooks/${id}`)).status).toBe(404);
+    expect(await readWriteAttempts()).toEqual(attemptsBefore);
+    expect(await otherTenantAuditCount()).toBe(0);
     expect(await snapshot()).toEqual(before);
   });
 });
@@ -641,5 +687,13 @@ describe("manual delivery retry is atomic with its required audits", () => {
     expect(await otherTenantAuditCount()).toBe(foreignAuditsBefore);
     expect(foreignAuditsBefore).toBe(0);
     expect(await snapshot()).toEqual(before);
+
+    // Positive control: a 0-row UPDATE statement still advances deliveryStatements.
+    const stmtBefore = (await readWriteAttempts()).deliveryStatements;
+    await getDb()
+      .update(webhookDeliveries)
+      .set({ lastError: "noop" })
+      .where(eq(webhookDeliveries.id, crypto.randomUUID()));
+    expect((await readWriteAttempts()).deliveryStatements).toBe(stmtBefore + 1);
   });
 });
