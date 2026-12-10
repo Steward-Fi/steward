@@ -1822,7 +1822,8 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
         signatureType: number;
         clobUrl?: string;
       }
-    | { ok: false; reason: "wallet-not-found" | "creds-not-provisioned" | "derive-failed" };
+    | { ok: false; reason: "wallet-not-found" | "creds-not-provisioned" | "derive-failed" }
+    | { ok: false; reason: "wallet-binding-mismatch"; walletAddress: string };
 
   // L2 CLOB creds are derived from the L1 delegate signer and cached. They are
   // SECRET; cache them only in Redis, ENCRYPTED, with a TTL (never in the DB
@@ -1875,6 +1876,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
   async function resolvePolymarketCreds(
     tenantId: string,
     agentId: string,
+    sessionWalletAddress: string,
   ): Promise<PolymarketCredsResolution> {
     // 1) Venue wallet (the L1 delegate signer address + optional funder Safe).
     let walletAddress: string;
@@ -1886,6 +1888,15 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
       funderMeta = typeof meta?.funderAddress === "string" ? meta.funderAddress : undefined;
     } catch {
       return { ok: false, reason: "wallet-not-found" };
+    }
+
+    // Session binding BEFORE any cache read or L1 signature: the session was
+    // approved against one specific wallet. If the venue wallet was rotated or
+    // reprovisioned since, a stale session must not derive (sign ClobAuth for)
+    // or load L2 credentials for a DIFFERENT wallet.
+    const sessionWallet = sessionWalletAddress.trim();
+    if (!sessionWallet || walletAddress.toLowerCase() !== sessionWallet.toLowerCase()) {
+      return { ok: false, reason: "wallet-binding-mismatch", walletAddress };
     }
 
     // Funder + signatureType:
@@ -1953,7 +1964,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     // 2b) Derive L2 creds from the L1 delegate signer (idempotent), then cache.
     let apiCredentials: PolymarketAccount["apiCredentials"];
     try {
-      const signer = buildPolymarketVaultSigner(tenantId, agentId, walletAddress);
+      const signer = buildPolymarketVaultSigner(tenantId, agentId, walletAddress, sessionWallet);
       apiCredentials = await deriveApiCredentials(signer, clobUrl ? { clobUrl } : {});
     } catch {
       return { ok: false, reason: "derive-failed" };
@@ -1997,11 +2008,19 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
    *     leaves the vault.
    *   - `getAddress()` / `.address` returns the agent's resolved polymarket wallet
    *     address.
+   *   - Every signature carries `expectedWalletAddress`, the wallet the caller
+   *     authorized before reaching the vault (the session wallet for orders,
+   *     the resolved venue wallet for L1 credential derivation). The vault
+   *     re-resolves the scoped wallet row and key under the custody-transition
+   *     lock and refuses to sign if either no longer derives that address, so a
+   *     wallet rotated after authorization cannot sign under a stale approval
+   *     (parity with the Hyperliquid signing fence).
    */
   function buildPolymarketVaultSigner(
     tenantId: string,
     agentId: string,
     walletAddress: string,
+    expectedWalletAddress: string = walletAddress,
   ): EthersSignerLike {
     const _signTypedData = async (...args: unknown[]): Promise<string> => {
       const [domain, types, value] = args as [
@@ -2018,6 +2037,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
         tenantId,
         venue: "polymarket",
         agentId,
+        expectedWalletAddress,
         domain: domain as Parameters<typeof vault.signTypedData>[0]["domain"],
         types: types as Parameters<typeof vault.signTypedData>[0]["types"],
         primaryType,
@@ -2345,28 +2365,12 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
 
     // Resolve creds BEFORE reserving spend so a fail-closed creds gap never
     // consumes the daily cap. FAIL CLOSED: no creds → 409, no order.
-    const creds = await resolvePolymarketCreds(tenantId, agentId);
-    if (!creds.ok) {
-      const reason =
-        creds.reason === "wallet-not-found"
-          ? "Polymarket venue wallet not found. Provision a polymarket wallet before trading."
-          : "Polymarket credentials are not provisioned for this agent.";
-      await auditTradeEvent(tenantId, agentId, "trade.order.policy-rejected", {
-        sessionId: session.id,
-        venue: "polymarket",
-        tokenId: body.tokenId,
-        conditionId: verifiedConditionId ?? null,
-        reason: creds.reason,
-      });
-      await idempotency.release?.();
-      return c.json<ApiResponse>({ ok: false, error: reason }, 409);
-    }
-
-    // Session binding: the session was approved against a specific wallet
-    // (session.walletId). If the venue wallet was rotated/reprovisioned after the
-    // session was created, the freshly-resolved creds.walletAddress will differ —
-    // reject rather than let a stale session authorize a DIFFERENT wallet/funder.
-    if (creds.walletAddress.toLowerCase() !== session.walletId.toLowerCase()) {
+    const creds = await resolvePolymarketCreds(tenantId, agentId, session.walletId);
+    if (!creds.ok && creds.reason === "wallet-binding-mismatch") {
+      // Session binding: the session was approved against a specific wallet
+      // (session.walletId). If the venue wallet was rotated/reprovisioned after
+      // the session was created, the freshly-resolved wallet differs. Reject
+      // rather than let a stale session authorize a DIFFERENT wallet/funder.
       await auditTradeEvent(tenantId, agentId, "trade.order.policy-rejected", {
         sessionId: session.id,
         venue: "polymarket",
@@ -2386,11 +2390,33 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
         409,
       );
     }
+    if (!creds.ok) {
+      const reason =
+        creds.reason === "wallet-not-found"
+          ? "Polymarket venue wallet not found. Provision a polymarket wallet before trading."
+          : "Polymarket credentials are not provisioned for this agent.";
+      await auditTradeEvent(tenantId, agentId, "trade.order.policy-rejected", {
+        sessionId: session.id,
+        venue: "polymarket",
+        tokenId: body.tokenId,
+        conditionId: verifiedConditionId ?? null,
+        reason: creds.reason,
+      });
+      await idempotency.release?.();
+      return c.json<ApiResponse>({ ok: false, error: reason }, 409);
+    }
 
     // Build the vault→ethers-signer bridge + the Polymarket account + adapter
     // BEFORE entering the fence. Builder attribution is resolved from env
     // (default OFF) — never hardcoded.
-    const signer = buildPolymarketVaultSigner(tenantId, agentId, creds.walletAddress);
+    // The signer asserts the SESSION wallet (not the freshly resolved one) to
+    // the vault, so the signature is bound to what the session approved.
+    const signer = buildPolymarketVaultSigner(
+      tenantId,
+      agentId,
+      creds.walletAddress,
+      session.walletId,
+    );
     const account: PolymarketAccount = {
       apiCredentials: creds.apiCredentials,
       funderAddress: creds.funderAddress,
@@ -2478,7 +2504,36 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     // re-check below, and the post-submit re-verification.
     const fenced = await manager.withActiveSubmissionFence(
       { tenantId, id: session.id },
-      async () => {
+      async (sessionFromFence?: TradeSession) => {
+        // Bind the submission to the wallet of the session row the fence just
+        // re-read as active (mirrors HL). The signer was built against the
+        // pre-fence session wallet; if the fenced row disagrees with it or with
+        // the resolved venue wallet, fail closed before reserving any spend.
+        const fencedWalletId = (sessionFromFence ?? session).walletId;
+        if (
+          fencedWalletId.toLowerCase() !== session.walletId.toLowerCase() ||
+          fencedWalletId.toLowerCase() !== creds.walletAddress.toLowerCase()
+        ) {
+          await auditTradeEvent(tenantId, agentId, "trade.order.policy-rejected", {
+            sessionId: session.id,
+            venue: "polymarket",
+            tokenId: body.tokenId,
+            conditionId: verifiedConditionId ?? null,
+            reason: "wallet-binding-mismatch",
+            sessionWallet: fencedWalletId,
+            resolvedWallet: creds.walletAddress,
+          });
+          await idempotency.release?.();
+          return {
+            status: 409,
+            body: {
+              ok: false,
+              error:
+                "Session wallet binding no longer matches the provisioned wallet. Re-create the session.",
+            },
+          } satisfies TradeIdempotencyResponse;
+        }
+
         // Re-confirm active inside the fence, then reserve spend (atomic; also
         // re-checks active + cap).
         const reserved = await getSessionManager().reserveSpend({
