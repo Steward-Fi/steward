@@ -17,26 +17,28 @@ const agent = await steward.createWallet("trading-agent", "Trading Agent");
 // → Solana address: 7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU
 ```
 
-The private keys are immediately encrypted with AES-256-GCM and stored as ciphertext. They're only decrypted in-memory for the brief moment needed to sign a transaction, then zeroed.
+The private keys are immediately encrypted with AES-256-GCM and stored as ciphertext. In the built-in keystore modes they are decrypted in process memory only for the signing call. The reference is dropped afterward, but JavaScript strings cannot be reliably zeroed in place. See `docs/security/custody-posture.md` for where plaintext exists in each mode.
 
 ## Encryption Architecture
 
-```
-Master Password (env: STEWARD_MASTER_PASSWORD)
-    │
-    └─ Argon2id key derivation
-        │
-        └─ Master Key
-            │
-            ├─ encrypts → Agent "trading-agent" EVM key (AES-256-GCM)
-            ├─ encrypts → Agent "trading-agent" Solana key (AES-256-GCM)
-            └─ encrypts → Agent "data-agent" EVM key (AES-256-GCM)
+```text
+STEWARD_MASTER_PASSWORD + STEWARD_KDF_SALT
+    └── scrypt with the "signing-vault" domain label
+          └── deployment/domain root (not stored in the database)
+                └── scrypt with a fresh random salt for each record
+                      └── AES-256-GCM record key
+                            └── AAD: tenantId + agentId + chainFamily + name + venue + version
 ```
 
-Each encrypted key is stored with:
-- **Ciphertext** — the encrypted private key
-- **IV** — 12-byte initialization vector (unique per encryption)
-- **Auth Tag** — 16-byte GCM authentication tag (tamper detection)
+This is the default local `KeyStore` (`packages/vault/src/keystore.ts`), the same primitive the [Secret Vault](/concepts/secret-vault) uses under a different domain label. Each encrypted key is stored with:
+- **Ciphertext**: the encrypted private key
+- **Salt**: 16 random bytes used to derive that record's key
+- **IV**: 16 random bytes, unique per encryption
+- **Auth tag**: GCM authentication tag (tamper detection)
+
+The record context is authenticated as AES-GCM additional authenticated data, so a ciphertext row copied to another tenant, agent, chain family, or venue fails to decrypt.
+
+Operators can replace local wrapping with an envelope backend (`STEWARD_KMS_PROVIDER=aws` or `pkcs11`), where a random per-record data key encrypts the private key and AWS KMS or an operator-supplied PKCS#11 adapter wraps that data key. Wallets can also be registered against an external custody provider, in which case Steward stores only a key handle and public address and never holds the private key. See `docs/security/custody-posture.md` and `docs/security/external-custody.md`.
 
 ## Supported Chains
 
