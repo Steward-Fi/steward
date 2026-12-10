@@ -151,8 +151,9 @@ application relation, use no dynamic SQL, select explicit columns, return at
 most the rows needed for credential verification, and be owned by a role that
 the application cannot assume. Do not put `public` or any application-writable
 schema on a SECURITY DEFINER search path. Revoke `CREATE` on schema `public`
-and all bootstrap schema/function privileges from `PUBLIC`; grant EXECUTE only
-to the NO-BYPASS application role. No general-purpose bootstrap query or
+and all bootstrap schema/function privileges from `PUBLIC`; for those four
+credential-lookup functions, grant EXECUTE only to the NO-BYPASS application
+role (see the exact application vs platform split in the allowlist below). No general-purpose bootstrap query or
 arbitrary tenant setter is permitted.
 
 After a bootstrap credential is verified, the application mints the trusted

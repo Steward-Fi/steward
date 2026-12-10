@@ -17,7 +17,7 @@ const agent = await steward.createWallet("trading-agent", "Trading Agent");
 // → Solana address: 7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU
 ```
 
-The private keys are immediately encrypted with AES-256-GCM and stored as ciphertext. In the built-in keystore modes, signing decrypts them in process memory for that call. The reference is dropped afterward, but JavaScript strings cannot be reliably zeroed in place. The exception is break-glass export: `Vault.exportPrivateKey` decrypts the agent's keys and returns the plaintext to its caller. It requires an explicit `{ breakGlass: true, actorId }` authorization (rejecting missing authorization or a blank actor before emitting its `console.warn` invocation log), and refuses agents that have an external-custody wallet. The tenant route `POST /vault/:agentId/export` additionally requires a tenant admin session, a recent MFA step-up, and writes route-level audit events before and after. See `docs/security/custody-posture.md` for where plaintext exists in each mode.
+The private keys are immediately encrypted with AES-256-GCM and stored as ciphertext. In the built-in keystore modes, signing decrypts them in process memory for that call. The reference is dropped afterward, but JavaScript strings cannot be reliably zeroed in place. The exception is break-glass export: `Vault.exportPrivateKey` decrypts the agent's keys and returns the plaintext to its caller. It requires an explicit `{ breakGlass: true, actorId }` authorization (rejecting missing authorization or a blank actor before emitting its `console.warn` invocation log), and refuses agents that have an external-custody wallet. The tenant route `POST /vault/:agentId/export` additionally requires a tenant admin session, a recent MFA step-up by default (unless waived by tenant MFA policy `requireFor`; `disableFor` can also block the action outright), and writes route-level audit events before and after. See `docs/security/custody-posture.md` for where plaintext exists in each mode.
 
 ## Encryption Architecture
 
@@ -105,7 +105,7 @@ console.log(result.txHash); // "0x8d7592b..."
 For agents that already have keys (e.g., migrating from another system), you can import private keys:
 
 ```typescript
-// Plaintext key import requires an authenticated tenant-admin session with recent MFA
+// Plaintext key import requires a tenant-admin session (and recent MFA by default)
 const result = await fetch("http://localhost:3200/vault/my-agent/import", {
   method: "POST",
   headers: {
@@ -121,7 +121,7 @@ const result = await fetch("http://localhost:3200/vault/my-agent/import", {
 ```
 
 <Warning>
-  Key import is disabled by default and requires explicit server enablement (`STEWARD_ALLOW_PRIVATE_KEY_IMPORT=true` and `STEWARD_ALLOW_VAULT_PRIVATE_KEY_IMPORT=true`) plus a **tenant admin session with recent MFA** (a bare tenant API key or agent token is rejected). The encrypted import flow (`/import/init` and `/import/submit`) also explicitly rejects protected signer agents. The imported key is immediately encrypted and the plaintext is discarded. Never store private keys in environment variables or logs.
+  Key import is disabled by default and requires explicit server enablement (`STEWARD_ALLOW_PRIVATE_KEY_IMPORT=true` and `STEWARD_ALLOW_VAULT_PRIVATE_KEY_IMPORT=true`) plus a **tenant admin session** with recent MFA required by default (governed by tenant MFA policy `requireFor` / `disableFor`; a bare tenant API key or agent token is rejected). The encrypted import flow (`/import/init` and `/import/submit`) also explicitly rejects protected signer agents. The imported key is immediately encrypted and the plaintext is discarded. Never store private keys in environment variables or logs.
 </Warning>
 
 ## Multi-Wallet Addresses
