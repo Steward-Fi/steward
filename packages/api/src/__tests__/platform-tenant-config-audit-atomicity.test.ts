@@ -40,6 +40,7 @@ import {
   getDb,
   tenantConfigs,
   tenants,
+  writeAuditEvent,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { asc, eq, sql } from "drizzle-orm";
@@ -71,6 +72,7 @@ const originalEnv = new Map(MUTATED_ENV.map((name) => [name, process.env[name]])
 type Json = { ok: boolean; error?: string; data?: Record<string, unknown> };
 
 let app: Hono;
+let dbOwned = false;
 let rejectFiresBaseline = 0;
 let guardFiresBaseline = 0;
 
@@ -320,6 +322,7 @@ beforeAll(async () => {
   __resetAuditHmacKeyCacheForTests();
   const { db, client } = await createPGLiteDb("memory://");
   setPGLiteOverride(db, async () => client.close());
+  dbOwned = true;
   await getDb()
     .insert(tenants)
     .values([
@@ -327,6 +330,17 @@ beforeAll(async () => {
       { id: OTHER_TENANT_ID, name: "Platform config other", apiKeyHash: `hash-${OTHER_TENANT_ID}` },
     ]);
   await getDb().insert(tenantConfigs).values({ tenantId: OTHER_TENANT_ID, joinMode: "invite" });
+  // Seed a real audit event and chain head for OTHER_TENANT_ID so an unscoped
+  // UPDATE/DELETE against audit_events or audit_chain_heads has live rows to hit.
+  await writeAuditEvent({
+    tenantId: OTHER_TENANT_ID,
+    actorType: "platform",
+    actorId: "seed",
+    action: "tenant.seed",
+    resourceType: "tenant",
+    resourceId: OTHER_TENANT_ID,
+    metadata: {},
+  });
 
   await getDb().execute(sql.raw(`CREATE SEQUENCE ${FAIL_FN}_seq`));
   await getDb().execute(sql.raw(`CREATE SEQUENCE ${AUTH_ORDER_FN}_seq`));
@@ -351,7 +365,7 @@ beforeAll(async () => {
           RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
         END IF;
         row_tenant := CASE WHEN TG_OP = 'DELETE' THEN OLD.tenant_id ELSE NEW.tenant_id END;
-        IF row_tenant IS DISTINCT FROM '${TENANT_ID}' THEN
+        IF row_tenant IS DISTINCT FROM '${TENANT_ID}' AND row_tenant IS DISTINCT FROM '${MISSING_TENANT_ID}' THEN
           RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
         END IF;
         PERFORM nextval('${AUTH_ORDER_FN}_seq');
@@ -409,6 +423,7 @@ beforeEach(async () => {
 
 afterAll(async () => {
   try {
+    if (!dbOwned) return;
     await getDb().execute(sql.raw(`DROP TRIGGER IF EXISTS ${FAIL_FN}_trigger ON audit_events`));
     await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS ${FAIL_FN}()`));
     await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${FAIL_FN}_seq`));
@@ -426,10 +441,10 @@ afterAll(async () => {
     await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS ${OTHER_WRITE_FN}()`));
     await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${OTHER_WRITE_FN}_seq`));
   } finally {
-    // This suite owns the in-memory database, so it is closed even when a
-    // DROP above fails; a failed cleanup must not leak the override.
+    // Close only the in-memory database owned by this suite, and always
+    // restore env even if closeDb throws.
     try {
-      await closeDb();
+      if (dbOwned) await closeDb();
     } finally {
       for (const [name, value] of originalEnv) {
         if (value === undefined) delete process.env[name];
@@ -562,6 +577,8 @@ describe("platform tenant-config rejections write neither config nor audit", () 
 
   it("never touches another tenant's config or audit chain", async () => {
     const otherBefore = await snapshot(OTHER_TENANT_ID);
+    expect(otherBefore.audits).toEqual(["tenant.seed"]);
+    expect(otherBefore.chainHeads).toHaveLength(1);
     for (const testCase of CASES) {
       await testCase.seed();
       const otherWritesBefore = await readOtherTenantWriteAttempts();
