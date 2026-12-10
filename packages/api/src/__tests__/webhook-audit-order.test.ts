@@ -4,14 +4,6 @@ import { join } from "node:path";
 
 const routeSource = readFileSync(join(import.meta.dir, "..", "routes", "webhooks.ts"), "utf8");
 
-function expectBefore(first: string, second: string) {
-  const firstIndex = routeSource.indexOf(first);
-  const secondIndex = routeSource.indexOf(second, firstIndex);
-  expect(firstIndex).toBeGreaterThanOrEqual(0);
-  expect(secondIndex).toBeGreaterThanOrEqual(0);
-  expect(firstIndex).toBeLessThan(secondIndex);
-}
-
 describe("webhook audit ordering", () => {
   it("marks webhook control-plane and delivery responses as non-cacheable", () => {
     expect(routeSource).toContain("setNoStoreHeaders");
@@ -45,47 +37,8 @@ describe("webhook audit ordering", () => {
     }
   });
 
-  it("writes authorization audit events before sensitive webhook mutations", () => {
-    expectBefore('action: "webhook.update.authorized"', ".update(webhookConfigs)");
-    expectBefore('action: "webhook.delete.authorized"', ".delete(webhookConfigs)");
-    expectBefore('action: "webhook_delivery.retry.authorized"', ".update(webhookDeliveries)");
-  });
-
-  it("commits webhook mutations and completion audits in one transaction", () => {
-    const updateStart = routeSource.indexOf('webhookRoutes.put("/:id"');
-    expect(updateStart).toBeGreaterThanOrEqual(0);
-    const updateRoute = routeSource.slice(
-      updateStart,
-      routeSource.indexOf('webhookRoutes.delete("/:id"', updateStart),
-    );
-    expect(updateRoute).toContain("withTenantAuditedTransaction");
-    expect(updateRoute).toContain('action: "webhook.update"');
-    expect(updateRoute).toContain(".update(webhookConfigs)");
-    expect(updateRoute).not.toContain("secret: existing.secret");
-    expect(updateRoute).not.toContain("updatedAt: existing.updatedAt");
-
-    const deleteStart = routeSource.indexOf('webhookRoutes.delete("/:id"');
-    expect(deleteStart).toBeGreaterThanOrEqual(0);
-    const deleteRoute = routeSource.slice(
-      deleteStart,
-      routeSource.indexOf('webhookRoutes.get("/:id/deliveries"', deleteStart),
-    );
-    expect(deleteRoute).toContain("withTenantAuditedTransaction");
-    expect(deleteRoute).toContain('action: "webhook.delete"');
-    expect(deleteRoute).not.toContain("db.insert(webhookConfigs).values");
-    expect(deleteRoute).not.toContain("secret: deleted.secret");
-
-    const retryStart = routeSource.indexOf('webhookRoutes.post("/deliveries/:id/retry"');
-    expect(retryStart).toBeGreaterThanOrEqual(0);
-    const retryRoute = routeSource.slice(retryStart);
-    const mutation = retryRoute.indexOf(".update(webhookDeliveries)");
-    const finalAudit = retryRoute.indexOf('action: "webhook_delivery.retry"', mutation);
-    expect(mutation).toBeGreaterThanOrEqual(0);
-    expect(finalAudit).toBeGreaterThan(mutation);
-    expect(retryRoute).toContain("withTenantAuditedTransaction");
-    expect(retryRoute).not.toContain("status: delivery.status");
-    expect(retryRoute).not.toContain("nextRetryAt: delivery.nextRetryAt");
-  });
+  // Mutation/audit atomicity for create, update, delete, and manual retry is
+  // proven behaviorally against mounted PGLite in webhook-audit-atomicity.test.ts.
 
   it("does not report test or replay dispatch success when final audit fails", () => {
     for (const [marker, error] of [
