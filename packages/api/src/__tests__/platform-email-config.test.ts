@@ -396,7 +396,7 @@ describe("platform tenant email config routes", () => {
     }
   });
 
-  it("rejects magic-link callback paths that escape the configured origin", async () => {
+  it("accepts only canonical magic-link origins and paths", async () => {
     const dbHandle = getDb();
     const seededConfig = {
       templateId: "customer-template",
@@ -435,12 +435,15 @@ describe("platform tenant email config routes", () => {
       "/auth/\ncallback",
       "/auth callback",
       "/auth/callback\u0000",
+      "/auth/%5Ccallback",
+      "/auth/callback?source=email",
+      "  /auth/callback/email  ",
     ]) {
       const response = await patch({ magicLinkCallbackPath });
       expect(response.status).toBe(400);
       const body = (await response.json()) as { ok: boolean; error: string };
       expect(body.ok).toBe(false);
-      expect(body.error).toContain("magicLinkCallbackPath");
+      expect(body.error).toContain("Invalid magic-link callback: callback path");
     }
 
     for (const magicLinkBaseUrl of [
@@ -457,10 +460,11 @@ describe("platform tenant email config routes", () => {
       const response = await patch({ magicLinkBaseUrl });
       expect(response.status).toBe(400);
       const body = (await response.json()) as { ok: boolean; error: string };
-      expect(body.error).toContain("magicLinkBaseUrl");
+      expect(body.ok).toBe(false);
+      expect(body.error).toContain("Invalid magic-link callback: callback base");
     }
 
-    // Rejections never touch the stored billing header.
+    // Rejections never touch the stored email configuration.
     const [afterRejects] = await dbHandle
       .select({ emailConfig: tenantConfigs.emailConfig })
       .from(tenantConfigs)
@@ -471,8 +475,7 @@ describe("platform tenant email config routes", () => {
     for (const magicLinkCallbackPath of [
       "/auth/email/verify",
       "/app/auth/callback/email",
-      "/auth/%5Ccallback",
-      "/auth/callback?source=email",
+      "/auth/%41callback",
     ]) {
       const response = await patch({ magicLinkCallbackPath });
       expect(response.status).toBe(200);
@@ -483,15 +486,6 @@ describe("platform tenant email config routes", () => {
       expect(stored?.emailConfig?.magicLinkCallbackPath).toBe(magicLinkCallbackPath);
       expect(stored?.emailConfig?.magicLinkBaseUrl).toBe("https://app.customer.example");
     }
-
-    // Padded values are validated and stored in trimmed form.
-    const padded = await patch({ magicLinkCallbackPath: "  /auth/callback/email  " });
-    expect(padded.status).toBe(200);
-    const [trimmed] = await dbHandle
-      .select({ emailConfig: tenantConfigs.emailConfig })
-      .from(tenantConfigs)
-      .where(eq(tenantConfigs.tenantId, TENANT_ID));
-    expect(trimmed?.emailConfig?.magicLinkCallbackPath).toBe("/auth/callback/email");
 
     await platformRoutes.request(`/tenants/${TENANT_ID}/email-config`, {
       method: "DELETE",

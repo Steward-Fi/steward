@@ -1,7 +1,8 @@
-// covered_files: packages/policy-engine/src/engine.ts, packages/policy-engine/src/manual-approval.ts, packages/policy-engine/src/evaluators.ts
-// last_checked_sha: 0c85efa0
+// covered_files: packages/policy-engine/src/engine.ts, packages/policy-engine/src/manual-approval.ts, packages/policy-engine/src/evaluators.ts, packages/api/src/routes/vault.ts
+// last_checked_sha: 42c535d0
 //
-// Protocol: policy evaluation and the manual-approval queue.
+// Protocol: policy evaluation and the manual-approval queue for a native EVM
+// transfer with an address allowlist and a base-unit auto-approve threshold.
 //
 // - Fail closed: an empty (or fully disabled) policy set is a deny, never an allow.
 // - A hard policy failure (destination not allowlisted) is a deny that cannot be
