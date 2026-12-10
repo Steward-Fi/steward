@@ -96,13 +96,18 @@ describe("ITF decoding", () => {
 
 describe("ITF replay against real Steward code", () => {
   // Small, fast corpus; the gate runs the full corpus.
-  const corpus = generateCorpus({ policyTraces: 200, tradingTraces: 400 });
+  const corpus = generateCorpus({
+    policyTraces: 200,
+    tradingTraces: 400,
+    credentialProxyTraces: 30,
+  });
 
   it("replays clean traces with full state parity and non-vacuous coverage", async () => {
     const summaries = await replayCorpus(corpus, "none");
     expect(summaries.map((s) => s.protocol)).toEqual([
       "policy_approval_lifecycle",
       "trading_session_policy",
+      "credential_proxy_capability",
     ]);
     for (const s of summaries) expect(s.stepsReplayed).toBeGreaterThan(100);
   }, 60_000);
