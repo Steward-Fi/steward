@@ -520,10 +520,12 @@ describe("platform tenant-config rejections write neither config nor audit", () 
     for (const testCase of CASES) {
       const path = testCase.path.replace(TENANT_ID, MISSING_TENANT_ID);
       const auditAttemptsBefore = await readAuditAttempts();
+      const otherWritesBefore = await readOtherTenantWriteAttempts();
       const missing = await call(testCase.method, path, null, testCase.body);
       expect(missing.status, testCase.name).toBe(404);
       expect(await didMutationGuardFire(), testCase.name).toBe(false);
       expect(await readAuditAttempts(), testCase.name).toBe(auditAttemptsBefore);
+      expect(await readOtherTenantWriteAttempts(), testCase.name).toBe(otherWritesBefore);
       expect(await snapshot(MISSING_TENANT_ID), testCase.name).toEqual({
         configs: [],
         chainHeads: [],
@@ -539,19 +541,23 @@ describe("platform tenant-config rejections write neither config nor audit", () 
     // Snapshot equality cannot rule out an audit that was attempted and then
     // rolled back, so each rejection must also attempt zero audit inserts.
     let auditAttemptsBefore = await readAuditAttempts();
+    let otherWritesBefore = await readOtherTenantWriteAttempts();
     const badJoinMode = await call("PATCH", `/tenants/${TENANT_ID}/join-mode`, null, {
       joinMode: "everyone",
     });
     expect(badJoinMode.status).toBe(400);
     expect(await readAuditAttempts()).toBe(auditAttemptsBefore);
     expect(await didMutationGuardFire()).toBe(false);
+    expect(await readOtherTenantWriteAttempts()).toBe(otherWritesBefore);
     auditAttemptsBefore = await readAuditAttempts();
+    otherWritesBefore = await readOtherTenantWriteAttempts();
     const badProviders = await call("PUT", `/tenants/${TENANT_ID}/oidc-providers`, null, {
       providers: [{ ...oidcProvider("unsafe-idp"), jwksUri: "http://127.0.0.1/jwks.json" }],
     });
     expect(badProviders.status).toBe(400);
     expect(await readAuditAttempts()).toBe(auditAttemptsBefore);
     expect(await didMutationGuardFire()).toBe(false);
+    expect(await readOtherTenantWriteAttempts()).toBe(otherWritesBefore);
     expect(await snapshot()).toEqual(before);
   });
 
@@ -565,10 +571,12 @@ describe("platform tenant-config rejections write neither config nor audit", () 
     try {
       for (const testCase of CASES) {
         const auditAttemptsBefore = await readAuditAttempts();
+        const otherWritesBefore = await readOtherTenantWriteAttempts();
         const denied = await call(testCase.method, testCase.path, null, testCase.body);
         expect(denied.status, testCase.name).toBe(403);
         expect(await readAuditAttempts(), testCase.name).toBe(auditAttemptsBefore);
         expect(await didMutationGuardFire(), testCase.name).toBe(false);
+        expect(await readOtherTenantWriteAttempts(), testCase.name).toBe(otherWritesBefore);
       }
     } finally {
       process.env.STEWARD_PLATFORM_KEY_SCOPES = previousScopes;
