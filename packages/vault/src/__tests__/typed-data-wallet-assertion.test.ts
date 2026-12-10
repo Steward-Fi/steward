@@ -84,9 +84,11 @@ async function recover(signature: string): Promise<string> {
 }
 
 describe("normalizeExpectedWalletAddress", () => {
-  test("absent stays absent", () => {
+  test("undefined stays absent while explicit null fails closed", () => {
     expect(normalizeExpectedWalletAddress(undefined)).toBeUndefined();
-    expect(normalizeExpectedWalletAddress(null)).toBeUndefined();
+    expect(() => normalizeExpectedWalletAddress(null)).toThrow(
+      "Typed-data wallet assertion must be a string address",
+    );
   });
 
   test("blank assertions throw instead of reading as absent", () => {

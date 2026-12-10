@@ -463,7 +463,7 @@ const TYPED_DATA_WALLET_ASSERTION_VENUES: Readonly<Record<string, string>> = Obj
  * session wallet can never silently downgrade to an unbound signature.
  */
 export function normalizeExpectedWalletAddress(value: unknown): string | undefined {
-  if (value === undefined || value === null) return undefined;
+  if (value === undefined) return undefined;
   if (typeof value !== "string") {
     throw new Error("Typed-data wallet assertion must be a string address");
   }

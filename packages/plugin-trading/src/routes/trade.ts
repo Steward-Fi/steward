@@ -2506,10 +2506,23 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
       { tenantId, id: session.id },
       async (sessionFromFence?: TradeSession) => {
         // Bind the submission to the wallet of the session row the fence just
-        // re-read as active (mirrors HL). The signer was built against the
-        // pre-fence session wallet; if the fenced row disagrees with it or with
-        // the resolved venue wallet, fail closed before reserving any spend.
-        const fencedWalletId = (sessionFromFence ?? session).walletId;
+        // re-read as active (mirrors HL). Never fall back to the pre-fence
+        // snapshot: if no active session row is available, fail closed before
+        // reserving any spend.
+        const activeSession =
+          sessionFromFence ?? (await getSessionManager().getActive(tenantId, session.id));
+        if (!activeSession) {
+          const envelope: TradeIdempotencyResponse = {
+            status: 409,
+            body: {
+              ok: false,
+              error: "Trade session was revoked before order submission",
+            },
+          };
+          await idempotency.store?.(envelope);
+          return envelope;
+        }
+        const fencedWalletId = activeSession.walletId;
         if (
           fencedWalletId.toLowerCase() !== session.walletId.toLowerCase() ||
           fencedWalletId.toLowerCase() !== creds.walletAddress.toLowerCase()
