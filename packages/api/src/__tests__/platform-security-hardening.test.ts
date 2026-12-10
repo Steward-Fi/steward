@@ -255,26 +255,9 @@ describe("platform security hardening", () => {
   it("writes authorization audit events before sensitive platform mutations", () => {
     expectBefore('action: "tenant.create.authorized"', ".insert(tenants)");
     expectBefore('action: "tenant.api_key.create.authorized"', ".insert(tenants)");
-    expectBefore(
-      'action: "tenant.email_config.update.authorized"',
-      "withTenantAuditedTransaction(",
-    );
-    expectBefore(
-      'action: "tenant.oidc_providers.update.authorized"',
-      "withTenantAuditedTransaction(",
-    );
-    expectBefore(
-      'action: "tenant.test_account.enable.authorized"',
-      "withTenantAuditedTransaction(",
-    );
-    expectBefore(
-      'action: "tenant.test_account.disable.authorized"',
-      "withTenantAuditedTransaction(tenantId",
-    );
-    expectBefore(
-      'action: "tenant.email_config.delete.authorized"',
-      "withTenantAuditedTransaction(",
-    );
+    // Authorization-before-mutation for the platform tenant-config routes is
+    // enforced by a tenant_configs trigger against mounted routes in
+    // platform-tenant-config-audit-atomicity.test.ts (#716).
     expectBefore('action: "tenant.delete.authorized"', "revocationStore.revokeAgentTokens");
     expectBefore('action: "tenant.delete.authorized"', "revocationStore.revokeUserTokens");
     expectBefore(
@@ -285,7 +268,14 @@ describe("platform security hardening", () => {
     expectBefore('action: "user.metadata.update.authorized"', ".update(users)");
   });
 
-  it("commits platform-managed tenant config only with its required audit", () => {
+  // Commit-or-rollback atomicity of these routes with their required audits is
+  // proven behaviorally against mounted routes with database triggers in
+  // platform-tenant-config-audit-atomicity.test.ts (#716). PGLite is a single
+  // connection and cannot observe row locks, so this is a source check only: it
+  // asserts that each route's source contains a FOR UPDATE clause and that the
+  // retired compensation helpers are absent. It does not prove that the lock
+  // blocks a concurrent writer; that needs a multi-connection Postgres test.
+  it("declares FOR UPDATE in each platform tenant-config route source and keeps compensation helpers retired", () => {
     expect(platformSource).not.toContain("snapshotPlatformTenantConfigRow");
     expect(platformSource).not.toContain("restorePlatformTenantConfigRow");
     for (const marker of [
@@ -300,9 +290,7 @@ describe("platform security hardening", () => {
       expect(start).toBeGreaterThanOrEqual(0);
       const nextRoute = platformSource.indexOf("\nplatform.", start + marker.length);
       const route = platformSource.slice(start, nextRoute === -1 ? undefined : nextRoute);
-      expect(route).toContain("withTenantAuditedTransaction(");
       expect(route).toContain('.for("update")');
-      expect(route).toContain("appendRequiredAudit({");
     }
   });
 
