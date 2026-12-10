@@ -59,6 +59,7 @@ const originalEnv = new Map(MUTATED_ENV.map((name) => [name, process.env[name]])
 
 let app: Hono<{ Variables: AppVariables }>;
 let otherTenantApp: Hono<{ Variables: AppVariables }>;
+let dbOwned = false;
 
 let triggerFiresBaseline = 0;
 
@@ -288,6 +289,7 @@ beforeAll(async () => {
   __resetAuditHmacKeyCacheForTests();
   const { db, client } = await createPGLiteDb("memory://");
   setPGLiteOverride(db, async () => client.close());
+  dbOwned = true;
   await getDb()
     .insert(tenants)
     .values([
@@ -394,6 +396,7 @@ beforeEach(async () => {
 
 afterAll(async () => {
   try {
+    if (!dbOwned) return;
     await getDb().execute(sql.raw(`DROP TRIGGER IF EXISTS ${FAIL_FN}_trigger ON audit_events`));
     await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS ${FAIL_FN}()`));
     await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${FAIL_FN}_seq`));
@@ -421,7 +424,7 @@ afterAll(async () => {
     // This suite owns the in-memory database, so it is closed even when a
     // DROP above fails; a failed cleanup must not leak the override.
     try {
-      await closeDb();
+      if (dbOwned) await closeDb();
     } finally {
       for (const [name, value] of originalEnv) {
         if (value === undefined) delete process.env[name];
