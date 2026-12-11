@@ -53,16 +53,17 @@ The checker (`packages/db/src/lock-order-tracker.ts`) tracks the tenant PostgreS
 |---|---|
 | Admin, signer, quorum, policy writers (`routes/agents.ts`, `routes/user.ts`) | 3 tenant KEY SHARE, 5 authority, 7 agent FOR UPDATE with `isProtected` (403 on protected), 9 child rows, 10 authorization + completion audit |
 | Template create/update/delete (`routes/policies-standalone.ts`) | preflight audit committed separately, 9 template row, 10 completion audit |
-| Template assign | 3, 5 sorted, 7 sorted with posture, 9 template + policies, 10 |
+| Template assign | 3, 5 sorted, 7 in one `ORDER BY id ... FOR UPDATE` statement with posture, 9 template + policies, 10 |
 | Intent reservation | 2, 7 KEY SHARE, 9 intent CAS, 10 |
 | Authority intents (execution) | 3, 5, 7 with posture (403), 9 child writes; checkpoint/failure/unknown/finalization CAS 9 then 10 (deferred) |
 | Agent deletion (`services/agent-deletion.ts`) | 2, 5, 7 with posture, 8 transactions, 9 approvals and children, 10 authorization + completion |
-| Ordinary tenant deletion | 2, 3 FOR UPDATE, 7 agents ORDER BY id, 9, 10 (deferred) |
+| Ordinary tenant deletion | 2, 3 FOR UPDATE, 7 agents ORDER BY id, child deletes and the parent cascade (8, 9), then both audits (10) |
 | Personal tenant deletion | bootstrap preflight (1, 2, 3) on the platform transaction, then 10 (deferred) |
 | Account wallet recovery | 2, 5, account advisory, 7 with posture (protected: attention + backoff), 9 lifecycle, 10 |
 | Claim | reservation unit committed separately; imports lock 3, 5, 6 sorted (both families), 7 target + source; lifecycle 9 inside the unit; retirement 7 source then 9 then 10 |
 | Protected create | preflight audit committed separately; vault unit 3, 5, 6, 7 insert, keys, posture, policies, 10 completion |
 | Key import (HTTP, user wallet) | preflight committed separately; vault unit 3, 5, 6, 7 with posture and expected generation, keys, defaults, 10 completion |
+| Recovery setup (create) | preflight committed separately; vault unit 3, 5, 6 sorted, 7 insert, keys, defaults, 10 completion |
 | Mnemonic restore | preflight committed separately; vault unit 3, 5, 6 sorted, 7 with posture/generation/identity, keys, defaults, 10 completion |
 | External handle import, venue wallet, createWallet | 3, 5, 6, 7 with posture before key material |
 
