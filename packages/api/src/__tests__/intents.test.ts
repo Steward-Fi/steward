@@ -1673,4 +1673,103 @@ describe("generic intents API", () => {
     expect(body.data?.status).toBe("expired");
     expect(body.data?.expiredBy).toBe("system:manual");
   });
+
+  async function insertBystanderIntent(
+    label: string,
+    tenantId: string,
+    status: "pending" | "authorized",
+  ): Promise<string> {
+    const id = crypto.randomUUID();
+    await getDb()
+      .insert(intents)
+      .values({
+        id,
+        tenantId,
+        agentId: tenantId === TENANT_ID ? AGENT_ID : null,
+        intentType: "wallet_action",
+        status,
+        resourceType: "wallet_action",
+        resourceId: `bystander-${label}`,
+        authorizedAt: status === "authorized" ? new Date() : null,
+        authorizedBy: status === "authorized" ? ADMIN_USER_ID : null,
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      });
+    return id;
+  }
+
+  async function readIntentStatus(id: string): Promise<string> {
+    const [stored] = await getDb().select().from(intents).where(eq(intents.id, id));
+    return stored.status;
+  }
+
+  it("manual lifecycle transitions only change the addressed unexpired intent", async () => {
+    for (const action of ["cancel", "reject", "fail"] as const) {
+      const targetId = await createReviewIntent(`scoped-${action}`);
+      const samePending = await insertBystanderIntent(`${action}-pending`, TENANT_ID, "pending");
+      const sameAuthorized = await insertBystanderIntent(
+        `${action}-authorized`,
+        TENANT_ID,
+        "authorized",
+      );
+      const otherTenant = await insertBystanderIntent(
+        `${action}-other`,
+        OTHER_TENANT_ID,
+        "pending",
+      );
+
+      const response = await otherAdminApp.request(`/intents/${targetId}/${action}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body:
+          action === "fail"
+            ? JSON.stringify({ reason: "scoped fail", executionResult: { ok: false } })
+            : JSON.stringify({ reason: `scoped ${action}` }),
+      });
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { data: { id: string; status: string } };
+      expect(body.data.id).toBe(targetId);
+      expect(body.data.status).toBe(
+        action === "cancel" ? "canceled" : action === "reject" ? "rejected" : "failed",
+      );
+
+      expect(await readIntentStatus(samePending)).toBe("pending");
+      expect(await readIntentStatus(sameAuthorized)).toBe("authorized");
+      // PGlite does not enforce RLS, so this also covers the cross-tenant blast
+      // radius on connections that bypass row-level security.
+      expect(await readIntentStatus(otherTenant)).toBe("pending");
+    }
+  });
+
+  it("execution reservation only claims the addressed unexpired intent", async () => {
+    const targetId = await createReviewIntent("scoped-execute");
+    const authorize = await otherAdminApp.request(`/intents/${targetId}/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(authorize.status).toBe(200);
+    const sameAuthorized = await insertBystanderIntent(
+      "execute-authorized",
+      TENANT_ID,
+      "authorized",
+    );
+    const otherAuthorized = await insertBystanderIntent(
+      "execute-other",
+      OTHER_TENANT_ID,
+      "authorized",
+    );
+
+    const execute = await otherAdminApp.request(`/intents/${targetId}/execute`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(execute.status).toBe(200);
+    const body = (await execute.json()) as { data: { id: string; status: string } };
+    expect(body.data.id).toBe(targetId);
+    expect(body.data.status).toBe("executed");
+
+    expect(await readIntentStatus(sameAuthorized)).toBe("authorized");
+    expect(await readIntentStatus(otherAuthorized)).toBe("authorized");
+  });
 });
