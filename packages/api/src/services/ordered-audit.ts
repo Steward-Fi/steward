@@ -9,17 +9,29 @@ export interface CommittedUnitPrincipal {
   subject?: string;
 }
 
+/** Principal types that authenticate a human user. Matches the request path:
+ * `getAuthenticatedPrincipal` (`context.ts`) treats session and dashboard JWTs
+ * as user principals, and a user wallet signer acts for the user its row
+ * names. Every other type (agent token, API key, app secret, application
+ * principal, platform) is not a user, even when the context carries a
+ * `userId` copied from its token. */
+const USER_PRINCIPAL_AUTH_TYPES: ReadonlySet<string> = new Set([
+  "session-jwt",
+  "dashboard-jwt",
+  "user-wallet-signer",
+]);
+
 /**
- * RLS user binding for an independent unit. Only a real user principal (a
- * UUID user id) is bound as `steward.user_id`; any other subject (API key,
- * agent, platform, or a non-UUID test subject) binds tenant-only, exactly as
- * the request-scoped and the other independent tenant units do. The UUID
- * validation in the RLS context itself is unchanged.
+ * RLS user binding for an independent unit, keyed on principal TYPE as the
+ * request path does (`context.ts:1137-1143`). A user principal's id is passed
+ * through unchanged, so `tenantContextFromAuthenticatedPrincipal` still
+ * rejects a malformed id before any work runs. A non-user principal binds
+ * tenant-only, even when a `userId` is present.
  */
-const USER_ID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export function committedUnitRlsUserId(principal: CommittedUnitPrincipal): string | undefined {
-  return principal.userId && USER_ID_PATTERN.test(principal.userId) ? principal.userId : undefined;
+  return principal.authType !== undefined && USER_PRINCIPAL_AUTH_TYPES.has(principal.authType)
+    ? principal.userId
+    : undefined;
 }
 
 function embedded(): boolean {

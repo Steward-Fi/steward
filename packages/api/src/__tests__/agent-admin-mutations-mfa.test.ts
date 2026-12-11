@@ -54,6 +54,9 @@ const postgres = ((postgresModule as { default?: unknown }).default ?? postgresM
 ) => Sql;
 
 const TENANT_ID = `agent-admin-mutations-${Date.now()}`;
+// A human session principal carries a user UUID; the independent committed
+// units pass it to the RLS context unchanged, which rejects a malformed id.
+const ADMIN_USER_ID = crypto.randomUUID();
 const AGENT_ID = `agent-admin-mutations-agent-${Date.now()}`;
 const AUDIT_TRIGGER_SUFFIX = `${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
 const MUTATED_ENV = [
@@ -79,7 +82,7 @@ async function makeApp(authMode: AuthMode) {
     } else {
       c.set("authType", "session-jwt");
       c.set("tenantRole", authMode === "member" ? "member" : "owner");
-      c.set("userId", "admin-mutations-admin");
+      c.set("userId", ADMIN_USER_ID);
       if (authMode === "admin") c.set("sessionMfaVerifiedAt", Date.now());
     }
     await next();
