@@ -106,7 +106,7 @@ module onchain_protected_signer {
     val crash = op == "crash"
     val unknown = live and op == "unknown" and (prepared == -1 or prepared == actor)
       and (permit == -1 or permit == actor) and (inFlight == -1 or inFlight == actor)
-    val success = live and calls == 1 and op == "success"
+    val success = live and calls == 1 and op == "success" and (inFlight == -1 or inFlight == actor)
     val expire = not(row.consumed) and row.tx == "pending" and op == "expire"
     all {
       priorCalls' = calls, priorPrepared' = prepared, maker' = maker,
@@ -169,7 +169,9 @@ module onchain_protected_signer {
     .then(effect("unknown", 6)).expect(verdict == "completion_denied" and permit == 4 and inv)
     .then(effect("take", 4)).then(effect("unknown", 6))
     .expect(verdict == "completion_denied" and prepared == 4 and inv)
-    .then(effect("dispatch", 4)).then(effect("unknown", 6))
+    .then(effect("dispatch", 4)).then(effect("success", 6))
+    .expect(verdict == "completion_denied" and inFlight == 4 and row.tx == "pending" and inv)
+    .then(effect("unknown", 6))
     .expect(verdict == "completion_denied" and inFlight == 4 and row.tx == "pending" and inv)
     .then(effect("crash", 4)).then(effect("unknown", 6))
     .expect(row.tx == "outcome_unknown" and calls == 1 and inv)

@@ -214,7 +214,12 @@ class ClaimAttempt {
         this.inFlight = actor;
         return "dispatched";
       case "success":
-        if (this.tx !== "pending" || this.calls !== 1) return "completion_denied";
+        if (
+          this.tx !== "pending" ||
+          this.calls !== 1 ||
+          (this.inFlight !== -1 && this.inFlight !== actor)
+        )
+          return "completion_denied";
         this.tx = "signed";
         this.inFlight = -1;
         return "signed";
