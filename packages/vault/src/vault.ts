@@ -745,19 +745,16 @@ type VaultDb = ReturnType<typeof getDb>;
 export type LockedCustodyAgent = typeof agents.$inferSelect;
 
 /**
- * PostgreSQL row version of an agent row: the `xmin` system column as text.
- * It is NOT an incarnation id and must not be the sole binding of a write:
- * it is a 32-bit transaction id, a frozen row keeps its raw value so a row
- * written in a later epoch can show the same number, and several versions
- * written by one transaction share it. Its only remaining use is the
- * two-request encrypted import (init issues a session, submit consumes it),
- * where it is a best-effort binding pending a decision on a real generation
- * id. Single-request writes do not use it; they authorize the locked row.
+ * Agent generation (migration 0131): assigned by the database from one
+ * sequence on every INSERT and every UPDATE of an agent row, so it is unique
+ * per row version and never reused. A row deleted and recreated under the
+ * same id, or modified in any way, shows a different value. Callers read it
+ * and compare it; they cannot set it.
  */
-export type AgentRowVersion = string;
+export type AgentGeneration = number;
 
 /** Thrown when an existing-only write finds its target missing or, for a
- * version-bound caller, not the version it observed; and when an
+ * generation-bound caller, not the generation it recorded; and when an
  * expected-absent write finds a row. Routes map it to 409 or 404. */
 export class AgentChangedError extends Error {
   constructor(message = "Agent changed concurrently; retry the operation") {
@@ -791,12 +788,12 @@ export type ExpectedAgentGeneration =
   | {
       kind: "existing";
       authorize: (current: LockedCustodyAgent) => void | Promise<void>;
-      /** Two-request encrypted import ONLY: the row version the init request
+      /** Two-request encrypted import: the generation the init request
        * recorded in its session (null when the session carries none). When
-       * this property is present the unit reads the locked row's version and
-       * refuses unless it matches. No other caller sets it, and the version
-       * is not read at all when it is absent. */
-      sessionRowVersion?: AgentRowVersion | null;
+       * this property is present the locked row must show exactly that
+       * generation; otherwise the write is refused with AgentChangedError.
+       * A session without a generation is always refused. */
+      sessionGeneration?: AgentGeneration | null;
     }
   | { kind: "absent" };
 
@@ -809,19 +806,6 @@ export type ExpectedAgentGeneration =
  */
 export function lockedRowIsAuthoritative(): (current: LockedCustodyAgent) => void {
   return () => {};
-}
-
-/** Read the current row version of a tenant agent, or null when absent. */
-async function readAgentRowVersion(
-  db: Pick<VaultDb, "select">,
-  tenantId: string,
-  agentId: string,
-): Promise<AgentRowVersion | null> {
-  const [row] = await db
-    .select({ version: sql<string>`${agents}.xmin::text` })
-    .from(agents)
-    .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-  return row?.version ?? null;
 }
 
 /** Transaction handle of a vault custody unit (a drizzle transaction). */
@@ -919,12 +903,11 @@ async function lockTenantAgentForCustody(
     if (!locked) throw new AgentChangedError();
     // Authorization against the current row, under the row lock this
     // transaction keeps until it commits.
-    if (expectedGeneration.sessionRowVersion !== undefined) {
-      // Two-request encrypted import only; single-request callers never
-      // reach this read.
-      const observed = expectedGeneration.sessionRowVersion;
-      const version = await readAgentRowVersion(tx, tenantId, agentId);
-      if (!observed || !version || version !== observed) throw new AgentChangedError();
+    if (expectedGeneration.sessionGeneration !== undefined) {
+      // Compared on the row locked FOR UPDATE: no writer can change it until
+      // this unit commits, and the lock itself does not advance it.
+      const recorded = expectedGeneration.sessionGeneration;
+      if (recorded === null || locked.generation !== recorded) throw new AgentChangedError();
     }
     await expectedGeneration.authorize(locked);
   }
@@ -1984,11 +1967,15 @@ export class Vault {
    * created with multi-wallet support.
    */
   /**
-   * Row version of a tenant agent, for the two-request encrypted import
-   * binding only (see `AgentRowVersion` for why it is not an incarnation id).
+   * Current generation of a tenant agent, or null when absent. The encrypted
+   * import records it at init and binds the submit to it.
    */
-  async getAgentRowVersion(tenantId: string, agentId: string): Promise<AgentRowVersion | null> {
-    return readAgentRowVersion(getDb(), tenantId, agentId);
+  async getAgentGeneration(tenantId: string, agentId: string): Promise<AgentGeneration | null> {
+    const [row] = await getDb()
+      .select({ generation: agents.generation })
+      .from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
+    return row?.generation ?? null;
   }
 
   async getAgent(tenantId: string, agentId: string): Promise<AgentIdentity | undefined> {

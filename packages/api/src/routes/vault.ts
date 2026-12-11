@@ -78,7 +78,6 @@ import {
   resolveSolanaLookupTables,
   SolanaBroadcastNotSubmittedError,
   SolanaRecoveryOwnershipLostError,
-  sameAgentRowVersion,
   type UnpackedUserOperationFields,
 } from "@stwd/vault";
 import { and, desc, eq, inArray, type SQL, sql } from "drizzle-orm";
@@ -292,9 +291,9 @@ type EncryptedImportSession = {
   agentId: string;
   chain: "evm" | "solana";
   createdBy: string | null;
-  /** Row version of the agent this session was issued for (#966). The
-   * submit is refused unless the row locked then is that exact version. */
-  agentVersion: string | null;
+  /** Generation (migration 0131) of the agent this session was issued for.
+   * Submit is refused unless the row it locks shows exactly this value. */
+  agentGeneration: number | null;
   privateKey: string;
   publicKey: string;
   createdAt: number;
@@ -399,8 +398,12 @@ function parseStoredEncryptedImportSession(raw: string | null): EncryptedImportS
       agentId: parsed.agentId,
       chain: parsed.chain,
       createdBy: typeof parsed.createdBy === "string" ? parsed.createdBy : null,
-      // A session stored without a version cannot be bound: fail closed.
-      agentVersion: isNonEmptyString(parsed.agentVersion) ? parsed.agentVersion : null,
+      // A session stored without a generation (issued before 0131) cannot be
+      // bound to an agent incarnation: submit refuses it.
+      agentGeneration:
+        typeof parsed.agentGeneration === "number" && Number.isSafeInteger(parsed.agentGeneration)
+          ? parsed.agentGeneration
+          : null,
       privateKey: parsed.privateKey,
       publicKey: parsed.publicKey,
       createdAt,
@@ -416,7 +419,7 @@ async function createEncryptedImportSession(input: {
   agentId: string;
   chain: "evm" | "solana";
   createdBy: string | null;
-  agentVersion: string;
+  agentGeneration: number;
 }): Promise<EncryptedImportSession> {
   const { publicKey, privateKey } = generateKeyPairSync("x25519");
   const now = Date.now();
@@ -426,7 +429,7 @@ async function createEncryptedImportSession(input: {
     agentId: input.agentId,
     chain: input.chain,
     createdBy: input.createdBy,
-    agentVersion: input.agentVersion,
+    agentGeneration: input.agentGeneration,
     publicKey: exportKeyDerBase64Url(publicKey, "spki"),
     privateKey: exportKeyDerBase64Url(privateKey, "pkcs8"),
     createdAt: now,
@@ -13195,12 +13198,13 @@ vaultRoutes.post("/:agentId/import/init", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "chain must be 'evm' or 'solana'" }, 400);
   }
 
-  // The row version is read BEFORE the existence and posture checks, so the
-  // session is bound to a version no later than the one those checks saw; a
-  // replacement after this read is refused at submit, under the lock (#966).
-  const agentVersion = await vault.getAgentRowVersion(tenantId, agentId);
+  // The generation is read BEFORE the existence and posture checks, so the
+  // session is bound to a value no later than the one those checks saw. Any
+  // later modification or replacement of the agent advances it, and submit
+  // then refuses under the lock (#966).
+  const agentGeneration = await vault.getAgentGeneration(tenantId, agentId);
   const agent = await ensureAgentForTenant(tenantId, agentId);
-  if (!agent || !agentVersion) {
+  if (!agent || agentGeneration === null) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
   const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Key import");
@@ -13211,7 +13215,7 @@ vaultRoutes.post("/:agentId/import/init", async (c) => {
     agentId,
     chain,
     createdBy: c.get("userId") ?? null,
-    agentVersion,
+    agentGeneration,
   });
   await writeVaultAudit(c, {
     tenantId,
@@ -13316,13 +13320,14 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
     // completion audit share the vault's ordered unit, and the import is
     // existing-only for the generation this request authorized (#966).
     const result = await vault.importKey(tenantId, agentId, privateKey, session.chain, {
-      // Existing-only (#966): the authoritative check runs on the row the
-      // vault locks and keeps locked through the write. It must be the exact
-      // row version the import session was issued for at init; a missing,
-      // replaced or modified agent is a conflict, never a write.
+      // Existing-only, two requests (#966). The session was issued for one
+      // agent generation; the row the vault locks and keeps locked through
+      // the write must still show it. A modified or replaced agent, a missing
+      // one, and a session issued before generations existed are a conflict.
       expectedGeneration: {
         kind: "existing",
-        authorize: sameAgentRowVersion(session.agentVersion),
+        authorize: lockedRowIsAuthoritative(),
+        sessionGeneration: session.agentGeneration,
       },
       withinUnit: (tx, outcome) =>
         appendRequiredAuditOnTransaction(tx, {
@@ -13357,8 +13362,12 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
       );
     }
     if (e instanceof AgentChangedError) {
-      return c.json<ApiResponse>(
-        { ok: false, error: "Agent changed concurrently; restart the import" },
+      return c.json<ApiResponse & { code: "AGENT_GENERATION_CONFLICT" }>(
+        {
+          ok: false,
+          code: "AGENT_GENERATION_CONFLICT",
+          error: "Agent changed since the import session was issued; restart the import",
+        },
         409,
       );
     }

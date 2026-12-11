@@ -424,7 +424,7 @@ export type {
 } from "./vault";
 export {
   AgentChangedError,
-  type AgentRowVersion,
+  type AgentGeneration,
   BackendBindingMismatchError,
   type CustodyUnitOptions,
   type CustodyUnitOutcome,

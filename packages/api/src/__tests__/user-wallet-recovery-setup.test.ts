@@ -468,19 +468,6 @@ describe("user wallet recovery setup", () => {
     expect(await walletRows()).toHaveLength(1);
 
     const { Vault } = await import("@stwd/vault");
-    // The old split: a row-version read, then a separate existence read. A
-    // delete between them made the route pick `absent` and recreate the
-    // wallet. The route must no longer make that first read at all.
-    const originalVersion = Vault.prototype.getAgentRowVersion;
-    let versionReads = 0;
-    Vault.prototype.getAgentRowVersion = async function (...args) {
-      const version = await originalVersion.apply(this, args);
-      if (args[1] === agentId) {
-        versionReads += 1;
-        await getDb().delete(agents).where(eq(agents.id, agentId));
-      }
-      return version;
-    };
     // The single observation: delete the wallet right after the route saw it.
     const originalGetAgent = Vault.prototype.getAgent;
     let observations = 0;
@@ -496,10 +483,8 @@ describe("user wallet recovery setup", () => {
     try {
       response = await (await start(generatePrivateKey()))();
     } finally {
-      Vault.prototype.getAgentRowVersion = originalVersion;
       Vault.prototype.getAgent = originalGetAgent;
     }
-    expect(versionReads).toBe(0);
     expect(observations).toBe(1);
     // The observation saw a wallet; the locked row is gone: conflict.
     expect(response.status).toBe(409);

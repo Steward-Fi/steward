@@ -403,9 +403,14 @@ describe("vault MFA-sensitive actions", () => {
   async function replaceAgentWithIdenticalRow(agentId: string) {
     const [row] = await getDb().select().from(agents).where(eq(agents.id, agentId));
     await getDb().delete(agents).where(eq(agents.id, agentId));
+    // The original generation is supplied on purpose: the database must
+    // override it, so the recreated row cannot impersonate the original.
     await getDb().insert(agents).values(row);
     const [recreated] = await getDb().select().from(agents).where(eq(agents.id, agentId));
-    expect(recreated).toEqual(row);
+    const { generation: recreatedGeneration, ...recreatedColumns } = recreated;
+    const { generation: originalGeneration, ...originalColumns } = row;
+    expect(recreatedColumns).toEqual(originalColumns);
+    expect(recreatedGeneration).toBeGreaterThan(originalGeneration);
     return recreated;
   }
   // Runs `replace` after the route has done all of its own reads and before
@@ -514,9 +519,10 @@ describe("vault MFA-sensitive actions", () => {
     expect(await getDb().select().from(agents).where(eq(agents.id, agentId))).toHaveLength(0);
     expect(await keyRows(agentId)).toEqual({ legacy: [], chain: [], wallets: [] });
 
-    // Locked-first semantics, stated: an UNPROTECTED agent recreated under
-    // the same id is the current target of this single request, authorized
-    // on the locked row, and is written. Nothing read earlier is bound.
+    // Accepted single-request semantics (locked-first): an UNPROTECTED agent
+    // recreated under the same id is the current target of this request,
+    // authorized on the locked row, and is written. Nothing read before the
+    // lock is bound; only the two-request flow binds a generation.
     await seed();
     const replaced = await withChangeBeforeLock(() => replaceAgentWithIdenticalRow(agentId));
     expect(replaced.status).toBe(200);
@@ -538,12 +544,12 @@ describe("vault MFA-sensitive actions", () => {
       routeSource.indexOf('vaultRoutes.post("/:agentId/export"'),
     );
     expect(plaintextRoute).toContain("authorize: lockedRowIsAuthoritative()");
-    expect(plaintextRoute).not.toContain("getAgentRowVersion");
-    expect(plaintextRoute).not.toContain("sameAgentRowVersion");
+    expect(plaintextRoute).not.toContain("getAgentGeneration");
+    expect(plaintextRoute).not.toContain("sessionGeneration");
     await getDb().delete(agents).where(eq(agents.id, agentId));
   });
 
-  it("existing-only POST /import/submit binds the session to the agent row it was issued for (#966)", async () => {
+  it("POST /import/submit binds the session to the agent generation recorded at init (#966)", async () => {
     const token = await sessionToken({ mfaVerifiedAt: Date.now(), mfaMethod: "totp" });
     const agentId = `vault-mfa-session-bound-${Date.now()}`;
     await getDb().insert(agents).values({
@@ -552,6 +558,13 @@ describe("vault MFA-sensitive actions", () => {
       name: "Session bound",
       walletAddress: "0x00000000000000000000000000000000000000d2",
     });
+    const generation = async () =>
+      (
+        await getDb()
+          .select({ generation: agents.generation })
+          .from(agents)
+          .where(eq(agents.id, agentId))
+      )[0]?.generation as number;
     const init = async () => {
       const response = await app.request(`/vault/${agentId}/import/init`, {
         method: "POST",
@@ -577,18 +590,71 @@ describe("vault MFA-sensitive actions", () => {
           }),
         ),
       });
-    // Replaced between init and submit: the session names the old row.
+    const expectConflict = async (response: Response) => {
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({
+        ok: false,
+        code: "AGENT_GENERATION_CONFLICT",
+        error: "Agent changed since the import session was issued; restart the import",
+      });
+      expect(await keyRows(agentId)).toEqual({ legacy: [], chain: [], wallets: [] });
+    };
+
+    // Modified between init and submit (a rename).
+    const renamed = await init();
+    await getDb().update(agents).set({ name: "Renamed after init" }).where(eq(agents.id, agentId));
+    await expectConflict(await submit(renamed));
+
+    // A no-op UPDATE also advances the generation: every writer bumps it.
+    const noop = await init();
+    const beforeNoop = await generation();
+    await getDb().execute(sql`UPDATE agents SET name = name WHERE id = ${agentId}`);
+    expect(await generation()).toBeGreaterThan(beforeNoop);
+    await expectConflict(await submit(noop));
+
+    // Deleted and recreated under the same id with identical columns.
     const stale = await init();
     await replaceAgentWithIdenticalRow(agentId);
-    const refused = await submit(stale);
-    expect(refused.status).toBe(409);
-    expect(await keyRows(agentId)).toEqual({ legacy: [], chain: [], wallets: [] });
+    await expectConflict(await submit(stale));
+
     // Replaced inside the submit request, after its reads and before the lock.
     const racing = await init();
-    const raced = await withReplacementBeforeLock(agentId, () => submit(racing));
-    expect(raced.status).toBe(409);
-    expect(await keyRows(agentId)).toEqual({ legacy: [], chain: [], wallets: [] });
-    // Control: an unreplaced agent imports.
+    await expectConflict(await withReplacementBeforeLock(agentId, () => submit(racing)));
+
+    // A session issued before generations existed carries none: refused.
+    const legacy = await init();
+    const {
+      getImportSessionBackend: backend,
+      encryptImportSessionJson,
+      decryptImportSessionJson,
+    } = await import("../routes/auth");
+    const key = `vault-agent:${legacy.importSessionId}`;
+    const stored = decryptImportSessionJson<Record<string, unknown>>(
+      (await backend().get(key)) as string,
+    );
+    expect(stored.agentGeneration).toBe(await generation());
+    delete stored.agentGeneration;
+    await backend().set(key, encryptImportSessionJson(stored), 60_000);
+    await expectConflict(await submit(legacy));
+
+    // The caller cannot choose the generation: INSERT and UPDATE values are
+    // overridden by the database.
+    const current = await generation();
+    await getDb().execute(sql`UPDATE agents SET generation = 1 WHERE id = ${agentId}`);
+    expect(await generation()).toBeGreaterThan(current);
+    const forgedId = `${agentId}-forged`;
+    await getDb().execute(sql`
+      INSERT INTO agents (id, tenant_id, name, wallet_address, generation)
+      VALUES (${forgedId}, ${TENANT_ID}, 'Forged generation', '0x00000000000000000000000000000000000000d4', 1)
+    `);
+    const [forged] = await getDb()
+      .select({ generation: agents.generation })
+      .from(agents)
+      .where(eq(agents.id, forgedId));
+    expect(forged?.generation).toBeGreaterThan(await generation());
+    await getDb().delete(agents).where(eq(agents.id, forgedId));
+
+    // Control: an unmodified agent imports.
     const accepted = await submit(await init());
     expect(accepted.status).toBe(200);
     expect((await keyRows(agentId)).chain).toHaveLength(1);

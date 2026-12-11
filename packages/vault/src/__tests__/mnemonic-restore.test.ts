@@ -222,30 +222,19 @@ describe("Vault mnemonic restore", () => {
     }
     expect(await getDb().select().from(agents).where(eq(agents.id, agentId))).toHaveLength(0);
 
-    // The restore reads no row version: not in its own body, and not through
-    // the shared lock helper, which reads one only for the two-request
-    // session binding that restore never sets.
+    // The restore binds nothing read before the lock: no generation, no row
+    // version, and nothing written comes from the pre-lock row.
     const source = await Bun.file(new URL("../vault.ts", import.meta.url)).text();
     const restore = source.slice(
       source.indexOf("async restoreAgentFromMnemonic("),
-      source.indexOf("async getAgentRowVersion("),
+      source.indexOf("async getAgentGeneration("),
     );
-    expect(restore).not.toContain("readAgentRowVersion");
-    expect(restore).not.toContain("sessionRowVersion");
-    expect(restore).not.toContain("xmin");
-    // Nothing written by restore comes from the pre-lock row.
+    expect(restore.length).toBeGreaterThan(1000);
+    expect(restore).not.toContain("sessionGeneration");
+    expect(restore).not.toContain("getAgentGeneration");
+    expect(source).not.toContain("xmin");
     const update = restore.slice(restore.indexOf(".update(agents)"));
     expect(update.slice(0, update.indexOf(".where("))).not.toContain("existingAgent");
-    const helper = source.slice(
-      source.indexOf("async function lockTenantAgentForCustody("),
-      source.indexOf("export function linkedTransactionsLockKey("),
-    );
-    const helperRead = helper.indexOf("readAgentRowVersion(");
-    expect(helperRead).toBeGreaterThan(0);
-    expect(helper.indexOf("readAgentRowVersion(", helperRead + 1)).toBe(-1);
-    expect(
-      helper.lastIndexOf("expectedGeneration.sessionRowVersion !== undefined", helperRead),
-    ).toBeGreaterThan(0);
   });
 
   test("restore with platformId omitted keeps a binding committed after the pre-lock read (#966)", async () => {

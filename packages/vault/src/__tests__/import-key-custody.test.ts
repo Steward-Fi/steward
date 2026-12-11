@@ -401,26 +401,24 @@ describe("Vault.importKey custody hardening", () => {
       }),
     ).rejects.toThrow("Agent changed concurrently");
 
-    // Row version binding: the version read from the ORIGINAL row never
-    // matches the identical-looking replacement, with no field compared.
-    const versionNow = await vault.getAgentRowVersion(TENANT_ID, agentId);
-    expect(versionNow).toBeTruthy();
+    // Generation binding: the generation recorded from the ORIGINAL row
+    // never matches the identical-looking replacement, with no field compared.
+    const recorded = await vault.getAgentGeneration(TENANT_ID, agentId);
+    expect(recorded).not.toBeNull();
     const [snapshot] = await getDb().select().from(agents).where(eq(agents.id, agentId));
     await getDb().delete(agents).where(eq(agents.id, agentId));
+    // The old generation is supplied in the INSERT; the database overrides it.
     await getDb().insert(agents).values(snapshot);
-    expect((await getDb().select().from(agents).where(eq(agents.id, agentId)))[0]).toEqual(
-      snapshot,
-    );
-    expect(await vault.getAgentRowVersion(TENANT_ID, agentId)).not.toBe(versionNow);
-    await expect(
-      vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
-        expectedGeneration: {
-          kind: "existing",
-          authorize: () => {},
-          sessionRowVersion: versionNow,
-        },
-      }),
-    ).rejects.toBeInstanceOf(AgentChangedError);
+    const [recreatedRow] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+    expect({ ...recreatedRow, generation: 0 }).toEqual({ ...snapshot, generation: 0 });
+    expect(recreatedRow.generation).toBeGreaterThan(recorded as number);
+    for (const sessionGeneration of [recorded, null]) {
+      await expect(
+        vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
+          expectedGeneration: { kind: "existing", authorize: () => {}, sessionGeneration },
+        }),
+      ).rejects.toBeInstanceOf(AgentChangedError);
+    }
     await getDb()
       .update(agents)
       .set({ ownerUserId: replacementOwner })
@@ -436,39 +434,34 @@ describe("Vault.importKey custody hardening", () => {
     expect(accepted.walletAddress).not.toBe(original.walletAddress);
   });
 
-  test("the row version is read only for the two-request session binding (#966)", async () => {
+  test("no row version (xmin) is read anywhere; the generation is compared only when a session supplies one (#966)", async () => {
     const source = readFileSync(join(import.meta.dir, "..", "vault.ts"), "utf8");
-    // One definition, one locked use guarded by the session property, one
-    // public accessor for the init request. Nothing else may read xmin.
-    expect(source.split("xmin::text").length - 1).toBe(1);
-    const uses = source.split("readAgentRowVersion(").length - 1;
-    expect(uses).toBe(3);
-    const lockedUse = source.indexOf("await readAgentRowVersion(tx, tenantId, agentId)");
-    const guard = source.lastIndexOf(
-      "expectedGeneration.sessionRowVersion !== undefined",
-      lockedUse,
+    expect(source).not.toContain("xmin");
+    expect(source).not.toContain("RowVersion");
+    const helper = source.slice(
+      source.indexOf("async function lockTenantAgentForCustody("),
+      source.indexOf("export function linkedTransactionsLockKey("),
     );
-    expect(guard).toBeGreaterThan(0);
-    expect(lockedUse - guard).toBeLessThan(400);
-    expect(source).not.toContain("sameAgentRowVersion");
+    const compare = helper.indexOf("locked.generation !== recorded");
+    expect(compare).toBeGreaterThan(0);
+    expect(
+      helper.lastIndexOf("expectedGeneration.sessionGeneration !== undefined", compare),
+    ).toBeGreaterThan(0);
 
-    // Behaviour: a single-request existing-only import never reads it.
-    const agentId = "no-version-read-agent";
+    // A single-request existing-only import is authorized on the locked row
+    // and binds no generation.
+    const agentId = "no-generation-binding-agent";
     await vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm");
-    const proto = Vault.prototype as unknown as { getAgentRowVersion: unknown };
-    const executed: string[] = [];
-    const db = getDb() as unknown as { execute: (...args: unknown[]) => unknown };
-    void db;
-    void proto;
+    const authorized: string[] = [];
     await vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
       expectedGeneration: {
         kind: "existing",
         authorize: (locked) => {
-          executed.push(locked.id);
+          authorized.push(locked.id);
         },
       },
     });
-    expect(executed).toEqual([agentId]);
+    expect(authorized).toEqual([agentId]);
   });
 
   test("non-EVM addresses are never case-folded when authorizing a restore (#966)", () => {
