@@ -10,6 +10,8 @@
  * - `trading_session_policy.qnt`     -> `@stwd/trade-sessions` (`checkOrderAllowed`)
  * - `credential_proxy_capability.qnt` -> `@stwd/proxy` + `@stwd/plugin-capabilities` (in-memory PGLite)
  *
+ * - `onchain_protected_signer.qnt` -> real pure signer rules + slice 3 claim reference
+ *
  * State and verdict parity is asserted after EVERY transition.
  *
  * Usage:
@@ -26,7 +28,17 @@ import {
   type CredentialProxyMutant,
   replayCredentialProxyCapability,
 } from "./credential-proxy-capability-adapter";
-import { generateMbtTraces, type ItfTrace, ReplayDivergence } from "./itf";
+import {
+  generateMbtTraces,
+  generateTestWitnessTraces,
+  type ItfTrace,
+  ReplayDivergence,
+} from "./itf";
+import {
+  replaySigner,
+  SIGNER_MUTANTS,
+  type SignerMutant,
+} from "./onchain-protected-signer-adapter";
 import { POLICY_MUTANTS, type PolicyMutant, replayPolicyApproval } from "./policy-approval-adapter";
 import {
   replayTradingSession,
@@ -34,13 +46,19 @@ import {
   type TradingMutant,
 } from "./trading-session-adapter";
 
-export type ReplayMutant = PolicyMutant | TradingMutant | CredentialProxyMutant | AuthMutant;
+export type ReplayMutant =
+  | PolicyMutant
+  | TradingMutant
+  | CredentialProxyMutant
+  | AuthMutant
+  | SignerMutant;
 
 export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...POLICY_MUTANTS,
   ...TRADING_MUTANTS,
   ...CREDENTIAL_PROXY_MUTANTS,
   ...AUTH_MUTANTS,
+  ...SIGNER_MUTANTS,
 ];
 
 export interface ReplaySummary {
@@ -48,7 +66,8 @@ export interface ReplaySummary {
     | "policy_approval_lifecycle"
     | "trading_session_policy"
     | "credential_proxy_capability"
-    | "auth_session_tenant_switch";
+    | "auth_session_tenant_switch"
+    | "onchain_protected_signer";
   readonly seed: string;
   readonly traces: number;
   readonly stepsReplayed: number;
@@ -118,6 +137,7 @@ const REQUIRED_CREDENTIAL_PROXY_OUTCOMES = [
 
 interface TraceCorpus {
   readonly auth: readonly ItfTrace[];
+  readonly signer: readonly ItfTrace[];
   readonly policy: readonly ItfTrace[];
   readonly trading: readonly ItfTrace[];
   readonly credentialProxy: readonly ItfTrace[];
@@ -144,6 +164,10 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         maxSteps: 9,
         step: "enrollmentStep",
       }),
+    ],
+    signer: [
+      ...generateTestWitnessTraces("onchain_protected_signer.qnt"),
+      ...generateMbtTraces({ spec: "onchain_protected_signer.qnt", seed, traces: 40, maxSteps }),
     ],
     policy: generateMbtTraces({
       spec: "policy_approval_lifecycle.qnt",
@@ -279,6 +303,40 @@ export async function replayCorpus(
       outcomes: res.outcomes,
     });
   }
+  if (mutant === "none" || (SIGNER_MUTANTS as readonly string[]).includes(mutant)) {
+    const res = replaySigner(corpus.signer, mutant as SignerMutant);
+    if (mutant === "none")
+      assertCoverage("onchain_protected_signer", res.outcomes, [
+        "below_threshold",
+        "claimed",
+        "committed_without_ack",
+        "failed",
+        "signed",
+        "dispatched",
+        "outcome_unknown",
+        "direct_denied",
+        "expiry_denied",
+        "expired",
+        "rollback",
+        "no_top_level_commit",
+        "locked_digest_mismatch",
+        "PROTECTED_CONFIG_INVALID",
+        "unlinked",
+        "PROTECTED_ADMIN_MISMATCH",
+        "OFFICER_NOT_ELIGIBLE",
+        "OFFICER_SELF_APPROVAL_FORBIDDEN",
+        "OFFICER_DUPLICATE_APPROVAL",
+        "REVIEW_DIGEST_MISMATCH",
+      ]);
+    summaries.push({
+      protocol: "onchain_protected_signer",
+      seed,
+      traces: corpus.signer.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
   return summaries;
 }
 
@@ -323,7 +381,7 @@ async function main(): Promise<number> {
     const summaries = await replayCorpus(corpus, "none", seed);
     for (const s of summaries) {
       console.log(
-        `[itf-replay] ${s.protocol}: ${String(s.traces)} traces, ${String(s.stepsReplayed)} steps replayed against real code, parity OK`,
+        `[itf-replay] ${s.protocol}: ${String(s.traces)} traces, ${String(s.stepsReplayed)} steps replayed${s.protocol === "onchain_protected_signer" ? " against real signer rules + reference coordinator" : " against real code"}, parity OK`,
       );
     }
     return 0;

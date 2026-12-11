@@ -180,6 +180,7 @@ const INVARIANTS_INPUTS = [
 ];
 const REPLAYED_SOURCES = [
   "packages/auth/src/**/*.ts",
+  "packages/vault/src/protected-signer.ts",
   "packages/policy-engine/src/**/*.ts",
   "packages/shared/src/**/*.ts",
   "packages/trade-sessions/src/**/*.ts",

@@ -8,6 +8,9 @@
 module onchain_protected_signer {
   type Vote = { user: int, digest: int }
   type Row = { queue: str, tx: str, votes: Set[Vote], consumed: bool }
+  // -1 for a non-human proposer. Worker handles remain distinct even for aliases of one user.
+  var maker: int
+  var verdict: str
   var row: Row
   var cfg: { officers: Set[int], threshold: int, chain: int, admin: int, separated: bool }
   // Worker id, or -1. Only the worker observing commit owns the capability.
@@ -16,6 +19,8 @@ module onchain_protected_signer {
   var claims: int
   var uses: int
   var calls: int
+  var priorCalls: int
+  var priorPrepared: int
   var sealedVotes: Set[Vote]
   var unknownCalls: int
   // Action inputs (also present on deterministic witness ITFs without MBT metadata).
@@ -25,45 +30,58 @@ module onchain_protected_signer {
   pure def pinned(chain: int): int = if (chain == 1) 11 else 22
   pure def ballot(user: int, digest: int): Vote = { user: user, digest: digest }
   pure def pool(m: int): Set[int] = if (m == 1) Set(0, 2, 3) else Set(0, 1, 2, 3)
-  // Fixed proposer user 0. Digest 1 denotes the locked review payload, 2 a different payload.
+  // Digest 1 denotes the locked review payload, 2 a different payload.
   def binding(vs: Set[Vote]): Set[int] = vs.filter(v => cfg.officers.contains(v.user)
-    and v.user != 0 and v.digest == 1).map(v => v.user)
+    and v.user != maker and v.digest == 1).map(v => v.user)
 
-  action beginRow(m: int, chain: int, admin: int, separated: bool, legacy: bool, stale: bool): bool = all {
+  action beginRow(m: int, chain: int, admin: int, separated: bool, legacy: bool, stale: bool, proposer: int): bool = all {
+    maker' = proposer, verdict' = "init",
     cfg' = { officers: pool(m), threshold: m, chain: chain, admin: admin, separated: separated },
     row' = { queue: if (legacy) "approved" else "pending", tx: "pending",
       votes: if (legacy) Set(ballot(2,1), ballot(3,1)) else if (stale) Set(ballot(3,2)) else Set(), consumed: false },
-    permit' = -1, prepared' = -1, claims' = 0, uses' = 0, calls' = 0,
+    permit' = -1, prepared' = -1, claims' = 0, uses' = 0, calls' = 0, priorCalls' = 0, priorPrepared' = -1,
     sealedVotes' = Set(), unknownCalls' = -1, event' = cmd("init", -1, 0),
   }
   action start(m: int, chain: int, admin: int, separated: bool, legacy: bool): bool =
-    beginRow(m, chain, admin, separated, legacy, false)
+    beginRow(m, chain, admin, separated, legacy, false, 0)
   action init = {
-    nondet m = Set(1, 2, 3).oneOf()
+    nondet m = Set(1, 2, 3, 5).oneOf()
     nondet chain = Set(1, 2).oneOf()
     nondet admin = Set(11,22).oneOf()
     nondet separate = Set(true, false).oneOf()
     nondet legacy = Set(true, false).oneOf()
     nondet stale = Set(true, false).oneOf()
-    beginRow(m, chain, admin, separate, legacy, stale)
+    nondet proposer = Set(0,-1).oneOf()
+    beginRow(m, chain, admin, separate, legacy, stale, proposer)
   }
 
   // A failed nonce/audit or missing commit rolls back the ENTIRE vote (abortVote).
-  // A lost acknowledgement after commit is covered by unknown without dispatch.
+  // A lost acknowledgement commits a deciding vote without releasing its permit.
   action vote(op: str, actor: int, digest: int): bool = {
     val user = actor / 2
     val votes = row.votes.union(Set(ballot(user,digest)))
     val quorum = binding(votes).size() >= cfg.threshold
-    val valid = row.queue == "pending" and not(row.consumed) and row.tx == "pending"
-      and cfg.admin == pinned(cfg.chain) and cfg.officers.contains(user) and user != 0
-      and not(row.votes.exists(v => v.user == user)) and digest == 1
-      and op == "vote" and (not(quorum) or cfg.separated)
-    val won = valid and quorum
+    val result = if (row.queue != "pending" or row.consumed or row.tx != "pending") "closed"
+      else if (cfg.threshold > cfg.officers.size()) "PROTECTED_CONFIG_INVALID"
+      else if (op == "foreignTenant") "unlinked"
+      else if (cfg.admin != pinned(cfg.chain)) "PROTECTED_ADMIN_MISMATCH"
+      else if (op == "changedPayload") "locked_digest_mismatch"
+      else if (not(cfg.officers.contains(user))) "OFFICER_NOT_ELIGIBLE"
+      else if (user == maker) "OFFICER_SELF_APPROVAL_FORBIDDEN"
+      else if (row.votes.exists(v => v.user == user)) "OFFICER_DUPLICATE_APPROVAL"
+      else if (digest != 1) "REVIEW_DIGEST_MISMATCH"
+      else if (op == "abortVote") "rollback"
+      else if (quorum and not(cfg.separated)) "no_top_level_commit"
+      else if (quorum and op == "lostAck") "committed_without_ack"
+      else if (quorum) "claimed" else "below_threshold"
+    val won = result == "claimed" or result == "committed_without_ack"
+    val valid = won or result == "below_threshold"
     all {
+      priorCalls' = calls, priorPrepared' = prepared, maker' = maker, verdict' = result,
       row' = if (won) { ...row, votes: votes, queue: "approved", consumed: true }
         else if (valid) { ...row, votes: votes } else row,
       claims' = if (won) claims + 1 else claims,
-      permit' = if (won) actor else permit,
+      permit' = if (result == "claimed") actor else permit,
       sealedVotes' = if (won) votes else sealedVotes,
       cfg' = cfg, prepared' = prepared, calls' = calls, uses' = uses,
       unknownCalls' = unknownCalls, event' = cmd(op, actor, digest),
@@ -76,11 +94,17 @@ module onchain_protected_signer {
     val take = live and op == "take" and permit == actor
     val ready = live and prepared == actor
     val send = ready and op == "dispatch"
-    val refuse = ready and op == "refuse"
+    val refuse = ready and (op == "refuse" or op == "changedBinding")
     val unknown = live and op == "unknown"
     val success = live and calls == 1 and op == "success"
     val expire = not(row.consumed) and row.tx == "pending" and op == "expire"
     all {
+      priorCalls' = calls, priorPrepared' = prepared, maker' = maker,
+      verdict' = if (take) "taken" else if (send) "dispatched" else if (refuse) "failed"
+        else if (success) "signed" else if (unknown) "outcome_unknown" else if (expire) "expired"
+        else if (op == "expire") "expiry_denied" else if (op == "take") "permit_denied"
+        else if (Set("refuse","changedBinding","dispatch").contains(op)) "not_prepared"
+        else if (Set("success","unknown").contains(op)) "completion_denied" else "direct_denied",
       row' = if (unknown) { ...row, tx: "outcome_unknown" }
         else if (success) { ...row, tx: "signed" }
         else if (refuse) { ...row, tx: "failed" }
@@ -96,20 +120,22 @@ module onchain_protected_signer {
   action step = {
     nondet actor = 0.to(9).oneOf()
     nondet digest = Set(1,2).oneOf()
-    nondet op = Set("take","dispatch","refuse","unknown","success","expire","directTx","typedData","message").oneOf()
-    any { vote("vote",actor,digest), vote("abortVote",actor,digest), vote("changedPayload",actor,digest), effect(op,actor) }
+    nondet op = Set("take","dispatch","refuse","unknown","success","expire","directTx","typedData","message","recoverById","changedBinding").oneOf()
+    any { vote("vote",actor,digest), vote("abortVote",actor,digest), vote("changedPayload",actor,digest), vote("foreignTenant",actor,digest), vote("lostAck",actor,digest), effect(op,actor) }
   }
 
   val soleWinner = claims <= 1 and (row.consumed == (claims == 1))
   val spentQuorum = row.consumed implies (row.votes == sealedVotes and row.queue == "approved"
-    and binding(row.votes).size() >= cfg.threshold and cfg.admin == pinned(cfg.chain))
+    and cfg.threshold <= cfg.officers.size() and binding(row.votes).size() >= cfg.threshold and cfg.admin == pinned(cfg.chain))
   val authorizedDispatch = calls <= uses and uses <= claims and
     (permit >= 0 implies (row.consumed and uses == 0)) and
     (prepared >= 0 implies (uses == 1 and permit == -1 and calls == 0))
+  val noDirectSigning = calls > priorCalls implies (event.op == "dispatch" and
+    priorPrepared == event.actor and priorPrepared >= 0 and row.consumed and cfg.separated)
   val unknownTerminal = unknownCalls >= 0 implies (row.tx == "outcome_unknown" and
     calls == unknownCalls and permit == -1 and prepared == -1)
   val durableBoundary = not(cfg.separated) implies (claims == 0 and calls == 0)
-  val inv = soleWinner and spentQuorum and authorizedDispatch and unknownTerminal and durableBoundary
+  val inv = soleWinner and spentQuorum and authorizedDispatch and noDirectSigning and unknownTerminal and durableBoundary
 
   action fresh = start(2,1,11,true,false)
   action first = vote("vote",2,1)
@@ -122,8 +148,12 @@ module onchain_protected_signer {
   run timeoutReachableTest = fresh.then(first).then(decide).then(effect("take",4)).then(effect("dispatch",4))
     .then(effect("unknown",4)).then(effect("take",4)).then(effect("dispatch",4)).then(effect("success",4))
     .expect(row.tx == "outcome_unknown" and calls == 1 and inv)
-  run lostAckRejectTest = fresh.then(first).then(decide).then(effect("unknown",4)).then(effect("take",4)).then(effect("dispatch",4))
+  run lostAckRejectTest = fresh.then(first).then(vote("lostAck",4,1))
+    .expect(row.consumed and permit == -1 and inv).then(effect("take",4)).then(effect("unknown",4)).then(effect("take",4)).then(effect("dispatch",4))
     .expect(row.tx == "outcome_unknown" and calls == 0 and inv)
+  run crashAfterClaimRejectTest = fresh.then(first).then(decide).then(effect("unknown",4))
+    .then(decide).then(effect("recoverById",4)).then(effect("dispatch",4))
+    .expect(row.consumed and row.tx == "outcome_unknown" and calls == 0 and inv)
   run officerRejectTest = fresh.then(vote("vote",1,1)).then(vote("vote",8,1)).then(vote("vote",2,2))
     .expect(row.votes == Set() and inv).then(first).then(vote("vote",3,1)).then(vote("abortVote",4,1)).then(vote("changedPayload",4,1))
     .expect(row.votes == Set(ballot(1,1)) and not(row.consumed) and inv)
@@ -139,9 +169,18 @@ module onchain_protected_signer {
   run embeddedRejectTest = start(2,1,11,false,false).then(first).then(decide).then(effect("directTx",4))
     .expect(row.votes == Set(ballot(1,1)) and permit == -1 and calls == 0 and inv)
   run pinRejectTest = start(1,2,11,true,false).then(decide).expect(row.votes == Set() and inv)
-  run staleVotesReachableTest = beginRow(2,1,11,true,false,true).then(first)
+  run staleVotesReachableTest = beginRow(2,1,11,true,false,true,0).then(first)
     .expect(row.votes.size() == 2 and not(row.consumed) and inv).then(decide)
     .expect(row.consumed and binding(row.votes).size() == 2 and inv)
+  run nonHumanMakerReachableTest = beginRow(1,1,11,true,false,false,-1).then(vote("vote",0,1))
+    .expect(permit == 0 and row.consumed and inv)
+  run malformedConfigRejectTest = start(5,1,11,true,false).then(first)
+    .expect(verdict == "PROTECTED_CONFIG_INVALID" and row.votes == Set() and inv)
+  run scopeRejectTest = fresh.then(first).then(vote("foreignTenant",4,1))
+    .expect(verdict == "unlinked" and not(row.consumed) and inv).then(decide)
+    .then(effect("recoverById",4)).expect(verdict == "direct_denied" and calls == 0 and inv)
+    .then(effect("take",4)).then(effect("changedBinding",4)).then(effect("dispatch",4))
+    .expect(row.tx == "failed" and calls == 0 and inv)
   run configuredReachableTest = start(1,2,22,true,false).then(first).expect(row.votes == Set() and inv)
     .then(decide).expect(row.consumed and row.votes.size() == 1 and inv)
 }
