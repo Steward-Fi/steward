@@ -2221,6 +2221,11 @@ agentRoutes.delete("/:agentId", async (c) => {
       resourceId: agentId,
       metadata: {},
     });
+    // Token revocation is not transactional: it runs after the authorization
+    // audit was appended and before the completion audit. A failed
+    // authorization audit refuses the request before any revocation
+    // (SEC-209); a failed completion audit rolls the deletion back and leaves
+    // the revocation in force. Every database lock precedes both appends (#966).
     const deletion = await deleteAgentAuthority({
       tenantId,
       agentId,
@@ -2228,8 +2233,10 @@ agentRoutes.delete("/:agentId", async (c) => {
       completionAudit,
       beforeDelete: async () => {
         issuedBefore = Math.floor(Date.now() / 1000);
-        await revocationStore.revokeAgentTokens(agentId, issuedBefore);
         completionAudit.metadata = { revokedAgentTokensIssuedBefore: issuedBefore };
+      },
+      afterAuthorizationAudit: async () => {
+        await revocationStore.revokeAgentTokens(agentId, issuedBefore);
       },
     });
 

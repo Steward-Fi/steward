@@ -361,7 +361,9 @@ export type QueueOrderedAudit = (event: AuditEventInput) => Promise<void>;
  *     only buffers, so no statement of `mutate` can run after an append;
  *  3. appends the queued events and then the events `completionAudit` derives
  *     from the mutation result LAST, taking the tenant audit chain (class 10)
- *     on the same handle.
+ *     on the same handle;
+ *  `afterQueuedAudit`, if given, runs between the queued and the completion
+ *  events, for side effects that need the authorization evidence first.
  * A refusal that `mutate` RETURNS keeps its queued attempt evidence; a
  * failure that throws, including a failed append, rolls the whole unit back.
  * When the unit is a savepoint of a request transaction the checker's
@@ -372,6 +374,11 @@ export async function withOrderedMutation<T>(
   plan: OrderedLockPlan,
   mutate: (tx: OrderedTx, locks: OrderedLocks, queueAudit: QueueOrderedAudit) => Promise<T>,
   completionAudit?: OrderedCompletionAudit<T>,
+  /** Non-transactional side effect that may only happen once the queued
+   * (authorization) evidence is written, for example token revocation. Runs
+   * after the queued events were appended and before the completion events;
+   * it must not take database locks. A throw rolls the unit back. */
+  afterQueuedAudit?: (result: T) => Promise<void>,
 ): Promise<T> {
   let unwind: (() => void) | undefined;
   try {
@@ -387,15 +394,14 @@ export async function withOrderedMutation<T>(
       });
       sealed = true;
       const completion = completionAudit?.(result, locks);
-      const events = [
-        ...queued,
-        ...(completion
-          ? Array.isArray(completion)
-            ? (completion as readonly AuditEventInput[])
-            : [completion as AuditEventInput]
-          : []),
-      ];
-      for (const event of events) await appendRequiredAudit(event);
+      const completionEvents: readonly AuditEventInput[] = completion
+        ? Array.isArray(completion)
+          ? (completion as readonly AuditEventInput[])
+          : [completion as AuditEventInput]
+        : [];
+      for (const event of queued) await appendRequiredAudit(event);
+      await afterQueuedAudit?.(result);
+      for (const event of completionEvents) await appendRequiredAudit(event);
       return result;
     });
   } catch (error) {

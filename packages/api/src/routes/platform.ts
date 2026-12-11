@@ -3012,9 +3012,14 @@ platform.delete("/tenants/:id/agents/:agentId", async (c) => {
     agentId,
     authorizationAudit,
     completionAudit,
+    // Revocation is not transactional: it runs after the authorization audit
+    // and before the completion audit, after every database lock (#966).
     beforeDelete: async () => {
-      issuedBefore = await revocationStore.revokeAgentTokens(agentId);
+      issuedBefore = Math.floor(Date.now() / 1000);
       completionAudit.metadata = { revokedAgentTokensIssuedBefore: issuedBefore };
+    },
+    afterAuthorizationAudit: async () => {
+      await revocationStore.revokeAgentTokens(agentId, issuedBefore);
     },
   });
   if (deletion === "blocked_by_upstream_lease") {

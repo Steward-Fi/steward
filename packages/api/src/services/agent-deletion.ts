@@ -37,6 +37,12 @@ interface DeleteAgentAuthorityInput {
   tenantId: string;
   agentId: string;
   authorizationAudit?: AuditEventInput;
+  /** Runs for a successful deletion after the authorization audit was
+   * appended and before the completion audit. Use it for non-transactional
+   * effects such as token revocation: a failed authorization audit never
+   * leaves them behind, and they stay in force if completion then fails.
+   * It must not take database locks. */
+  afterAuthorizationAudit?: () => Promise<void>;
   completionAudit: AuditEventInput;
   beforeDelete?: () => Promise<void>;
 }
@@ -121,8 +127,11 @@ export async function deleteAgentAuthority(
       agentRows: { ids: [agentId], mode: "update" },
       linkedTransactionsOf: [agentId],
     },
-    async (txOrdered, locks): Promise<AgentDeletionResult> => {
+    async (txOrdered, locks, queueAudit): Promise<AgentDeletionResult> => {
       const tx = txOrdered as unknown as ReturnType<typeof getDb>;
+      // Authorization evidence is queued for every outcome and appended
+      // after the mutation, before the completion audit.
+      for (const event of authorizationEvents()) await queueAudit(event);
       // A refused authorized request still leaves its attempt evidence; it is
       // appended by the completion step, after every lock of this unit.
       const refuse = async (reason: Exclude<AgentDeletionResult, "deleted">) => reason;
@@ -331,9 +340,9 @@ export async function deleteAgentAuthority(
       if (removedAgents.length !== 1) throw new Error("Agent changed concurrently");
       return "deleted";
     },
-    (result) =>
-      result === "deleted"
-        ? [...authorizationEvents(), input.completionAudit]
-        : authorizationEvents(),
+    (result) => (result === "deleted" ? input.completionAudit : null),
+    async (result) => {
+      if (result === "deleted") await input.afterAuthorizationAudit?.();
+    },
   );
 }
