@@ -3,6 +3,7 @@ import {
   agents,
   agentWallets,
   createDb,
+  custodyLockKey,
   encryptedChainKeys,
   encryptedKeys,
   getDatabaseDriver,
@@ -685,9 +686,8 @@ export function custodyTransitionLockKey(
   venue: string | null,
 ): string {
   // JSON array encoding preserves tuple boundaries even when operator-defined
-  // ids/venues contain colons. Include tenant identity explicitly rather than
-  // relying on the current globally-unique agent-id schema forever.
-  return JSON.stringify(["vault-custody-v1", tenantId, agentId, chainFamily, venue]);
+  // ids/venues contain colons. The shared lock-order module owns the encoding.
+  return custodyLockKey(tenantId, agentId, chainFamily, venue);
 }
 
 /**

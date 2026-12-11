@@ -48,6 +48,20 @@ export {
   withTenantTransactionDatabase,
   withTenantTransactionDatabaseDeadline,
 } from "./client";
+export {
+  agentAuthorityLockKey,
+  type CustodyTuple,
+  custodyLockKey,
+  LockClass,
+  LockOrderViolation,
+  lockAgentAuthorities,
+  lockCustodyTuples,
+  lockTenantDeletionFence,
+  noteLockAcquisition,
+  noteRowLock,
+  sortCustodyTuples,
+  withOrderedAuditedTransaction,
+} from "./lock-order";
 export { runMigrations } from "./migrate";
 export {
   assessMigrationLedger,
