@@ -3,16 +3,19 @@ import {
   digitalAssetAccountWalletLifecycles,
   digitalAssetAccountWallets,
   getDb,
+  hasTenantTransactionDatabase,
   LockClass,
   lockAgentAuthorities,
   lockTenantDeletionFence,
   noteRowLock,
+  runInLockOrderScope,
+  withIndependentDatabase,
   withOrderedAuditedTransaction,
 } from "@stwd/db";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { and, asc, eq, inArray, lte, sql } from "drizzle-orm";
 
-import { runInternalJobForEachTenant } from "./tenant-job";
+import { internalJobTenantIds, runInternalJobForTenant } from "./tenant-job";
 
 const DEFAULT_SWEEP_INTERVAL_MS = 15_000;
 const DEFAULT_SWEEP_BATCH_SIZE = 25;
@@ -298,29 +301,60 @@ export async function retireStagedAccountWallets(stagedWallets: StagedAccountWal
   }
 }
 
+const RECOVERY_JOB = "account-wallet-lifecycle-recovery";
+
+/**
+ * Run one recovery step in its own committed tenant job transaction. From the
+ * scheduler there is no ambient transaction and this is the job boundary.
+ * Called from an authenticated request, the step leaves the request
+ * transaction for an independent job transaction, so its chain append is
+ * never held by the request across the route's later locks. Embedded PGlite
+ * has one connection and no real locks; inside a request it runs inline
+ * under a separate lock-order scope.
+ */
+function runRecoveryUnit<T>(tenantId: string, step: () => Promise<T>): Promise<T> {
+  if (!hasTenantTransactionDatabase()) {
+    return runInternalJobForTenant(tenantId, RECOVERY_JOB, step);
+  }
+  if (accountWalletLifecycleUsesPglite()) return runInLockOrderScope(step);
+  return withIndependentDatabase(() => runInternalJobForTenant(tenantId, RECOVERY_JOB, step));
+}
+
+/**
+ * Recover one tenant's stale lifecycles. Every candidate is reconciled in its
+ * OWN tenant job transaction (#966): candidate A's locks and its audit chain
+ * append are committed and released before candidate B requests a different
+ * agent authority, so one sweep never holds the chain across a later domain
+ * lock. The candidate list is read in a separate short job transaction. A
+ * candidate that fails is left for the next sweep and does not abort the rest.
+ *
+ * Call this outside any tenant transaction; it owns the job boundary.
+ */
 export async function recoverStaleAccountWalletLifecyclesForTenant(
   tenantId: string,
   options?: { limit?: number; now?: Date },
 ): Promise<AccountWalletLifecycleRecoveryResult> {
   const limit = Math.max(1, Math.min(options?.limit ?? DEFAULT_SWEEP_BATCH_SIZE, 100));
   const now = options?.now ?? new Date();
-  const candidates = await getDb()
-    .select({ id: digitalAssetAccountWalletLifecycles.id })
-    .from(digitalAssetAccountWalletLifecycles)
-    .where(
-      and(
-        eq(digitalAssetAccountWalletLifecycles.tenantId, tenantId),
-        inArray(digitalAssetAccountWalletLifecycles.state, [
-          "staging",
-          "provisioned",
-          "recoverable",
-          "retiring",
-        ]),
-        lte(digitalAssetAccountWalletLifecycles.leaseExpiresAt, now),
-      ),
-    )
-    .orderBy(asc(digitalAssetAccountWalletLifecycles.leaseExpiresAt))
-    .limit(limit + 1);
+  const candidates = await runRecoveryUnit(tenantId, () =>
+    getDb()
+      .select({ id: digitalAssetAccountWalletLifecycles.id })
+      .from(digitalAssetAccountWalletLifecycles)
+      .where(
+        and(
+          eq(digitalAssetAccountWalletLifecycles.tenantId, tenantId),
+          inArray(digitalAssetAccountWalletLifecycles.state, [
+            "staging",
+            "provisioned",
+            "recoverable",
+            "retiring",
+          ]),
+          lte(digitalAssetAccountWalletLifecycles.leaseExpiresAt, now),
+        ),
+      )
+      .orderBy(asc(digitalAssetAccountWalletLifecycles.leaseExpiresAt))
+      .limit(limit + 1),
+  );
   const result: AccountWalletLifecycleRecoveryResult = {
     processed: 0,
     adopted: 0,
@@ -329,7 +363,21 @@ export async function recoverStaleAccountWalletLifecyclesForTenant(
     remaining: candidates.length > limit,
   };
   for (const candidate of candidates.slice(0, limit)) {
-    const outcome = await reconcileLifecycle({ tenantId, lifecycleId: candidate.id, now });
+    let outcome: Awaited<ReturnType<typeof reconcileLifecycle>>;
+    try {
+      outcome = await runRecoveryUnit(tenantId, () =>
+        reconcileLifecycle({ tenantId, lifecycleId: candidate.id, now }),
+      );
+    } catch (error) {
+      // This candidate's transaction rolled back alone; later candidates
+      // still run and the lease makes it claimable again on the next sweep.
+      console.error(
+        "[account-wallet-lifecycle] candidate recovery deferred to the next sweep",
+        redactedThrownDiagnostics(error),
+      );
+      result.remaining = true;
+      continue;
+    }
     if (outcome === "skipped") continue;
     result.processed += 1;
     result[outcome] += 1;
@@ -338,11 +386,12 @@ export async function recoverStaleAccountWalletLifecyclesForTenant(
 }
 
 export async function runAccountWalletLifecycleRecoverySweep() {
-  const results = await runInternalJobForEachTenant(
-    "account-wallet-lifecycle-recovery",
-    (tenantId) => recoverStaleAccountWalletLifecyclesForTenant(tenantId),
-  );
-  return results.map(({ value }) => value);
+  const results: AccountWalletLifecycleRecoveryResult[] = [];
+  // Sequential by tenant and by candidate: one short transaction at a time.
+  for (const tenantId of await internalJobTenantIds()) {
+    results.push(await recoverStaleAccountWalletLifecyclesForTenant(tenantId));
+  }
+  return results;
 }
 
 export function startAccountWalletLifecycleRecoveryScheduler(options?: {

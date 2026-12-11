@@ -1,9 +1,10 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import {
   __resetAuditHmacKeyCacheForTests,
   agents,
   auditEvents,
   closeDb,
+  currentTenantTransactionScope,
   digitalAssetAccountWalletLifecycles,
   getDb,
   tenants,
@@ -184,6 +185,125 @@ describe("configured account wallet durable recovery", () => {
     expect(byId.get(protectedLifecycle)?.state).toBe("recoverable");
     // Backoff: the protected lifecycle is not immediately reclaimable.
     expect(byId.get(protectedLifecycle)!.leaseExpiresAt.getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it("commits each candidate in its own tenant job transaction through the real job boundary (#966)", async () => {
+    const vault = getConfiguredVault();
+    const seeded: Array<{ lifecycleId: string; walletAgentId: string }> = [];
+    for (const age of [180_000, 120_000, 60_000]) {
+      const lifecycleId = crypto.randomUUID();
+      const walletAgentId = `per-candidate-${age}-${Date.now()}`;
+      seeded.push({ lifecycleId, walletAgentId });
+      await getDb()
+        .insert(digitalAssetAccountWalletLifecycles)
+        .values({
+          id: lifecycleId,
+          tenantId: TENANT_ID,
+          accountId: `account-${walletAgentId}`,
+          walletAgentId,
+          chainFamily: "evm",
+          state: "staging",
+          ownerToken: crypto.randomUUID(),
+          leaseExpiresAt: new Date(Date.now() - age),
+        });
+      await vault.createAgent(
+        TENANT_ID,
+        walletAgentId,
+        walletAgentId,
+        `account-provision:${lifecycleId}`,
+        "evm",
+      );
+    }
+    // The middle candidate cannot be retired: its authority no longer matches
+    // and its retirement throws inside its own transaction.
+    const jobModule = await import("../services/tenant-job");
+    const realJob = jobModule.runInternalJobForTenant;
+    const scopes: object[] = [];
+    let failNext = false;
+    const job = spyOn(jobModule, "runInternalJobForTenant").mockImplementation(((
+      tenantId: string,
+      name: string,
+      callback: () => Promise<unknown>,
+    ) =>
+      realJob(tenantId, name, async () => {
+        // The REAL job boundary is active here: one tenant transaction scope
+        // per call. Record its identity to prove the candidates do not share.
+        const scope = currentTenantTransactionScope();
+        expect(scope).toBeDefined();
+        scopes.push(scope as object);
+        const value = await callback();
+        if (scopes.length === 3 && !failNext) {
+          failNext = true;
+          // Second candidate: fail after its writes so its unit rolls back.
+          throw new Error("injected candidate failure");
+        }
+        return value;
+      })) as typeof jobModule.runInternalJobForTenant);
+    let result: Awaited<ReturnType<typeof recoverStaleAccountWalletLifecyclesForTenant>>;
+    try {
+      result = await recoverStaleAccountWalletLifecyclesForTenant(TENANT_ID);
+    } finally {
+      job.mockRestore();
+    }
+    // One listing transaction plus one per candidate, all distinct.
+    expect(scopes).toHaveLength(4);
+    expect(new Set(scopes).size).toBe(4);
+    // The failed candidate rolled back alone; the others committed.
+    expect(result).toMatchObject({ processed: 2, retired: 2, remaining: true });
+    const states = await getDb()
+      .select({
+        id: digitalAssetAccountWalletLifecycles.id,
+        state: digitalAssetAccountWalletLifecycles.state,
+      })
+      .from(digitalAssetAccountWalletLifecycles)
+      .where(
+        inArray(
+          digitalAssetAccountWalletLifecycles.id,
+          seeded.map((row) => row.lifecycleId),
+        ),
+      );
+    const byId = new Map(states.map((row) => [row.id, row.state]));
+    expect(byId.get(seeded[0].lifecycleId)).toBe("retired");
+    expect(byId.get(seeded[1].lifecycleId)).toBe("staging");
+    expect(byId.get(seeded[2].lifecycleId)).toBe("retired");
+    const remainingAgents = await getDb()
+      .select({ id: agents.id })
+      .from(agents)
+      .where(
+        inArray(
+          agents.id,
+          seeded.map((row) => row.walletAgentId),
+        ),
+      );
+    expect(remainingAgents.map((row) => row.id)).toEqual([seeded[1].walletAgentId]);
+    // The next sweep picks the rolled-back candidate up again.
+    const second = await recoverStaleAccountWalletLifecyclesForTenant(TENANT_ID);
+    expect(second).toMatchObject({ retired: 1 });
+  });
+
+  it("rejects the old shape: two candidates in ONE tenant job transaction violate the lock order (#966)", async () => {
+    const { runInternalJobForTenant } = await import("../services/tenant-job");
+    const { lockAgentAuthorities, withOrderedAuditedTransaction, LockOrderViolation } =
+      await import("@stwd/db");
+    const candidate = (agentId: string) =>
+      withOrderedAuditedTransaction(TENANT_ID, async (tx, append) => {
+        await lockAgentAuthorities(tx as never, TENANT_ID, [agentId]);
+        await append({
+          tenantId: TENANT_ID,
+          actorType: "system",
+          actorId: "account-wallet-lifecycle-recovery",
+          action: "account.wallet_provision.retire",
+          resourceType: "wallet",
+          resourceId: agentId,
+          metadata: {},
+        });
+      });
+    await expect(
+      runInternalJobForTenant(TENANT_ID, "account-wallet-lifecycle-recovery", async () => {
+        await candidate("old-shape-a");
+        await candidate("old-shape-b");
+      }),
+    ).rejects.toBeInstanceOf(LockOrderViolation);
   });
 
   it("persists a failed inline retirement for the autonomous recovery consumer", async () => {
