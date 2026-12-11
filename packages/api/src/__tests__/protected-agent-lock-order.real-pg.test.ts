@@ -16,7 +16,7 @@ import { sql } from "drizzle-orm";
 import { generatePrivateKey } from "viem/accounts";
 import { deleteAgentAuthority } from "../services/agent-deletion";
 import { applyProtectedAgentPosture } from "../services/protected-agent-creation";
-import { fixtureSecrets, redactedTail } from "./pg-output-redaction";
+import { fixtureSecrets, redactedTail, runSecretStatement } from "./pg-output-redaction";
 
 const source = process.env.DATABASE_URL;
 if (
@@ -182,7 +182,9 @@ describe("protected agent canonical lock order (#966 slice 2)", () => {
     );
     await operator("rls-bootstrap", isolatedUrl.href);
     for (const role of [roles.app, roles.platform, roles.migration]) {
-      await control.unsafe(`alter role ${role} password '${passwords[role]}'`);
+      await runSecretStatement(`alter role ${role} password`, () =>
+        control.unsafe(`alter role ${role} password '${passwords[role]}'`),
+      );
     }
     await operator("rls-prepare-personal-lifecycle", isolatedUrl.href);
     await migrate(
