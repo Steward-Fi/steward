@@ -90,7 +90,7 @@ Limits: the checker sees annotated acquisitions only. It does not see raw SQL ou
 | Claim reservation (independent deferred unit, bound to the personal tenant) | 3 target tenant KEY SHARE, 5 target authority, 7 source agent UPDATE then target agent INSERT, 9 lifecycle and freeze rows, 10 authorization. Resume: 3, 5, 9 lifecycle lease, no append. OPEN: see S2b-1 for the cross-tenant source read |
 | Claim imports | vault unit: 3, 5, 6 sorted (both families), 7 target and source in ascending id order, 8 linked transactions of the source, keys, 9 lifecycle advance |
 | Claim adoption and retirement | 7 source agent, 8 its linked transactions, 9 lifecycle, policies and freeze, 7 source DELETE under the held row lock, 10 completion |
-| Key import (HTTP) | preflight committed separately; vault unit: 3, 5, 6, 7 locked-first: required to exist (404) and unprotected (403) on the locked row, keys, 10 completion with `walletAddress`. The two-request encrypted submit is disabled by default (409) pending a generation id; see below |
+| Key import (HTTP) | preflight committed separately; vault unit: 3, 5, 6, 7 locked-first: required to exist (404) and unprotected (403) on the locked row, keys, 10 completion with `walletAddress`. The two-request encrypted submit additionally requires the locked row to show the generation recorded at init (409 `AGENT_GENERATION_CONFLICT`); see below |
 | User wallet key import | one observation decides existing or absent; existing must still exist under the lock (409 otherwise), absent refuses if a row appeared (409); defaults inside the unit |
 | Recovery setup (create) | preflight committed separately; vault unit: 3, 5, 6 sorted, 7 insert, keys, defaults, 10 completion |
 | Mnemonic restore | preflight committed separately; vault unit: 3, 5, 6 sorted, 7 with posture, then authorization of type, EVM identity and platform binding against the locked row (the locked read is authoritative; the UPDATE writes only the derived address and, when supplied, the caller's platform binding, never a value from the pre-lock read), keys, defaults, 10 completion with `restoredExisting` |
@@ -112,46 +112,24 @@ Callers:
 
 Stated consequence: in a single request, an unprotected agent recreated under the same id before the lock is the current target and is written to if it passes the same authorization. That is the locked-first contract; it does not pin an incarnation.
 
-### Two-request encrypted import: submit DISABLED by default, pending generation id
+### Single-request replacement: ACCEPTED locked-first semantics (Sol, 2026-12-11 16:2xZ)
 
-`POST /vault/:agentId/import/init` issues a session and `POST /vault/:agentId/import/submit` consumes it later. Submit must refuse an agent replaced after init, and that needs an incarnation id the schema does not have. Review ruled that the PostgreSQL row version (`xmin`) is not acceptable as that binding, so:
+Decision: for single-request existing-only writes the row locked by the unit is the authority. An unprotected agent that was deleted and recreated under the same id before the lock is the current target of that request; it is authorized on the locked row and written, and the request succeeds. This applies to `POST /vault/:agentId/import`, the existing-wallet branch of `POST /user/me/wallet/import/submit`, and mnemonic restore. These routes bind nothing read before the lock, and they do not read or compare the generation. Unchanged: missing under the lock is 404 or 409, protected under the lock is 403, expected-absent finding a row is 409.
 
-- `/import/init` still works and still records the row version in the session.
-- `/import/submit` fails closed BEFORE any mutation: 409 `ENCRYPTED_IMPORT_PENDING_GENERATION`, "Encrypted import is temporarily disabled pending generation binding; use plaintext import". No session is consumed, no audit is written, no key is touched. Every outstanding session is refused the same way.
-- `STEWARD_ALLOW_INTERIM_ENCRYPTED_VAULT_IMPORT=true` re-enables submit outside production only; it is ignored when `NODE_ENV` is `production`. With it set, submit compares the session's row version on the locked row (`sessionRowVersion`), which is best-effort and not an incarnation check. The flow's existing tests run under this override.
-- Flows disabled: the tenant-admin encrypted agent key import (`POST /vault/:agentId/import/submit`, SDK `submitEncryptedAgentKeyImport`). Not affected: plaintext `POST /vault/:agentId/import`, and the user wallet encrypted import (`/user/me/wallet/import/init` and `/submit`), which uses a different session and binds nothing to a row version.
+### Two-request encrypted import: bound to the agent generation (migration `0131`)
 
-The row version is read only for this flow: `lockTenantAgentForCustody` reads it solely when the caller sets `sessionRowVersion`, which only this route does. Why `xmin` was rejected:
+`POST /vault/:agentId/import/init` issues a session and `POST /vault/:agentId/import/submit` consumes it in a later request. Submit must refuse an agent that was modified or replaced after init, which needs an identity the earlier request can record.
 
-- `xmin` is a 32-bit transaction id. A frozen row keeps its raw value, so a replacement written in a later epoch can show the same number without any wraparound during the session.
-- Several versions written by one transaction share it.
-- It also changes on any UPDATE of the row, so it refuses legitimate submits after an unrelated modification.
-- Its behaviour on the restricted role under RLS has not been run on PostgreSQL.
+`agents.generation` (`packages/db/drizzle/0131_agents_generation.sql`) is a `bigint NOT NULL` assigned by the database from the sequence `agents_generation_seq` on every INSERT and every UPDATE, including an UPDATE that changes nothing, by the BEFORE INSERT OR UPDATE trigger `agents_assign_generation`. A value supplied by the statement is overwritten. It is therefore unique per row version across the table and never reused: a row recreated under the same id gets a new value even when every other column is identical, and any modification gets a new value.
 
-### Single-request replacement: current behavior and what `0131` changes
+- init reads the generation before its existence and posture checks and stores it in the session (`agentGeneration`).
+- submit passes it as `sessionGeneration`; `lockTenantAgentForCustody` compares it with the row it holds FOR UPDATE and raises `AgentChangedError` on any difference. The route returns 409 `AGENT_GENERATION_CONFLICT`.
+- A session without a generation (issued before `0131`) is refused the same way.
+- Consequence to know about: any write to the agent row between init and submit, even an unrelated one, makes submit return 409 and the import must be restarted. That is the requested behavior (every writer bumps).
 
-Review also ruled that single-request existing-only writes must return 409 when their target was replaced, because each route observes the agent before the lock. That cannot be distinguished from the original without a generation id, so the current behavior is unchanged and documented by tests: an unprotected agent deleted and recreated under the same id before the lock is authorized on the locked row and written.
+The earlier interim binding on the PostgreSQL row version (`xmin`) is removed entirely; nothing reads `xmin`.
 
-Once a database-assigned generation exists, these switch from "write to the replacement" to 409 with no write:
-
-| Route | Observation to bind | Today on replacement | After `0131` |
-|---|---|---|---|
-| `POST /vault/:agentId/import` | the route's early `ensureAgentForTenant` read | 200, key written to the replacement | 409 |
-| `POST /user/me/wallet/import/submit`, existing-wallet branch | the single `getUserWallet` observation | 200, key written to the replacement | 409 |
-| `POST /user/me/wallet/recovery/restore` (mnemonic restore) | the pre-lock agent read that selects the restore branch | 200 when the replacement passes type, EVM identity and platform checks | 409 |
-| `POST /vault/:agentId/import/submit` | the generation stored in the session at init | 409 (disabled) | enabled again; 409 on replacement or on a session without a generation |
-
-Unchanged by `0131`: missing under the lock (404 or 409 as today), protected under the lock (403), expected-absent finding a row (409).
-
-Options, none implemented:
-
-| Option | What it is | Cost | Exact guarantee |
-|---|---|---|---|
-| (a) Migration `0131`: generation column | A `generation` column on `agents` with a non-reusable value assigned at INSERT (a sequence or `gen_random_uuid()` default), never updated. The session stores it; submit compares it on the locked row | One migration plus journal entry, schema and manifest review (a new column on an RLS table, no new policy), backfill of existing rows, and the vault insert paths must not supply it. Lifts the no-migration rule for this slice | Submit writes only to the row that existed at init. A delete and recreate always differs. Unrelated UPDATEs do not cause refusals. This is the only option that is an incarnation id |
-| (b) Bind to an existing unique immutable column | Use a column already on `agents` | None, if one existed | Not available. `agents` has `id`, `tenant_id`, `name`, `wallet_address`, `platform_id`, `erc8004_token_id`, `owner_user_id`, `wallet_type`, `is_protected`, `protected_config`, `created_at`, `updated_at`. The only unique keys are `id` and `(tenant_id, id)`, which a recreate reuses. `created_at` is caller-supplied at millisecond precision and `wallet_address` is reproducible from the same key material |
-| (c) Refuse submit when the agent changed after init, non-xid signal | Store the init time in the session (already there as `createdAt`) and refuse at submit when the locked row has `created_at` or `updated_at` later than it; optionally also compare a digest of the row's columns | No migration. Depends on every writer maintaining `updated_at` (several UPDATE paths set it by hand, some raw SQL paths do not) and on application and database clocks agreeing | Refuses a recreate or modification whose timestamps are later than init. It does NOT refuse a recreate that supplies an earlier `created_at` and `updated_at` (importKey and createAgent take them from the application clock), nor a writer that skips `updated_at`. Weaker than (a); comparable to the tuple the reviewer already rejected, plus a time bound |
-
-Recommendation for the decision: (a). (b) does not exist and (c) cannot be made exact without a database-assigned value, which is (a).
+Privileges: the trigger function is SECURITY INVOKER, so the writing role needs USAGE on the sequence. The migration grants nothing. `scripts/postgres/rls-bootstrap.sql` already grants USAGE and SELECT on all public sequences to the application role, the only non-owner role with INSERT or UPDATE on `agents`, and `rls-activate.sql` expects exactly that pair for every public sequence. The bootstrap also assigns the trigger function to the migration role. The platform and bootstrap roles get nothing and do not write `agents`. Between `0131` and the next bootstrap run, application writes to `agents` fail closed with a permission error on the sequence; the deploy chain runs the bootstrap after the final migration and before the API starts.
 
 The agent token mint binds nothing to an earlier read: it applies the caller's required posture policy (`refuse-protected` or `allow-protected`) to the locked row.
 
