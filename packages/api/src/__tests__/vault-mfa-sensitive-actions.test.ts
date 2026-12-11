@@ -18,8 +18,11 @@ import {
 import { generateApiKey } from "@stwd/auth";
 import {
   agents,
+  agentWallets,
   auditEvents,
   closeDb,
+  encryptedChainKeys,
+  encryptedKeys,
   getDb,
   tenantConfigs,
   tenants,
@@ -27,7 +30,7 @@ import {
   userTenants,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { AppVariables } from "../services/context";
 
@@ -131,6 +134,24 @@ async function sessionToken(extra?: Record<string, unknown>) {
     userId: USER_ID,
     ...extra,
   });
+}
+
+async function failCompletionAudit<T>(action: string, run: () => Promise<T>): Promise<T> {
+  const fn = sql.identifier(`fail_${action.replaceAll(".", "_")}_${randomSuffix()}`);
+  await getDb().execute(
+    sql`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''injected completion audit failure''; END'`,
+  );
+  await getDb().execute(sql`CREATE TRIGGER ${fn} BEFORE INSERT ON audit_events
+    FOR EACH ROW WHEN (NEW.action = ${sql.raw(`'${action}'`)}) EXECUTE FUNCTION ${fn}()`);
+  try {
+    return await run();
+  } finally {
+    await getDb().execute(sql`DROP TRIGGER IF EXISTS ${fn} ON audit_events`);
+    await getDb().execute(sql`DROP FUNCTION IF EXISTS ${fn}()`);
+  }
+}
+function randomSuffix(): string {
+  return crypto.randomUUID().replaceAll("-", "").slice(0, 12);
 }
 
 describe("vault MFA-sensitive actions", () => {
@@ -352,6 +373,29 @@ describe("vault MFA-sensitive actions", () => {
           previousPlaintextProductionExport;
       }
     }
+  });
+
+  it("rolls back the imported key when the import completion audit fails (#966)", async () => {
+    const token = await sessionToken({ mfaVerifiedAt: Date.now(), mfaMethod: "totp" });
+    const snapshot = async () => ({
+      agent: await getDb().select().from(agents).where(eq(agents.id, AGENT_ID)),
+      legacy: await getDb().select().from(encryptedKeys).where(eq(encryptedKeys.agentId, AGENT_ID)),
+      chain: await getDb()
+        .select()
+        .from(encryptedChainKeys)
+        .where(eq(encryptedChainKeys.agentId, AGENT_ID)),
+      wallets: await getDb().select().from(agentWallets).where(eq(agentWallets.agentId, AGENT_ID)),
+    });
+    const before = await snapshot();
+    const response = await failCompletionAudit("vault.key.import", () =>
+      app.request(`/vault/${AGENT_ID}/import`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ privateKey: `0x${"7".repeat(64)}`, chain: "evm" }),
+      }),
+    );
+    expect(response.status).toBe(500);
+    expect(await snapshot()).toEqual(before);
   });
 
   it("dispatches private_key.exported after successful vault export", async () => {
