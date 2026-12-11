@@ -2188,7 +2188,8 @@ platform.delete("/tenants/:id", async (c) => {
         | "blocked_by_lease"
         | "blocked_by_provider"
         | "blocked_by_capability_integrity"
-        | "blocked_by_personal_membership";
+        | "blocked_by_personal_membership"
+        | "blocked_by_protected_agent";
       agent_ids: string[];
       member_ids: string[];
       active_grants_retired: number;
@@ -2298,6 +2299,16 @@ platform.delete("/tenants/:id", async (c) => {
       return c.json<ApiResponse>(
         { ok: false, error: "Tenant capability authority has cross-tenant references" },
         409,
+      );
+    }
+    if (personalResult.status === "blocked_by_protected_agent") {
+      return c.json<ApiResponse & { code: string }>(
+        {
+          ok: false,
+          code: "PROTECTED_AGENT_IMMUTABLE",
+          error: "Tenant owns a protected signer agent and cannot be deleted",
+        },
+        403,
       );
     }
     if (personalResult.status === "blocked_by_personal_membership") {

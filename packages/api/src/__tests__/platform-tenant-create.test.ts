@@ -1,5 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
-import { agents, auditEvents, closeDb, getDb, refreshTokens, tenants, users } from "@stwd/db";
+import {
+  agents,
+  auditEvents,
+  closeDb,
+  getDb,
+  refreshTokens,
+  tenants,
+  users,
+  userTenants,
+} from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
@@ -211,6 +220,68 @@ describe("platform tenant creation", () => {
       .where(eq(refreshTokens.tenantId, tenantId));
     expect(remaining).toEqual([]);
   });
+
+  for (const protectedAgent of [false, true]) {
+    it(`personal deletion ${protectedAgent ? "refuses a protected" : "deletes an eligible"} agent and tenant`, async () => {
+      const userId = crypto.randomUUID();
+      const tenantId = `personal-${userId}`;
+      const db = getDb();
+      await db.transaction(async (tx) => {
+        await tx.insert(users).values({ id: userId, email: `${userId}@example.test` });
+        await tx.insert(tenants).values({ id: tenantId, name: "Personal", apiKeyHash: tenantId });
+        await tx.insert(userTenants).values({ tenantId, userId, role: "owner" });
+        await tx.insert(agents).values({
+          id: userId,
+          tenantId,
+          name: "Signer",
+          walletAddress: "0x0000000000000000000000000000000000000001",
+          isProtected: protectedAgent,
+          protectedConfig: protectedAgent
+            ? {
+                version: 1,
+                pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+                officerUserIds: [userId],
+                requiredApprovals: 1,
+                reviewDigestPolicy: "required",
+              }
+            : null,
+        });
+        await tx.insert(refreshTokens).values({
+          id: userId,
+          userId,
+          tenantId,
+          tokenHash: userId,
+          expiresAt: new Date(Date.now() + 60_000),
+        });
+      });
+      const response = await mountedPlatformApp.request(`/platform/tenants/${tenantId}`, {
+        method: "DELETE",
+        headers: { "X-Steward-Platform-Key": PLATFORM_KEY },
+      });
+      expect(response.status).toBe(protectedAgent ? 403 : 200);
+      const body = (await response.json()) as { ok: boolean; code?: string; error?: string };
+      expect(body).toEqual(
+        protectedAgent
+          ? {
+              ok: false,
+              code: "PROTECTED_AGENT_IMMUTABLE",
+              error: "Tenant owns a protected signer agent and cannot be deleted",
+            }
+          : { ok: true },
+      );
+      for (const rows of [
+        await db.select().from(tenants).where(eq(tenants.id, tenantId)),
+        await db.select().from(agents).where(eq(agents.tenantId, tenantId)),
+        await db.select().from(userTenants).where(eq(userTenants.tenantId, tenantId)),
+        await db.select().from(refreshTokens).where(eq(refreshTokens.tenantId, tenantId)),
+      ])
+        expect(rows).toHaveLength(protectedAgent ? 1 : 0);
+      if (protectedAgent)
+        expect(
+          await db.select().from(auditEvents).where(eq(auditEvents.resourceId, tenantId)),
+        ).toHaveLength(0);
+    });
+  }
 
   it("rejects invalid batch applyPolicies before creating agents", async () => {
     const tenantId = `${TENANT_ID}-batch`;

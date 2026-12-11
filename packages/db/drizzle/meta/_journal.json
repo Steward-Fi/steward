@@ -757,6 +757,13 @@
       "when": 1787600500000,
       "tag": "0129_delegation_chains",
       "breakpoints": true
+    },
+    {
+      "idx": 131,
+      "version": "7",
+      "when": 1787600600000,
+      "tag": "0130_personal_tenant_protected_agent_guard",
+      "breakpoints": true
     }
   ]
 }
