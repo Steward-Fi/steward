@@ -16,9 +16,12 @@ import {
   noteRowLock,
   policies,
   rowLockKey,
+  tenantContextForInternalJob,
+  tenantContextFromAuthenticatedPrincipal,
   tenants,
   toAgentIdentity,
   transactions,
+  withTenantRlsTransaction,
 } from "@stwd/db";
 import type {
   AgentIdentity,
@@ -115,6 +118,15 @@ import {
   parsePiconeroAmount,
   serializeMoneroKeyPayload,
 } from "./monero";
+import {
+  type ClaimBinding,
+  matchesConsumedClaim,
+  ProtectedPreDispatchRefusal,
+  recordProtectedOutcome,
+  takeRawHandoff,
+  withClaimSnapshot,
+} from "./protected-claim";
+import { computeProtectedReviewDigest } from "./protected-signer";
 import { assertVaultSigningActive } from "./signing-freeze";
 import {
   assertSolanaTransferTransactionMatches,
@@ -1216,7 +1228,7 @@ export class Vault {
       chainFamily: WalletChainFamily;
       venue?: string | null;
     },
-    queryDb: VaultDb = getDb(),
+    queryDb: Pick<VaultDb, "select"> = getDb(),
   ): Promise<
     | {
         address: string;
@@ -1251,14 +1263,16 @@ export class Vault {
    * bound to "local-vault" must never authorize third-party custody, so callers
    * resolve this target before minting or consuming authorization.
    */
-  async resolveExecutionTarget(request: {
-    tenantId: string;
-    agentId: string;
-    chainId?: number;
-    venue?: string | null;
-    walletAddress?: string;
-  }): Promise<ResolvedExecutionTarget> {
-    const db = getDb();
+  async resolveExecutionTarget(
+    request: {
+      tenantId: string;
+      agentId: string;
+      chainId?: number;
+      venue?: string | null;
+      walletAddress?: string;
+    },
+    db: Pick<VaultDb, "select"> = getDb(),
+  ): Promise<ResolvedExecutionTarget> {
     const chainId = request.chainId || this.config.chainId || 8453;
     const isSolana = chainId === 101 || chainId === 102;
     const chainFamilyToUse: WalletChainFamily = isSolana ? "solana" : "evm";
@@ -1280,11 +1294,14 @@ export class Vault {
     // 2. No local chain key: an third-party-custody wallet takes precedence in
     //    signTransaction's resolution, so the request would route to the
     //    third-party provider.
-    const resolvedWallet = await this.getExternalKeyWallet({
-      agentId: request.agentId,
-      chainFamily: chainFamilyToUse,
-      venue,
-    });
+    const resolvedWallet = await this.getExternalKeyWallet(
+      {
+        agentId: request.agentId,
+        chainFamily: chainFamilyToUse,
+        venue,
+      },
+      db,
+    );
     if (resolvedWallet) {
       return {
         backend: "external-custody",
@@ -2199,6 +2216,7 @@ export class Vault {
     request: SignRequest,
     options: SignTransactionOptions = {},
   ): Promise<string> {
+    const claim = takeRawHandoff(options);
     const chainId = request.chainId || this.config.chainId || 8453;
     // RPC readiness preflight BEFORE any key lookup or decrypt. A chain that
     // requires an explicit endpoint and has none throws here, deterministically,
@@ -2210,131 +2228,140 @@ export class Vault {
     }
 
     const isSolana = chainId === 101 || chainId === 102;
-    if (!isSolana && venue && request.walletAddress) {
-      const db = getDb();
-      const assertCurrentVenueWallet = async (queryDb: Pick<typeof db, "select">) => {
-        const [agentRow] = await queryDb
-          .select({ id: agents.id })
-          .from(agents)
-          .where(and(eq(agents.id, request.agentId), eq(agents.tenantId, request.tenantId)));
-        const [walletRow] = await queryDb
-          .select({ address: agentWallets.address })
-          .from(agentWallets)
-          .where(
-            and(
-              eq(agentWallets.agentId, request.agentId),
-              eq(agentWallets.chainFamily, "evm"),
-              eq(agentWallets.venue, venue),
-            ),
-          );
-        const [chainKey] = await queryDb
-          .select()
-          .from(encryptedChainKeys)
-          .where(
-            and(
-              eq(encryptedChainKeys.agentId, request.agentId),
-              eq(encryptedChainKeys.chainFamily, "evm"),
-              eq(encryptedChainKeys.venue, venue),
-            ),
-          );
-
-        if (
-          !agentRow ||
-          !walletRow ||
-          walletRow.address.toLowerCase() !== request.walletAddress!.toLowerCase()
-        ) {
-          throw new Error("Transaction signer no longer matches the authorized wallet");
-        }
-        // External-custody scopes intentionally have no local encrypted key;
-        // their provider identity/address is revalidated by the implementation.
-        // Local scopes bind both the durable wallet row and decrypted key to
-        // the address the route authorized before entering the vault.
-        if (chainKey) {
-          const secretKey = await this.keyStore.decrypt(
-            {
-              ciphertext: chainKey.ciphertext,
-              iv: chainKey.iv,
-              tag: chainKey.tag,
-              salt: chainKey.salt,
-            },
-            {
-              tenantId: request.tenantId,
-              agentId: request.agentId,
-              chainFamily: "evm",
-              venue,
-            },
-          );
-          try {
-            assertEvmWalletAddressMatches(secretKey, request.walletAddress);
-          } catch {
-            throw new Error("Transaction signer no longer matches the authorized wallet");
+    const family = isSolana ? "solana" : "evm";
+    const snapshot = (db: VaultDb) =>
+      this.readAgentSigningSnapshot(db, {
+        tenantId: request.tenantId,
+        agentId: request.agentId,
+        chainFamily: () => family,
+        venue,
+        onAgent: async (row, tx) => {
+          if (claim) {
+            if (
+              !row.isProtected ||
+              row.generation !== claim.generation ||
+              isSolana ||
+              claim.reviewDigest !==
+                computeProtectedReviewDigest({ ...request, data: request.data ?? "0x" }) ||
+              !(await matchesConsumedClaim(tx, claim))
+            )
+              throw new ProtectedPreDispatchRefusal();
+            const [pending] = await tx
+              .select({ id: transactions.id })
+              .from(transactions)
+              .where(
+                and(
+                  eq(transactions.id, claim.txId),
+                  eq(transactions.agentId, claim.agentId),
+                  eq(transactions.status, "pending"),
+                  eq(transactions.executionPayloadDigest, claim.payloadDigest),
+                ),
+              );
+            if (!pending) throw new ProtectedPreDispatchRefusal();
+          } else assertNotProtectedAgent(row, "Transaction signing");
+          await assertVaultSigningActive({ ...request, chainFamily: family, venue, db: tx });
+          if (!isSolana && venue && request.walletAddress) {
+            const [wallet] = await tx
+              .select({ address: agentWallets.address })
+              .from(agentWallets)
+              .where(
+                and(
+                  eq(agentWallets.agentId, request.agentId),
+                  eq(agentWallets.chainFamily, family),
+                  eq(agentWallets.venue, venue),
+                ),
+              );
+            if (!wallet || wallet.address.toLowerCase() !== request.walletAddress.toLowerCase())
+              throw new Error("Transaction signer no longer matches the authorized wallet");
           }
+        },
+      });
+    const resolveAndSign = async (db: VaultDb, session: boolean) => {
+      let captured: Awaited<ReturnType<typeof snapshot>>;
+      try {
+        captured = session
+          ? await withTenantRlsTransaction(
+              db as never,
+              "postgres-js",
+              claim
+                ? tenantContextFromAuthenticatedPrincipal({
+                    tenantId: claim.tenantId,
+                    userId: claim.userId,
+                    subject: claim.userId,
+                    method: "session-jwt",
+                  })
+                : tenantContextForInternalJob({
+                    tenantId: request.tenantId,
+                    job: "venue-signing-snapshot",
+                  }),
+              async (tx) => snapshot(tx as unknown as VaultDb),
+            )
+          : claim
+            ? await withClaimSnapshot(claim, (tx) => snapshot(tx as unknown as VaultDb))
+            : await snapshot(db);
+        if (claim) {
+          const wallet = captured.externalWallet;
+          const backend = wallet ? "external-custody" : "local-vault";
+          const digest = wallet
+            ? externalCustodyIdentityDigest({
+                ...wallet.metadata.externalKey,
+                address: wallet.address,
+              })
+            : undefined;
+          if (
+            backend !== claim.backend ||
+            digest !== claim.backendIdentityDigest ||
+            (!captured.chainKey && !wallet && !captured.legacyKey)
+          )
+            throw new ProtectedPreDispatchRefusal();
         }
-      };
-
-      if (usesCustodyAdvisoryLock()) {
-        return withCustodySigningLock(
-          custodyTransitionLockKey(request.tenantId, request.agentId, "evm", venue),
-          async (signingDb) => {
-            await assertCurrentVenueWallet(signingDb);
-            // Retain the session custody lock through provider/RPC signing and
-            // broadcast. A rotation either commits first and fails this re-read,
-            // or waits until this authorized attempt is complete.
-            return this.signTransactionWithResolvedCustody(request, options, signingDb);
-          },
-        );
+      } catch (error) {
+        if (claim) throw new ProtectedPreDispatchRefusal();
+        throw error;
       }
-      await assertCurrentVenueWallet(db);
-    }
-
-    return this.signTransactionWithResolvedCustody(request, options);
+      return this.signTransactionWithResolvedCustody(
+        request,
+        options,
+        claim ? getDb() : db,
+        captured,
+        claim,
+      );
+    };
+    if (!isSolana && venue && request.walletAddress && usesCustodyAdvisoryLock())
+      return withCustodySigningLock(
+        custodyTransitionLockKey(request.tenantId, request.agentId, "evm", venue),
+        (db) => resolveAndSign(db, true),
+      );
+    return resolveAndSign(getDb(), false);
   }
 
   private async signTransactionWithResolvedCustody(
     request: SignRequest,
     options: SignTransactionOptions,
-    db: VaultDb = getDb(),
+    db: VaultDb,
+    snapshot: Awaited<ReturnType<Vault["readAgentSigningSnapshot"]>>,
+    claim?: Readonly<ClaimBinding>,
   ): Promise<string> {
-    // Verify agent exists for this tenant
-    const [agentRow] = await db
-      .select({ id: agents.id, walletAddress: agents.walletAddress })
-      .from(agents)
-      .where(and(eq(agents.id, request.agentId), eq(agents.tenantId, request.tenantId)));
-
-    if (!agentRow) {
-      throw new Error(`Agent ${request.agentId} not found for tenant ${request.tenantId}`);
-    }
-
     const chainId = request.chainId || this.config.chainId || 8453;
-    // Determine chain family from chainId (101/102 = Solana)
     const isSolana = chainId === 101 || chainId === 102;
     const chainFamilyToUse = isSolana ? "solana" : "evm";
     const shouldBroadcast = request.broadcast !== false;
     const venue = resolveSignVenueSelector(request);
-    await assertVaultSigningActive({
-      tenantId: request.tenantId,
-      agentId: request.agentId,
-      chainFamily: chainFamilyToUse,
-      venue,
-      walletAddress: request.walletAddress,
-      db,
-    });
-
-    // ── Resolve the correct signing key ─────────────────────────────────
-    // 1. Try the multi-chain key table (new agents)
-    // 2. Fall back to legacy single-key table (old EVM-only agents)
+    const { agentRow, chainKey } = snapshot;
+    const record = async (...args: Parameters<Vault["recordSignedTransaction"]>) => {
+      if (!claim) return this.recordSignedTransaction(...args);
+      const [, , broadcast, hash, opts, evidence] = args;
+      const next =
+        opts.status === "outcome_unknown" ? "prepared" : broadcast ? "broadcast" : "signed";
+      const status = await recordProtectedOutcome(claim, next, {
+        hash: broadcast ? hash : undefined,
+        evidence,
+        policyResults: opts.policyResults,
+      });
+      if (status !== (next === "prepared" ? "pending" : next))
+        throw new Error("Protected result no longer pending");
+    };
     let secretKey: string;
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, request.agentId),
-          eq(encryptedChainKeys.chainFamily, chainFamilyToUse),
-          venue ? eq(encryptedChainKeys.venue, venue) : isNull(encryptedChainKeys.venue),
-        ),
-      );
-
     if (chainKey) {
       if (options.expectedBackend === "external-custody") {
         throw new BackendBindingMismatchError("external-custody", "local-vault");
@@ -2357,14 +2384,7 @@ export class Vault {
         },
       );
     } else {
-      const externalWallet = await this.getExternalKeyWallet(
-        {
-          agentId: request.agentId,
-          chainFamily: chainFamilyToUse,
-          venue,
-        },
-        db,
-      );
+      const externalWallet = snapshot.externalWallet;
       if (externalWallet) {
         if (options.expectedBackend !== "external-custody") {
           throw new BackendBindingMismatchError(
@@ -2452,7 +2472,7 @@ export class Vault {
                         "External custody signer changed the prepared transaction hash",
                       );
                     }
-                    await this.recordSignedTransaction(
+                    await record(
                       request,
                       chainId,
                       true,
@@ -2489,7 +2509,7 @@ export class Vault {
             // have a transaction row), so it can durably recover the exact
             // hash even when this first write fails.
             try {
-              await this.recordSignedTransaction(
+              await record(
                 request,
                 chainId,
                 true,
@@ -2534,7 +2554,7 @@ export class Vault {
                   externalWallet.address,
                 )
               : undefined;
-          await this.recordSignedTransaction(
+          await record(
             request,
             chainId,
             shouldBroadcast,
@@ -2571,10 +2591,7 @@ export class Vault {
       if (options.expectedBackend === "external-custody") {
         throw new BackendBindingMismatchError("external-custody", "local-vault");
       }
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, request.agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) {
         throw missingSigningKeyError(request.agentId, chainFamilyToUse);
       }
@@ -2702,7 +2719,7 @@ export class Vault {
             return client.signTransaction(prepared);
           },
           checkpoint: (transactionHash) =>
-            this.recordSignedTransaction(
+            record(
               request,
               chainId,
               true,
@@ -2746,7 +2763,7 @@ export class Vault {
                 db,
               }).catch(() => {});
             }
-            await this.recordSignedTransaction(
+            await record(
               request,
               chainId,
               true,
@@ -2803,7 +2820,7 @@ export class Vault {
       );
     }
 
-    await this.recordSignedTransaction(
+    await record(
       request,
       chainId,
       shouldBroadcast,

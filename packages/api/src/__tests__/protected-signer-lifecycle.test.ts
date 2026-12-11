@@ -93,12 +93,13 @@ beforeAll(async () => {
   } as Awaited<ReturnType<Vault["rpcPassthrough"]>>);
   restoreRpc = () => rpcSpy.mockRestore();
 
+  const sign = GovernedVault.prototype.signTransactionAuthorized;
   const governedSignSpy = spyOn(
     GovernedVault.prototype,
     "signTransactionAuthorized",
-  ).mockImplementation(async () => {
+  ).mockImplementation(async function (this: GovernedVault, ...args) {
     governedSignCalls += 1;
-    return `0x${"cd".repeat(32)}`;
+    return sign.apply(this, args);
   });
   restoreGovernedSign = () => governedSignSpy.mockRestore();
 
@@ -498,6 +499,7 @@ describe("Protected Signer API lifecycle", () => {
         value: "0",
         data: "0xa9059cbb0000000000000000000000001111111111111111111111111111111111111111",
         broadcast: false,
+        nonce: 0,
       }),
     });
     expect(signRes.status).toBe(202);
@@ -594,11 +596,22 @@ describe("Protected Signer API lifecycle", () => {
     expect(governedSignCalls).toBe(0);
 
     // 6. Second distinct eligible officer meets 2-of-3 threshold and executes once
-    const vote2Res = await app.request(`/vault/${protectedAgentId}/approve/${queuedTxId}`, {
-      method: "POST",
-      headers: authedHeaders(officer3Token),
-      body: JSON.stringify({ reviewDigest: queuedReviewDigest }),
-    });
+    const originalFetch = globalThis.fetch;
+    if (USING_REAL_POSTGRES)
+      globalThis.fetch = (async (_input, init) => {
+        const rpc = JSON.parse(String(init?.body));
+        if (rpc.method !== "eth_gasPrice") throw new Error("Unexpected RPC method");
+        return Response.json({ jsonrpc: "2.0", id: rpc.id, result: "0x1" });
+      }) as typeof fetch;
+    const vote2Res = await app
+      .request(`/vault/${protectedAgentId}/approve/${queuedTxId}`, {
+        method: "POST",
+        headers: authedHeaders(officer3Token),
+        body: JSON.stringify({ reviewDigest: queuedReviewDigest }),
+      })
+      .finally(() => {
+        globalThis.fetch = originalFetch;
+      });
     if (!USING_REAL_POSTGRES) {
       expect(vote2Res.status).toBe(503);
       expect(await vote2Res.json()).toMatchObject({
@@ -621,7 +634,13 @@ describe("Protected Signer API lifecycle", () => {
       data: { signedTx?: string; txHash?: string };
     };
     expect(vote2.ok).toBe(true);
-    expect(vote2.data.signedTx ?? vote2.data.txHash).toBe(`0x${"cd".repeat(32)}`);
+    expect(vote2.data.signedTx).toMatch(/^0x[0-9a-f]+$/i);
+    const [signed] = await getDb()
+      .select()
+      .from(transactions)
+      .where(eq(transactions.id, queuedTxId));
+    expect(signed?.status).toBe("signed");
+    expect(signed?.signedArtifactEvidence).toBeTruthy();
     expect(governedSignCalls).toBe(1);
 
     // 7. Replay after approval fails closed (409) without double execution

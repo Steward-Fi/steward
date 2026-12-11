@@ -20,7 +20,6 @@ import {
   agents,
   appendRequiredAuditOnTransaction,
   executionAuthorizationNonces,
-  hasPGLiteOverride,
   runInRequestLockOrderScope,
   tenantConfigs as tenantConfigsTable,
   users,
@@ -43,6 +42,7 @@ import {
   assertMoneroAddress,
   assertPinnedAdminForChain,
   assertSolanaPriorityFeeWithinCap,
+  assertVaultSigningActive,
   BackendBindingMismatchError,
   computeProtectedReviewDigest,
   type DerivedSolanaPolicyFields,
@@ -51,7 +51,6 @@ import {
   ENTRY_POINT_V07,
   type ExportPrivateKeyResult,
   ExternalBroadcastOutcomeUnknownError,
-  evaluateOfficerApprovalStep,
   executionClaimDigestForGovernedSolanaParsedSign,
   executionPayloadDigestForGovernedSolanaNativeSign,
   executionPayloadDigestForGovernedSolanaParsedSign,
@@ -69,11 +68,9 @@ import {
   MoneroRelayRejectedError,
   normalizedSolanaMessageDigest,
   ProtectedAgentCustodyError,
-  type ProtectedOfficerApproval,
   ProtectedSignerError,
   packUserOperation,
   parseMoneroWalletScope,
-  parseProtectedOfficerApprovals,
   parseSolanaTransaction,
   readEip7702Delegation,
   resolveSolanaLookupTables,
@@ -81,6 +78,13 @@ import {
   SolanaRecoveryOwnershipLostError,
   type UnpackedUserOperationFields,
 } from "@stwd/vault";
+import { ProtectedAdmissionError } from "@stwd/vault/src/protected-admission";
+import {
+  ClaimRefusal,
+  coordinateProtectedVote,
+  ProtectedPreDispatchRefusal,
+  recordProtectedOutcome,
+} from "@stwd/vault/src/protected-claim";
 import { and, desc, eq, inArray, type SQL, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 import {
@@ -5009,6 +5013,182 @@ vaultRoutes.get("/:agentId/actions/:actionId", async (c) => {
 
 // ─── Approve transaction ──────────────────────────────────────────────────────
 
+async function protectedVoteResponse(
+  c: Context<{ Variables: AppVariables }>,
+  tenantId: string,
+  agentId: string,
+  txId: string,
+  suppliedDigest: unknown,
+): Promise<Response> {
+  const userId = c.get("userId");
+  if (!userId || !hasTenantAdminSession(c) || !hasRecentSessionMfa(c))
+    return c.json<ApiResponse>(
+      { ok: false, error: "Protected voting requires an authenticated officer" },
+      403,
+    );
+  const requestId = c.get("requestId") || crypto.randomUUID();
+  const unknown = () =>
+    c.json<ApiResponse & { code: string }>(
+      {
+        ok: false,
+        code: "outcome_unknown",
+        error: "Protected claim spent; execution outcome is unknown",
+        data: { txId, status: "outcome_unknown" },
+      },
+      409,
+    );
+  try {
+    const decision = await coordinateProtectedVote(
+      { tenantId, agentId, txId, userId, suppliedDigest },
+      {
+        validate: async (tx, row) => {
+          const payload = getTransactionActionPayload(row.actionPayload);
+          if (!payload)
+            throw new ClaimRefusal(
+              "PROTECTED_PRIMARY_EVM_REQUIRED",
+              409,
+              "Missing primary EVM execution payload",
+            );
+          const request: SignRequest = {
+            ...toSignRequest(row),
+            tenantId,
+            broadcast: payload.broadcast,
+            nonce: payload.nonce,
+            gasLimit: payload.gasLimit,
+            venue: payload.venue,
+            walletAddress: payload.walletAddress,
+          };
+          const digest = executionPayloadDigestForEvmSign(request);
+          if (digest !== row.executionPayloadDigest)
+            throw new ClaimRefusal(
+              "REVIEW_DIGEST_MISMATCH",
+              409,
+              "Protected execution payload changed",
+            );
+          const policies = await getScopedPolicySet(tenantId, agentId, c.get("agentPolicyIds"), tx);
+          const revision = policyRevisionHashForPolicySet(policies);
+          if (revision !== row.executionPolicyRevisionHash)
+            throw new ClaimRefusal(
+              "PROTECTED_POLICY_CHANGED",
+              409,
+              "Protected policy revision changed",
+            );
+          await assertVaultSigningActive({
+            ...request,
+            chainFamily: "evm",
+            venue: payload.venue ?? null,
+            db: tx as unknown as typeof db,
+          });
+          const target = await vault.resolveExecutionTarget(request, tx);
+          if (
+            target.backend !== row.executionBackend ||
+            (target.backendIdentityDigest ?? null) !== row.executionBackendIdentityDigest
+          )
+            throw new ClaimRefusal(
+              "PROTECTED_CUSTODY_CHANGED",
+              409,
+              "Protected custody binding changed",
+            );
+          vault.assertChainRpcReady(request.chainId);
+          const limit = await enforceRateLimit(agentId, policies);
+          if (!limit.allowed)
+            throw new ClaimRefusal("PROTECTED_RATE_LIMIT", 429, "Rate limit exceeded");
+          const stats = await getTransactionStats(agentId, request.chainId, tx);
+          const evaluation = await policyEngine.evaluate(policies, {
+            request,
+            ...stats,
+            priceOracle,
+            conditionSets: await loadConditionSetsForPolicies(tenantId, policies, tx),
+            aggregations: await loadAggregationsForPolicies(policies, request),
+          });
+          if (!evaluation.approved && !evaluation.requiresManualApproval)
+            throw new ClaimRefusal(
+              "PROTECTED_POLICY_DENIED",
+              403,
+              "Current policy refuses the protected proposal",
+            );
+          return {
+            request,
+            payloadDigest: digest,
+            policyRevisionHash: revision,
+            policyResults: evaluation.results,
+            ...target,
+          };
+        },
+        authorize: async (tx, evaluation, queueId, authorizationId) => {
+          const expected = {
+            tenantId,
+            agentId,
+            capability: "wallet.sign_transaction" as const,
+            backend: evaluation.backend,
+            backendIdentityDigest: evaluation.backendIdentityDigest,
+            payloadDigest: evaluation.payloadDigest,
+          };
+          const auth = await mintExecutionAuthorization(
+            {
+              ...expected,
+              requestId,
+              policyRevisionHash: evaluation.policyRevisionHash,
+              approvalId: queueId,
+            },
+            tx,
+            authorizationId,
+          );
+          await consumeExecutionAuthorization(auth, expected, tx);
+          return auth;
+        },
+      },
+    );
+    if (decision.kind === "unknown") return unknown();
+    if (decision.kind === "pending") return c.json<ApiResponse>({ ok: true, data: decision.data });
+    const { evaluation, authorization, binding, permit } = decision;
+    try {
+      const governed = new GovernedVault(vault, async () => {
+        throw new Error("Protected nonce was already consumed");
+      });
+      const broadcast = evaluation.request.broadcast !== false;
+      const result = await governed.signTransactionAuthorized(evaluation.request, {
+        executionAuthorization: authorization,
+        executionPayloadDigest: evaluation.payloadDigest,
+        protectedPermit: permit,
+        txId,
+        policyResults: evaluation.policyResults,
+        status: broadcast ? "broadcast" : "signed",
+      });
+      return c.json<ApiResponse>({
+        ok: true,
+        data: broadcast ? { txId, txHash: result } : { txId, signedTx: result },
+      });
+    } catch (error) {
+      const refused = error instanceof ProtectedPreDispatchRefusal;
+      const status = await recordProtectedOutcome(binding, refused ? "failed" : "outcome_unknown");
+      if (refused && status === "failed")
+        return c.json<ApiResponse>({ ok: false, error: "Protected signer refused dispatch" }, 409);
+      return unknown();
+    }
+  } catch (error) {
+    if (error instanceof ProtectedSignerError)
+      return c.json(
+        { ok: false, code: error.code, error: error.message },
+        mapProtectedSignerErrorStatus(error.code),
+      );
+    if (error instanceof ClaimRefusal)
+      return error.code === "outcome_unknown"
+        ? unknown()
+        : c.json({ ok: false, code: error.code, error: error.message }, error.status);
+    if (error instanceof ProtectedAdmissionError)
+      return c.json({ ok: false, error: "Protected execution capacity unavailable" }, 503);
+    const frozen = frozenSigningResponse(c, error);
+    if (frozen) return frozen;
+    if (
+      error instanceof TransactionActionPayloadValidationError ||
+      error instanceof ExecutionPayloadNormalizationError
+    )
+      return c.json({ ok: false, error: "Malformed protected execution payload" }, 409);
+    return c.json({ ok: false, error: "Protected execution could not be confirmed" }, 503);
+  }
+}
+
 vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
   if (!hasTenantAdminSession(c)) {
     return c.json<ApiResponse>(
@@ -5045,16 +5225,15 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
   const protectedPosture = await loadProtectedAgentPosture(tenantId, agentId);
-  const approveBody = protectedPosture.isProtected
-    ? await safeJsonParse<{ reviewDigest?: unknown }>(c)
-    : null;
-
+  if (protectedPosture.isProtected) {
+    const body = await safeJsonParse<{ reviewDigest?: unknown }>(c);
+    return protectedVoteResponse(c, tenantId, agentId, txId, body?.reviewDigest);
+  }
   const [transaction] = await db
     .select({
       transaction: transactions,
       approval: {
         status: approvalQueue.status,
-        consumedAt: approvalQueue.consumedAt,
         requestedByType: approvalQueue.requestedByType,
         requestedById: approvalQueue.requestedById,
         resolvedByType: approvalQueue.resolvedByType,
@@ -5073,74 +5252,14 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Transaction not found" }, 404);
   }
   const pendingApproval = transaction.approval;
+  if (pendingApproval.reviewDigest !== null)
+    return c.json<ApiResponse>(
+      { ok: false, error: "Protected proposal posture changed. Submit a fresh proposal." },
+      409,
+    );
   const transactionRow = transaction.transaction;
   const approverPrincipal = approvalPrincipal(c, agentId);
-  if (protectedPosture.isProtected) {
-    if (pendingApproval.status === "approved" && pendingApproval.consumedAt === null) {
-      return c.json<ApiResponse & { code: string }>(
-        {
-          ok: false,
-          code: "PROTECTED_FRESH_SUBMISSION_REQUIRED",
-          error: "Historical approval cannot authorize protected signing. Submit a fresh proposal.",
-        },
-        409,
-      );
-    }
-    if (
-      transactionRow.chainId === 101 ||
-      transactionRow.chainId === 102 ||
-      (transactionRow.actionType !== null && transactionRow.actionType !== "transaction") ||
-      transactionRow.actionPayload?.type !== "transaction"
-    ) {
-      return c.json<ApiResponse>(
-        { ok: false, error: "Protected approvals require a primary EVM transaction" },
-        403,
-      );
-    }
-    if (protectedPosture.configInvalid || !protectedPosture.protectedConfig) {
-      return c.json<ApiResponse & { code: string }>(
-        {
-          ok: false,
-          code: "PROTECTED_CONFIG_INVALID",
-          error: "Protected signer configuration is invalid",
-        },
-        403,
-      );
-    }
-    try {
-      assertPinnedAdminForChain(
-        protectedPosture.protectedConfig,
-        transactionRow.chainId,
-        transactionRow.toAddress,
-      );
-      const recomputedDigest = computeProtectedReviewDigest({
-        tenantId,
-        agentId,
-        chainId: transactionRow.chainId,
-        to: transactionRow.toAddress,
-        value: transactionRow.value,
-        data: transactionRow.data ?? "0x",
-      });
-      if (pendingApproval.reviewDigest !== recomputedDigest) {
-        return c.json<ApiResponse & { code: string }>(
-          {
-            ok: false,
-            code: "REVIEW_DIGEST_MISMATCH",
-            error: "Stored review digest does not match pending transaction payload",
-          },
-          409,
-        );
-      }
-    } catch (error) {
-      if (error instanceof ProtectedSignerError) {
-        return c.json<ApiResponse & { code: string }>(
-          { ok: false, code: error.code, error: error.message },
-          mapProtectedSignerErrorStatus(error.code),
-        );
-      }
-      throw error;
-    }
-  } else if (isSameApprovalPrincipal(pendingApproval, approverPrincipal)) {
+  if (isSameApprovalPrincipal(pendingApproval, approverPrincipal)) {
     return c.json<ApiResponse>(
       {
         ok: false,
@@ -5368,111 +5487,7 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
     let completedTxHash: string | null = null;
     let approvedSolanaExecutionToken: string | null = null;
     let approvedSolanaActionPayload: Record<string, unknown> | null = null;
-    let protectedFinalApprovals: ProtectedOfficerApproval[] | null = null;
     try {
-      if (protectedPosture.isProtected && protectedPosture.protectedConfig) {
-        const [freshApproval] = await db
-          .select({
-            status: approvalQueue.status,
-            reviewDigest: approvalQueue.reviewDigest,
-            officerApprovals: approvalQueue.officerApprovals,
-            requestedByType: approvalQueue.requestedByType,
-            requestedById: approvalQueue.requestedById,
-          })
-          .from(approvalQueue)
-          .where(and(eq(approvalQueue.txId, txId), eq(approvalQueue.agentId, agentId)))
-          .limit(1);
-        if (!freshApproval || freshApproval.status !== "pending") {
-          return c.json<ApiResponse>(
-            { ok: false, error: "Transaction already processed or not found" },
-            409,
-          );
-        }
-        const step = evaluateOfficerApprovalStep({
-          config: protectedPosture.protectedConfig,
-          proposerUserId:
-            freshApproval.requestedByType === "user" ? freshApproval.requestedById : null,
-          existingApprovals: parseProtectedOfficerApprovals(freshApproval.officerApprovals),
-          approverUserId: c.get("userId"),
-          suppliedReviewDigest: approveBody?.reviewDigest,
-          expectedReviewDigest: freshApproval.reviewDigest,
-          now: resolvedAt,
-        });
-        if (!step.ok) {
-          return c.json<ApiResponse & { code: string }>(
-            { ok: false, code: step.code, error: step.error },
-            mapProtectedSignerErrorStatus(step.code),
-          );
-        }
-        if (!step.satisfied) {
-          const updated = await db
-            .update(approvalQueue)
-            .set({ officerApprovals: step.approvals })
-            .where(
-              and(
-                eq(approvalQueue.txId, txId),
-                eq(approvalQueue.agentId, agentId),
-                eq(approvalQueue.status, "pending"),
-              ),
-            )
-            .returning({ id: approvalQueue.id });
-          if (updated.length === 0) {
-            return c.json<ApiResponse>(
-              { ok: false, error: "Transaction already processed or not found" },
-              409,
-            );
-          }
-          await writeVaultAudit(c, {
-            tenantId,
-            actorType: "user",
-            actorId,
-            action: "vault.approve.officer_vote_recorded",
-            resourceType: "transaction",
-            resourceId: txId,
-            metadata: {
-              agentId,
-              reviewDigest: freshApproval.reviewDigest,
-              approvalsRecorded: step.approvals.length,
-              requiredApprovals: protectedPosture.protectedConfig.requiredApprovals,
-              remaining: step.remaining,
-            },
-          });
-          return c.json<ApiResponse>(
-            {
-              ok: true,
-              data: {
-                txId,
-                status: "pending",
-                approvalsRecorded: step.approvals.length,
-                requiredApprovals: protectedPosture.protectedConfig.requiredApprovals,
-                remaining: step.remaining,
-                reviewDigest: freshApproval.reviewDigest,
-                officerApprovals: step.approvals,
-              },
-            },
-            200,
-          );
-        }
-        // A savepoint inside the request is not a durable release of signing
-        // authority. Unknown transports must not inherit the default PG path.
-        const driver = process.env.DATABASE_DRIVER?.trim().toLowerCase();
-        if (
-          hasPGLiteOverride() ||
-          process.env.STEWARD_DB_MODE === "pglite" ||
-          process.env.STEWARD_PGLITE_MEMORY === "true" ||
-          (driver !== undefined && driver !== "postgres-js" && driver !== "neon-websocket")
-        ) {
-          return c.json<ApiResponse & { code: string }>(
-            {
-              ok: false,
-              code: "PROTECTED_COMMIT_BOUNDARY_UNAVAILABLE",
-              error: "Protected execution requires an independent tenant transaction",
-            },
-            503,
-          );
-        }
-        protectedFinalApprovals = step.approvals;
-      }
       const requestedBroadcast = transferPayload
         ? transferPayload.broadcast
         : sendCallsPayload
@@ -5765,7 +5780,6 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
                 resolvedBy: `${approverPrincipal.type}:${approverPrincipal.id}`,
                 resolvedByType: approverPrincipal.type,
                 resolvedById: approverPrincipal.id,
-                ...(protectedFinalApprovals ? { officerApprovals: protectedFinalApprovals } : {}),
               })
               .where(
                 and(

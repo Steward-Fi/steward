@@ -160,6 +160,7 @@ export interface MintExecutionAuthorizationInput {
 export async function mintExecutionAuthorization(
   input: MintExecutionAuthorizationInput,
   db: Pick<ReturnType<typeof getDb>, "insert"> = getDb(),
+  authorizationId: string = randomUUID(),
 ): Promise<ExecutionAuthorization> {
   if (
     (input.backend === "external-custody" &&
@@ -174,7 +175,7 @@ export async function mintExecutionAuthorization(
   const now = input.now ?? new Date();
   const expiresAt = new Date(now.getTime() + EXECUTION_AUTHORIZATION_TTL_MS);
   const authorization: ExecutionAuthorization = {
-    id: randomUUID(),
+    id: authorizationId,
     requestId: input.requestId,
     tenantId: input.tenantId,
     agentId: input.agentId,

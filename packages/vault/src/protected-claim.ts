@@ -1,0 +1,612 @@
+/** Internal to the officer decision and governed/raw EVM signing boundaries. */
+import { createHash } from "node:crypto";
+import {
+  type AppendRequiredAudit,
+  acquireOrderedLocks,
+  agents,
+  approvalQueue,
+  currentTenantTransactionScope,
+  executionAuthorizationNonces,
+  getDb,
+  hasPGLiteOverride,
+  hasTenantTransactionDatabase,
+  LockClass,
+  noteRowLock,
+  type OrderedTx,
+  rowLockKey,
+  runCommittedUnit,
+  transactions,
+  users,
+  withOrderedAuditedTransaction,
+} from "@stwd/db";
+import type { ExecutionAuthorization, PolicyResult, SignRequest } from "@stwd/shared";
+import { canonicalJsonStringify, type SignedArtifactEvidence } from "@stwd/shared";
+import { and, asc, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { ProtectedUnitAdmission } from "./protected-admission";
+import {
+  assertPinnedAdminForChain,
+  computeProtectedReviewDigest,
+  evaluateOfficerApprovalStep,
+  ProtectedSignerError,
+  parseProtectedOfficerApprovals,
+  validateProtectedSignerConfig,
+} from "./protected-signer";
+
+const admission = new ProtectedUnitAdmission(4, 1000);
+export const CLAIM_CONSUMER = "steward-protected-signer";
+export class ClaimRefusal extends Error {
+  constructor(
+    readonly code: string,
+    readonly status: 400 | 403 | 404 | 409 | 423 | 429 | 503,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+const conflict = () =>
+  new ClaimRefusal(
+    "PROTECTED_PROPOSAL_CLOSED",
+    409,
+    "Protected proposal is unavailable or already resolved",
+  );
+export function independentClaimSupported() {
+  const driver = process.env.DATABASE_DRIVER?.trim().toLowerCase();
+  return (
+    !hasPGLiteOverride() &&
+    process.env.STEWARD_DB_MODE !== "pglite" &&
+    process.env.STEWARD_PGLITE_MEMORY !== "true" &&
+    (driver === undefined || driver === "postgres-js" || driver === "neon-websocket")
+  );
+}
+export interface ClaimBinding {
+  requestId: string;
+  userId: string;
+  tenantId: string;
+  agentId: string;
+  txId: string;
+  queueId: string;
+  generation: number;
+  reviewDigest: string;
+  payloadDigest: string;
+  authorizationId: string;
+  backend: "local-vault" | "external-custody";
+  backendIdentityDigest?: string;
+}
+// Neither a serialized token nor an object with the right properties carries authority.
+class DispatchPermit {
+  toJSON(): never {
+    throw new Error("Dispatch permit cannot be serialized");
+  }
+}
+const permits = new WeakMap<object, Readonly<ClaimBinding>>();
+const handoffs = new WeakMap<object, Readonly<ClaimBinding>>();
+export function takeProtectedPermit(
+  permit: object,
+  rawOptions: object,
+  request: SignRequest,
+  txId: string | undefined,
+  digest: string,
+  auth: ExecutionAuthorization,
+) {
+  const claim = permits.get(permit);
+  permits.delete(permit);
+  if (
+    !claim ||
+    claim.txId !== txId ||
+    claim.tenantId !== request.tenantId ||
+    claim.agentId !== request.agentId ||
+    claim.payloadDigest !== digest ||
+    claim.authorizationId !== auth.id ||
+    claim.queueId !== auth.approvalId ||
+    claim.requestId !== auth.requestId ||
+    auth.tenantId !== claim.tenantId ||
+    auth.agentId !== claim.agentId ||
+    auth.capability !== "wallet.sign_transaction" ||
+    auth.payloadDigest !== digest ||
+    auth.backend !== claim.backend ||
+    auth.backendIdentityDigest !== claim.backendIdentityDigest
+  )
+    throw conflict();
+  handoffs.set(rawOptions, claim);
+}
+export function takeRawHandoff(rawOptions: object) {
+  const claim = handoffs.get(rawOptions);
+  handoffs.delete(rawOptions);
+  return claim;
+}
+type Unit = <T>(op: (tx: OrderedTx, audit: AppendRequiredAudit) => Promise<T>) => Promise<T>;
+const claimUnits = new WeakMap<Readonly<ClaimBinding>, Unit>();
+type Proposal = typeof transactions.$inferSelect;
+type Queue = typeof approvalQueue.$inferSelect;
+interface Input {
+  tenantId: string;
+  agentId: string;
+  txId: string;
+  userId: string;
+  suppliedDigest: unknown;
+}
+interface Evaluation {
+  request: SignRequest;
+  policyResults: PolicyResult[];
+  backend: ClaimBinding["backend"];
+  backendIdentityDigest?: string;
+  payloadDigest: string;
+  policyRevisionHash: string;
+}
+interface Dependencies {
+  validate: (tx: OrderedTx, proposal: Proposal) => Promise<Evaluation>;
+  authorize: (
+    tx: OrderedTx,
+    evaluation: Evaluation,
+    queueId: string,
+    authorizationId: string,
+  ) => Promise<ExecutionAuthorization>;
+}
+export function proposalQueueWhere(tenantId: string, agentId: string, txId: string) {
+  return and(
+    eq(approvalQueue.agentId, agentId),
+    eq(approvalQueue.txId, txId),
+    eq(approvalQueue.approvalKind, "transaction"),
+    or(eq(approvalQueue.tenantId, tenantId), isNull(approvalQueue.tenantId)),
+  );
+}
+export function evaluateProtectedVote(
+  input: Input,
+  proposal: Pick<Proposal, "status" | "chainId" | "toAddress" | "value" | "data">,
+  queue: Pick<
+    Queue,
+    | "status"
+    | "consumedAt"
+    | "reviewDigest"
+    | "officerApprovals"
+    | "requestedByType"
+    | "requestedById"
+  >,
+  configValue: unknown,
+  now: Date,
+) {
+  if (queue.status === "approved" && queue.consumedAt === null)
+    throw new ClaimRefusal(
+      "PROTECTED_FRESH_SUBMISSION_REQUIRED",
+      409,
+      "Historical approval cannot authorize protected signing. Submit a fresh proposal.",
+    );
+  if (proposal.status !== "pending" || queue.status !== "pending" || queue.consumedAt !== null)
+    throw conflict();
+  const validated = validateProtectedSignerConfig(configValue);
+  if (!validated.ok) throw new ProtectedSignerError(validated.code, validated.error);
+  const config = validated.config;
+  assertPinnedAdminForChain(config, proposal.chainId, proposal.toAddress);
+  const reviewDigest = computeProtectedReviewDigest({
+    tenantId: input.tenantId,
+    agentId: input.agentId,
+    chainId: proposal.chainId,
+    to: proposal.toAddress,
+    value: proposal.value,
+    data: proposal.data ?? "0x",
+  });
+  if (reviewDigest !== queue.reviewDigest)
+    throw new ProtectedSignerError(
+      "REVIEW_DIGEST_MISMATCH",
+      "Stored review digest does not match locked proposal",
+    );
+  const step = evaluateOfficerApprovalStep({
+    config,
+    existingApprovals: parseProtectedOfficerApprovals(queue.officerApprovals),
+    approverUserId: input.userId,
+    proposerUserId: queue.requestedByType === "user" ? queue.requestedById : null,
+    suppliedReviewDigest: input.suppliedDigest,
+    expectedReviewDigest: reviewDigest,
+    now,
+  });
+  if (!step.ok) throw new ProtectedSignerError(step.code, step.error);
+  return { step, reviewDigest, config };
+}
+async function tryWorkerFence(db: Pick<OrderedTx, "select">, userId: string, attempt: string) {
+  const [row] = await db
+    .select({
+      held: sql<boolean>`pg_try_advisory_xact_lock(hashtextextended(${"steward_protected_worker_" + attempt},0))`,
+    })
+    .from(users)
+    .where(eq(users.id, userId));
+  return row?.held === true;
+}
+export async function coordinateProtectedVote(input: Input, deps: Dependencies) {
+  const { tenantId, agentId, txId, userId } = input;
+  const outer = currentTenantTransactionScope();
+  const separated = independentClaimSupported();
+  if (!hasTenantTransactionDatabase({ tenantId, userId })) throw conflict();
+  // A request-lifetime liveness key, not a domain lock. It is random per
+  // invocation; neither the vote nor the signer ever waits for it on I. A
+  // reconciler can only TRY this key, never take over the dead worker's vote.
+  const attemptId = crypto.randomUUID();
+  if (separated && !(await tryWorkerFence(getDb(), userId, attemptId))) throw conflict();
+  const unit: Unit = (op) =>
+    admission.run((enter) =>
+      runCommittedUnit(tenantId, { authType: "session-jwt", userId }, () => {
+        enter();
+        return withOrderedAuditedTransaction(tenantId, (tx, audit) => op(tx as OrderedTx, audit));
+      }),
+    );
+  const result = await unit(async (tx, audit) => {
+    if (separated) {
+      if (
+        !hasTenantTransactionDatabase({ tenantId, userId }) ||
+        currentTenantTransactionScope() === outer
+      )
+        throw new ClaimRefusal(
+          "PROTECTED_COMMIT_BOUNDARY_UNAVAILABLE",
+          503,
+          "Independent tenant transaction required",
+        );
+      await tx.execute(sql`set local lock_timeout = '5s'`);
+      const [level] = await tx
+        .select({ value: sql<string>`current_setting('transaction_isolation')` })
+        .from(users)
+        .where(eq(users.id, userId));
+      if (level?.value !== "read committed") throw conflict();
+    }
+    noteRowLock(tx, LockClass.lifecycle, `user:${userId}`);
+    const [active] = await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.id, userId), isNull(users.deactivatedAt)))
+      .for("share");
+    if (!active)
+      throw new ClaimRefusal("PROTECTED_MEMBERSHIP_REQUIRED", 403, "Active user required");
+    const locks = await acquireOrderedLocks(tx, tenantId, {
+      deletionFence: true,
+      tenantParent: "key share",
+      membership: { userIds: [userId] },
+    });
+    if (!locks.tenantPresent || !["owner", "admin"].includes(locks.members.get(userId)?.role ?? ""))
+      throw new ClaimRefusal(
+        "PROTECTED_MEMBERSHIP_REQUIRED",
+        403,
+        "Active owner or admin membership required",
+      );
+    noteRowLock(tx, LockClass.agentAuthority, `spend:${agentId}`);
+    if (separated)
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${agentId},0))`);
+    await acquireOrderedLocks(tx, tenantId, { authorities: [agentId] });
+    noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(tenantId, agentId), agentId);
+    const [agent] = await tx
+      .select({
+        protected: agents.isProtected,
+        config: agents.protectedConfig,
+        generation: agents.generation,
+      })
+      .from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+      .for("share");
+    if (!agent?.protected || !Number.isSafeInteger(agent.generation)) throw conflict();
+    noteRowLock(tx, LockClass.linkedTransaction, `transaction:${txId}`);
+    const [proposal] = await tx
+      .select()
+      .from(transactions)
+      .where(and(eq(transactions.id, txId), eq(transactions.agentId, agentId)))
+      .for("update");
+    noteRowLock(tx, LockClass.childRows);
+    const scope = proposalQueueWhere(tenantId, agentId, txId);
+    const rows = await tx
+      .select()
+      .from(approvalQueue)
+      .where(scope)
+      .orderBy(asc(approvalQueue.id))
+      .for("update");
+    const queue = rows[0];
+    if (!proposal || rows.length !== 1 || !queue) throw conflict();
+    if (
+      proposal.chainId === 101 ||
+      proposal.chainId === 102 ||
+      (proposal.actionType !== null && proposal.actionType !== "transaction") ||
+      proposal.actionPayload?.type !== "transaction"
+    )
+      throw new ClaimRefusal(
+        "PROTECTED_PRIMARY_EVM_REQUIRED",
+        403,
+        "Protected approvals require a primary EVM transaction",
+      );
+    if (
+      proposal.status === "outcome_unknown" &&
+      queue.consumedAt &&
+      queue.consumedBy === CLAIM_CONSUMER
+    )
+      throw new ClaimRefusal(
+        "outcome_unknown",
+        409,
+        "Protected claim spent; execution outcome is unknown",
+      );
+    if (
+      proposal.status === "pending" &&
+      queue.status === "approved" &&
+      queue.consumedAt &&
+      queue.consumedBy === CLAIM_CONSUMER
+    ) {
+      const cfg = validateProtectedSignerConfig(agent.config);
+      if (
+        !separated ||
+        !cfg.ok ||
+        !cfg.config.officerUserIds.includes(userId) ||
+        typeof input.suppliedDigest !== "string" ||
+        input.suppliedDigest !== queue.reviewDigest
+      )
+        throw conflict();
+      const nonceRows = await tx
+        .select()
+        .from(executionAuthorizationNonces)
+        .where(
+          and(
+            eq(executionAuthorizationNonces.tenantId, tenantId),
+            eq(executionAuthorizationNonces.agentId, agentId),
+            eq(executionAuthorizationNonces.approvalId, queue.id),
+            eq(executionAuthorizationNonces.status, "consumed"),
+          ),
+        );
+      const nonce = nonceRows[0];
+      if (
+        nonceRows.length !== 1 ||
+        !nonce ||
+        !queue.resolvedById ||
+        !(await tryWorkerFence(tx, userId, nonce.authorizationId))
+      )
+        throw conflict();
+      if (nonce.backend !== "local-vault" && nonce.backend !== "external-custody") throw conflict();
+      const claim: ClaimBinding = {
+        userId: queue.resolvedById,
+        requestId: nonce.requestId,
+        authorizationId: nonce.authorizationId,
+        generation: agent.generation,
+        tenantId,
+        agentId,
+        queueId: queue.id,
+        txId,
+        reviewDigest: input.suppliedDigest,
+        payloadDigest: nonce.payloadDigest,
+        backend: nonce.backend,
+        backendIdentityDigest: nonce.backendIdentityDigest ?? undefined,
+      };
+      const status = await finalizeConsumedClaim(tx, audit, claim, "outcome_unknown");
+      if (status !== "outcome_unknown") throw conflict();
+      return { kind: "unknown" as const };
+    }
+    const now = new Date();
+    const { config, step, reviewDigest } = evaluateProtectedVote(
+      input,
+      proposal,
+      queue,
+      agent.config,
+      now,
+    );
+    if (!separated && step.satisfied)
+      throw new ClaimRefusal(
+        "PROTECTED_COMMIT_BOUNDARY_UNAVAILABLE",
+        503,
+        "Protected execution requires an independent tenant transaction",
+      );
+    const evaluation = await deps.validate(tx, proposal);
+    const [changed] = await tx
+      .update(approvalQueue)
+      .set({
+        officerApprovals: step.approvals,
+        ...(step.satisfied
+          ? {
+              status: "approved" as const,
+              resolvedAt: now,
+              resolvedBy: `user:${userId}`,
+              resolvedByType: "user",
+              resolvedById: userId,
+              consumedAt: now,
+              consumedBy: CLAIM_CONSUMER,
+            }
+          : {}),
+      })
+      .where(
+        and(
+          scope,
+          eq(approvalQueue.id, queue.id),
+          eq(approvalQueue.status, "pending"),
+          isNull(approvalQueue.consumedAt),
+          eq(approvalQueue.reviewDigest, reviewDigest),
+          sql`exists(select 1 from ${transactions} where ${transactions.id}=${txId} and ${transactions.agentId}=${agentId} and ${transactions.status}='pending')`,
+        ),
+      )
+      .returning({ id: approvalQueue.id, consumedAt: approvalQueue.consumedAt });
+    if (!changed || Boolean(changed.consumedAt) !== step.satisfied) throw conflict();
+    const event = {
+      tenantId,
+      actorId: userId,
+      actorType: "user" as const,
+      resourceType: "transaction",
+      resourceId: txId,
+    };
+    if (!step.satisfied) {
+      const data = {
+        txId,
+        status: "pending" as const,
+        requiredApprovals: config.requiredApprovals,
+        remaining: step.remaining,
+        approvalsRecorded: config.requiredApprovals - step.remaining,
+        reviewDigest,
+        officerApprovals: step.approvals,
+      };
+      await audit({
+        ...event,
+        action: "vault.approve.officer_vote_recorded",
+        metadata: { agentId, queueId: queue.id, reviewDigest, remaining: step.remaining },
+      });
+      return { kind: "pending" as const, data };
+    }
+    const authorization = await deps.authorize(tx, evaluation, queue.id, attemptId);
+    if (authorization.id !== attemptId) throw conflict();
+    const binding: ClaimBinding = {
+      requestId: authorization.requestId,
+      userId,
+      tenantId,
+      agentId,
+      txId,
+      queueId: queue.id,
+      generation: agent.generation,
+      reviewDigest,
+      payloadDigest: evaluation.payloadDigest,
+      backend: evaluation.backend,
+      backendIdentityDigest: evaluation.backendIdentityDigest,
+      authorizationId: authorization.id,
+    };
+    if (!(await matchesConsumedClaim(tx, binding))) throw conflict();
+    await audit({
+      ...event,
+      action: "vault.execution_authorization.consumed",
+      resourceType: "execution_authorization",
+      resourceId: authorization.id,
+      metadata: {
+        txId,
+        queueId: queue.id,
+        reviewDigest,
+        payloadDigest: evaluation.payloadDigest,
+        backend: evaluation.backend,
+      },
+    });
+    await audit({
+      ...event,
+      action: "vault.approve.protected_claimed",
+      metadata: {
+        ...binding,
+        requiredApprovals: config.requiredApprovals,
+        policyRevisionHash: evaluation.policyRevisionHash,
+      },
+    });
+    return { kind: "claimed" as const, evaluation, authorization, binding };
+  });
+  if (result.kind !== "claimed") return result;
+  const permit = Object.freeze(new DispatchPermit());
+  const binding = Object.freeze(result.binding);
+  permits.set(permit, binding);
+  claimUnits.set(binding, unit);
+  return { ...result, permit };
+}
+
+/** Reads never mint authority. Called under the locked agent snapshot or
+ * after taking the transaction lock during completion. */
+export async function matchesConsumedClaim(
+  db: Pick<OrderedTx, "select">,
+  claim: Readonly<ClaimBinding>,
+) {
+  const rows = await db
+    .select({ queue: approvalQueue.id, nonce: executionAuthorizationNonces.authorizationId })
+    .from(approvalQueue)
+    .innerJoin(
+      executionAuthorizationNonces,
+      and(
+        eq(executionAuthorizationNonces.authorizationId, claim.authorizationId),
+        eq(executionAuthorizationNonces.approvalId, approvalQueue.id),
+        eq(executionAuthorizationNonces.tenantId, claim.tenantId),
+        eq(executionAuthorizationNonces.agentId, claim.agentId),
+        eq(executionAuthorizationNonces.requestId, claim.requestId),
+        eq(executionAuthorizationNonces.payloadDigest, claim.payloadDigest),
+        eq(executionAuthorizationNonces.backend, claim.backend),
+        claim.backendIdentityDigest
+          ? eq(executionAuthorizationNonces.backendIdentityDigest, claim.backendIdentityDigest)
+          : isNull(executionAuthorizationNonces.backendIdentityDigest),
+        eq(executionAuthorizationNonces.status, "consumed"),
+      ),
+    )
+    .where(
+      and(
+        proposalQueueWhere(claim.tenantId, claim.agentId, claim.txId),
+        eq(approvalQueue.id, claim.queueId),
+        eq(approvalQueue.resolvedById, claim.userId),
+        eq(approvalQueue.resolvedByType, "user"),
+        eq(approvalQueue.reviewDigest, claim.reviewDigest),
+        eq(approvalQueue.status, "approved"),
+        isNotNull(approvalQueue.consumedAt),
+        eq(approvalQueue.consumedBy, CLAIM_CONSUMER),
+      ),
+    );
+  return rows.length === 1;
+}
+export type ClaimOutcome = "prepared" | "signed" | "broadcast" | "failed" | "outcome_unknown";
+/** Terminal results are never overwritten. A prepared hash is evidence for
+ * reconciliation, not publication or a second authorization. */
+export async function finalizeConsumedClaim(
+  tx: OrderedTx,
+  audit: AppendRequiredAudit,
+  claim: Readonly<ClaimBinding>,
+  outcome: ClaimOutcome,
+  details: {
+    hash?: string;
+    evidence?: SignedArtifactEvidence;
+    policyResults?: PolicyResult[];
+  } = {},
+) {
+  noteRowLock(tx, LockClass.linkedTransaction, `transaction:${claim.txId}`);
+  const identity = and(eq(transactions.id, claim.txId), eq(transactions.agentId, claim.agentId));
+  const [row] = await tx
+    .select({ status: transactions.status, hash: transactions.txHash })
+    .from(transactions)
+    .where(identity)
+    .for("update");
+  if (!row || !(await matchesConsumedClaim(tx, claim))) throw conflict();
+  if (row.status !== "pending") return row.status;
+  if (row.hash && details.hash && row.hash !== details.hash) throw conflict();
+  const evidence = details.evidence;
+  const [changed] = await tx
+    .update(transactions)
+    .set({
+      status: outcome === "prepared" ? "pending" : outcome,
+      txHash: details.hash ?? row.hash,
+      ...(["signed", "broadcast"].includes(outcome)
+        ? { signedAt: new Date(), policyResults: details.policyResults }
+        : {}),
+      ...(evidence
+        ? {
+            signedArtifactEvidence: evidence,
+            signedArtifactEvidenceDigest: createHash("sha256")
+              .update(canonicalJsonStringify(evidence))
+              .digest("hex"),
+          }
+        : {}),
+    })
+    .where(and(identity, eq(transactions.status, "pending")))
+    .returning({ status: transactions.status });
+  if (!changed) throw conflict();
+  await audit({
+    tenantId: claim.tenantId,
+    actorType: "system",
+    actorId: CLAIM_CONSUMER,
+    resourceType: "transaction",
+    resourceId: claim.txId,
+    action: `vault.protected.${outcome}`,
+    metadata: {
+      queueId: claim.queueId,
+      agentId: claim.agentId,
+      authorizationId: claim.authorizationId,
+      reviewDigest: claim.reviewDigest,
+      txHash: details.hash ?? row.hash,
+    },
+  });
+  return changed.status;
+}
+export function recordProtectedOutcome(
+  claim: Readonly<ClaimBinding>,
+  outcome: ClaimOutcome,
+  details?: Parameters<typeof finalizeConsumedClaim>[4],
+) {
+  const unit = claimUnits.get(claim);
+  if (!unit) throw conflict();
+  return unit((tx, audit) => finalizeConsumedClaim(tx, audit, claim, outcome, details));
+}
+
+export class ProtectedPreDispatchRefusal extends Error {
+  constructor() {
+    super("Protected signing refused before dispatch");
+  }
+}
+export function withClaimSnapshot<T>(
+  claim: Readonly<ClaimBinding>,
+  op: (tx: OrderedTx) => Promise<T>,
+): Promise<T> {
+  const unit = claimUnits.get(claim);
+  if (!unit) throw conflict();
+  return unit(op);
+}
