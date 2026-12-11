@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
+import { createRequire } from "node:module";
 import { revocationStore } from "@stwd/auth";
 import {
   __resetAuditHmacKeyCacheForTests,
@@ -39,6 +40,18 @@ import {
  * session with recent MFA. STEWARD_ALLOW_API_KEY_ADMIN_MUTATIONS=true is the
  * explicit operator opt-in that restores the legacy api-key path.
  */
+
+type Sql = {
+  <T extends unknown[]>(strings: TemplateStringsArray, ...values: unknown[]): Promise<T>;
+  begin<T>(callback: (tx: Sql) => Promise<T>): Promise<T>;
+  end(): Promise<void>;
+};
+const requireFromDb = createRequire(new URL("../../../db/package.json", import.meta.url));
+const postgresModule = requireFromDb("postgres") as { default?: unknown } | unknown;
+const postgres = ((postgresModule as { default?: unknown }).default ?? postgresModule) as (
+  url: string,
+  options: { max: number },
+) => Sql;
 
 const TENANT_ID = `agent-admin-mutations-${Date.now()}`;
 const AGENT_ID = `agent-admin-mutations-agent-${Date.now()}`;
@@ -402,26 +415,70 @@ describe("agent admin mutations require human session + MFA (SEC-209)", () => {
         headers: { "content-type": "application/json" },
         body: "{}",
       });
-    // The route generates its new token (crypto.randomUUID) after the
-    // unlocked claimed-marker read and before its ordered unit. Land the
-    // claim reservation's marker exactly there: the write is queued ahead of
-    // the unit's first statement.
-    const realRandomUuid = crypto.randomUUID.bind(crypto);
     let landed: Promise<unknown> | undefined;
-    const interleave = spyOn(crypto, "randomUUID").mockImplementation(() => {
-      landed ??= getDb()
-        .update(agents)
-        .set({ platformId: "claimed:originalhash" })
-        .where(eq(agents.id, walletId))
-        .then(() => undefined);
-      return realRandomUuid();
-    });
     let raced: Response;
-    try {
-      raced = await rotate();
-      await landed;
-    } finally {
-      interleave.mockRestore();
+    if (USING_REAL_POSTGRES) {
+      // A pool has many connections, so an un-awaited write is not ordered
+      // ahead of the unit. Hold the claim reservation's marker uncommitted on
+      // its own connection: the route's unlocked read still sees the
+      // unclaimed row, its ordered unit blocks on the agent row lock, and the
+      // marker commits while the unit waits, so FOR UPDATE returns it.
+      const holder = postgres(process.env.DATABASE_URL as string, { max: 1 });
+      const observer = postgres(process.env.DATABASE_URL as string, { max: 1 });
+      try {
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let held!: () => void;
+        const holding = new Promise<void>((resolve) => {
+          held = resolve;
+        });
+        landed = holder.begin(async (tx) => {
+          await tx`update agents set platform_id = 'claimed:originalhash' where id = ${walletId}`;
+          held();
+          await released;
+        });
+        await holding;
+        const pending = rotate();
+        let blocked = false;
+        for (let attempt = 0; attempt < 400 && !blocked; attempt += 1) {
+          const [row] = await observer<{ count: number }[]>`
+            select count(*)::int as count from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'
+              and wait_event in ('transactionid', 'tuple')
+          `;
+          blocked = (row?.count ?? 0) > 0;
+          if (!blocked) await Bun.sleep(10);
+        }
+        release();
+        await landed;
+        expect(blocked).toBe(true);
+        raced = await pending;
+      } finally {
+        await holder.end();
+        await observer.end();
+      }
+    } else {
+      // Embedded PGlite has one connection, so a write issued here is queued
+      // ahead of the unit's first statement. The route generates its new
+      // token (crypto.randomUUID) after the unlocked claimed-marker read and
+      // before its ordered unit; land the claim marker exactly there.
+      const realRandomUuid = crypto.randomUUID.bind(crypto);
+      const interleave = spyOn(crypto, "randomUUID").mockImplementation(() => {
+        landed ??= getDb()
+          .update(agents)
+          .set({ platformId: "claimed:originalhash" })
+          .where(eq(agents.id, walletId))
+          .then(() => undefined);
+        return realRandomUuid();
+      });
+      try {
+        raced = await rotate();
+        await landed;
+      } finally {
+        interleave.mockRestore();
+      }
     }
     // The unlocked read saw an unclaimed wallet; only the recheck on the
     // locked row can refuse, and the reservation's marker must survive.

@@ -9,6 +9,19 @@ export interface CommittedUnitPrincipal {
   subject?: string;
 }
 
+/**
+ * RLS user binding for an independent unit. Only a real user principal (a
+ * UUID user id) is bound as `steward.user_id`; any other subject (API key,
+ * agent, platform, or a non-UUID test subject) binds tenant-only, exactly as
+ * the request-scoped and the other independent tenant units do. The UUID
+ * validation in the RLS context itself is unchanged.
+ */
+const USER_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+export function committedUnitRlsUserId(principal: CommittedUnitPrincipal): string | undefined {
+  return principal.userId && USER_ID_PATTERN.test(principal.userId) ? principal.userId : undefined;
+}
+
 function embedded(): boolean {
   return (
     hasPGLiteOverride() ||
@@ -43,7 +56,7 @@ export function runCommittedAuditedUnit<T>(
     principal.authType ?? "session",
     principal.subject ?? principal.userId ?? tenantId,
     unit,
-    principal.userId,
+    committedUnitRlsUserId(principal),
   );
 }
 
@@ -60,7 +73,7 @@ export function commitPreflightAudit(
     principal.authType ?? "session",
     principal.subject ?? principal.userId ?? event.tenantId,
     unit,
-    principal.userId,
+    committedUnitRlsUserId(principal),
   );
 }
 
@@ -85,6 +98,6 @@ export function runCommittedUnit<T>(
     principal.authType ?? "session",
     principal.subject ?? principal.userId ?? tenantId,
     unit,
-    principal.userId,
+    committedUnitRlsUserId(principal),
   );
 }
