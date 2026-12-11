@@ -102,11 +102,12 @@ import {
   isNonExportableUserWallet,
   isValidMnemonic,
   linkedTransactionsLockKey,
+  lockedRowIsAuthoritative,
   normalizeUserWalletIndex,
+  ProtectedAgentCustodyError,
   provisionRecoverableUserWallet,
   provisionUserWallet,
   restoreRecoverableUserWallet,
-  sameAgentRowVersion,
   Vault,
 } from "@stwd/vault";
 import bs58 from "bs58";
@@ -6445,9 +6446,10 @@ user.post("/me/wallet/import/submit", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: msg }, 400);
   }
 
-  // Row version first (#966): the existing-or-absent decision below and the
-  // locked authorization in the vault unit are bound to it.
-  const existingWalletVersion = await vault.getAgentRowVersion(tenantId, importSession.agentId);
+  // ONE observation decides existing versus absent (#966). The vault unit
+  // then enforces it on the row it locks: an observed wallet that is gone
+  // under the lock is a conflict (never a create), and an unobserved wallet
+  // that has appeared is a conflict (never an overwrite).
   const existingWallet = await getUserWallet(vault, userId, tenantId, importSession.walletIndex);
 
   try {
@@ -6481,12 +6483,11 @@ user.post("/me/wallet/import/submit", async (c) => {
       privateKey,
       importSession.chain,
       {
-        // Existing: the row locked by the vault must be the exact row version
-        // read above; a replaced or modified wallet is a conflict. Absent:
-        // the import was authorized as a creation and refuses if a row has
-        // appeared.
+        // Existing, locked-first: the wallet id is derived from the session
+        // user and the personal tenant, so the locked row is the authority.
+        // Absent: authorized as a creation, refused if a row has appeared.
         expectedGeneration: existingWallet
-          ? { kind: "existing", authorize: sameAgentRowVersion(existingWalletVersion) }
+          ? { kind: "existing", authorize: lockedRowIsAuthoritative() }
           : { kind: "absent" },
         withinUnit: async (tx, outcome) => {
           await applyUserWalletDefaults(userId, tenantId, importSession.walletIndex, tx);
@@ -6555,6 +6556,16 @@ user.post("/me/wallet/import/submit", async (c) => {
       return c.json<ApiResponse>(
         { ok: false, error: "Wallet changed concurrently; restart the import" },
         409,
+      );
+    }
+    if (e instanceof ProtectedAgentCustodyError) {
+      return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+        {
+          ok: false,
+          code: "PROTECTED_AGENT_IMMUTABLE",
+          error: "Key import is forbidden for protected signer agents",
+        },
+        403,
       );
     }
     console.error(

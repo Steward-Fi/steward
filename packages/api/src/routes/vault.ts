@@ -62,10 +62,12 @@ import {
   getUserOperationHash,
   isChainRpcNotConfiguredError,
   isVaultSigningFrozenError,
+  lockedRowIsAuthoritative,
   MoneroNotConfiguredError,
   MoneroRelayOutcomeUnknownError,
   MoneroRelayRejectedError,
   normalizedSolanaMessageDigest,
+  ProtectedAgentCustodyError,
   type ProtectedOfficerApproval,
   ProtectedSignerError,
   packUserOperation,
@@ -13342,6 +13344,18 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
       data: { agentId, walletAddress: result.walletAddress, chain: session.chain },
     });
   } catch (e: unknown) {
+    if (e instanceof ProtectedAgentCustodyError) {
+      // The row locked by the vault unit is protected: same refusal as the
+      // unlocked precheck (rejectIfProtectedAgent).
+      return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+        {
+          ok: false,
+          code: "PROTECTED_AGENT_IMMUTABLE",
+          error: "Key import is forbidden for protected signer agents",
+        },
+        403,
+      );
+    }
     if (e instanceof AgentChangedError) {
       return c.json<ApiResponse>(
         { ok: false, error: "Agent changed concurrently; restart the import" },
@@ -13407,11 +13421,10 @@ vaultRoutes.post("/:agentId/import", async (c) => {
       400,
     );
   }
-  // Read the row version first: every later check of this request, and the
-  // locked authorization in the vault unit, is bound to it (#966).
-  const agentVersion = await vault.getAgentRowVersion(tenantId, agentId);
+  // Early refusal only. The authoritative existence and posture decision is
+  // made on the row the vault unit locks (#966); nothing read here is bound.
   const agent = await ensureAgentForTenant(tenantId, agentId);
-  if (!agent || !agentVersion) {
+  if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
 
@@ -13451,11 +13464,11 @@ vaultRoutes.post("/:agentId/import", async (c) => {
     // completion audit share the vault's ordered unit, and the import is
     // existing-only for the generation this request authorized (#966).
     const result = await vault.importKey(tenantId, agentId, body.privateKey, body.chain, {
-      // Existing-only (#966): the authoritative check runs on the row the
-      // vault locks and keeps locked through the write. It must be the exact
-      // row version this request read first; a missing, replaced or modified
-      // agent is a conflict, never a write.
-      expectedGeneration: { kind: "existing", authorize: sameAgentRowVersion(agentVersion) },
+      // Existing-only, locked-first (#966): this single request names its
+      // target by tenant and agent id and has no earlier incarnation to
+      // preserve, so the row the vault locks and keeps locked through the
+      // write is the authority. Missing there is 404, protected there is 403.
+      expectedGeneration: { kind: "existing", authorize: lockedRowIsAuthoritative() },
       withinUnit: (tx, outcome) =>
         appendRequiredAuditOnTransaction(tx, {
           tenantId,
@@ -13476,11 +13489,22 @@ vaultRoutes.post("/:agentId/import", async (c) => {
       data: { agentId, walletAddress: result.walletAddress, chain: body.chain },
     });
   } catch (e: unknown) {
-    if (e instanceof AgentChangedError) {
-      return c.json<ApiResponse>(
-        { ok: false, error: "Agent changed concurrently; restart the import" },
-        409,
+    if (e instanceof ProtectedAgentCustodyError) {
+      // The row locked by the vault unit is protected: same refusal as the
+      // unlocked precheck (rejectIfProtectedAgent).
+      return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+        {
+          ok: false,
+          code: "PROTECTED_AGENT_IMMUTABLE",
+          error: "Key import is forbidden for protected signer agents",
+        },
+        403,
       );
+    }
+    if (e instanceof AgentChangedError) {
+      // Locked-first: the only way this single request raises it is a target
+      // that no longer exists under the lock.
+      return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
     }
     const requestId = c.get("requestId") || "unknown";
     console.error(

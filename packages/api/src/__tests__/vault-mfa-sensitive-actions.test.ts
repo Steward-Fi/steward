@@ -438,53 +438,109 @@ describe("vault MFA-sensitive actions", () => {
     wallets: await getDb().select().from(agentWallets).where(eq(agentWallets.agentId, agentId)),
   });
 
-  it("existing-only POST /import refuses an identical replacement that lands before the lock (#966)", async () => {
+  it("existing-only POST /import decides on the locked row: missing is 404, protected is 403, nothing is created (#966)", async () => {
     const token = await sessionToken({ mfaVerifiedAt: Date.now(), mfaMethod: "totp" });
-    const agentId = `vault-mfa-replaced-${Date.now()}`;
-    await getDb().insert(agents).values({
-      id: agentId,
-      tenantId: TENANT_ID,
-      name: "Replaced before lock",
-      walletAddress: "0x00000000000000000000000000000000000000d1",
-    });
-    const response = await withReplacementBeforeLock(agentId, () =>
+    const agentId = `vault-mfa-locked-first-${Date.now()}`;
+    const seed = () =>
+      getDb().insert(agents).values({
+        id: agentId,
+        tenantId: TENANT_ID,
+        name: "Locked first",
+        walletAddress: "0x00000000000000000000000000000000000000d1",
+      });
+    await seed();
+    const post = () =>
       app.request(`/vault/${agentId}/import`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({ privateKey: `0x${"5".repeat(64)}`, chain: "evm" }),
-      }),
-    );
-    expect(response.status).toBe(409);
-    expect(((await response.json()) as { error?: string }).error).toBe(
-      "Agent changed concurrently; restart the import",
-    );
-    // Nothing was written to the replacement.
-    expect(await keyRows(agentId)).toEqual({ legacy: [], chain: [], wallets: [] });
-    const [after] = await getDb().select().from(agents).where(eq(agents.id, agentId));
-    expect(after?.walletAddress).toBe("0x00000000000000000000000000000000000000d1");
-    const completions = await getDb()
-      .select({ action: auditEvents.action })
-      .from(auditEvents)
-      .where(eq(auditEvents.resourceId, agentId));
-    expect(completions.map((row) => row.action)).toEqual(["vault.key.import.authorized"]);
-    // An agent deleted before the lock is the same conflict, never a create.
+      });
+    // Runs `change` after every read the route does itself and before the
+    // vault unit takes its locks.
     const { Vault } = await import("@stwd/vault");
     const original = Vault.prototype.importKey;
-    Vault.prototype.importKey = async function (...args) {
-      if (args[1] === agentId) await getDb().delete(agents).where(eq(agents.id, agentId));
-      return original.apply(this, args);
+    const withChangeBeforeLock = async (change: () => Promise<unknown>) => {
+      let changed = 0;
+      Vault.prototype.importKey = async function (...args) {
+        if (args[1] === agentId) {
+          changed += 1;
+          await change();
+        }
+        return original.apply(this, args);
+      };
+      try {
+        const response = await post();
+        expect(changed).toBe(1);
+        return response;
+      } finally {
+        Vault.prototype.importKey = original;
+      }
     };
-    try {
-      const missing = await app.request(`/vault/${agentId}/import`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ privateKey: `0x${"5".repeat(64)}`, chain: "evm" }),
-      });
-      expect(missing.status).toBe(409);
-    } finally {
-      Vault.prototype.importKey = original;
-    }
+
+    // Replaced by a PROTECTED agent after the unlocked precheck passed: the
+    // locked row refuses with the endpoint's protected 403, not a 500.
+    const protectedResponse = await withChangeBeforeLock(async () => {
+      await getDb().delete(agents).where(eq(agents.id, agentId));
+      await seed();
+      await getDb()
+        .update(agents)
+        .set({
+          isProtected: true,
+          protectedConfig: {
+            version: 1,
+            pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+            officerUserIds: [crypto.randomUUID()],
+            requiredApprovals: 1,
+            reviewDigestPolicy: "required",
+          },
+        })
+        .where(eq(agents.id, agentId));
+    });
+    expect(protectedResponse.status).toBe(403);
+    expect(await protectedResponse.json()).toEqual({
+      ok: false,
+      code: "PROTECTED_AGENT_IMMUTABLE",
+      error: "Key import is forbidden for protected signer agents",
+    });
+    expect(await keyRows(agentId)).toEqual({ legacy: [], chain: [], wallets: [] });
+
+    // Deleted before the lock: not found on the locked read, never a create.
+    await getDb().delete(agents).where(eq(agents.id, agentId));
+    await seed();
+    const missing = await withChangeBeforeLock(() =>
+      getDb().delete(agents).where(eq(agents.id, agentId)),
+    );
+    expect(missing.status).toBe(404);
     expect(await getDb().select().from(agents).where(eq(agents.id, agentId))).toHaveLength(0);
+    expect(await keyRows(agentId)).toEqual({ legacy: [], chain: [], wallets: [] });
+
+    // Locked-first semantics, stated: an UNPROTECTED agent recreated under
+    // the same id is the current target of this single request, authorized
+    // on the locked row, and is written. Nothing read earlier is bound.
+    await seed();
+    const replaced = await withChangeBeforeLock(() => replaceAgentWithIdenticalRow(agentId));
+    expect(replaced.status).toBe(200);
+    expect((await keyRows(agentId)).chain).toHaveLength(1);
+    const completions = (
+      await getDb()
+        .select({ action: auditEvents.action })
+        .from(auditEvents)
+        .where(eq(auditEvents.resourceId, agentId))
+    ).map((row) => row.action);
+    expect(completions.filter((action) => action === "vault.key.import")).toHaveLength(1);
+    expect(completions.filter((action) => action === "vault.key.import.authorized")).toHaveLength(
+      3,
+    );
+    // The route does not read a row version for this single-request path.
+    const routeSource = await Bun.file(new URL("../routes/vault.ts", import.meta.url)).text();
+    const plaintextRoute = routeSource.slice(
+      routeSource.indexOf('vaultRoutes.post("/:agentId/import", async'),
+      routeSource.indexOf('vaultRoutes.post("/:agentId/export"'),
+    );
+    expect(plaintextRoute).toContain("authorize: lockedRowIsAuthoritative()");
+    expect(plaintextRoute).not.toContain("getAgentRowVersion");
+    expect(plaintextRoute).not.toContain("sameAgentRowVersion");
+    await getDb().delete(agents).where(eq(agents.id, agentId));
   });
 
   it("existing-only POST /import/submit binds the session to the agent row it was issued for (#966)", async () => {

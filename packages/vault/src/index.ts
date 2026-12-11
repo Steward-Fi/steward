@@ -434,6 +434,8 @@ export {
   externalCustodyIdentityDigest,
   type LockedCustodyAgent,
   linkedTransactionsLockKey,
+  lockedRowIsAuthoritative,
+  ProtectedAgentCustodyError,
   SolanaRecoveryOwnershipLostError,
   SUPPORTED_EVM_CHAIN_IDS,
   sameAgentRowVersion,

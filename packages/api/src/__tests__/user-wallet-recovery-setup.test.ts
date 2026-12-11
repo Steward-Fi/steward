@@ -430,7 +430,7 @@ describe("user wallet recovery setup", () => {
     expect(JSON.stringify(dispatchWebhookMock.mock.calls)).not.toContain(importedPrivateKey);
   }, 30_000);
 
-  it("existing user wallet import refuses an identical replacement that lands before the lock (#966)", async () => {
+  it("user wallet import derives existing-or-absent from one observation: a wallet deleted after it is 409, never recreated (#966)", async () => {
     const authToken = await token();
     const headers = { Authorization: `Bearer ${authToken}`, "content-type": "application/json" };
     const walletIndex = 4;
@@ -464,40 +464,56 @@ describe("user wallet recovery setup", () => {
     // First import creates the wallet (expected-absent path).
     const firstKey = generatePrivateKey();
     expect((await (await start(firstKey))()).status).toBe(200);
-    const chainKeys = () =>
-      getDb().select().from(encryptedChainKeys).where(eq(encryptedChainKeys.agentId, agentId));
+    const walletRows = () => getDb().select().from(agents).where(eq(agents.id, agentId));
+    expect(await walletRows()).toHaveLength(1);
 
-    // Second import targets the EXISTING wallet. Delete and recreate it with
-    // identical exposed fields after the route's reads, before the lock.
-    const submit = await start(generatePrivateKey());
     const { Vault } = await import("@stwd/vault");
-    const original = Vault.prototype.importKey;
-    let replaced = 0;
-    Vault.prototype.importKey = async function (...args) {
+    // The old split: a row-version read, then a separate existence read. A
+    // delete between them made the route pick `absent` and recreate the
+    // wallet. The route must no longer make that first read at all.
+    const originalVersion = Vault.prototype.getAgentRowVersion;
+    let versionReads = 0;
+    Vault.prototype.getAgentRowVersion = async function (...args) {
+      const version = await originalVersion.apply(this, args);
       if (args[1] === agentId) {
-        replaced += 1;
-        const [row] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+        versionReads += 1;
         await getDb().delete(agents).where(eq(agents.id, agentId));
-        await getDb().insert(agents).values(row);
-        expect((await getDb().select().from(agents).where(eq(agents.id, agentId)))[0]).toEqual(row);
       }
-      return original.apply(this, args);
+      return version;
+    };
+    // The single observation: delete the wallet right after the route saw it.
+    const originalGetAgent = Vault.prototype.getAgent;
+    let observations = 0;
+    Vault.prototype.getAgent = async function (...args) {
+      const observed = await originalGetAgent.apply(this, args);
+      if (args[1] === agentId && observed && observations === 0) {
+        observations += 1;
+        await getDb().delete(agents).where(eq(agents.id, agentId));
+      }
+      return observed;
     };
     let response: Response;
     try {
-      response = await submit();
+      response = await (await start(generatePrivateKey()))();
     } finally {
-      Vault.prototype.importKey = original;
+      Vault.prototype.getAgentRowVersion = originalVersion;
+      Vault.prototype.getAgent = originalGetAgent;
     }
-    expect(replaced).toBe(1);
+    expect(versionReads).toBe(0);
+    expect(observations).toBe(1);
+    // The observation saw a wallet; the locked row is gone: conflict.
     expect(response.status).toBe(409);
     expect(((await response.json()) as { error?: string }).error).toBe(
       "Wallet changed concurrently; restart the import",
     );
-    // The replacement received no key material (the delete cascaded the old).
-    expect(await chainKeys()).toEqual([]);
-    const [after] = await getDb().select().from(agents).where(eq(agents.id, agentId));
-    expect(after?.walletAddress).toBe(privateKeyToAccount(firstKey).address);
+    // Never recreated, and no key material written.
+    expect(await walletRows()).toHaveLength(0);
+    expect(
+      await getDb()
+        .select()
+        .from(encryptedChainKeys)
+        .where(eq(encryptedChainKeys.agentId, agentId)),
+    ).toEqual([]);
   });
 
   it("rejects plaintext privateKey fields on encrypted user wallet import submit", async () => {

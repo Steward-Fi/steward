@@ -745,18 +745,20 @@ type VaultDb = ReturnType<typeof getDb>;
 export type LockedCustodyAgent = typeof agents.$inferSelect;
 
 /**
- * Version of one agent row as PostgreSQL stores it: the id of the transaction
- * that wrote this row version (the `xmin` system column). It needs no schema
- * change and cannot be reproduced by a replacement: a deleted and recreated
- * row, even with identical columns and the same creation millisecond, is
- * written by a later transaction. Any UPDATE of the row also changes it, so
- * it identifies "the exact row version I read", which is stricter than an
- * incarnation and fails closed.
+ * PostgreSQL row version of an agent row: the `xmin` system column as text.
+ * It is NOT an incarnation id and must not be the sole binding of a write:
+ * it is a 32-bit transaction id, a frozen row keeps its raw value so a row
+ * written in a later epoch can show the same number, and several versions
+ * written by one transaction share it. Its only remaining use is the
+ * two-request encrypted import (init issues a session, submit consumes it),
+ * where it is a best-effort binding pending a decision on a real generation
+ * id. Single-request writes do not use it; they authorize the locked row.
  */
 export type AgentRowVersion = string;
 
-/** Thrown when an existing-only write finds its target missing, replaced or
- * modified since the caller's authoritative read. Routes map it to 409. */
+/** Thrown when an existing-only write finds its target missing or, for a
+ * version-bound caller, not the version it observed; and when an
+ * expected-absent write finds a row. Routes map it to 409 or 404. */
 export class AgentChangedError extends Error {
   constructor(message = "Agent changed concurrently; retry the operation") {
     super(message);
@@ -764,15 +766,23 @@ export class AgentChangedError extends Error {
   }
 }
 
+/** Thrown when the row locked by a custody unit is a protected agent. No key
+ * material is written. Routes map it to their protected-agent 403. */
+export class ProtectedAgentCustodyError extends Error {
+  constructor() {
+    super("Protected agent custody cannot be changed");
+    this.name = "ProtectedAgentCustodyError";
+  }
+}
+
 /**
- * What the caller authorized, decided on the CURRENT row under the row lock
- * that is then retained without interruption until the unit commits:
- *  - `existing`: the row must exist now, and `authorize` is MANDATORY. It
- *    receives the locked row and its row version and throws to refuse. A
- *    caller that read the target earlier (to answer 404, to issue an import
- *    session) binds that read with `sameAgentRowVersion(version)`, so a row
- *    that was deleted and recreated, or modified, since that read is a
- *    conflict and never a write. A missing row is a conflict, never a create.
+ * What the caller authorized. The decision is made on the CURRENT row, read
+ * under the row lock that is then retained without interruption until the
+ * unit commits (locked-first):
+ *  - `existing`: the row must exist now and must not be protected, and the
+ *    MANDATORY `authorize` runs against that locked row before any write and
+ *    throws to refuse. Everything the caller needs to be true of the agent it
+ *    writes to is checked there. A missing row is a conflict, never a create.
  *  - `absent`: the caller authorized a creation; if a row exists now the
  *    write is refused instead of overwriting it.
  * Omitting the expectation is the unrestricted upsert of internal callers.
@@ -784,8 +794,19 @@ export type ExpectedAgentGeneration =
     }
   | { kind: "absent" };
 
-/** Locked-row authorization for a caller that read the target earlier: the
- * row locked now must be the exact row version that read observed. */
+/**
+ * Authorization for a single-request existing-only write whose target is
+ * named by the caller's own authority (the route's tenant and agent id) and
+ * has no earlier incarnation to preserve: the locked row is the authority.
+ * Existence and the protected refusal are enforced by the unit on that row;
+ * nothing read before the lock is compared.
+ */
+export function lockedRowIsAuthoritative(): (current: LockedCustodyAgent) => void {
+  return () => {};
+}
+
+/** Two-request binding only (see `AgentRowVersion`): the row locked now must
+ * show the row version the earlier request recorded. */
 export function sameAgentRowVersion(
   observed: AgentRowVersion | null | undefined,
 ): (current: LockedCustodyAgent, version: AgentRowVersion) => void {
@@ -893,16 +914,16 @@ async function lockTenantAgentForCustody(
       .for("update");
   }
   if (locked?.isProtected) {
-    throw new Error("Protected agent custody cannot be changed");
+    throw new ProtectedAgentCustodyError();
   }
   if (expectedGeneration?.kind === "absent" && locked) {
     throw new AgentChangedError();
   }
   if (expectedGeneration?.kind === "existing") {
     if (!locked) throw new AgentChangedError();
-    // Authorization against the current row and its version, under the row
-    // lock this transaction keeps until it commits. FOR UPDATE does not
-    // change the row version, and no other transaction can while it is held.
+    // Authorization against the current row, under the row lock this
+    // transaction keeps until it commits. The version is passed for the
+    // two-request import binding only.
     const version = await readAgentRowVersion(tx, tenantId, agentId);
     if (!version) throw new AgentChangedError();
     await expectedGeneration.authorize(locked, version);
@@ -1724,9 +1745,9 @@ export class Vault {
       .from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
 
-    // Read after the row: a replacement between the two reads yields a
-    // version whose row is then re-authorized in full under the lock.
-    const existingVersion = await readAgentRowVersion(db, tenantId, agentId);
+    // This single read only selects the create or restore branch. Nothing it
+    // returned is trusted for the write: the restore branch authorizes the
+    // row it locks, and the create branch refuses if a row has appeared.
     if (!existingAgent) {
       const created = await this.createAgentFromMnemonic(
         tenantId,
@@ -1810,13 +1831,11 @@ export class Vault {
         ],
         {
           kind: "existing",
-          // Authorize the restore on the row as it is NOW: recoverable type,
-          // the EVM identity this mnemonic derives, and the platform binding
-          // the caller asserted. Nothing is compared with the earlier read.
-          authorize: (current, version) => {
-            // The checks before this unit ran against `existingAgent`: bind
-            // them to the exact row version that read observed.
-            sameAgentRowVersion(existingVersion)(current, version);
+          // The locked read is authoritative: recoverable type, the EVM
+          // identity this mnemonic derives, and the platform binding the
+          // caller asserted are all checked on the row locked here. Nothing
+          // is compared with, or bound to, the read before the lock.
+          authorize: (current) => {
             if ((current.walletType ?? "agent") !== expectedType) {
               throw new Error(
                 "Existing wallet is not mnemonic-recoverable; refusing unsafe restore",
@@ -1961,9 +1980,8 @@ export class Vault {
    * created with multi-wallet support.
    */
   /**
-   * Row version of a tenant agent for an existing-only write (#966). Read it
-   * as the caller's authoritative target read and pass
-   * `sameAgentRowVersion(version)` as the unit's `authorize`.
+   * Row version of a tenant agent, for the two-request encrypted import
+   * binding only (see `AgentRowVersion` for why it is not an incarnation id).
    */
   async getAgentRowVersion(tenantId: string, agentId: string): Promise<AgentRowVersion | null> {
     return readAgentRowVersion(getDb(), tenantId, agentId);
