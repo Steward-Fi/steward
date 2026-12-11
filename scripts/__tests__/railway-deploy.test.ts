@@ -7,7 +7,7 @@
  * filter is extracted from the real script and exercised behaviorally.
  */
 import { describe, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,26 +15,40 @@ import { join } from "node:path";
 const SCRIPT = join(import.meta.dir, "..", "railway-deploy.sh");
 const source = readFileSync(SCRIPT, "utf8");
 
-function redact(input: string): string {
-  return execFileSync(
-    "bash",
-    ["-c", `eval "$(sed -n '/^redact_secrets()/,/^}/p' "$1")"; redact_secrets`, "bash", SCRIPT],
-    { input, encoding: "utf8" },
-  );
+function runBash(args: string[], env: NodeJS.ProcessEnv, input?: string) {
+  const result = spawnSync("/bin/bash", args, {
+    encoding: "utf8",
+    env,
+    input,
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    timeout: 20_000,
+    killSignal: "SIGKILL",
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.signal).toBeNull();
+  return result;
 }
 
-function dryRun(imageDigest: string, imageTag?: string) {
-  return spawnSync("bash", [SCRIPT, ...(imageTag ? [imageTag] : []), "--dry-run"], {
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      RAILWAY_TOKEN: "test-token",
-      RAILWAY_SERVICE_ID: "test-service",
-      RAILWAY_ENV_ID: "test-environment",
-      RAILWAY_IMAGE_DIGEST: imageDigest,
-      RAILWAY_HEALTH_URL: "https://example.test",
-      RAILWAY_REQUIRE_HEALTH: "true",
-    },
+function redact(input: string): string {
+  const result = runBash(
+    ["-c", `eval "$(sed -n '/^redact_secrets()/,/^}/p' "$1")"; redact_secrets`, "bash", SCRIPT],
+    { PATH: process.env.PATH },
+    input,
+  );
+  expect(result.status).toBe(0);
+  return result.stdout;
+}
+
+function dryRun(imageDigest: string, imageTag?: string, healthUrl = "https://example.test") {
+  return runBash([SCRIPT, ...(imageTag ? [imageTag] : []), "--dry-run"], {
+    // These selector tests need only shell builtins, never real deployment tools.
+    PATH: "/dev/null",
+    RAILWAY_TOKEN: "test-token",
+    RAILWAY_SERVICE_ID: "test-service",
+    RAILWAY_ENV_ID: "test-environment",
+    RAILWAY_IMAGE_DIGEST: imageDigest,
+    RAILWAY_HEALTH_URL: healthUrl,
+    RAILWAY_REQUIRE_HEALTH: "true",
   });
 }
 
@@ -131,10 +145,8 @@ function productionRun(
   chmodSync(join(binDir, "sleep"), 0o755);
 
   const fullImage = `ghcr.io/steward-fi/steward@${productionDigest}`;
-  const result = spawnSync("bash", [SCRIPT], {
-    encoding: "utf8",
-    env: {
-      ...process.env,
+  try {
+    const result = runBash([SCRIPT], {
       PATH: `${binDir}:${process.env.PATH ?? ""}`,
       RAILWAY_TOKEN: "test-token",
       RAILWAY_SERVICE_ID: "test-service",
@@ -168,11 +180,11 @@ function productionRun(
       FAKE_READY_BODY:
         overrides.readyBody ??
         '{"status":"ready","checks":{"migrations":{"ok":true,"detail":{"mode":"steward-owned","expectedSchema":"steward"}},"coreRepair":{"ok":true,"detail":{"schema":"steward"}},"authSchema":{"ok":true,"detail":{"schema":"steward"}},"database":{"ok":true}}}',
-    },
-  });
-  const requests = readFileSync(requestLog, "utf8");
-  rmSync(tempRoot, { recursive: true, force: true });
-  return { ...result, requests };
+    });
+    return { ...result, requests: readFileSync(requestLog, "utf8") };
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 }
 
 describe("SEC-129 railway-deploy.sh fails closed by default", () => {
@@ -217,17 +229,7 @@ describe("immutable Railway image selection", () => {
   });
 
   test("production health enforcement fails before a deployment mutation", () => {
-    const result = spawnSync("bash", [SCRIPT, "main", "--dry-run"], {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        RAILWAY_TOKEN: "test-token",
-        RAILWAY_SERVICE_ID: "test-service",
-        RAILWAY_ENV_ID: "test-environment",
-        RAILWAY_HEALTH_URL: "",
-        RAILWAY_REQUIRE_HEALTH: "true",
-      },
-    });
+    const result = dryRun("", "main", "");
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("RAILWAY_HEALTH_URL is required");
     expect(result.stdout).not.toContain("Deploying");
