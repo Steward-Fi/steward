@@ -18,6 +18,7 @@ import {
 import {
   type AuditEventInput,
   agents,
+  approvalQueue,
   conditionSetItems,
   conditionSets,
   getDatabaseDriver,
@@ -59,7 +60,7 @@ import {
 } from "@stwd/shared";
 import type { Vault } from "@stwd/vault";
 import { WebhookDispatcher } from "@stwd/webhooks";
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Context, Next } from "hono";
 import { redactPublicRpcText, sanitizePublicError } from "./public-error";
 import { getConfiguredVault } from "./vault-factory";
@@ -636,8 +637,12 @@ export async function ensureAgentForTenant(
   return vault.getAgent(tenantId, agentId);
 }
 
-export async function getPolicySet(tenantId: string, agentId: string): Promise<PolicyRule[]> {
-  const storedPolicies = await db
+export async function getPolicySet(
+  tenantId: string,
+  agentId: string,
+  query: Pick<DbHandle, "select"> = db,
+): Promise<PolicyRule[]> {
+  const storedPolicies = await query
     .select({
       id: policies.id,
       agentId: policies.agentId,
@@ -662,13 +667,14 @@ export async function getScopedPolicySet(
   tenantId: string,
   agentId: string,
   policyIds: readonly string[] | undefined,
+  query: Pick<DbHandle, "select"> = db,
 ): Promise<PolicyRule[]> {
-  if (!policyIds || policyIds.length === 0) return getPolicySet(tenantId, agentId);
+  if (!policyIds || policyIds.length === 0) return getPolicySet(tenantId, agentId, query);
 
   const uniquePolicyIds = [...new Set(policyIds.filter((id) => typeof id === "string" && id))];
   if (uniquePolicyIds.length === 0) return [];
 
-  const storedPolicies = await db
+  const storedPolicies = await query
     .select({
       id: policies.id,
       agentId: policies.agentId,
@@ -694,12 +700,13 @@ export async function getScopedPolicySet(
 export async function loadConditionSetsForPolicies(
   tenantId: string,
   policySet: PolicyRule[],
+  query: Pick<DbHandle, "select"> = db,
 ): Promise<Record<string, string[]>> {
   const ids = getConditionSetIdsFromPolicies(policySet);
 
   if (ids.length === 0) return {};
 
-  const existingSets = await db
+  const existingSets = await query
     .select({ id: conditionSets.id })
     .from(conditionSets)
     .where(and(eq(conditionSets.tenantId, tenantId), inArray(conditionSets.id, ids)));
@@ -707,7 +714,7 @@ export async function loadConditionSetsForPolicies(
 
   if (existingIds.length === 0) return {};
 
-  const rows = await db
+  const rows = await query
     .select({
       conditionSetId: conditionSetItems.conditionSetId,
       value: conditionSetItems.value,
@@ -800,7 +807,11 @@ export async function loadAggregationsForPolicies(
   return aggregationLookupFromMap(snapshots);
 }
 
-export async function getTransactionStats(agentId: string, chainId?: number) {
+export async function getTransactionStats(
+  agentId: string,
+  chainId?: number,
+  query: Pick<DbHandle, "select"> = db,
+) {
   const now = new Date();
   const oneHourAgo = new Date(now.getTime() - 3600_000);
   const oneDayAgo = new Date(now.getTime() - 86400_000);
@@ -839,12 +850,20 @@ export async function getTransactionStats(agentId: string, chainId?: number) {
       ) sums
     )`;
   };
-  const [stats] = await db
+  // A protected claim is the spend reservation. Keep unresolved attempts in
+  // every window even if the proposal predates that window; a lost result is
+  // not evidence that the value was never broadcast. EXISTS counts a tx once.
+  const reserved = sql`(${transactions.status} in ('pending','outcome_unknown') and exists (
+    select 1 from ${approvalQueue} q where q.tx_id = ${transactions.id} and q.agent_id = ${transactions.agentId}
+      and q.approval_kind = 'transaction' and q.status = 'approved'
+      and q.consumed_at is not null and q.consumed_by = 'steward-protected-signer'
+  ))`;
+  const [stats] = await query
     .select({
       solanaDay: sql<Record<string, string | null>>`${solanaWindow(true)}`,
       solanaWeek: sql<Record<string, string | null>>`${solanaWindow(false)}`,
-      recentTxCount1h: sql<number>`count(*) filter (where ${transactions.createdAt} >= ${oneHourAgoStr}::timestamptz)`,
-      recentTxCount24h: sql<number>`count(*) filter (where ${transactions.createdAt} >= ${oneDayAgoStr}::timestamptz)`,
+      recentTxCount1h: sql<number>`count(*) filter (where ${reserved} or ${transactions.createdAt} >= ${oneHourAgoStr}::timestamptz)`,
+      recentTxCount24h: sql<number>`count(*) filter (where ${reserved} or ${transactions.createdAt} >= ${oneDayAgoStr}::timestamptz)`,
       operatorTxCount1h: sql<number>`
         (select count(*)
          from ${operatorTransferReservations}
@@ -863,7 +882,7 @@ export async function getTransactionStats(agentId: string, chainId?: number) {
         coalesce(
           sum(
             case
-              when ${transactions.createdAt} >= ${oneDayAgoStr}::timestamptz${chainFilter}
+              when (${reserved} or ${transactions.createdAt} >= ${oneDayAgoStr}::timestamptz)${chainFilter}
                 and not (
                   coalesce(${transactions.actionPayload}->>'type', '') = 'transfer'
                   and coalesce(${transactions.actionPayload}->>'token', 'native') <> 'native'
@@ -905,10 +924,10 @@ export async function getTransactionStats(agentId: string, chainId?: number) {
     .where(
       and(
         eq(transactions.agentId, agentId),
-        gte(transactions.createdAt, oneWeekAgo),
+        sql`(${reserved} or ${transactions.createdAt} >= ${oneWeekAgo.toISOString()}::timestamptz)`,
         // An ambiguous broadcast may already have spent funds. Count it until
         // receipt reconciliation proves the final chain outcome.
-        sql`${transactions.status} in ('approved', 'signed', 'broadcast', 'confirmed', 'outcome_unknown')`,
+        sql`(${reserved} or ${transactions.status} in ('approved', 'signed', 'broadcast', 'confirmed', 'outcome_unknown'))`,
       ),
     );
 

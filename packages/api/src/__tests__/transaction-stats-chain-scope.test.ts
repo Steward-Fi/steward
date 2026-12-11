@@ -24,6 +24,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   agents,
+  approvalQueue,
   closeDb,
   getDb,
   operatorTransferReservations,
@@ -149,6 +150,47 @@ describe("getTransactionStats chain scoping (issue #110)", () => {
     const stats = await getTransactionStats(AGENT_ID, SOLANA);
     expect(stats.spentToday.toString()).toBe(SOL_SPEND);
     expect(stats.spentThisWeek.toString()).toBe(SOL_SPEND);
+  });
+
+  it("keeps a spent protected claim charged across an unknown result", async () => {
+    const db = getDb();
+    const id = crypto.randomUUID();
+    const baseline = await getTransactionStats(AGENT_ID, ETH_MAINNET);
+    await db.insert(transactions).values({
+      id,
+      agentId: AGENT_ID,
+      chainId: ETH_MAINNET,
+      status: "pending",
+      value: "37",
+      toAddress: RECIPIENT,
+      policyResults: [],
+      createdAt: new Date(0),
+    });
+    try {
+      await db
+        .insert(approvalQueue)
+        .values({ id, txId: id, agentId: AGENT_ID, tenantId: TENANT_ID, status: "approved" });
+      expect((await getTransactionStats(AGENT_ID, ETH_MAINNET)).spentToday).toBe(
+        baseline.spentToday,
+      );
+      await db
+        .update(approvalQueue)
+        .set({ consumedBy: "steward-protected-signer", consumedAt: new Date() })
+        .where(eq(approvalQueue.id, id));
+      expect((await getTransactionStats(AGENT_ID, ETH_MAINNET)).spentToday).toBe(
+        baseline.spentToday + 37n,
+      );
+      await db
+        .update(transactions)
+        .set({ status: "outcome_unknown" })
+        .where(eq(transactions.id, id));
+      const unknown = await getTransactionStats(AGENT_ID, ETH_MAINNET);
+      expect(unknown.spentToday).toBe(baseline.spentToday + 37n);
+      expect(unknown.spentThisWeek).toBe(baseline.spentThisWeek + 37n);
+      expect((await getTransactionStats(AGENT_ID, SOLANA)).spentToday.toString()).toBe(SOL_SPEND);
+    } finally {
+      await db.delete(transactions).where(eq(transactions.id, id));
+    }
   });
 
   it("counts SPL activity but excludes token base units from native SOL spend", async () => {

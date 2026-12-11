@@ -159,6 +159,7 @@ export interface MintExecutionAuthorizationInput {
 
 export async function mintExecutionAuthorization(
   input: MintExecutionAuthorizationInput,
+  db: Pick<ReturnType<typeof getDb>, "insert"> = getDb(),
 ): Promise<ExecutionAuthorization> {
   if (
     (input.backend === "external-custody" &&
@@ -191,7 +192,7 @@ export async function mintExecutionAuthorization(
   };
   authorization.signature = signExecutionAuthorization(authorization);
 
-  await getDb().insert(executionAuthorizationNonces).values({
+  await db.insert(executionAuthorizationNonces).values({
     authorizationId: authorization.id,
     requestId: authorization.requestId,
     tenantId: authorization.tenantId,
@@ -225,9 +226,10 @@ export interface ConsumeExecutionAuthorizationContext {
 export async function consumeExecutionAuthorization(
   authorization: ExecutionAuthorization,
   expected: ConsumeExecutionAuthorizationContext,
+  db: Pick<ReturnType<typeof getDb>, "update"> = getDb(),
 ): Promise<void> {
   verifyExecutionAuthorization(authorization, expected);
-  const [row] = await getDb()
+  const [row] = await db
     .update(executionAuthorizationNonces)
     .set({ status: "consumed", consumedAt: new Date() })
     .where(
