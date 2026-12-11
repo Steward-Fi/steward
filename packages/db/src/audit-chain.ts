@@ -26,7 +26,7 @@ import { createHmac } from "node:crypto";
 import { observeSecurityAuditEvent } from "@stwd/shared";
 import { type SQL, sql } from "drizzle-orm";
 import { DatabaseDeadlineExceededError, getDb, hasTenantTransactionDatabase } from "./client";
-import { LockClass, noteLockAcquisition } from "./lock-order-tracker";
+import { LockClass, markLockOrderSavepoint, noteLockAcquisition } from "./lock-order-tracker";
 
 const ZERO_HASH = new Uint8Array(32);
 
@@ -614,7 +614,16 @@ export async function withTenantAuditedTransactionOnDb<T>(
       // audit failure must roll back to that savepoint before the route can
       // return split-outcome evidence; issuing the audit through the outer
       // executor leaves the request-owned transaction aborted on PostgreSQL.
-      const outcome = await db.transaction((tx) => runOnTransaction(tx as AuditTxLike));
+      // A savepoint that rolls back releases the locks it took; a released
+      // one keeps them until the request transaction ends.
+      const unwind = markLockOrderSavepoint(db);
+      let outcome: Awaited<ReturnType<typeof runOnTransaction>>;
+      try {
+        outcome = await db.transaction((tx) => runOnTransaction(tx as AuditTxLike));
+      } catch (error) {
+        unwind();
+        throw error;
+      }
       observeCommittedEvents(outcome.committedEvents);
       return outcome.result;
     }
