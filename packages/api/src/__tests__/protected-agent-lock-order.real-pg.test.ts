@@ -16,6 +16,7 @@ import { sql } from "drizzle-orm";
 import { generatePrivateKey } from "viem/accounts";
 import { deleteAgentAuthority } from "../services/agent-deletion";
 import { applyProtectedAgentPosture } from "../services/protected-agent-creation";
+import { redactPgOutput } from "./pg-output-redaction";
 
 const source = process.env.DATABASE_URL;
 if (
@@ -64,11 +65,10 @@ const { client: app, db: appDb } = createDb(login(roles.app), options);
 const { client: app2, db: appDb2 } = createDb(login(roles.app), options);
 type Tx = Parameters<Parameters<typeof app.begin>[1]>[0];
 
-// Connection strings and passwords never reach the failure output.
-function redact(text: string): string {
-  return text
-    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/g, "postgres://[redacted]")
-    .replace(/password[=:]\s*\S+/gi, "password=[redacted]");
+// Every connection string and generated password this fixture knows about.
+function knownSecrets(): string[] {
+  const roleUrls = [roles.app, roles.platform, roles.migration].map(login);
+  return [source ?? "", isolatedUrl.href, ...roleUrls, ...Object.values(passwords)];
 }
 
 async function command(label: string, args: string[], env: Record<string, string>) {
@@ -84,7 +84,8 @@ async function command(label: string, args: string[], env: Record<string, string
     new Response(child.stderr).text(),
   ]);
   if (code !== 0) {
-    const tail = (text: string) => redact(text.split("\n").slice(-25).join("\n"));
+    const tail = (text: string) =>
+      redactPgOutput(text.split("\n").slice(-25).join("\n"), knownSecrets());
     throw new Error(
       `${label} failed with exit code ${code}\n--- stderr tail ---\n${tail(stderr)}\n--- stdout tail ---\n${tail(stdout)}`,
     );
