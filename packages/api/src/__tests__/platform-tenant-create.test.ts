@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { readFileSync } from "node:fs";
 import {
   agents,
   auditEvents,
@@ -8,6 +9,7 @@ import {
   getDb,
   refreshTokens,
   tenants,
+  transactions,
   users,
   userTenants,
 } from "@stwd/db";
@@ -35,6 +37,7 @@ describe("platform tenant creation", () => {
         "platform:tenant:create",
         "platform:agent:create",
         "platform:tenant:delete",
+        "platform:tenant-member:write",
         "platform:tenant-policy:write",
       ],
     });
@@ -221,6 +224,139 @@ describe("platform tenant creation", () => {
       .from(refreshTokens)
       .where(eq(refreshTokens.tenantId, tenantId));
     expect(remaining).toEqual([]);
+  });
+
+  it("creates single and batch agents as committed ordered units with policies and completion evidence (#966)", async () => {
+    const tenantId = `${TENANT_ID}-ordered-create`;
+    await getDb().insert(tenants).values({ id: tenantId, name: tenantId, apiKeyHash: tenantId });
+    const post = (path: string, body: unknown) =>
+      mountedPlatformApp.request(`/platform/tenants/${tenantId}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Steward-Platform-Key": PLATFORM_KEY },
+        body: JSON.stringify(body),
+      });
+    // The request-scope checker is active on the platform router: the old
+    // shape (append, then the vault's ordered locks) fails these requests.
+    const single = await post("/agents", { id: "ordered-single", name: "Ordered single" });
+    expect(single.status).toBe(201);
+    const batch = await post("/agents/batch", {
+      agents: [
+        { id: "ordered-batch-b", name: "Ordered B" },
+        { id: "ordered-batch-a", name: "Ordered A" },
+      ],
+      applyPolicies: [
+        {
+          id: "ordered-batch-limit",
+          type: "spending-limit",
+          enabled: true,
+          config: { maxPerTx: "1" },
+        },
+      ],
+    });
+    expect(batch.status).toBe(200);
+    const batchBody = (await batch.json()) as {
+      data: { created: Array<{ id: string }>; errors: Array<{ id: string; error: string }> };
+    };
+    // The shared policy id can only be persisted once: the second item fails
+    // inside its own unit and leaves no agent behind, with no compensating
+    // delete; the first item is complete.
+    expect(batchBody.data.created.map((agent) => agent.id)).toEqual(["ordered-batch-b"]);
+    expect(batchBody.data.errors.map((error) => error.id)).toEqual(["ordered-batch-a"]);
+    const persisted = await getDb()
+      .select({ id: agents.id })
+      .from(agents)
+      .where(eq(agents.tenantId, tenantId));
+    expect(persisted.map((row) => row.id).sort()).toEqual(["ordered-batch-b", "ordered-single"]);
+    const actions = (
+      await getDb()
+        .select({
+          action: auditEvents.action,
+          resourceId: auditEvents.resourceId,
+          seq: auditEvents.seq,
+        })
+        .from(auditEvents)
+        .where(eq(auditEvents.tenantId, tenantId))
+    )
+      .sort((left, right) => Number(left.seq) - Number(right.seq))
+      .map((row) => `${row.action}:${row.resourceId}`);
+    expect(actions).toEqual([
+      "agent.create.authorized:ordered-single",
+      "agent.create:ordered-single",
+      "agent.create.authorized:ordered-batch-b",
+      "agent.create:ordered-batch-b",
+      "agent.create.authorized:ordered-batch-a",
+    ]);
+  });
+
+  it("deletes an ordinary tenant with members and linked transactions under the lifecycle-first order (#966)", async () => {
+    const tenantId = `${TENANT_ID}-members`;
+    const memberIds = [crypto.randomUUID(), crypto.randomUUID()];
+    const db = getDb();
+    await db.insert(tenants).values({ id: tenantId, name: tenantId, apiKeyHash: tenantId });
+    for (const [index, userId] of memberIds.entries()) {
+      await db.insert(users).values({ id: userId, email: `${userId}@example.test` });
+      await db
+        .insert(userTenants)
+        .values({ tenantId, userId, role: index === 0 ? "owner" : "member" });
+    }
+    await db.insert(agents).values({
+      id: `${tenantId}-agent`,
+      tenantId,
+      name: "Member tenant agent",
+      walletAddress: "0x0000000000000000000000000000000000000003",
+    });
+    await db.insert(transactions).values({
+      id: `${tenantId}-tx`,
+      agentId: `${tenantId}-agent`,
+      status: "confirmed",
+      toAddress: "0x0000000000000000000000000000000000000004",
+      value: "0",
+      chainId: 8453,
+    });
+    // A real member writer first: role change and removal use the same
+    // lifecycle, membership, children, audit order under the checker.
+    const member = (method: string, body?: unknown) =>
+      mountedPlatformApp.request(`/platform/tenants/${tenantId}/members/${memberIds[1]}`, {
+        method,
+        headers: { "content-type": "application/json", "X-Steward-Platform-Key": PLATFORM_KEY },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    expect((await member("PATCH", { role: "admin" })).status).toBe(200);
+    const response = await mountedPlatformApp.request(`/platform/tenants/${tenantId}`, {
+      method: "DELETE",
+      headers: { "X-Steward-Platform-Key": PLATFORM_KEY },
+    });
+    expect(response.status).toBe(200);
+    expect(await db.select().from(tenants).where(eq(tenants.id, tenantId))).toHaveLength(0);
+    expect(
+      await db.select().from(userTenants).where(eq(userTenants.tenantId, tenantId)),
+    ).toHaveLength(0);
+    expect(
+      await db
+        .select()
+        .from(transactions)
+        .where(eq(transactions.id, `${tenantId}-tx`)),
+    ).toHaveLength(0);
+    const deletionAudit = (
+      await db.select().from(auditEvents).where(eq(auditEvents.tenantId, tenantId))
+    ).find((row) => row.action === "tenant.delete");
+    expect(
+      [...((deletionAudit?.metadata as { userIds?: string[] } | null)?.userIds ?? [])].sort(),
+    ).toEqual([...memberIds].sort());
+    // Source order: lifecycle advisories, fence, membership revalidation,
+    // linked transactions, then capability cleanup.
+    const source = readFileSync(new URL("../routes/platform.ts", import.meta.url), "utf8");
+    const route = source.slice(source.indexOf('platform.delete("/tenants/:id", async'));
+    const order = [
+      "lockPlatformUserAccount(tx, memberId)",
+      "lockTenantOwnerLifecycle(tx, tenantId)",
+      "lockTenantDeletionFence(tx, tenantId)",
+      'status: "membership_changed"',
+      "noteRowLock(tx, LockClass.linkedTransaction)",
+      "cleanupOptionalTenantCapabilities(tx, tenantId)",
+    ].map((needle) => route.indexOf(needle));
+    expect(order.every((index) => index > 0)).toBe(true);
+    expect([...order].sort((left, right) => left - right)).toEqual(order);
   });
 
   for (const [kind, protectedAgent] of [

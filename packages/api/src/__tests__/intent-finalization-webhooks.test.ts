@@ -44,62 +44,98 @@ const previousEnv = new Map<string, string | undefined>();
 
 type WebhookCall = {
   type: string;
-  payload: Record<string, unknown>;
   auditVisible: Promise<boolean> | null;
 };
 
-let webhookCalls: WebhookCall[] = [];
 let verifyAuditBeforeDispatch = false;
-const dispatchWebhookMock = mock(
-  (tenantId: string, _agentId: string, type: string, payload: Record<string, unknown>) => {
-    const intentId = String(payload.intent_id ?? payload.actionId ?? "");
-    webhookCalls.push({
-      type,
-      payload,
-      auditVisible: verifyAuditBeforeDispatch
-        ? getDb()
-            .select({ id: auditEvents.id })
-            .from(auditEvents)
-            .where(
-              and(
-                eq(auditEvents.tenantId, tenantId),
-                eq(auditEvents.action, "intent.executed"),
-                eq(auditEvents.resourceId, intentId),
-              ),
-            )
-            .then((rows) => rows.length === 1)
-        : null,
+let outboxWatermark = 0;
+
+/**
+ * Emission model. `enqueueWebhookDurablyWithinTx` only persists delivery rows
+ * on the caller's transaction; the persistent worker is the sole sender and
+ * reads committed rows, so a rolled-back enclosing transaction emits nothing.
+ * The mock therefore writes to a test outbox on the SAME transaction, and a
+ * webhook counts as emitted only once its row is committed. `dispatchWebhook`
+ * is immediate and is recorded separately (see `immediateDispatches`).
+ */
+async function recordOutbox(
+  executor: { execute: (query: ReturnType<typeof sql>) => Promise<unknown> },
+  tenantId: string,
+  type: string,
+  payload: Record<string, unknown>,
+) {
+  const intentId = String(payload.intent_id ?? payload.actionId ?? "");
+  await executor.execute(
+    sql`insert into test_intent_webhook_outbox (tenant_id, type, intent_id)
+        values (${tenantId}, ${type}, ${intentId})`,
+  );
+}
+
+function resetEmittedWebhooks(): Promise<void> {
+  immediateDispatches = [];
+  return getDb()
+    .execute(sql`select coalesce(max(seq), 0)::int as seq from test_intent_webhook_outbox`)
+    .then((result) => {
+      const rows = Array.isArray(result) ? result : ((result as { rows?: unknown[] }).rows ?? []);
+      outboxWatermark = Number((rows[0] as { seq?: number } | undefined)?.seq ?? 0);
     });
+}
+
+async function emittedWebhooks(): Promise<WebhookCall[]> {
+  const result = await getDb().execute(
+    sql`select tenant_id, type, intent_id from test_intent_webhook_outbox
+        where seq > ${outboxWatermark} order by seq`,
+  );
+  const rows = (Array.isArray(result) ? result : ((result as { rows?: unknown[] }).rows ?? [])) as {
+    tenant_id: string;
+    type: string;
+    intent_id: string;
+  }[];
+  return rows.map((row) => ({
+    type: row.type,
+    auditVisible: verifyAuditBeforeDispatch
+      ? getDb()
+          .select({ id: auditEvents.id })
+          .from(auditEvents)
+          .where(
+            and(
+              eq(auditEvents.tenantId, row.tenant_id),
+              eq(auditEvents.action, "intent.executed"),
+              eq(auditEvents.resourceId, row.intent_id),
+            ),
+          )
+          .then((audits) => audits.length === 1)
+      : null,
+  }));
+}
+
+/** Immediate (non-transactional) dispatches, recorded synchronously in memory
+ * so a request rollback cannot hide one. A success event must never take
+ * this path: it is emitted only through the committed outbox. */
+let immediateDispatches: string[] = [];
+const SUCCESS_EVENT_TYPES = new Set([
+  "wallet_action.transfer.succeeded",
+  "wallet_action.send_calls.succeeded",
+  "intent.executed",
+]);
+function immediateSuccessDispatches(): string[] {
+  return immediateDispatches.filter((type) => SUCCESS_EVENT_TYPES.has(type));
+}
+
+const dispatchWebhookMock = mock(
+  (_tenantId: string, _agentId: string, type: string, _payload: Record<string, unknown>) => {
+    immediateDispatches.push(type);
     return Promise.resolve();
   },
 );
 const enqueueWebhookMock = mock(
   async (
-    _tx: unknown,
+    tx: unknown,
     tenantId: string,
     _agentId: string,
     type: string,
     payload: Record<string, unknown>,
-  ) => {
-    const intentId = String(payload.intent_id ?? payload.actionId ?? "");
-    webhookCalls.push({
-      type,
-      payload,
-      auditVisible: verifyAuditBeforeDispatch
-        ? getDb()
-            .select({ id: auditEvents.id })
-            .from(auditEvents)
-            .where(
-              and(
-                eq(auditEvents.tenantId, tenantId),
-                eq(auditEvents.action, "intent.executed"),
-                eq(auditEvents.resourceId, intentId),
-              ),
-            )
-            .then((rows) => rows.length === 1)
-        : null,
-    });
-  },
+  ) => recordOutbox(tx as never, tenantId, type, payload),
 );
 
 mock.module("../services/webhook-dispatch", () => ({
@@ -194,6 +230,11 @@ beforeAll(async () => {
 
   const { db, client } = await createPGLiteDb("memory://");
   setPGLiteOverride(db, async () => client.close());
+  await getDb().execute(
+    sql`create table test_intent_webhook_outbox (
+      seq serial primary key, tenant_id text not null, type text not null, intent_id text not null
+    )`,
+  );
   await getDb().insert(tenants).values({
     id: TENANT_ID,
     name: "Intent finalization tenant",
@@ -242,8 +283,8 @@ beforeAll(async () => {
   }) as typeof fetch;
 });
 
-beforeEach(() => {
-  webhookCalls = [];
+beforeEach(async () => {
+  await resetEmittedWebhooks();
   verifyAuditBeforeDispatch = false;
   dispatchWebhookMock.mockClear();
   enqueueWebhookMock.mockClear();
@@ -266,7 +307,7 @@ afterAll(async () => {
 describe("intent finalization webhook hardening", () => {
   it("rolls back the terminal status and emits no success webhook when required audit fails", async () => {
     const id = await createAuthorizedIntent("transfer");
-    webhookCalls = [];
+    await resetEmittedWebhooks();
     await getDb().execute(
       sql.raw(`
       CREATE FUNCTION fail_intent_executed_audit() RETURNS trigger AS $$
@@ -300,7 +341,8 @@ describe("intent finalization webhook hardening", () => {
           actionId: id,
         },
       });
-      expect(webhookCalls).toHaveLength(0);
+      expect(await emittedWebhooks()).toHaveLength(0);
+      expect(immediateSuccessDispatches()).toEqual([]);
       const completionAudits = await getDb()
         .select()
         .from(auditEvents)
@@ -316,47 +358,53 @@ describe("intent finalization webhook hardening", () => {
     verifyAuditBeforeDispatch = true;
     const recovered = await executeIntent(id);
     expect(recovered.status).toBe(200);
-    expect(webhookCalls.map((call) => call.type)).toEqual([
+    expect((await emittedWebhooks()).map((call) => call.type)).toEqual([
       "wallet_action.transfer.succeeded",
       "intent.executed",
     ]);
-    expect(await Promise.all(webhookCalls.map((call) => call.auditVisible))).toEqual([true, true]);
+    expect(await Promise.all((await emittedWebhooks()).map((call) => call.auditVisible))).toEqual([
+      true,
+      true,
+    ]);
+    expect(immediateSuccessDispatches()).toEqual([]);
   });
 
   for (const kind of ["transfer", "send_calls"] as const) {
     it(`commits ${kind} audit while reserving wallet-before-intent success effects once`, async () => {
       const id = await createAuthorizedIntent(kind);
-      webhookCalls = [];
+      await resetEmittedWebhooks();
       verifyAuditBeforeDispatch = true;
 
       const response = await executeIntent(id);
       expect(response.status).toBe(200);
-      expect(webhookCalls.map((call) => call.type)).toEqual([
+      expect((await emittedWebhooks()).map((call) => call.type)).toEqual([
         `wallet_action.${kind}.succeeded`,
         "intent.executed",
       ]);
-      expect(await Promise.all(webhookCalls.map((call) => call.auditVisible))).toEqual([
-        true,
-        true,
-      ]);
+      expect(await Promise.all((await emittedWebhooks()).map((call) => call.auditVisible))).toEqual(
+        [true, true],
+      );
+      expect(immediateSuccessDispatches()).toEqual([]);
 
-      webhookCalls = [];
+      await resetEmittedWebhooks();
       const replay = await executeIntent(id);
       expect(replay.status).toBe(409);
-      expect(webhookCalls).toHaveLength(0);
+      expect(await emittedWebhooks()).toHaveLength(0);
+      expect(immediateSuccessDispatches()).toEqual([]);
     });
   }
 
   it("allows only one concurrent finalizer to reserve success effects", async () => {
     const id = await createAuthorizedIntent("transfer");
-    webhookCalls = [];
+    await resetEmittedWebhooks();
     const responses = await Promise.all([executeIntent(id), executeIntent(id)]);
 
     expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
-    expect(webhookCalls.map((call) => call.type)).toEqual([
+    expect((await emittedWebhooks()).map((call) => call.type)).toEqual([
       "wallet_action.transfer.succeeded",
       "intent.executed",
     ]);
+    expect(immediateSuccessDispatches()).toEqual([]);
     const completionAudits = await getDb()
       .select()
       .from(auditEvents)
@@ -366,7 +414,7 @@ describe("intent finalization webhook hardening", () => {
 
   it("fails closed when mounted PGLite cannot create an autonomous reservation", async () => {
     const id = await createAuthorizedIntent("transfer");
-    webhookCalls = [];
+    await resetEmittedWebhooks();
     const { withAuthenticatedTenantDatabase } = await import("../services/context");
 
     const response = await withAuthenticatedTenantDatabase(
@@ -380,12 +428,12 @@ describe("intent finalization webhook hardening", () => {
     expect(response.status).toBe(500);
     const [stored] = await getDb().select().from(intents).where(eq(intents.id, id));
     expect(stored).toMatchObject({ status: "authorized", executionResult: null });
-    expect(webhookCalls).toHaveLength(0);
+    expect(await emittedWebhooks()).toHaveLength(0);
   });
 
   it("retains an ambiguous broadcast and never sends it again", async () => {
     const id = await createAuthorizedIntent("transfer", true);
-    webhookCalls = [];
+    await resetEmittedWebhooks();
     const suiteFetch = globalThis.fetch;
     let rawSends = 0;
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -463,7 +511,7 @@ describe("intent finalization webhook hardening", () => {
       const retry = await executeIntent(id);
       expect(retry.status).toBe(202);
       expect(rawSends).toBe(1);
-      expect(webhookCalls).toHaveLength(0);
+      expect(await emittedWebhooks()).toHaveLength(0);
     } finally {
       globalThis.fetch = suiteFetch;
     }

@@ -3,11 +3,20 @@ import {
   digitalAssetAccountWalletLifecycles,
   digitalAssetAccountWallets,
   getDb,
+  hasTenantTransactionDatabase,
+  LockClass,
+  lockAgentAuthorities,
+  lockTenantDeletionFence,
+  noteRowLock,
+  runInLockOrderScope,
+  transactions,
+  withIndependentDatabase,
+  withOrderedAuditedTransaction,
 } from "@stwd/db";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { and, asc, eq, inArray, lte, sql } from "drizzle-orm";
-import { withTenantAuditedTransaction } from "./audit";
-import { runInternalJobForEachTenant } from "./tenant-job";
+
+import { internalJobTenantIds, runInternalJobForTenant } from "./tenant-job";
 
 const DEFAULT_SWEEP_INTERVAL_MS = 15_000;
 const DEFAULT_SWEEP_BATCH_SIZE = 25;
@@ -69,8 +78,41 @@ async function reconcileLifecycle(input: {
   allowFreshLease?: boolean;
   now: Date;
 }): Promise<"adopted" | "retired" | "attention" | "skipped"> {
-  return withTenantAuditedTransaction(input.tenantId, async (txRaw, appendRequiredAudit) => {
+  // Canonical order (#966): the wallet agent's authority and row precede the
+  // lifecycle child row and the audit chain, which is deferred to the first
+  // append on this same handle. The unlocked read only names the agent.
+  const [named] = await getDb()
+    .select({ walletAgentId: digitalAssetAccountWalletLifecycles.walletAgentId })
+    .from(digitalAssetAccountWalletLifecycles)
+    .where(
+      and(
+        eq(digitalAssetAccountWalletLifecycles.tenantId, input.tenantId),
+        eq(digitalAssetAccountWalletLifecycles.id, input.lifecycleId),
+      ),
+    )
+    .limit(1);
+  if (!named) return "skipped";
+  return withOrderedAuditedTransaction(input.tenantId, async (txRaw, appendRequiredAudit) => {
     const tx = txRaw as Db;
+    await lockTenantDeletionFence(tx, input.tenantId);
+    await lockAgentAuthorities(tx, input.tenantId, [named.walletAgentId]);
+    await lockAccountMutation(tx, input.tenantId, named.walletAgentId);
+    noteRowLock(tx, LockClass.agentRow);
+    const [authority] = await tx
+      .select({ platformId: agents.platformId, isProtected: agents.isProtected })
+      .from(agents)
+      .where(and(eq(agents.tenantId, input.tenantId), eq(agents.id, named.walletAgentId)))
+      .for("update");
+    // Retiring the wallet agent cascades to its linked transactions (class
+    // 8): lock them in id order before the lifecycle child row (class 9).
+    noteRowLock(tx, LockClass.linkedTransaction);
+    await tx
+      .select({ id: transactions.id })
+      .from(transactions)
+      .where(eq(transactions.agentId, named.walletAgentId))
+      .orderBy(transactions.id)
+      .for("update");
+    noteRowLock(tx, LockClass.childRows);
     const [current] = await tx
       .select()
       .from(digitalAssetAccountWalletLifecycles)
@@ -83,13 +125,13 @@ async function reconcileLifecycle(input: {
       .limit(1)
       .for("update");
     if (!current || current.state === "adopted" || current.state === "retired") return "skipped";
+    if (current.walletAgentId !== named.walletAgentId) return "skipped";
     if (input.expectedOwnerToken && current.ownerToken !== input.expectedOwnerToken)
       return "skipped";
     if (!input.allowFreshLease && current.leaseExpiresAt.getTime() > input.now.getTime()) {
       return "skipped";
     }
 
-    await lockAccountMutation(tx, input.tenantId, current.walletAgentId);
     const [membership] = await tx
       .select({ id: digitalAssetAccountWallets.id })
       .from(digitalAssetAccountWallets)
@@ -141,18 +183,21 @@ async function reconcileLifecycle(input: {
       .returning({ id: digitalAssetAccountWalletLifecycles.id });
     if (!claimed) return "skipped";
 
-    const [authority] = await tx
-      .select({ platformId: agents.platformId })
-      .from(agents)
-      .where(and(eq(agents.tenantId, input.tenantId), eq(agents.id, current.walletAgentId)))
-      .limit(1);
-    if (authority && authority.platformId !== `account-provision:${current.id}`) {
+    // A protected agent is immutable: never retire it. Classify the lifecycle
+    // for attention with backoff so the sweep continues with other candidates.
+    const protectedAuthority = authority?.isProtected === true;
+    if (
+      authority &&
+      (protectedAuthority || authority.platformId !== `account-provision:${current.id}`)
+    ) {
       await tx
         .update(digitalAssetAccountWalletLifecycles)
         .set({
           state: "recoverable",
           leaseExpiresAt: new Date(input.now.getTime() + ATTENTION_RETRY_MS),
-          lastError: "Configured wallet authority no longer matches lifecycle",
+          lastError: protectedAuthority
+            ? "Configured wallet authority is a protected agent"
+            : "Configured wallet authority no longer matches lifecycle",
           updatedAt: input.now,
         })
         .where(
@@ -167,7 +212,7 @@ async function reconcileLifecycle(input: {
           action: "account.wallet_provision.recovery_attention",
           walletAgentId: current.walletAgentId,
           lifecycleId: current.id,
-          outcome: "authority_mismatch",
+          outcome: protectedAuthority ? "protected_agent" : "authority_mismatch",
         }),
       );
       return "attention";
@@ -181,6 +226,8 @@ async function reconcileLifecycle(input: {
             eq(agents.tenantId, input.tenantId),
             eq(agents.id, current.walletAgentId),
             eq(agents.platformId, `account-provision:${current.id}`),
+            // Protected posture is immutable: never retire it (#966).
+            eq(agents.isProtected, false),
           ),
         )
         .returning({ id: agents.id });
@@ -220,13 +267,18 @@ async function reconcileLifecycle(input: {
 export async function retireStagedAccountWallets(stagedWallets: StagedAccountWallet[]) {
   for (const staged of stagedWallets) {
     try {
-      await reconcileLifecycle({
-        tenantId: staged.tenantId,
-        lifecycleId: staged.lifecycleId,
-        expectedOwnerToken: staged.ownerToken,
-        allowFreshLease: true,
-        now: new Date(),
-      });
+      // Each retirement is its own committed unit (#966): it starts at the
+      // deletion fence with no later class held by the request, and its
+      // chain append is released before the next wallet's authority lock.
+      await runRecoveryUnit(staged.tenantId, () =>
+        reconcileLifecycle({
+          tenantId: staged.tenantId,
+          lifecycleId: staged.lifecycleId,
+          expectedOwnerToken: staged.ownerToken,
+          allowFreshLease: true,
+          now: new Date(),
+        }),
+      );
     } catch (error) {
       const classified = redactedThrownDiagnostics(error);
       try {
@@ -264,29 +316,60 @@ export async function retireStagedAccountWallets(stagedWallets: StagedAccountWal
   }
 }
 
+const RECOVERY_JOB = "account-wallet-lifecycle-recovery";
+
+/**
+ * Run one recovery step in its own committed tenant job transaction. From the
+ * scheduler there is no ambient transaction and this is the job boundary.
+ * Called from an authenticated request, the step leaves the request
+ * transaction for an independent job transaction, so its chain append is
+ * never held by the request across the route's later locks. Embedded PGlite
+ * has one connection and no real locks; inside a request it runs inline
+ * under a separate lock-order scope.
+ */
+function runRecoveryUnit<T>(tenantId: string, step: () => Promise<T>): Promise<T> {
+  if (!hasTenantTransactionDatabase()) {
+    return runInternalJobForTenant(tenantId, RECOVERY_JOB, step);
+  }
+  if (accountWalletLifecycleUsesPglite()) return runInLockOrderScope(step);
+  return withIndependentDatabase(() => runInternalJobForTenant(tenantId, RECOVERY_JOB, step));
+}
+
+/**
+ * Recover one tenant's stale lifecycles. Every candidate is reconciled in its
+ * OWN tenant job transaction (#966): candidate A's locks and its audit chain
+ * append are committed and released before candidate B requests a different
+ * agent authority, so one sweep never holds the chain across a later domain
+ * lock. The candidate list is read in a separate short job transaction. A
+ * candidate that fails is left for the next sweep and does not abort the rest.
+ *
+ * Call this outside any tenant transaction; it owns the job boundary.
+ */
 export async function recoverStaleAccountWalletLifecyclesForTenant(
   tenantId: string,
   options?: { limit?: number; now?: Date },
 ): Promise<AccountWalletLifecycleRecoveryResult> {
   const limit = Math.max(1, Math.min(options?.limit ?? DEFAULT_SWEEP_BATCH_SIZE, 100));
   const now = options?.now ?? new Date();
-  const candidates = await getDb()
-    .select({ id: digitalAssetAccountWalletLifecycles.id })
-    .from(digitalAssetAccountWalletLifecycles)
-    .where(
-      and(
-        eq(digitalAssetAccountWalletLifecycles.tenantId, tenantId),
-        inArray(digitalAssetAccountWalletLifecycles.state, [
-          "staging",
-          "provisioned",
-          "recoverable",
-          "retiring",
-        ]),
-        lte(digitalAssetAccountWalletLifecycles.leaseExpiresAt, now),
-      ),
-    )
-    .orderBy(asc(digitalAssetAccountWalletLifecycles.leaseExpiresAt))
-    .limit(limit + 1);
+  const candidates = await runRecoveryUnit(tenantId, () =>
+    getDb()
+      .select({ id: digitalAssetAccountWalletLifecycles.id })
+      .from(digitalAssetAccountWalletLifecycles)
+      .where(
+        and(
+          eq(digitalAssetAccountWalletLifecycles.tenantId, tenantId),
+          inArray(digitalAssetAccountWalletLifecycles.state, [
+            "staging",
+            "provisioned",
+            "recoverable",
+            "retiring",
+          ]),
+          lte(digitalAssetAccountWalletLifecycles.leaseExpiresAt, now),
+        ),
+      )
+      .orderBy(asc(digitalAssetAccountWalletLifecycles.leaseExpiresAt))
+      .limit(limit + 1),
+  );
   const result: AccountWalletLifecycleRecoveryResult = {
     processed: 0,
     adopted: 0,
@@ -295,7 +378,21 @@ export async function recoverStaleAccountWalletLifecyclesForTenant(
     remaining: candidates.length > limit,
   };
   for (const candidate of candidates.slice(0, limit)) {
-    const outcome = await reconcileLifecycle({ tenantId, lifecycleId: candidate.id, now });
+    let outcome: Awaited<ReturnType<typeof reconcileLifecycle>>;
+    try {
+      outcome = await runRecoveryUnit(tenantId, () =>
+        reconcileLifecycle({ tenantId, lifecycleId: candidate.id, now }),
+      );
+    } catch (error) {
+      // This candidate's transaction rolled back alone; later candidates
+      // still run and the lease makes it claimable again on the next sweep.
+      console.error(
+        "[account-wallet-lifecycle] candidate recovery deferred to the next sweep",
+        redactedThrownDiagnostics(error),
+      );
+      result.remaining = true;
+      continue;
+    }
     if (outcome === "skipped") continue;
     result.processed += 1;
     result[outcome] += 1;
@@ -304,11 +401,12 @@ export async function recoverStaleAccountWalletLifecyclesForTenant(
 }
 
 export async function runAccountWalletLifecycleRecoverySweep() {
-  const results = await runInternalJobForEachTenant(
-    "account-wallet-lifecycle-recovery",
-    (tenantId) => recoverStaleAccountWalletLifecyclesForTenant(tenantId),
-  );
-  return results.map(({ value }) => value);
+  const results: AccountWalletLifecycleRecoveryResult[] = [];
+  // Sequential by tenant and by candidate: one short transaction at a time.
+  for (const tenantId of await internalJobTenantIds()) {
+    results.push(await recoverStaleAccountWalletLifecyclesForTenant(tenantId));
+  }
+  return results;
 }
 
 export function startAccountWalletLifecycleRecoveryScheduler(options?: {

@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
+import { createRequire } from "node:module";
 import { revocationStore } from "@stwd/auth";
 import {
   __resetAuditHmacKeyCacheForTests,
@@ -40,7 +41,22 @@ import {
  * explicit operator opt-in that restores the legacy api-key path.
  */
 
+type Sql = {
+  <T extends unknown[]>(strings: TemplateStringsArray, ...values: unknown[]): Promise<T>;
+  begin<T>(callback: (tx: Sql) => Promise<T>): Promise<T>;
+  end(): Promise<void>;
+};
+const requireFromDb = createRequire(new URL("../../../db/package.json", import.meta.url));
+const postgresModule = requireFromDb("postgres") as { default?: unknown } | unknown;
+const postgres = ((postgresModule as { default?: unknown }).default ?? postgresModule) as (
+  url: string,
+  options: { max: number },
+) => Sql;
+
 const TENANT_ID = `agent-admin-mutations-${Date.now()}`;
+// A human session principal carries a user UUID; the independent committed
+// units pass it to the RLS context unchanged, which rejects a malformed id.
+const ADMIN_USER_ID = crypto.randomUUID();
 const AGENT_ID = `agent-admin-mutations-agent-${Date.now()}`;
 const AUDIT_TRIGGER_SUFFIX = `${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
 const MUTATED_ENV = [
@@ -66,7 +82,7 @@ async function makeApp(authMode: AuthMode) {
     } else {
       c.set("authType", "session-jwt");
       c.set("tenantRole", authMode === "member" ? "member" : "owner");
-      c.set("userId", "admin-mutations-admin");
+      c.set("userId", ADMIN_USER_ID);
       if (authMode === "admin") c.set("sessionMfaVerifiedAt", Date.now());
     }
     await next();
@@ -223,6 +239,338 @@ describe("agent admin mutations require human session + MFA (SEC-209)", () => {
     const app = await makeApp("member");
     const res = await app.request(`/agents/${AGENT_ID}`, { method: "DELETE" });
     expect(res.status).toBe(403);
+  });
+
+  it("mints inside the ordered agent-row unit: evidence last, and a failed completion audit withholds the token (#966)", async () => {
+    const app = await makeApp("admin");
+    // A dedicated agent keeps this test's evidence apart from the shared one.
+    const mintAgentId = `agent-admin-mint-${Date.now()}`;
+    await getDb().insert(agents).values({
+      id: mintAgentId,
+      tenantId: TENANT_ID,
+      name: "Ordered mint agent",
+      walletAddress: "0x00000000000000000000000000000000000000c1",
+    });
+    const mint = () =>
+      app.request(`/agents/${mintAgentId}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ expiresIn: "1h" }),
+      });
+    const tokenAudits = async () =>
+      (
+        await getDb()
+          .select({ action: auditEvents.action, seq: auditEvents.seq })
+          .from(auditEvents)
+          .where(and(eq(auditEvents.tenantId, TENANT_ID), eq(auditEvents.resourceId, mintAgentId)))
+      )
+        .sort((left, right) => Number(left.seq) - Number(right.seq))
+        .map((row) => row.action)
+        .filter((action) => action.startsWith("agent.token.create"));
+    const before = await tokenAudits();
+    // The request-scope checker is active on this router: the old shape
+    // (append, then agent FOR UPDATE) would fail this request.
+    const minted = await mint();
+    expect(minted.status).toBe(200);
+    expect(((await minted.json()) as { data: { token: string } }).data.token).toBeTruthy();
+    expect((await tokenAudits()).slice(before.length)).toEqual([
+      "agent.token.create.authorized",
+      "agent.token.create",
+    ]);
+
+    const suffix = `${AUDIT_TRIGGER_SUFFIX}_mint`;
+    await getDb().execute(
+      sql.raw(`
+      CREATE OR REPLACE FUNCTION fail_agent_token_audit_${suffix}()
+      RETURNS trigger AS $$
+      BEGIN
+        IF NEW.tenant_id = '${TENANT_ID}' AND NEW.action = 'agent.token.create' THEN
+          RAISE EXCEPTION 'token completion audit unavailable';
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql
+      `),
+    );
+    await getDb().execute(
+      sql.raw(`
+      CREATE TRIGGER agent_token_audit_failure_${suffix}
+      BEFORE INSERT ON audit_events
+      FOR EACH ROW EXECUTE FUNCTION fail_agent_token_audit_${suffix}()
+      `),
+    );
+    const settled = await tokenAudits();
+    try {
+      const refused = await mint();
+      expect(refused.status).toBe(500);
+      const text = await refused.text();
+      expect(text).not.toContain("eyJ");
+      expect(text).not.toContain("token completion audit unavailable");
+      // One unit: the queued authorization rolled back with the completion.
+      expect(await tokenAudits()).toEqual(settled);
+    } finally {
+      await getDb().execute(
+        sql.raw(`DROP TRIGGER IF EXISTS agent_token_audit_failure_${suffix} ON audit_events`),
+      );
+      await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS fail_agent_token_audit_${suffix}()`));
+    }
+    // A missing agent mints nothing.
+    const { createAgentTokenForExistingAgent } = await import("../services/context");
+    expect(
+      await createAgentTokenForExistingAgent("no-such-agent", TENANT_ID, "1h", undefined, {
+        posture: "refuse-protected",
+      }),
+    ).toBeNull();
+    await getDb().delete(agents).where(eq(agents.id, mintAgentId));
+  });
+
+  it("refuses to mint for an agent that became protected after the route precheck: 403 on the locked row, no token (#966)", async () => {
+    const app = await makeApp("admin");
+    const agentId = `agent-admin-mint-protected-${Date.now()}`;
+    await getDb().insert(agents).values({
+      id: agentId,
+      tenantId: TENANT_ID,
+      name: "Protected after precheck",
+      walletAddress: "0x00000000000000000000000000000000000000c2",
+    });
+    // The unlocked precheck sees an unprotected agent; protection lands
+    // before the ordered unit locks the row.
+    const guardModule = await import("../middleware/protected-agent");
+    let prechecks = 0;
+    const precheck = spyOn(guardModule, "rejectIfProtectedAgent").mockImplementation(async () => {
+      prechecks += 1;
+      await getDb()
+        .update(agents)
+        .set({
+          isProtected: true,
+          protectedConfig: {
+            version: 1,
+            pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+            officerUserIds: [crypto.randomUUID()],
+            requiredApprovals: 1,
+            reviewDigestPolicy: "required",
+          },
+        })
+        .where(eq(agents.id, agentId));
+      return null;
+    });
+    let response: Response;
+    try {
+      response = await app.request(`/agents/${agentId}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ expiresIn: "1h" }),
+      });
+    } finally {
+      precheck.mockRestore();
+    }
+    // The unlocked precheck ran and passed; only the locked row can refuse.
+    expect(prechecks).toBe(1);
+    expect(response.status).toBe(403);
+    const text = await response.text();
+    expect(JSON.parse(text)).toEqual({
+      ok: false,
+      code: "PROTECTED_AGENT_IMMUTABLE",
+      error: "Agent token creation is forbidden for protected signer agents",
+    });
+    expect(text).not.toContain("eyJ");
+    // Attempt evidence only; no issuance evidence.
+    const actions = (
+      await getDb()
+        .select({ action: auditEvents.action })
+        .from(auditEvents)
+        .where(and(eq(auditEvents.tenantId, TENANT_ID), eq(auditEvents.resourceId, agentId)))
+    ).map((row) => row.action);
+    expect(actions).toEqual(["agent.token.create.authorized"]);
+    // The posture is an explicit, required choice per caller: enrollment
+    // and platform pass allow-protected (their policy is not altered).
+    const { createAgentTokenForExistingAgent, ProtectedAgentTokenRefused } = await import(
+      "../services/context"
+    );
+    expect(
+      typeof (await createAgentTokenForExistingAgent(agentId, TENANT_ID, "1h", undefined, {
+        posture: "allow-protected",
+      })),
+    ).toBe("string");
+    await expect(
+      createAgentTokenForExistingAgent(agentId, TENANT_ID, "1h", undefined, {
+        posture: "refuse-protected",
+      }),
+    ).rejects.toBeInstanceOf(ProtectedAgentTokenRefused);
+    await getDb().delete(agents).where(eq(agents.id, agentId));
+  });
+
+  it("rotate rechecks the claimed marker on the locked row: a reservation that lands after the unlocked read wins (#966)", async () => {
+    const app = await makeApp("admin");
+    const walletId = `pregenerated-rotate-${Date.now()}`;
+    const original = "pregenerated:originalhash";
+    await getDb().insert(agents).values({
+      id: walletId,
+      tenantId: TENANT_ID,
+      name: "Pregenerated rotate target",
+      walletAddress: "0x00000000000000000000000000000000000000b1",
+      walletType: "pregenerated_user",
+      platformId: original,
+    });
+    const rotate = () =>
+      app.request(`/agents/pregenerated/${walletId}/claim-token/rotate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+    let landed: Promise<unknown> | undefined;
+    let raced: Response;
+    if (USING_REAL_POSTGRES) {
+      // A pool has many connections, so an un-awaited write is not ordered
+      // ahead of the unit. Hold the claim reservation's marker uncommitted on
+      // its own connection: the route's unlocked read still sees the
+      // unclaimed row, its ordered unit blocks on that holder's row lock, and
+      // the marker commits while the unit waits, so FOR UPDATE returns it.
+      const holder = postgres(process.env.DATABASE_URL as string, { max: 1 });
+      const observer = postgres(process.env.DATABASE_URL as string, { max: 1 });
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let holderPid!: (pid: number) => void;
+      const holding = new Promise<number>((resolve) => {
+        holderPid = resolve;
+      });
+      const holderTx = holder.begin(async (tx) => {
+        const [row] = await tx<{ pid: number }[]>`select pg_backend_pid()::int as pid`;
+        await tx`update agents set platform_id = 'claimed:originalhash' where id = ${walletId}`;
+        holderPid(row?.pid as number);
+        await released;
+      });
+      landed = holderTx;
+      let pending: Promise<Response> | undefined;
+      try {
+        // A holder that fails to start rejects here instead of hanging.
+        const pid = await Promise.race([holding, holderTx.then(() => -1)]);
+        expect(pid).toBeGreaterThan(0);
+        pending = rotate();
+        // Require a backend that PostgreSQL reports as blocked by THIS
+        // holder, not any lock waiter in the database.
+        let blocked = false;
+        for (let attempt = 0; attempt < 400 && !blocked; attempt += 1) {
+          const [row] = await observer<{ count: number }[]>`
+            select count(*)::int as count from pg_stat_activity
+            where datname = current_database()
+              and ${pid}::int = any(pg_blocking_pids(pid))
+          `;
+          blocked = (row?.count ?? 0) > 0;
+          if (!blocked) await Bun.sleep(10);
+        }
+        expect(blocked).toBe(true);
+      } finally {
+        // Release before shutting connections down, so a throw while
+        // observing cannot leave the holder (and the route) waiting forever.
+        release();
+        await holderTx.catch(() => undefined);
+        await holder.end();
+        await observer.end();
+      }
+      await landed;
+      raced = await (pending as Promise<Response>);
+    } else {
+      // Embedded PGlite has one connection, so a write issued here is queued
+      // ahead of the unit's first statement. The route generates its new
+      // token (crypto.randomUUID) after the unlocked claimed-marker read and
+      // before its ordered unit; land the claim marker exactly there.
+      const realRandomUuid = crypto.randomUUID.bind(crypto);
+      const interleave = spyOn(crypto, "randomUUID").mockImplementation(() => {
+        landed ??= getDb()
+          .update(agents)
+          .set({ platformId: "claimed:originalhash" })
+          .where(eq(agents.id, walletId))
+          .then(() => undefined);
+        return realRandomUuid();
+      });
+      try {
+        raced = await rotate();
+        await landed;
+      } finally {
+        interleave.mockRestore();
+      }
+    }
+    // The unlocked read saw an unclaimed wallet; only the recheck on the
+    // locked row can refuse, and the reservation's marker must survive.
+    expect(landed).toBeDefined();
+    expect(raced.status).toBe(409);
+    expect(((await raced.json()) as { error?: string }).error).toBe(
+      "Pregenerated wallet is already claimed",
+    );
+    expect(
+      (
+        await getDb()
+          .select({ platformId: agents.platformId })
+          .from(agents)
+          .where(eq(agents.id, walletId))
+      )[0]?.platformId,
+    ).toBe("claimed:originalhash");
+    const rotateAudits = (
+      await getDb()
+        .select({ action: auditEvents.action })
+        .from(auditEvents)
+        .where(and(eq(auditEvents.tenantId, TENANT_ID), eq(auditEvents.resourceId, walletId)))
+    ).map((row) => row.action);
+    expect(rotateAudits).toEqual(["agent.pregenerated_user_wallet.claim_token.rotate.authorized"]);
+    // And an unclaimed wallet rotates.
+    await getDb().update(agents).set({ platformId: original }).where(eq(agents.id, walletId));
+    const rotated = await rotate();
+    expect(rotated.status).toBe(200);
+    const [finalRow] = await getDb()
+      .select({ platformId: agents.platformId })
+      .from(agents)
+      .where(eq(agents.id, walletId));
+    expect(finalRow?.platformId?.startsWith("pregenerated:")).toBe(true);
+    expect(finalRow?.platformId).not.toBe(original);
+    await getDb().delete(agents).where(eq(agents.id, walletId));
+  });
+
+  it("returns recoverable partial success when a later pregenerated wallet fails (#966)", async () => {
+    const app = await makeApp("admin");
+    const { Vault } = await import("@stwd/vault");
+    const originalCreateAgent = Vault.prototype.createAgent;
+    let calls = 0;
+    Vault.prototype.createAgent = async function (...args) {
+      calls += 1;
+      if (calls === 2) throw new Error("injected second wallet failure");
+      return originalCreateAgent.apply(this, args);
+    };
+    let response: Response;
+    try {
+      response = await app.request("/agents/pregenerated", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ count: 3, namePrefix: "Partial batch" }),
+      });
+    } finally {
+      Vault.prototype.createAgent = originalCreateAgent;
+    }
+    expect(response.status).toBe(207);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    const body = (await response.json()) as {
+      ok: boolean;
+      error: string;
+      data: {
+        partial: boolean;
+        requested: number;
+        created: number;
+        wallets: Array<{ agent: { id: string }; claimToken: string }>;
+      };
+    };
+    expect(body.ok).toBe(false);
+    expect(body.data).toMatchObject({ partial: true, requested: 3, created: 1 });
+    expect(body.data.wallets).toHaveLength(1);
+    expect(body.data.wallets[0].claimToken.startsWith("stwd_claim_")).toBe(true);
+    // Exactly the returned wallet persists; the failed item left nothing.
+    const persisted = await getDb()
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.walletType, "pregenerated_user")));
+    expect(persisted.map((row) => row.id)).toEqual([body.data.wallets[0].agent.id]);
+    await getDb().delete(agents).where(eq(agents.id, body.data.wallets[0].agent.id));
   });
 
   it("allows the explicit api-key opt-in (documented fully-root escape hatch)", async () => {

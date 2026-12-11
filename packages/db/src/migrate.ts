@@ -421,6 +421,7 @@ async function assertExactMigrationObjectInventory(db: MigrationQueryExecutor): 
         ('public', 'workspaces', 'r'),
         ('public', 'retained_user_provider_evidence', 'r'),
         ('public', 'agent_registrations_id_seq', 'S'),
+        ('public', 'agents_generation_seq', 'S'),
         ('public', 'audit_checkpoints_id_seq', 'S'),
         ('public', 'audit_events_id_seq', 'S'),
         ('public', 'registry_index_id_seq', 'S'),
@@ -435,6 +436,7 @@ async function assertExactMigrationObjectInventory(db: MigrationQueryExecutor): 
     ),
     allowed_routines(schema_name, routine_identity) AS (
       VALUES
+        ('public', 'steward_assign_agent_generation()'),
         ('public', 'steward_bump_provider_agent_budget_revision()'),
         ('public', 'steward_bump_secret_route_authority_revision()'),
         ('public', 'steward_fence_agent_authority_creation()'),

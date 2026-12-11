@@ -26,19 +26,20 @@ import {
   accounts,
   afterTenantTransactionCommit,
   agents,
-  agentWallets,
-  approvalQueue,
+  appendRequiredAuditOnTransaction,
   auditEvents,
   authenticators,
-  encryptedChainKeys,
-  encryptedKeys,
   getDb,
   intents,
   isPersistedPolicyType,
+  LockClass,
+  lockTenantDeletionFence,
+  noteRowLock,
   policies,
   providerActionBindings,
   proxyAuditLog,
   refreshTokens,
+  runInRequestLockOrderScope,
   secretRoutes,
   secrets,
   type TenantEmailConfig,
@@ -51,6 +52,7 @@ import {
   users,
   userTenants,
   vaultSigningFreezes,
+  withOrderedAuditedTransaction,
   withTenantAuditedTransactionOnDb,
 } from "@stwd/db";
 import { shouldUsePGLite } from "@stwd/db/pglite";
@@ -97,6 +99,7 @@ import {
 } from "../services/context";
 import { normalizeGasSpendQuery, querySponsoredGasSpend } from "../services/gas-sponsorship";
 import { normalizeOidcProviders } from "../services/oidc-provider-config";
+import { commitPreflightAudit, runCommittedUnit } from "../services/ordered-audit";
 import {
   withPlatformAuthorityDatabase,
   withPlatformAuthorityTransaction,
@@ -251,19 +254,6 @@ function parseDurationSeconds(value: string): number | null {
   const unit = match[2].toLowerCase();
   const multiplier = unit === "s" ? 1 : unit === "m" ? 60 : unit === "h" ? 60 * 60 : 24 * 60 * 60;
   return amount * multiplier;
-}
-
-async function deletePlatformCreatedAgent(agentId: string, tenantId: string): Promise<void> {
-  const db = getDb();
-  await db.transaction(async (tx) => {
-    await tx.delete(approvalQueue).where(eq(approvalQueue.agentId, agentId));
-    await tx.delete(transactions).where(eq(transactions.agentId, agentId));
-    await tx.delete(policies).where(eq(policies.agentId, agentId));
-    await tx.delete(encryptedChainKeys).where(eq(encryptedChainKeys.agentId, agentId));
-    await tx.delete(encryptedKeys).where(eq(encryptedKeys.agentId, agentId));
-    await tx.delete(agentWallets).where(eq(agentWallets.agentId, agentId));
-    await tx.delete(agents).where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-  });
 }
 
 async function tenantIdHasRetainedState(
@@ -832,6 +822,12 @@ function isPersonalTenantId(tenantId: string): boolean {
 // ─── Route group ─────────────────────────────────────────────────────────────
 
 const platform = new Hono<{ Variables: AppVariables }>();
+// Lock-order checker under request scope (#966); see routes/agents.ts.
+platform.use("*", (_c, next) => runInRequestLockOrderScope(next));
+
+/** RLS principal of a platform tenant operation's committed units; matches
+ * bindPlatformTenantDatabase. */
+const PLATFORM_UNIT_PRINCIPAL = { authType: "platform-tenant-operation", subject: "platform" };
 
 const PLATFORM_READ_ONLY_POST_PATHS = new Set([
   "/users/email/address",
@@ -2203,6 +2199,8 @@ platform.delete("/tenants/:id", async (c) => {
       capabilities_removed: number;
       invocation_evidence_retained: number;
     };
+    // Deferred chain (#966): the bootstrap preflight takes the lifecycle,
+    // fence and tenant locks before the first platform audit append.
     const personalResult = await withPlatformAuthorityDatabase((platformDb) =>
       withTenantAuditedTransactionOnDb(
         platformDb,
@@ -2233,6 +2231,20 @@ platform.delete("/tenants/:id", async (c) => {
             capabilitiesRemoved: prepared.capabilities_removed,
             invocationEvidenceRetained: prepared.invocation_evidence_retained,
           };
+          // The execute call takes the same lifecycle, fence and tenant
+          // locks as the preflight and runs the cascade (#966). Both audit
+          // appends follow it, so the platform chain is the last lock of this
+          // transaction; a failed append rolls the deletion back with it.
+          const [deleted] = rowsFromExecute<PersonalDeleteResult>(
+            await tx.execute(sql`
+              SELECT * FROM steward_bootstrap.platform_personal_tenant_delete(
+                ${tenantId}, true
+              )
+            `),
+          );
+          if (deleted?.status !== "deleted") {
+            throw new Error("Personal tenant lifecycle changed while deletion lock was held");
+          }
           await appendRequiredAudit({
             tenantId: PLATFORM_AUDIT_TENANT_ID,
             actorType: "platform",
@@ -2267,22 +2279,14 @@ platform.delete("/tenants/:id", async (c) => {
             },
             ...auditCtx(c),
           });
-          const [deleted] = rowsFromExecute<PersonalDeleteResult>(
-            await tx.execute(sql`
-              SELECT * FROM steward_bootstrap.platform_personal_tenant_delete(
-                ${tenantId}, true
-              )
-            `),
-          );
-          if (deleted?.status !== "deleted") {
-            throw new Error("Personal tenant lifecycle changed while deletion lock was held");
-          }
           return {
             status: "deleted" as const,
             agentIds: prepared.agent_ids,
             userIds: prepared.member_ids,
           };
         },
+        undefined,
+        true,
       ),
     );
 
@@ -2335,9 +2339,28 @@ platform.delete("/tenants/:id", async (c) => {
     tenantId,
     async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
+      // Class 1 first (#966): the membership-delete trigger takes each
+      // member's account advisory and the tenant owner-lifecycle advisory
+      // while the parent cascade removes user_tenants rows. Member removal
+      // and role change take the same keys before they touch membership, so
+      // take them here, accounts in ascending user id order and then the
+      // owner lifecycle, before the fence. The member set read without a lock
+      // only names the keys; it is revalidated under the row locks below.
+      const namedMembers = (
+        await tx
+          .select({ userId: userTenants.userId })
+          .from(userTenants)
+          .where(eq(userTenants.tenantId, tenantId))
+      )
+        .map((member) => member.userId)
+        .sort();
+      noteRowLock(tx, LockClass.lifecycle);
+      for (const memberId of namedMembers) await lockPlatformUserAccount(tx, memberId);
+      await lockTenantOwnerLifecycle(tx, tenantId);
       // This fence is shared with lease/provider/capability writers. A prior
       // writer is visible to preflight; a late writer waits and then fails.
-      await tx.execute(sql`SELECT public.steward_lock_tenant_deletion(${tenantId})`);
+      await lockTenantDeletionFence(tx, tenantId);
+      noteRowLock(tx, LockClass.tenantParent);
       const [existing] = await tx
         .select({ id: tenants.id })
         .from(tenants)
@@ -2345,18 +2368,51 @@ platform.delete("/tenants/:id", async (c) => {
         .for("update");
       if (!existing) return { status: "missing" as const };
 
+      // Membership (class 4) is locked before the agents (class 7) and the
+      // cascade that deletes it, in user id order (#966).
+      noteRowLock(tx, LockClass.membership);
+      const tenantMembers = await tx
+        .select({ userId: userTenants.userId })
+        .from(userTenants)
+        .where(eq(userTenants.tenantId, tenantId))
+        .orderBy(userTenants.userId)
+        .for("update");
+      // Revalidate: every locked member must be one whose account advisory is
+      // held. A member added between the unlocked read and the owner
+      // lifecycle lock would make the cascade request its account advisory
+      // after later classes, so refuse and let the caller retry.
+      const heldAccounts = new Set(namedMembers);
+      if (tenantMembers.some((member) => !heldAccounts.has(member.userId))) {
+        return { status: "membership_changed" as const };
+      }
+      noteRowLock(tx, LockClass.agentRow);
       const tenantAgents = await tx
         .select({ id: agents.id, isProtected: agents.isProtected })
         .from(agents)
         .where(eq(agents.tenantId, tenantId))
+        // Several agents: ascending primary key order (#966).
+        .orderBy(agents.id)
         .for("update");
       if (tenantAgents.some((agent) => agent.isProtected)) {
         return { status: "blocked_by_protected_agent" as const };
       }
-      const tenantMembers = await tx
-        .select({ userId: userTenants.userId })
-        .from(userTenants)
-        .where(eq(userTenants.tenantId, tenantId));
+      // Linked transactions (class 8) are locked in id order before ANY child
+      // row is locked or deleted, including the optional capability plugin
+      // rows that cleanupOptionalTenantCapabilities locks (class 9).
+      noteRowLock(tx, LockClass.linkedTransaction);
+      if (tenantAgents.length > 0) {
+        await tx
+          .select({ id: transactions.id })
+          .from(transactions)
+          .where(
+            inArray(
+              transactions.agentId,
+              tenantAgents.map((agent) => agent.id),
+            ),
+          )
+          .orderBy(transactions.id)
+          .for("update");
+      }
       const [
         [unresolvedExecution],
         [unresolvedLease],
@@ -2408,8 +2464,20 @@ platform.delete("/tenants/:id", async (c) => {
         return { status: "blocked_by_provider" as const };
       }
 
+      noteRowLock(tx, LockClass.childRows);
       const capabilityCleanup = await cleanupOptionalTenantCapabilities(tx, tenantId);
       if (!capabilityCleanup) return { status: "blocked_by_capability_integrity" as const };
+
+      // Canonical order (#966): every conflicting resource lock and the
+      // parent cascade (agents, linked transactions, approvals, intents and
+      // other children) is taken first; the audit chain is appended last.
+      // Audit rows carry no foreign key to tenants, so they survive the delete.
+      noteRowLock(tx, LockClass.childRows);
+      await tx.delete(refreshTokens).where(eq(refreshTokens.tenantId, tenantId));
+      await tx.delete(secretRoutes).where(eq(secretRoutes.tenantId, tenantId));
+      await tx.delete(secrets).where(eq(secrets.tenantId, tenantId));
+      await tx.delete(proxyAuditLog).where(eq(proxyAuditLog.tenantId, tenantId));
+      await tx.delete(tenants).where(eq(tenants.id, tenantId));
 
       await appendRequiredAudit({
         tenantId,
@@ -2443,12 +2511,6 @@ platform.delete("/tenants/:id", async (c) => {
         },
         ...auditCtx(c),
       });
-
-      await tx.delete(refreshTokens).where(eq(refreshTokens.tenantId, tenantId));
-      await tx.delete(secretRoutes).where(eq(secretRoutes.tenantId, tenantId));
-      await tx.delete(secrets).where(eq(secrets.tenantId, tenantId));
-      await tx.delete(proxyAuditLog).where(eq(proxyAuditLog.tenantId, tenantId));
-      await tx.delete(tenants).where(eq(tenants.id, tenantId));
       return {
         status: "deleted" as const,
         agentIds: tenantAgents.map((agent) => agent.id),
@@ -2459,6 +2521,12 @@ platform.delete("/tenants/:id", async (c) => {
 
   if (result.status === "missing") {
     return c.json<ApiResponse>({ ok: false, error: "Tenant not found" }, 404);
+  }
+  if (result.status === "membership_changed") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Tenant membership changed concurrently; retry the deletion" },
+      409,
+    );
   }
   if (result.status === "blocked_by_protected_agent") {
     return c.json(protectedAgentTenantDeletionError, 403);
@@ -2649,30 +2717,35 @@ platform.post("/tenants/:id/agents", async (c) => {
   }
 
   try {
-    await writeAuditEvent({
-      tenantId,
-      actorType: "platform",
-      action: "agent.create.authorized",
-      resourceType: "agent",
-      resourceId: body.id,
-      metadata: { name: body.name, platformId: body.platformId ?? null },
-      ...auditCtx(c),
-    });
-    const identity = await vault().createAgent(tenantId, body.id, body.name, body.platformId);
-    try {
-      await writeAuditEvent({
+    // Preflight evidence commits on its own; creation, keys and the
+    // completion audit are one committed ordered vault unit (#966). A failed
+    // completion rolls the agent back with it: no compensating delete.
+    await commitPreflightAudit(
+      {
         tenantId,
         actorType: "platform",
-        action: "agent.create",
+        action: "agent.create.authorized",
         resourceType: "agent",
         resourceId: body.id,
         metadata: { name: body.name, platformId: body.platformId ?? null },
         ...auditCtx(c),
-      });
-    } catch (error) {
-      await deletePlatformCreatedAgent(body.id, tenantId);
-      throw error;
-    }
+      },
+      PLATFORM_UNIT_PRINCIPAL,
+    );
+    const identity = await runCommittedUnit(tenantId, PLATFORM_UNIT_PRINCIPAL, () =>
+      vault().createAgent(tenantId, body.id, body.name, body.platformId, undefined, {
+        withinUnit: (tx) =>
+          appendRequiredAuditOnTransaction(tx, {
+            tenantId,
+            actorType: "platform",
+            action: "agent.create",
+            resourceType: "agent",
+            resourceId: body.id,
+            metadata: { name: body.name, platformId: body.platformId ?? null },
+            ...auditCtx(c),
+          }),
+      }),
+    );
     return c.json<ApiResponse<AgentIdentity>>({ ok: true, data: identity }, 201);
   } catch (e: unknown) {
     const message = e instanceof Error ? e.message : "Unknown error";
@@ -2792,12 +2865,11 @@ platform.post("/tenants/:id/agents/batch", async (c) => {
   const errors: Array<{ id: string; error: string }> = [];
 
   for (const spec of body.agents) {
-    let createdAgentId: string | null = null;
     try {
-      await writeAuditEvent({
+      const batchEvent = (action: string) => ({
         tenantId,
-        actorType: "platform",
-        action: "agent.create.authorized",
+        actorType: "platform" as const,
+        action,
         resourceType: "agent",
         resourceId: spec.id,
         metadata: {
@@ -2808,44 +2880,32 @@ platform.post("/tenants/:id/agents/batch", async (c) => {
         },
         ...auditCtx(c),
       });
-      const identity = await vault().createAgent(tenantId, spec.id, spec.name, spec.platformId);
-      createdAgentId = spec.id;
-
-      // Optionally persist the requested policy set on this agent.
-      if (persistedApplyPolicies.length > 0) {
-        await db.transaction(async (tx) => {
-          await tx.delete(policies).where(eq(policies.agentId, spec.id));
-          await tx.insert(policies).values(
-            persistedApplyPolicies.map((policy) => ({
-              id: policy.id || crypto.randomUUID(),
-              agentId: spec.id,
-              type: policy.type,
-              enabled: policy.enabled,
-              config: policy.config,
-            })),
-          );
-        });
-      }
-
-      await writeAuditEvent({
-        tenantId,
-        actorType: "platform",
-        action: "agent.create",
-        resourceType: "agent",
-        resourceId: spec.id,
-        metadata: {
-          name: spec.name,
-          platformId: spec.platformId ?? null,
-          batch: true,
-          appliedPolicyCount: persistedApplyPolicies.length,
-        },
-        ...auditCtx(c),
-      });
+      await commitPreflightAudit(batchEvent("agent.create.authorized"), PLATFORM_UNIT_PRINCIPAL);
+      // One committed ordered unit per agent (#966): agent A's chain append
+      // is released before agent B's locks; policies and the completion
+      // audit share the vault unit, so a failure leaves nothing to delete.
+      const identity = await runCommittedUnit(tenantId, PLATFORM_UNIT_PRINCIPAL, () =>
+        vault().createAgent(tenantId, spec.id, spec.name, spec.platformId, undefined, {
+          withinUnit: async (txRaw) => {
+            const tx = txRaw as unknown as typeof db;
+            if (persistedApplyPolicies.length > 0) {
+              await tx.delete(policies).where(eq(policies.agentId, spec.id));
+              await tx.insert(policies).values(
+                persistedApplyPolicies.map((policy) => ({
+                  id: policy.id || crypto.randomUUID(),
+                  agentId: spec.id,
+                  type: policy.type,
+                  enabled: policy.enabled,
+                  config: policy.config,
+                })),
+              );
+            }
+            await appendRequiredAuditOnTransaction(tx, batchEvent("agent.create"));
+          },
+        }),
+      );
       created.push(identity);
     } catch (e: unknown) {
-      if (createdAgentId) {
-        await deletePlatformCreatedAgent(createdAgentId, tenantId);
-      }
       errors.push({
         id: spec.id,
         error: e instanceof Error ? e.message : "Unknown error",
@@ -2955,7 +3015,11 @@ platform.delete("/tenants/:id/agents/:agentId", async (c) => {
     agentId,
     authorizationAudit,
     completionAudit,
-    beforeDelete: async () => {
+    // Revocation is not transactional: it runs after the authorization audit
+    // and before the completion audit, after every database lock (#966).
+    // The completion audit records the cutoff the store RETURNED (an
+    // existing later cutoff wins), read when the event is appended.
+    afterAuthorizationAudit: async () => {
       issuedBefore = await revocationStore.revokeAgentTokens(agentId);
       completionAudit.metadata = { revokedAgentTokensIssuedBefore: issuedBefore };
     },
@@ -2976,6 +3040,16 @@ platform.delete("/tenants/:id/agents/:agentId", async (c) => {
     return c.json<ApiResponse>(
       { ok: false, error: "Agent has unresolved execution evidence; reconcile it first" },
       409,
+    );
+  }
+  if (deletion === "protected") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      {
+        ok: false,
+        code: "PROTECTED_AGENT_IMMUTABLE",
+        error: "Protected agents cannot be deleted",
+      },
+      403,
     );
   }
   if (deletion === "missing") {
@@ -3040,19 +3114,25 @@ platform.post("/tenants/:id/agents/:agentId/token", async (c) => {
   }
 
   try {
-    const token = await createAgentTokenForExistingAgent(agentId, tenantId, expiresIn, scopes);
+    // Ordered agent-row unit (#966): the completion audit is appended last,
+    // under the agent locks, and a failed append withholds the token.
+    const token = await createAgentTokenForExistingAgent(agentId, tenantId, expiresIn, scopes, {
+      // Unchanged platform policy: this route has never refused protected
+      // agents. Stated explicitly; whether it should is a separate question.
+      posture: "allow-protected",
+      completion: {
+        tenantId,
+        actorType: "platform",
+        action: "agent.token.create",
+        resourceType: "agent",
+        resourceId: agentId,
+        metadata: { scopes, expiresIn },
+        ...auditCtx(c),
+      },
+    });
     if (!token) {
       return c.json<ApiResponse>({ ok: false, error: "Agent not found in tenant" }, 404);
     }
-    await writeAuditEvent({
-      tenantId,
-      actorType: "platform",
-      action: "agent.token.create",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { scopes, expiresIn },
-      ...auditCtx(c),
-    });
     return c.json<
       ApiResponse<{
         token: string;
@@ -5480,6 +5560,7 @@ platform.delete("/tenants/:id/members/:userId", async (c) => {
   let currentMember: { role: string } | undefined;
   try {
     currentMember = await db.transaction(async (tx) => {
+      noteRowLock(tx, LockClass.lifecycle, `member-lifecycle:${tenantId}:${userId}`);
       await lockPlatformUserAccount(tx, userId);
       await lockUserSession(tx, userId);
       await lockTenantOwnerLifecycle(tx, tenantId);
@@ -5506,30 +5587,41 @@ platform.delete("/tenants/:id/members/:userId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Member not found in tenant" }, 404);
   }
 
-  await writeAuditEvent({
-    tenantId,
-    actorType: "platform",
-    action: "tenant.member.remove.authorized",
-    resourceType: "user",
-    resourceId: userId,
-    metadata: { role: currentMember.role },
-    ...auditCtx(c),
-  });
+  // Committed on its own (#966): the request holds the lifecycle advisories
+  // from the preflight above and must not take the audit chain before the
+  // membership row lock of the removal unit below.
+  await commitPreflightAudit(
+    {
+      tenantId,
+      actorType: "platform",
+      action: "tenant.member.remove.authorized",
+      resourceType: "user",
+      resourceId: userId,
+      metadata: { role: currentMember.role },
+      ...auditCtx(c),
+    },
+    PLATFORM_UNIT_PRINCIPAL,
+  );
 
   const revokedBefore = Math.floor(Date.now() / 1000) + 1;
   await revocationStore.revokeUserTokens(userId, revokedBefore);
 
   let deleted: typeof userTenants.$inferSelect | undefined;
   try {
-    deleted = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    // Same order as tenant deletion (#966): lifecycle advisories (1), the
+    // membership row (4), child rows (9), and the audit chain (10) last.
+    deleted = await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
+      noteRowLock(tx, LockClass.lifecycle, `member-lifecycle:${tenantId}:${userId}`);
       await lockPlatformUserAccount(tx, userId);
       await lockUserSession(tx, userId);
       await lockTenantOwnerLifecycle(tx, tenantId);
+      noteRowLock(tx, LockClass.membership);
       const [current] = await tx
         .select({ role: userTenants.role })
         .from(userTenants)
-        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
+        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)))
+        .for("update");
       if (!current) return undefined;
       if (current.role === "owner") {
         if ((await activeTenantOwnerCount(tx, tenantId, userId)) < 1) {
@@ -5542,6 +5634,7 @@ platform.delete("/tenants/:id/members/:userId", async (c) => {
         .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)))
         .returning();
       if (!row) return undefined;
+      noteRowLock(tx, LockClass.childRows);
       await tx
         .delete(refreshTokens)
         .where(and(eq(refreshTokens.tenantId, tenantId), eq(refreshTokens.userId, userId)));
@@ -5628,15 +5721,20 @@ platform.patch("/tenants/:id/members/:userId", async (c) => {
     }
   }
 
-  await writeAuditEvent({
-    tenantId,
-    actorType: "platform",
-    action: "tenant.member.role.update.authorized",
-    resourceType: "user",
-    resourceId: userId,
-    metadata: { previousRole: currentMember.role, role },
-    ...auditCtx(c),
-  });
+  // Committed on its own (#966) so the request does not hold the audit chain
+  // before the lifecycle advisories and membership row lock below.
+  await commitPreflightAudit(
+    {
+      tenantId,
+      actorType: "platform",
+      action: "tenant.member.role.update.authorized",
+      resourceType: "user",
+      resourceId: userId,
+      metadata: { previousRole: currentMember.role, role },
+      ...auditCtx(c),
+    },
+    PLATFORM_UNIT_PRINCIPAL,
+  );
 
   let updated:
     | {
@@ -5646,15 +5744,20 @@ platform.patch("/tenants/:id/members/:userId", async (c) => {
       }
     | undefined;
   try {
-    updated = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    // Same order as tenant deletion (#966): lifecycle advisories (1), the
+    // membership row (4), child rows (9), and the audit chain (10) last.
+    updated = await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
+      noteRowLock(tx, LockClass.lifecycle, `member-lifecycle:${tenantId}:${userId}`);
       await lockPlatformUserAccount(tx, userId);
       await lockUserSession(tx, userId);
       await lockTenantOwnerLifecycle(tx, tenantId);
+      noteRowLock(tx, LockClass.membership);
       const [current] = await tx
         .select({ role: userTenants.role })
         .from(userTenants)
-        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
+        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)))
+        .for("update");
       if (!current) return undefined;
       if (
         current.role === "owner" &&
@@ -5671,6 +5774,7 @@ platform.patch("/tenants/:id/members/:userId", async (c) => {
       if (revokedUserTokensIssuedBefore !== null) {
         await revocationStore.revokeUserTokens(userId, revokedUserTokensIssuedBefore);
       }
+      noteRowLock(tx, LockClass.childRows);
       if (revokedUserTokensIssuedBefore !== null) {
         await tx
           .delete(refreshTokens)

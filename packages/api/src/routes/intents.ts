@@ -4,13 +4,25 @@
  * Mount: app.route("/intents", intentRoutes)
  */
 
-import { toPersistedPolicyRule, users, userTenants } from "@stwd/db";
+import {
+  LockClass,
+  lockAgentAuthorities,
+  lockTenantDeletionFence,
+  noteRowLock,
+  runInRequestLockOrderScope,
+  tenants,
+  toPersistedPolicyRule,
+  users,
+  userTenants,
+  withOrderedAuditedTransaction,
+  withOrderedMutation,
+} from "@stwd/db";
 import { type PolicyRule, redactedThrownDiagnostics } from "@stwd/shared";
 import { ExternalBroadcastOutcomeUnknownError } from "@stwd/vault";
 import { and, desc, eq, inArray, type SQL, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 import { enforceRateLimit, recordVaultSpend } from "../middleware/redis-enforcement";
-import { type ActorType, withTenantAuditedTransaction, writeAuditEvent } from "../services/audit";
+import { type ActorType, writeAuditEvent } from "../services/audit";
 import {
   type ApiResponse,
   type AppVariables,
@@ -42,6 +54,10 @@ import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { dispatchWebhook, enqueueWebhookDurablyWithinTx } from "../services/webhook-dispatch";
 
 export const intentRoutes = new Hono<{ Variables: AppVariables }>();
+// Lock-order checker under request scope (#966): outside production every
+// request on this router is one transaction for the order assertion, so an
+// audit append followed by an earlier-class lock throws in mounted tests.
+intentRoutes.use("*", (_c, next) => runInRequestLockOrderScope(next));
 
 const INTENT_STATUSES = new Set([
   "pending",
@@ -1681,9 +1697,86 @@ async function executeQuorumUpdateIntent(row: typeof intents.$inferSelect) {
   return { handler: "quorum_update", action, quorum: toAgentKeyQuorumResponse(updated) };
 }
 
+const AUTHORITY_INTENT_TYPES = new Set([
+  "wallet_update",
+  "policy_update",
+  "policy_rule_create",
+  "policy_rule_delete",
+  "policy_rule_update",
+  "quorum_update",
+]);
+
+/** Authority mutations take the shared agent-authority key and the agent row
+ * before any child write, the same order as direct admin writers, so the later
+ * checkpoint audit on this unit never waits behind an admin that holds the
+ * agent (#966). The savepoint's locks persist until the unit commits. */
+async function lockIntentAgentAuthority(row: typeof intents.$inferSelect): Promise<void> {
+  const agentId = intentAgentId(row);
+  await db.transaction(async (txRaw) => {
+    const tx = txRaw as unknown as typeof db;
+    // Child inserts (quorums, policies) take an implicit tenant FK key share;
+    // take it first so it precedes the agent locks, as tenant deletion does.
+    noteRowLock(tx, LockClass.tenantParent);
+    const [parent] = await tx
+      .select({ id: tenants.id })
+      .from(tenants)
+      .where(eq(tenants.id, row.tenantId))
+      .for("key share");
+    if (!parent) throw new IntentExecutionError("Tenant not found", 404);
+    await lockAgentAuthorities(tx, row.tenantId, [agentId]);
+    noteRowLock(tx, LockClass.agentRow);
+    const [locked] = await tx
+      .select({ id: agents.id, isProtected: agents.isProtected })
+      .from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.tenantId, row.tenantId)))
+      .for("update");
+    if (!locked) throw new IntentExecutionError("Agent not found", 404);
+    // Protected posture is immutable; enforce it on the row actually locked.
+    if (locked.isProtected) {
+      throw new IntentExecutionError("Protected agents cannot be changed by intents", 403);
+    }
+  });
+  // Recheck the live policy/quorum baseline now that the authority key and
+  // the agent row are held, immediately before the mutation (#966). An admin
+  // write committed between the reservation and this lock changes the
+  // baseline: the intent fails with the documented 409 and the admin state is
+  // retained. No writer can change the baseline after this point, because
+  // every direct and template writer takes the same authority key first.
+  await assertIntentAuthorizationBaselineCurrent(row);
+  await intentAfterAuthorityLockForTests?.();
+}
+
+/** Barriers are process-global, so installing one is refused outside an
+ * explicit test runtime. Clearing (null) is always allowed. */
+function assertTestBarrierRuntime(hook: unknown): void {
+  if (hook !== null && process.env.NODE_ENV !== "test") {
+    throw new Error("Test barriers can only be installed when NODE_ENV is test");
+  }
+}
+
+let intentAfterAuthorityLockForTests: (() => Promise<void>) | null = null;
+let intentReservationAfterFenceForTests: (() => Promise<void>) | null = null;
+
+/** Test-only barrier after the REAL executor has taken its ordered authority
+ * locks and rechecked the baseline, before the mutation and the checkpoint.
+ * The real-Postgres suite uses it to queue a production admin write behind
+ * the executor's backend. */
+export function __setIntentAfterAuthorityLockForTests(hook: (() => Promise<void>) | null): void {
+  assertTestBarrierRuntime(hook);
+  intentAfterAuthorityLockForTests = hook;
+}
+
+/** Test-only barrier inside the REAL reservation unit, while it holds the
+ * tenant deletion fence and the agent key share and before the intent CAS. */
+export function __setIntentReservationAfterFenceForTests(hook: (() => Promise<void>) | null): void {
+  assertTestBarrierRuntime(hook);
+  intentReservationAfterFenceForTests = hook;
+}
+
 async function executeTypedIntent(
   row: typeof intents.$inferSelect,
 ): Promise<Record<string, unknown>> {
+  if (AUTHORITY_INTENT_TYPES.has(row.intentType)) await lockIntentAgentAuthority(row);
   if (row.intentType === "wallet_update") return executeWalletUpdateIntent(row);
   if (row.intentType === "policy_update") return executePolicyUpdateIntent(row);
   if (
@@ -1738,7 +1831,9 @@ async function reserveIntentExecution(
       executionDigest: await intentExecutionBindingDigest(recoveryBinding),
     };
 
-    const claimedId = await withTenantAuditedTransaction(
+    // Canonical order (#966): deletion fence, agent row, intent row, then the
+    // audit chain on the first append of this same handle.
+    const claimedId = await withOrderedAuditedTransaction(
       existing.tenantId,
       async (txRaw, appendRequiredAudit) => {
         const tx = txRaw as typeof db;
@@ -1746,7 +1841,8 @@ async function reserveIntentExecution(
         // parent agent. Holding a key-share lock through the reservation commit
         // prevents deletion from cascading away the non-replay fence between
         // authorization and external execution.
-        await tx.execute(sql`SELECT public.steward_lock_tenant_deletion(${existing.tenantId})`);
+        await lockTenantDeletionFence(tx, existing.tenantId);
+        noteRowLock(tx, LockClass.agentRow);
         if (current.agentId) {
           const [executionAgent] = await tx
             .select({ id: agents.id })
@@ -1755,6 +1851,8 @@ async function reserveIntentExecution(
             .for("key share");
           if (!executionAgent) return null;
         }
+        await intentReservationAfterFenceForTests?.();
+        noteRowLock(tx, LockClass.childRows);
         await tx
           .update(intents)
           .set({
@@ -1851,7 +1949,7 @@ async function executeReservedIntent(
       result: storedResult,
       resultDigest: await hashStableJson(storedResult),
     };
-    const checkpointed = await withTenantAuditedTransaction(
+    const checkpointed = await withOrderedAuditedTransaction(
       current.tenantId,
       async (txRaw, appendRequiredAudit) => {
         const tx = txRaw as typeof db;
@@ -1916,7 +2014,7 @@ async function markReservedIntentFailed(
   failureReason: string,
 ): Promise<typeof intents.$inferSelect | null> {
   return withIndependentIntentDatabase(c, claimed.tenantId, claimed.id, () =>
-    withTenantAuditedTransaction(claimed.tenantId, async (txRaw, appendRequiredAudit) => {
+    withOrderedAuditedTransaction(claimed.tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
       const failedAt = new Date();
       await tx
@@ -1972,62 +2070,52 @@ async function markReservedIntentFailed(
   );
 }
 
+/** Thrown inside the outcome-unknown unit when the intent CAS loses, so the
+ * evidence row written before it rolls back with the same boundary. */
+class IntentOutcomeCasLost extends Error {}
+
 async function markReservedIntentOutcomeUnknown(
   c: Context<{ Variables: AppVariables }>,
   claimed: typeof intents.$inferSelect,
   recovery: IntentExecutionRecoveryEnvelope,
   outcomeHash: string | null,
 ): Promise<typeof intents.$inferSelect | null> {
-  return withIndependentIntentDatabase(c, claimed.tenantId, claimed.id, () =>
-    withTenantAuditedTransaction(claimed.tenantId, async (txRaw, appendRequiredAudit) => {
-      const tx = txRaw as typeof db;
-      const outcomeReason = "Execution crossed its durable reservation without a provable outcome";
-      const outcomeDigest = await hashStableJson({
-        domain: "steward.intent-execution-outcome.v1",
-        reservationId: recovery.reservationId,
-        executionDigest: recovery.executionDigest,
-        outcomeReason,
-        outcomeHash,
-      });
-      const unknown: IntentExecutionRecoveryEnvelope = {
-        ...recovery,
-        state: "outcome_unknown",
-        outcomeReason,
-        outcomeHash,
-        outcomeDigest,
-      };
-      const unknownAt = new Date();
-      await tx
-        .update(intents)
-        .set({ executionResult: unknown, updatedAt: unknownAt })
-        .where(
-          and(
-            eq(intents.id, claimed.id),
-            eq(intents.tenantId, claimed.tenantId),
-            eq(intents.status, "executing"),
-            intentExecutionRecoveryCas(recovery, "reserved"),
-          ),
-        );
-      const [updated] = await tx
-        .select()
-        .from(intents)
-        .where(
-          and(
-            eq(intents.id, claimed.id),
-            eq(intents.tenantId, claimed.tenantId),
-            eq(intents.status, "executing"),
-            eq(intents.updatedAt, unknownAt),
-            intentExecutionRecoveryCas(unknown, "outcome_unknown"),
-          ),
-        );
-      if (!updated) return null;
-
-      if (
-        (claimed.intentType === "transfer" || claimed.intentType === "wallet_action") &&
-        claimed.payload.action !== "send_calls"
-      ) {
-        const request = normalizeTransferIntentPayload(claimed);
-        if (request.broadcast !== false) {
+  const outcomeReason = "Execution crossed its durable reservation without a provable outcome";
+  const outcomeDigest = await hashStableJson({
+    domain: "steward.intent-execution-outcome.v1",
+    reservationId: recovery.reservationId,
+    executionDigest: recovery.executionDigest,
+    outcomeReason,
+    outcomeHash,
+  });
+  const unknown: IntentExecutionRecoveryEnvelope = {
+    ...recovery,
+    state: "outcome_unknown",
+    outcomeReason,
+    outcomeHash,
+    outcomeDigest,
+  };
+  const evidenceRequest =
+    (claimed.intentType === "transfer" || claimed.intentType === "wallet_action") &&
+    claimed.payload.action !== "send_calls"
+      ? normalizeTransferIntentPayload(claimed)
+      : null;
+  const writesEvidence = evidenceRequest !== null && evidenceRequest.broadcast !== false;
+  const run = () =>
+    withOrderedMutation(
+      claimed.tenantId,
+      // Canonical order (#966): the agent key share the evidence FK needs
+      // (7), then the linked transaction evidence (8), then the intent CAS
+      // (9), then the audit chain (10). One unit: a lost CAS throws, so the
+      // evidence row never commits without its intent transition.
+      writesEvidence && evidenceRequest
+        ? { agentRows: { ids: [evidenceRequest.agentId], mode: "key share" } }
+        : {},
+      async (txOrdered) => {
+        const tx = txOrdered as unknown as typeof db;
+        if (writesEvidence && evidenceRequest) {
+          const request = evidenceRequest;
+          noteRowLock(tx, LockClass.linkedTransaction);
           await tx
             .insert(transactions)
             .values({
@@ -2062,7 +2150,8 @@ async function markReservedIntentOutcomeUnknown(
               actionPayload: transactions.actionPayload,
             })
             .from(transactions)
-            .where(eq(transactions.id, claimed.id));
+            .where(eq(transactions.id, claimed.id))
+            .for("update");
           const actionPayload = evidence?.actionPayload as Record<string, unknown> | null;
           if (
             !evidence ||
@@ -2076,9 +2165,35 @@ async function markReservedIntentOutcomeUnknown(
             throw new Error("Intent outcome-unknown evidence conflict");
           }
         }
-      }
-
-      await appendRequiredAudit({
+        noteRowLock(tx, LockClass.childRows);
+        const unknownAt = new Date();
+        await tx
+          .update(intents)
+          .set({ executionResult: unknown, updatedAt: unknownAt })
+          .where(
+            and(
+              eq(intents.id, claimed.id),
+              eq(intents.tenantId, claimed.tenantId),
+              eq(intents.status, "executing"),
+              intentExecutionRecoveryCas(recovery, "reserved"),
+            ),
+          );
+        const [updated] = await tx
+          .select()
+          .from(intents)
+          .where(
+            and(
+              eq(intents.id, claimed.id),
+              eq(intents.tenantId, claimed.tenantId),
+              eq(intents.status, "executing"),
+              eq(intents.updatedAt, unknownAt),
+              intentExecutionRecoveryCas(unknown, "outcome_unknown"),
+            ),
+          );
+        if (!updated) throw new IntentOutcomeCasLost();
+        return updated;
+      },
+      () => ({
         tenantId: claimed.tenantId,
         actorType: auditActorType(c),
         actorId: actorId(c),
@@ -2097,10 +2212,16 @@ async function markReservedIntentOutcomeUnknown(
         ipAddress: c.req.header("x-forwarded-for") ?? null,
         userAgent: c.req.header("user-agent") ?? null,
         requestId: c.get("requestId") ?? null,
-      });
-      return updated;
-    }),
-  );
+      }),
+    );
+  return withIndependentIntentDatabase(c, claimed.tenantId, claimed.id, async () => {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof IntentOutcomeCasLost) return null;
+      throw error;
+    }
+  });
 }
 
 intentRoutes.get("/", async (c) => {
@@ -2538,7 +2659,7 @@ async function updateIntentStatus(
     >;
     let row: typeof intents.$inferSelect | null;
     try {
-      row = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+      row = await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
         const tx = txRaw as typeof db;
         const now = new Date();
         await tx
@@ -2578,6 +2699,17 @@ async function updateIntentStatus(
           );
         if (!finalized) return null;
 
+        // Webhook enqueue updates webhook config rows and inserts delivery
+        // rows (class 9); it precedes the final append on this same
+        // transaction so the audit chain is the last lock (#966).
+        noteRowLock(tx, LockClass.childRows);
+        await enqueueIntentSuccessWebhooksWithinTx(
+          tx,
+          tenantId,
+          finalized.agentId,
+          storedExecutionResult,
+          finalized,
+        );
         await appendRequiredAudit({
           tenantId,
           actorType: auditActorType(c),
@@ -2601,13 +2733,6 @@ async function updateIntentStatus(
           userAgent: c.req.header("user-agent") ?? null,
           requestId: c.get("requestId") ?? null,
         });
-        await enqueueIntentSuccessWebhooksWithinTx(
-          tx,
-          tenantId,
-          finalized.agentId,
-          storedExecutionResult,
-          finalized,
-        );
         return finalized;
       });
     } catch (error) {
@@ -2645,12 +2770,9 @@ async function updateIntentStatus(
     lifecycleStatus === "authorized"
       ? await payloadWithIntentAuthorizationBaseline(existing)
       : existing.payload;
-  await writeIntentAudit(c, `intent.${lifecycleStatus}.authorized`, existing.id, {
-    agentId: existing.agentId,
-    intentType: existing.intentType,
-    previousStatus: existing.status,
-    reason: reason ?? undefined,
-  });
+  // Guarded transition first, evidence after (#966): the intent row lock
+  // (class 9) precedes the audit chain, the same order as reservation.
+  noteRowLock(db, LockClass.childRows);
   const [row] = await db
     .update(intents)
     .set({
@@ -2683,6 +2805,14 @@ async function updateIntentStatus(
       ),
     )
     .returning();
+  // Attempt evidence is recorded whether or not the transition won.
+  const writeAttemptAudit = () =>
+    writeIntentAudit(c, `intent.${lifecycleStatus}.authorized`, existing.id, {
+      agentId: existing.agentId,
+      intentType: existing.intentType,
+      previousStatus: existing.status,
+      reason: reason ?? undefined,
+    });
   if (!row) {
     if (lifecycleStatus !== "expired") {
       const [expired] = await db
@@ -2703,6 +2833,7 @@ async function updateIntentStatus(
         )
         .returning();
       if (expired) {
+        await writeAttemptAudit();
         await writeIntentAudit(c, "intent.expired", expired.id, {
           agentId: expired.agentId,
           intentType: expired.intentType,
@@ -2714,9 +2845,11 @@ async function updateIntentStatus(
         );
       }
     }
+    await writeAttemptAudit();
     return c.json<ApiResponse>({ ok: false, error: "Intent lifecycle conflict" }, 409);
   }
 
+  await writeAttemptAudit();
   await writeIntentAudit(c, `intent.${lifecycleStatus}`, row.id, {
     agentId: row.agentId,
     intentType: row.intentType,

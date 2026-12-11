@@ -24,8 +24,9 @@
 
 import { createHmac } from "node:crypto";
 import { observeSecurityAuditEvent } from "@stwd/shared";
-import { sql } from "drizzle-orm";
+import { type SQL, sql } from "drizzle-orm";
 import { DatabaseDeadlineExceededError, getDb, hasTenantTransactionDatabase } from "./client";
+import { LockClass, markLockOrderSavepoint, noteLockAcquisition } from "./lock-order-tracker";
 
 const ZERO_HASH = new Uint8Array(32);
 
@@ -424,6 +425,9 @@ export async function appendAuditEvent(ev: AuditEventInput): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       await db.transaction(async (tx) => {
+        // Inside a request transaction this savepoint's chain lock is held
+        // until the request ends; record it so later domain locks are flagged.
+        noteLockAcquisition(tx, LockClass.auditChain, `audit:${ev.tenantId}`);
         if (!isPGLiteRuntime()) {
           // Standalone platform/system writers do not arrive through the
           // authenticated tenant middleware. Bind the exact audit tenant
@@ -469,6 +473,26 @@ export async function writeAuditEvent(ev: AuditEventInput): Promise<void> {
     return withTenantAuditQueue(ev.tenantId, () => appendAuditEvent(ev));
   }
   return appendAuditEvent(ev);
+}
+
+/**
+ * Append a required audit event on a transaction the caller already owns,
+ * taking the tenant chain lock LAST on that same handle (#966). Use this when
+ * a unit of work is opened by another module (for example the vault) and its
+ * completion evidence must commit or roll back with the domain writes.
+ */
+export async function appendRequiredAuditOnTransaction(
+  txHandle: { execute(query: SQL): PromiseLike<unknown> },
+  ev: AuditEventInput,
+): Promise<void> {
+  const tx = txHandle as unknown as AuditTxLike;
+  noteLockAcquisition(tx, LockClass.auditChain, `audit:${ev.tenantId}`);
+  if (!isPGLiteRuntime()) {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`steward_audit_${ev.tenantId}`}, 0))`,
+    );
+  }
+  await appendAuditEventWithinTx(tx, ev);
 }
 
 /**
@@ -537,7 +561,12 @@ export async function withTenantAuditedTransactionOnDb<T>(
   const runOnTransaction = async (tx: AuditTxLike, auditTx: AuditTxLike = tx) => {
     let chainLocked = false;
     const lockChain = async () => {
-      if (chainLocked || isPGLiteRuntime()) return;
+      if (chainLocked) return;
+      noteLockAcquisition(tx, LockClass.auditChain, `audit:${tenantId}`);
+      if (isPGLiteRuntime()) {
+        chainLocked = true;
+        return;
+      }
       if (deadlineAt !== undefined) {
         const remaining = Math.max(1, deadlineAt - Date.now());
         await tx.execute(sql.raw(`SET LOCAL statement_timeout = '${remaining}ms'`));
@@ -585,7 +614,16 @@ export async function withTenantAuditedTransactionOnDb<T>(
       // audit failure must roll back to that savepoint before the route can
       // return split-outcome evidence; issuing the audit through the outer
       // executor leaves the request-owned transaction aborted on PostgreSQL.
-      const outcome = await db.transaction((tx) => runOnTransaction(tx as AuditTxLike));
+      // A savepoint that rolls back releases the locks it took; a released
+      // one keeps them until the request transaction ends.
+      const unwind = markLockOrderSavepoint(db);
+      let outcome: Awaited<ReturnType<typeof runOnTransaction>>;
+      try {
+        outcome = await db.transaction((tx) => runOnTransaction(tx as AuditTxLike));
+      } catch (error) {
+        unwind();
+        throw error;
+      }
       observeCommittedEvents(outcome.committedEvents);
       return outcome.result;
     }

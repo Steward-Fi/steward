@@ -164,17 +164,31 @@ describe("user-wallet rate-limit (PGLite)", () => {
   test("provisioning (applyUserWalletDefaults) resolves env per call", async () => {
     await seedAgent("user-wallet-u1", TENANT_A);
     setEnv("25", "100");
-    await applyUserWalletDefaults("u1");
+    await applyUserWalletDefaults("u1", TENANT_A);
     expect((await rateRow("u1"))?.config).toEqual({ maxTxPerHour: 25, maxTxPerDay: 100 });
     setEnv("7", "21");
-    await applyUserWalletDefaults("u1");
+    await applyUserWalletDefaults("u1", TENANT_A);
     expect((await rateRow("u1"))?.config).toEqual({ maxTxPerHour: 7, maxTxPerDay: 21 });
+  });
+
+  test("defaults are applied only to the agent of the resolved tenant (#966)", async () => {
+    // The agent exists under TENANT_A only. Defaults for the same wallet id in
+    // another tenant, or in the default personal tenant, must not touch it:
+    // no delete or insert by bare agent id after a mismatched tenant row.
+    await seedAgent("user-wallet-u1", TENANT_A);
+    setEnv("25", "100");
+    await applyUserWalletDefaults("u1", TENANT_A);
+    const before = await policySnapshot();
+    setEnv("7", "21");
+    await expect(applyUserWalletDefaults("u1", TENANT_B)).rejects.toThrow("not found in database");
+    await expect(applyUserWalletDefaults("u1")).rejects.toThrow("not found in database");
+    expect(await policySnapshot()).toEqual(before);
   });
 
   test("provisioning falls back to 10/50 when env unset", async () => {
     await seedAgent("user-wallet-u1", TENANT_A);
     setEnv(undefined, undefined);
-    await applyUserWalletDefaults("u1");
+    await applyUserWalletDefaults("u1", TENANT_A);
     expect((await rateRow("u1"))?.config).toEqual({ maxTxPerHour: 10, maxTxPerDay: 50 });
   });
 
@@ -185,9 +199,9 @@ describe("user-wallet rate-limit (PGLite)", () => {
     await seedAgent("user-wallet-u3", TENANT_B); // outside tenant set
     await seedAgent("ops-agent", TENANT_A); // not a user wallet
     setEnv(undefined, undefined);
-    await applyUserWalletDefaults("u1");
-    await applyUserWalletDefaults("u1", undefined, 3);
-    await applyUserWalletDefaults("u3");
+    await applyUserWalletDefaults("u1", TENANT_A);
+    await applyUserWalletDefaults("u1", TENANT_A, 3);
+    await applyUserWalletDefaults("u3", TENANT_B);
     await getDb()
       .insert(policies)
       .values({

@@ -18,8 +18,11 @@ import {
 import { generateApiKey } from "@stwd/auth";
 import {
   agents,
+  agentWallets,
   auditEvents,
   closeDb,
+  encryptedChainKeys,
+  encryptedKeys,
   getDb,
   tenantConfigs,
   tenants,
@@ -27,7 +30,7 @@ import {
   userTenants,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { AppVariables } from "../services/context";
 
@@ -131,6 +134,24 @@ async function sessionToken(extra?: Record<string, unknown>) {
     userId: USER_ID,
     ...extra,
   });
+}
+
+async function failCompletionAudit<T>(action: string, run: () => Promise<T>): Promise<T> {
+  const fn = sql.identifier(`fail_${action.replaceAll(".", "_")}_${randomSuffix()}`);
+  await getDb().execute(
+    sql`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''injected completion audit failure''; END'`,
+  );
+  await getDb().execute(sql`CREATE TRIGGER ${fn} BEFORE INSERT ON audit_events
+    FOR EACH ROW WHEN (NEW.action = ${sql.raw(`'${action}'`)}) EXECUTE FUNCTION ${fn}()`);
+  try {
+    return await run();
+  } finally {
+    await getDb().execute(sql`DROP TRIGGER IF EXISTS ${fn} ON audit_events`);
+    await getDb().execute(sql`DROP FUNCTION IF EXISTS ${fn}()`);
+  }
+}
+function randomSuffix(): string {
+  return crypto.randomUUID().replaceAll("-", "").slice(0, 12);
 }
 
 describe("vault MFA-sensitive actions", () => {
@@ -352,6 +373,349 @@ describe("vault MFA-sensitive actions", () => {
           previousPlaintextProductionExport;
       }
     }
+  });
+
+  it("rolls back the imported key when the import completion audit fails (#966)", async () => {
+    const token = await sessionToken({ mfaVerifiedAt: Date.now(), mfaMethod: "totp" });
+    const snapshot = async () => ({
+      agent: await getDb().select().from(agents).where(eq(agents.id, AGENT_ID)),
+      legacy: await getDb().select().from(encryptedKeys).where(eq(encryptedKeys.agentId, AGENT_ID)),
+      chain: await getDb()
+        .select()
+        .from(encryptedChainKeys)
+        .where(eq(encryptedChainKeys.agentId, AGENT_ID)),
+      wallets: await getDb().select().from(agentWallets).where(eq(agentWallets.agentId, AGENT_ID)),
+    });
+    const before = await snapshot();
+    const response = await failCompletionAudit("vault.key.import", () =>
+      app.request(`/vault/${AGENT_ID}/import`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ privateKey: `0x${"7".repeat(64)}`, chain: "evm" }),
+      }),
+    );
+    expect(response.status).toBe(500);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  // Delete the agent and recreate it with every exposed field identical
+  // (same id, tenant, name, address, platform binding and timestamps).
+  async function replaceAgentWithIdenticalRow(agentId: string) {
+    const [row] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+    await getDb().delete(agents).where(eq(agents.id, agentId));
+    // The original generation is supplied on purpose: the database must
+    // override it, so the recreated row cannot impersonate the original.
+    await getDb().insert(agents).values(row);
+    const [recreated] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+    const { generation: recreatedGeneration, ...recreatedColumns } = recreated;
+    const { generation: originalGeneration, ...originalColumns } = row;
+    expect(recreatedColumns).toEqual(originalColumns);
+    expect(recreatedGeneration).toBeGreaterThan(originalGeneration);
+    return recreated;
+  }
+  // Runs `replace` after the route has done all of its own reads and before
+  // the vault unit takes its locks: the route's call into Vault.importKey.
+  async function withReplacementBeforeLock<T>(agentId: string, request: () => Promise<T>) {
+    const { Vault } = await import("@stwd/vault");
+    const original = Vault.prototype.importKey;
+    let replaced = 0;
+    Vault.prototype.importKey = async function (...args) {
+      if (args[1] === agentId) {
+        replaced += 1;
+        await replaceAgentWithIdenticalRow(agentId);
+      }
+      return original.apply(this, args);
+    };
+    try {
+      const result = await request();
+      expect(replaced).toBe(1);
+      return result;
+    } finally {
+      Vault.prototype.importKey = original;
+    }
+  }
+  const keyRows = async (agentId: string) => ({
+    legacy: await getDb().select().from(encryptedKeys).where(eq(encryptedKeys.agentId, agentId)),
+    chain: await getDb()
+      .select()
+      .from(encryptedChainKeys)
+      .where(eq(encryptedChainKeys.agentId, agentId)),
+    wallets: await getDb().select().from(agentWallets).where(eq(agentWallets.agentId, agentId)),
+  });
+
+  it("existing-only POST /import decides on the locked row: missing is 404, protected is 403, nothing is created (#966)", async () => {
+    const token = await sessionToken({ mfaVerifiedAt: Date.now(), mfaMethod: "totp" });
+    const agentId = `vault-mfa-locked-first-${Date.now()}`;
+    const seed = () =>
+      getDb().insert(agents).values({
+        id: agentId,
+        tenantId: TENANT_ID,
+        name: "Locked first",
+        walletAddress: "0x00000000000000000000000000000000000000d1",
+      });
+    await seed();
+    const post = () =>
+      app.request(`/vault/${agentId}/import`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ privateKey: `0x${"5".repeat(64)}`, chain: "evm" }),
+      });
+    // Runs `change` after every read the route does itself and before the
+    // vault unit takes its locks.
+    const { Vault } = await import("@stwd/vault");
+    const original = Vault.prototype.importKey;
+    const withChangeBeforeLock = async (change: () => Promise<unknown>) => {
+      let changed = 0;
+      Vault.prototype.importKey = async function (...args) {
+        if (args[1] === agentId) {
+          changed += 1;
+          await change();
+        }
+        return original.apply(this, args);
+      };
+      try {
+        const response = await post();
+        expect(changed).toBe(1);
+        return response;
+      } finally {
+        Vault.prototype.importKey = original;
+      }
+    };
+
+    // Replaced by a PROTECTED agent after the unlocked precheck passed: the
+    // locked row refuses with the endpoint's protected 403, not a 500.
+    const protectedResponse = await withChangeBeforeLock(async () => {
+      await getDb().delete(agents).where(eq(agents.id, agentId));
+      await seed();
+      await getDb()
+        .update(agents)
+        .set({
+          isProtected: true,
+          protectedConfig: {
+            version: 1,
+            pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+            officerUserIds: [crypto.randomUUID()],
+            requiredApprovals: 1,
+            reviewDigestPolicy: "required",
+          },
+        })
+        .where(eq(agents.id, agentId));
+    });
+    expect(protectedResponse.status).toBe(403);
+    expect(await protectedResponse.json()).toEqual({
+      ok: false,
+      code: "PROTECTED_AGENT_IMMUTABLE",
+      error: "Key import is forbidden for protected signer agents",
+    });
+    expect(await keyRows(agentId)).toEqual({ legacy: [], chain: [], wallets: [] });
+
+    // Deleted before the lock: not found on the locked read, never a create.
+    await getDb().delete(agents).where(eq(agents.id, agentId));
+    await seed();
+    const missing = await withChangeBeforeLock(() =>
+      getDb().delete(agents).where(eq(agents.id, agentId)),
+    );
+    expect(missing.status).toBe(404);
+    expect(await getDb().select().from(agents).where(eq(agents.id, agentId))).toHaveLength(0);
+    expect(await keyRows(agentId)).toEqual({ legacy: [], chain: [], wallets: [] });
+
+    // Accepted single-request semantics (locked-first): an UNPROTECTED agent
+    // recreated under the same id is the current target of this request,
+    // authorized on the locked row, and is written. Nothing read before the
+    // lock is bound; only the two-request flow binds a generation.
+    await seed();
+    const replaced = await withChangeBeforeLock(() => replaceAgentWithIdenticalRow(agentId));
+    expect(replaced.status).toBe(200);
+    expect((await keyRows(agentId)).chain).toHaveLength(1);
+    const completions = (
+      await getDb()
+        .select({ action: auditEvents.action })
+        .from(auditEvents)
+        .where(eq(auditEvents.resourceId, agentId))
+    ).map((row) => row.action);
+    expect(completions.filter((action) => action === "vault.key.import")).toHaveLength(1);
+    expect(completions.filter((action) => action === "vault.key.import.authorized")).toHaveLength(
+      3,
+    );
+    // The route does not read a row version for this single-request path.
+    const routeSource = await Bun.file(new URL("../routes/vault.ts", import.meta.url)).text();
+    const plaintextRoute = routeSource.slice(
+      routeSource.indexOf('vaultRoutes.post("/:agentId/import", async'),
+      routeSource.indexOf('vaultRoutes.post("/:agentId/export"'),
+    );
+    expect(plaintextRoute).toContain("authorize: lockedRowIsAuthoritative()");
+    expect(plaintextRoute).not.toContain("getAgentGeneration");
+    expect(plaintextRoute).not.toContain("sessionGeneration");
+    await getDb().delete(agents).where(eq(agents.id, agentId));
+  });
+
+  it("POST /import/submit binds the session to the agent generation recorded at init (#966)", async () => {
+    const token = await sessionToken({ mfaVerifiedAt: Date.now(), mfaMethod: "totp" });
+    const agentId = `vault-mfa-session-bound-${Date.now()}`;
+    await getDb().insert(agents).values({
+      id: agentId,
+      tenantId: TENANT_ID,
+      name: "Session bound",
+      walletAddress: "0x00000000000000000000000000000000000000d2",
+    });
+    const generation = async () =>
+      (
+        await getDb()
+          .select({ generation: agents.generation })
+          .from(agents)
+          .where(eq(agents.id, agentId))
+      )[0]?.generation as number;
+    const init = async () => {
+      const response = await app.request(`/vault/${agentId}/import/init`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ chain: "evm" }),
+      });
+      expect(response.status).toBe(200);
+      return ((await response.json()) as { data: { importSessionId: string; publicKey: string } })
+        .data;
+    };
+    const submit = (session: { importSessionId: string; publicKey: string }) =>
+      app.request(`/vault/${agentId}/import/submit`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(
+          encryptedImportPayload({
+            importSessionId: session.importSessionId,
+            tenantId: TENANT_ID,
+            agentId,
+            chain: "evm",
+            publicKey: session.publicKey,
+            privateKey: `0x${"6".repeat(64)}`,
+          }),
+        ),
+      });
+    const expectConflict = async (response: Response) => {
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({
+        ok: false,
+        code: "AGENT_GENERATION_CONFLICT",
+        error: "Agent changed since the import session was issued; restart the import",
+      });
+      expect(await keyRows(agentId)).toEqual({ legacy: [], chain: [], wallets: [] });
+    };
+
+    // Modified between init and submit (a rename).
+    const renamed = await init();
+    await getDb().update(agents).set({ name: "Renamed after init" }).where(eq(agents.id, agentId));
+    await expectConflict(await submit(renamed));
+
+    // A no-op UPDATE also advances the generation: every writer bumps it.
+    const noop = await init();
+    const beforeNoop = await generation();
+    await getDb().execute(sql`UPDATE agents SET name = name WHERE id = ${agentId}`);
+    expect(await generation()).toBeGreaterThan(beforeNoop);
+    await expectConflict(await submit(noop));
+
+    // Deleted and recreated under the same id with identical columns.
+    const stale = await init();
+    await replaceAgentWithIdenticalRow(agentId);
+    await expectConflict(await submit(stale));
+
+    // Replaced inside the submit request, after its reads and before the lock.
+    const racing = await init();
+    await expectConflict(await withReplacementBeforeLock(agentId, () => submit(racing)));
+
+    // Protected after init. Protecting is a write, so the session is stale:
+    // the generation conflict takes precedence over the protected refusal.
+    const protect = () =>
+      getDb()
+        .update(agents)
+        .set({
+          isProtected: true,
+          protectedConfig: {
+            version: 1,
+            pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+            officerUserIds: [crypto.randomUUID()],
+            requiredApprovals: 1,
+            reviewDigestPolicy: "required",
+          },
+        })
+        .where(eq(agents.id, agentId));
+    const unprotect = () =>
+      getDb()
+        .update(agents)
+        .set({ isProtected: false, protectedConfig: null })
+        .where(eq(agents.id, agentId));
+    // (a) protection lands before submit starts: the unlocked posture read
+    // sees a protected agent and must not pre-empt the valid session.
+    const protectedBeforeSubmit = await init();
+    await protect();
+    await expectConflict(await submit(protectedBeforeSubmit));
+    // Without a valid session the protected refusal is still the answer.
+    const noSession = await submit({
+      importSessionId: "not-a-session",
+      publicKey: stale.publicKey,
+    });
+    expect(noSession.status).toBe(403);
+    expect(((await noSession.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+    await unprotect();
+    // (b) protection lands inside submit, after its unlocked reads and before
+    // the vault lock: the locked compare runs before the posture check.
+    const protectedInsideSubmit = await init();
+    {
+      const { Vault } = await import("@stwd/vault");
+      const original = Vault.prototype.importKey;
+      let protectedInside = 0;
+      Vault.prototype.importKey = async function (...args) {
+        if (args[1] === agentId) {
+          protectedInside += 1;
+          await protect();
+        }
+        return original.apply(this, args);
+      };
+      try {
+        await expectConflict(await submit(protectedInsideSubmit));
+      } finally {
+        Vault.prototype.importKey = original;
+      }
+      expect(protectedInside).toBe(1);
+    }
+    await unprotect();
+
+    // A session issued before generations existed carries none: refused.
+    const legacy = await init();
+    const {
+      getImportSessionBackend: backend,
+      encryptImportSessionJson,
+      decryptImportSessionJson,
+    } = await import("../routes/auth");
+    const key = `vault-agent:${legacy.importSessionId}`;
+    const stored = decryptImportSessionJson<Record<string, unknown>>(
+      (await backend().get(key)) as string,
+    );
+    expect(stored.agentGeneration).toBe(await generation());
+    delete stored.agentGeneration;
+    await backend().set(key, encryptImportSessionJson(stored), 60_000);
+    await expectConflict(await submit(legacy));
+
+    // The caller cannot choose the generation: INSERT and UPDATE values are
+    // overridden by the database.
+    const current = await generation();
+    await getDb().execute(sql`UPDATE agents SET generation = 1 WHERE id = ${agentId}`);
+    expect(await generation()).toBeGreaterThan(current);
+    const forgedId = `${agentId}-forged`;
+    await getDb().execute(sql`
+      INSERT INTO agents (id, tenant_id, name, wallet_address, generation)
+      VALUES (${forgedId}, ${TENANT_ID}, 'Forged generation', '0x00000000000000000000000000000000000000d4', 1)
+    `);
+    const [forged] = await getDb()
+      .select({ generation: agents.generation })
+      .from(agents)
+      .where(eq(agents.id, forgedId));
+    expect(forged?.generation).toBeGreaterThan(await generation());
+    await getDb().delete(agents).where(eq(agents.id, forgedId));
+
+    // Control: an unmodified agent imports.
+    const accepted = await submit(await init());
+    expect(accepted.status).toBe(200);
+    expect((await keyRows(agentId)).chain).toHaveLength(1);
+    await getDb().delete(agents).where(eq(agents.id, agentId));
   });
 
   it("dispatches private_key.exported after successful vault export", async () => {

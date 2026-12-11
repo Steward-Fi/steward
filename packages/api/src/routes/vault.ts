@@ -18,7 +18,9 @@ import {
 } from "node:crypto";
 import {
   agents,
+  appendRequiredAuditOnTransaction,
   executionAuthorizationNonces,
+  runInRequestLockOrderScope,
   tenantConfigs as tenantConfigsTable,
   users,
   userTenants,
@@ -36,6 +38,7 @@ import {
   toCaip2,
 } from "@stwd/shared";
 import {
+  AgentChangedError,
   assertMoneroAddress,
   assertPinnedAdminForChain,
   assertSolanaPriorityFeeWithinCap,
@@ -59,10 +62,12 @@ import {
   getUserOperationHash,
   isChainRpcNotConfiguredError,
   isVaultSigningFrozenError,
+  lockedRowIsAuthoritative,
   MoneroNotConfiguredError,
   MoneroRelayOutcomeUnknownError,
   MoneroRelayRejectedError,
   normalizedSolanaMessageDigest,
+  ProtectedAgentCustodyError,
   type ProtectedOfficerApproval,
   ProtectedSignerError,
   packUserOperation,
@@ -142,6 +147,7 @@ import {
   resolveGasSponsorshipRequest,
 } from "../services/gas-sponsorship";
 import { plaintextKeyExportResponseGateError } from "../services/key-export-plaintext-gate";
+import { commitPreflightAudit } from "../services/ordered-audit";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { verifySignerCredential } from "../services/signer-credentials";
 import {
@@ -156,6 +162,10 @@ import {
 } from "./auth";
 
 export const vaultRoutes = new Hono<{ Variables: AppVariables }>();
+// Lock-order checker under request scope (#966): outside production every
+// request on this router is one transaction for the order assertion, so an
+// audit append followed by an earlier-class lock throws in mounted tests.
+vaultRoutes.use("*", (_c, next) => runInRequestLockOrderScope(next));
 
 vaultRoutes.use("*", async (c, next) => {
   setNoStoreHeaders(c);
@@ -281,6 +291,9 @@ type EncryptedImportSession = {
   agentId: string;
   chain: "evm" | "solana";
   createdBy: string | null;
+  /** Generation (migration 0131) of the agent this session was issued for.
+   * Submit is refused unless the row it locks shows exactly this value. */
+  agentGeneration: number | null;
   privateKey: string;
   publicKey: string;
   createdAt: number;
@@ -385,6 +398,12 @@ function parseStoredEncryptedImportSession(raw: string | null): EncryptedImportS
       agentId: parsed.agentId,
       chain: parsed.chain,
       createdBy: typeof parsed.createdBy === "string" ? parsed.createdBy : null,
+      // A session stored without a generation (issued before 0131) cannot be
+      // bound to an agent incarnation: submit refuses it.
+      agentGeneration:
+        typeof parsed.agentGeneration === "number" && Number.isSafeInteger(parsed.agentGeneration)
+          ? parsed.agentGeneration
+          : null,
       privateKey: parsed.privateKey,
       publicKey: parsed.publicKey,
       createdAt,
@@ -400,6 +419,7 @@ async function createEncryptedImportSession(input: {
   agentId: string;
   chain: "evm" | "solana";
   createdBy: string | null;
+  agentGeneration: number;
 }): Promise<EncryptedImportSession> {
   const { publicKey, privateKey } = generateKeyPairSync("x25519");
   const now = Date.now();
@@ -409,6 +429,7 @@ async function createEncryptedImportSession(input: {
     agentId: input.agentId,
     chain: input.chain,
     createdBy: input.createdBy,
+    agentGeneration: input.agentGeneration,
     publicKey: exportKeyDerBase64Url(publicKey, "spki"),
     privateKey: exportKeyDerBase64Url(privateKey, "pkcs8"),
     createdAt: now,
@@ -13177,8 +13198,13 @@ vaultRoutes.post("/:agentId/import/init", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "chain must be 'evm' or 'solana'" }, 400);
   }
 
+  // The generation is read BEFORE the existence and posture checks, so the
+  // session is bound to a value no later than the one those checks saw. Any
+  // later modification or replacement of the agent advances it, and submit
+  // then refuses under the lock (#966).
+  const agentGeneration = await vault.getAgentGeneration(tenantId, agentId);
   const agent = await ensureAgentForTenant(tenantId, agentId);
-  if (!agent) {
+  if (!agent || agentGeneration === null) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
   const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Key import");
@@ -13189,6 +13215,7 @@ vaultRoutes.post("/:agentId/import/init", async (c) => {
     agentId,
     chain,
     createdBy: c.get("userId") ?? null,
+    agentGeneration,
   });
   await writeVaultAudit(c, {
     tenantId,
@@ -13234,8 +13261,11 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  // Unlocked posture read. It must NOT pre-empt a valid session (#966): an
+  // agent protected after init has a newer generation, and the answer for a
+  // stale session is the generation conflict decided on the locked row, not
+  // this 403. It is still the answer when there is no valid session to bind.
   const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Key import");
-  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<{
     importSessionId?: unknown;
@@ -13246,9 +13276,11 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
     privateKey?: unknown;
   }>(c);
   if (!body) {
+    if (protectedBlock) return protectedBlock;
     return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
   }
   if (body.privateKey !== undefined) {
+    if (protectedBlock) return protectedBlock;
     return c.json<ApiResponse>(
       { ok: false, error: "Plaintext privateKey is not accepted by encrypted import submit" },
       400,
@@ -13257,8 +13289,10 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
 
   const session = await takeEncryptedImportSession(body.importSessionId, tenantId, agentId);
   if (typeof session === "string") {
+    if (protectedBlock) return protectedBlock;
     return c.json<ApiResponse>({ ok: false, error: session }, 400);
   }
+  // From here a valid session exists: the locked unit decides.
 
   let privateKey: string | null = null;
   try {
@@ -13274,30 +13308,76 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
   }
 
   try {
-    await writeVaultAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: c.get("userId") ?? c.get("authType") ?? null,
-      action: "vault.key.import_encrypted.authorized",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { chain: session.chain, importSessionId: session.id },
+    await commitPreflightAudit(
+      {
+        tenantId,
+        actorType: "user",
+        actorId: c.get("userId") ?? c.get("authType") ?? null,
+        action: "vault.key.import_encrypted.authorized",
+        resourceType: "agent",
+        resourceId: agentId,
+        metadata: { chain: session.chain, importSessionId: session.id },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      },
+      { authType: c.get("authType"), userId: c.get("userId") },
+    );
+    // Attempt evidence commits independently; the key mutation and its
+    // completion audit share the vault's ordered unit, and the import is
+    // existing-only for the generation this request authorized (#966).
+    const result = await vault.importKey(tenantId, agentId, privateKey, session.chain, {
+      // Existing-only, two requests (#966). The session was issued for one
+      // agent generation; the row the vault locks and keeps locked through
+      // the write must still show it. A modified or replaced agent, a missing
+      // one, and a session issued before generations existed are a conflict.
+      expectedGeneration: {
+        kind: "existing",
+        authorize: lockedRowIsAuthoritative(),
+        sessionGeneration: session.agentGeneration,
+      },
+      withinUnit: (tx, outcome) =>
+        appendRequiredAuditOnTransaction(tx, {
+          tenantId,
+          actorType: "user",
+          actorId: c.get("userId") ?? c.get("authType") ?? null,
+          action: "vault.key.import_encrypted",
+          resourceType: "agent",
+          resourceId: agentId,
+          metadata: { chain: session.chain, walletAddress: outcome.walletAddress },
+          ipAddress: c.req.header("x-forwarded-for") ?? null,
+          userAgent: c.req.header("user-agent") ?? null,
+          requestId: c.get("requestId") ?? null,
+        }),
     });
-    const result = await vault.importKey(tenantId, agentId, privateKey, session.chain);
-    await writeVaultAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: c.get("userId") ?? c.get("authType") ?? null,
-      action: "vault.key.import_encrypted",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { chain: session.chain, walletAddress: result.walletAddress },
-    });
+
     return c.json<ApiResponse<{ agentId: string; walletAddress: string; chain: string }>>({
       ok: true,
       data: { agentId, walletAddress: result.walletAddress, chain: session.chain },
     });
   } catch (e: unknown) {
+    if (e instanceof ProtectedAgentCustodyError) {
+      // The row locked by the vault unit is protected: same refusal as the
+      // unlocked precheck (rejectIfProtectedAgent).
+      return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+        {
+          ok: false,
+          code: "PROTECTED_AGENT_IMMUTABLE",
+          error: "Key import is forbidden for protected signer agents",
+        },
+        403,
+      );
+    }
+    if (e instanceof AgentChangedError) {
+      return c.json<ApiResponse & { code: "AGENT_GENERATION_CONFLICT" }>(
+        {
+          ok: false,
+          code: "AGENT_GENERATION_CONFLICT",
+          error: "Agent changed since the import session was issued; restart the import",
+        },
+        409,
+      );
+    }
     const requestId = c.get("requestId") || "unknown";
     console.error(
       `[${requestId}] Encrypted key import failed for agent ${agentId}`,
@@ -13357,6 +13437,8 @@ vaultRoutes.post("/:agentId/import", async (c) => {
       400,
     );
   }
+  // Early refusal only. The authoritative existence and posture decision is
+  // made on the row the vault unit locks (#966); nothing read here is bound.
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
@@ -13379,30 +13461,67 @@ vaultRoutes.post("/:agentId/import", async (c) => {
   }
 
   try {
-    await writeVaultAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: c.get("userId") ?? c.get("authType") ?? null,
-      action: "vault.key.import.authorized",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { chain: body.chain },
+    await commitPreflightAudit(
+      {
+        tenantId,
+        actorType: "user",
+        actorId: c.get("userId") ?? c.get("authType") ?? null,
+        action: "vault.key.import.authorized",
+        resourceType: "agent",
+        resourceId: agentId,
+        metadata: { chain: body.chain },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      },
+      { authType: c.get("authType"), userId: c.get("userId") },
+    );
+    // Attempt evidence commits independently; the key mutation and its
+    // completion audit share the vault's ordered unit, and the import is
+    // existing-only for the generation this request authorized (#966).
+    const result = await vault.importKey(tenantId, agentId, body.privateKey, body.chain, {
+      // Existing-only, locked-first (#966): this single request names its
+      // target by tenant and agent id and has no earlier incarnation to
+      // preserve, so the row the vault locks and keeps locked through the
+      // write is the authority. Missing there is 404, protected there is 403.
+      expectedGeneration: { kind: "existing", authorize: lockedRowIsAuthoritative() },
+      withinUnit: (tx, outcome) =>
+        appendRequiredAuditOnTransaction(tx, {
+          tenantId,
+          actorType: "user",
+          actorId: c.get("userId") ?? c.get("authType") ?? null,
+          action: "vault.key.import",
+          resourceType: "agent",
+          resourceId: agentId,
+          metadata: { chain: body.chain, walletAddress: outcome.walletAddress },
+          ipAddress: c.req.header("x-forwarded-for") ?? null,
+          userAgent: c.req.header("user-agent") ?? null,
+          requestId: c.get("requestId") ?? null,
+        }),
     });
-    const result = await vault.importKey(tenantId, agentId, body.privateKey, body.chain);
-    await writeVaultAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: c.get("userId") ?? c.get("authType") ?? null,
-      action: "vault.key.import",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { chain: body.chain, walletAddress: result.walletAddress },
-    });
+
     return c.json<ApiResponse<{ agentId: string; walletAddress: string; chain: string }>>({
       ok: true,
       data: { agentId, walletAddress: result.walletAddress, chain: body.chain },
     });
   } catch (e: unknown) {
+    if (e instanceof ProtectedAgentCustodyError) {
+      // The row locked by the vault unit is protected: same refusal as the
+      // unlocked precheck (rejectIfProtectedAgent).
+      return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+        {
+          ok: false,
+          code: "PROTECTED_AGENT_IMMUTABLE",
+          error: "Key import is forbidden for protected signer agents",
+        },
+        403,
+      );
+    }
+    if (e instanceof AgentChangedError) {
+      // Locked-first: the only way this single request raises it is a target
+      // that no longer exists under the lock.
+      return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+    }
     const requestId = c.get("requestId") || "unknown";
     console.error(
       `[${requestId}] Key import failed for agent ${agentId}`,

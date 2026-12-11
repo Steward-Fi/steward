@@ -1,5 +1,14 @@
 import { afterAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { agentWallets, encryptedChainKeys, eq, getDb, tenants, transactions } from "@stwd/db";
+import {
+  agents,
+  agentWallets,
+  encryptedChainKeys,
+  eq,
+  getDb,
+  policies,
+  tenants,
+  transactions,
+} from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { and } from "drizzle-orm";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -139,6 +148,64 @@ describe("external key custody seam", () => {
       ),
     ).rejects.toThrow("must not contain private key material");
     expect(provider.registerCalls).toHaveLength(0);
+  });
+
+  // #966: the registration provider call happens outside the lock, so a
+  // concurrent protection can land after the route's unlocked precheck. The
+  // vault revalidates posture on the locked tenant agent row before writing.
+  async function protectAgent(agentId: string) {
+    await getDb()
+      .update(agents)
+      .set({
+        isProtected: true,
+        protectedConfig: {
+          version: 1,
+          pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+          officerUserIds: [crypto.randomUUID()],
+          requiredApprovals: 1,
+          reviewDigestPolicy: "required",
+        },
+      })
+      .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.id, agentId)));
+  }
+  async function custodySnapshot(agentId: string) {
+    const db = getDb();
+    return {
+      wallets: await db.select().from(agentWallets).where(eq(agentWallets.agentId, agentId)),
+      keys: await db
+        .select()
+        .from(encryptedChainKeys)
+        .where(eq(encryptedChainKeys.agentId, agentId)),
+      policies: await db.select().from(policies).where(eq(policies.agentId, agentId)),
+    };
+  }
+
+  test("external handle import refuses a protected agent under the row lock and writes nothing", async () => {
+    const provider = new TestExternalKeyProvider();
+    vault = await freshVault(provider);
+    await vault.createAgent(TENANT_ID, "agent-external", "External Agent");
+    await protectAgent("agent-external");
+    const before = await custodySnapshot("agent-external");
+    await expect(vault.importExternalKeyHandle(externalHandleRequest())).rejects.toThrow(
+      "Protected agent custody cannot be changed",
+    );
+    expect(await custodySnapshot("agent-external")).toEqual(before);
+  });
+
+  test("venue wallet provisioning refuses a protected agent under the row lock and writes nothing", async () => {
+    await vault.createAgent(TENANT_ID, "agent-venue", "Venue Agent");
+    await protectAgent("agent-venue");
+    const before = await custodySnapshot("agent-venue");
+    await expect(
+      vault.provisionVenueWallet({
+        tenantId: TENANT_ID,
+        agentId: "agent-venue",
+        venue: "hyperliquid",
+        chainFamily: "evm",
+        approvedAddresses: [],
+      }),
+    ).rejects.toThrow("Protected agent custody cannot be changed");
+    expect(await custodySnapshot("agent-venue")).toEqual(before);
   });
 
   test("registers only public external handle metadata and no encrypted key row", async () => {

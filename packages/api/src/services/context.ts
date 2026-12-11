@@ -16,6 +16,7 @@ import {
   verifyToken,
 } from "@stwd/auth";
 import {
+  type AuditEventInput,
   agents,
   conditionSetItems,
   conditionSets,
@@ -33,6 +34,7 @@ import {
   transactions,
   users,
   withIndependentDatabase,
+  withOrderedMutation,
   withTenantRlsTransaction,
   withTenantTransactionDatabase,
 } from "@stwd/db";
@@ -152,22 +154,75 @@ export async function createAgentToken(
   );
 }
 
-/** Mint while holding the same agent-row lock used by deletion. */
+/** Thrown by the mint unit when the caller forbids protected agents and the
+ * row it locked is protected. Nothing is signed; the attempt evidence is kept. */
+export class ProtectedAgentTokenRefused extends Error {
+  constructor() {
+    super("Agent token creation is forbidden for protected signer agents");
+    this.name = "ProtectedAgentTokenRefused";
+  }
+}
+
+/**
+ * Mint inside the ordered agent-row unit (#966): the shared authority key (5)
+ * and the agent row FOR UPDATE (7), the same locks deletion holds, are taken
+ * first; the token is signed under them; the authorization and completion
+ * evidence take the tenant audit chain (10) LAST on the same handle. A failed
+ * append rolls the unit back and the token is never returned. Returns null
+ * when the agent does not exist (the queued authorization is still recorded).
+ *
+ * `posture` is REQUIRED so no caller can forget the decision. It is applied
+ * to the row actually locked:
+ *  - "refuse-protected": a protected row (including one that became
+ *    protected, or replaced an unprotected one, after the caller's unlocked
+ *    precheck) throws `ProtectedAgentTokenRefused` before anything is signed.
+ *  - "allow-protected": the caller's policy does not forbid protected agents.
+ */
+export type AgentTokenMintPosture = "refuse-protected" | "allow-protected";
+
 export async function createAgentTokenForExistingAgent(
   agentId: string,
   tenantId: string,
-  expiresIn?: string,
-  scopes?: string[],
+  expiresIn: string | undefined,
+  scopes: string[] | undefined,
+  evidence: {
+    posture: AgentTokenMintPosture;
+    authorization?: AuditEventInput;
+    completion?: AuditEventInput;
+  },
 ): Promise<string | null> {
-  return getDb().transaction(async (tx) => {
-    const [agent] = await tx
-      .select({ id: agents.id })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
-      .for("update");
-    if (!agent) return null;
-    return createAgentToken(agentId, tenantId, expiresIn, scopes);
-  });
+  let refusedProtected = false;
+  const token = await withOrderedMutation<string | null>(
+    tenantId,
+    { authorities: [agentId], agentRows: { ids: [agentId], mode: "update" } },
+    async (_tx, locks, queueAudit) => {
+      if (evidence.authorization) await queueAudit(evidence.authorization);
+      const locked = locks.agents.get(agentId);
+      if (!locked) return null;
+      await agentTokenMintUnderLockForTests?.();
+      // Posture is read from the row this unit locked. The refusal RETURNS,
+      // so the queued attempt evidence commits and no completion is written.
+      if (evidence.posture === "refuse-protected" && locked.isProtected) {
+        refusedProtected = true;
+        return null;
+      }
+      return createAgentToken(agentId, tenantId, expiresIn, scopes);
+    },
+    (minted) => (minted && evidence.completion ? evidence.completion : null),
+  );
+  if (refusedProtected) throw new ProtectedAgentTokenRefused();
+  return token;
+}
+
+let agentTokenMintUnderLockForTests: (() => Promise<void>) | null = null;
+
+/** Test-only barrier while the REAL mint holds the agent row lock. Refused
+ * outside an explicit test runtime. */
+export function __setAgentTokenMintUnderLockForTests(hook: (() => Promise<void>) | null): void {
+  if (hook !== null && process.env.NODE_ENV !== "test") {
+    throw new Error("Test barriers can only be installed when NODE_ENV is test");
+  }
+  agentTokenMintUnderLockForTests = hook;
 }
 
 export async function verifySessionToken(token: string) {

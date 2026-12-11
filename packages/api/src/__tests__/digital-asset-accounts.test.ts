@@ -4,6 +4,7 @@ import {
   agentSigners,
   agents,
   agentWallets,
+  auditEvents,
   closeDb,
   digitalAssetAccountAggregations,
   digitalAssetAccounts,
@@ -1096,6 +1097,57 @@ describe("digital asset account resources", () => {
       .from(digitalAssetAccountAggregations)
       .where(eq(digitalAssetAccountAggregations.id, "acct_agg_delete_cascade"));
     expect(rows).toHaveLength(0);
+  });
+
+  it("provisions several configured wallets given in descending id order under the request-scope checker (#966)", async () => {
+    // The accounts router models each request as one transaction for the lock
+    // order assertion. Wallet ids arrive unsorted; provisioning sorts them and
+    // commits one ordered unit per wallet, then adopts in one ordered unit.
+    const response = await app.request("/accounts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "acct_ordered_wallets",
+        wallets_configuration: [
+          { chain_type: "ethereum", wallet_id: "acct_ordered_z" },
+          { chain_type: "solana", wallet_id: "acct_ordered_m" },
+          { chain_type: "ethereum", wallet_id: "acct_ordered_a" },
+        ],
+      }),
+    });
+    const body = await response.clone().json();
+    expect(response.status, JSON.stringify(body)).toBe(201);
+    const lifecycles = await getDb()
+      .select({
+        walletAgentId: digitalAssetAccountWalletLifecycles.walletAgentId,
+        state: digitalAssetAccountWalletLifecycles.state,
+      })
+      .from(digitalAssetAccountWalletLifecycles)
+      .where(eq(digitalAssetAccountWalletLifecycles.accountId, "acct_ordered_wallets"));
+    expect(lifecycles.map((row) => `${row.walletAgentId}:${row.state}`).sort()).toEqual([
+      "acct_ordered_a:adopted",
+      "acct_ordered_m:adopted",
+      "acct_ordered_z:adopted",
+    ]);
+    const adopted = await getDb()
+      .select({ id: agents.id, platformId: agents.platformId })
+      .from(agents)
+      .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.platformId, "acct_ordered_wallets")));
+    expect(adopted.map((row) => row.id).sort()).toEqual([
+      "acct_ordered_a",
+      "acct_ordered_m",
+      "acct_ordered_z",
+    ]);
+    const audits = await getDb()
+      .select({ action: auditEvents.action })
+      .from(auditEvents)
+      .where(
+        and(
+          eq(auditEvents.tenantId, TENANT_ID),
+          eq(auditEvents.resourceId, "acct_ordered_wallets"),
+        ),
+      );
+    expect(audits.map((row) => row.action)).toEqual(["account.create"]);
   });
 
   it("cleans up configured wallet agents when account creation fails", async () => {

@@ -295,10 +295,10 @@ describe("platform security hardening", () => {
   });
 
   it("atomically creates tenants and compensates non-atomic agent creation", () => {
-    expect(platformSource).toContain("async function deletePlatformCreatedAgent");
-    expect(platformSource).toContain("tx.delete(encryptedChainKeys)");
-    expect(platformSource).toContain("tx.delete(encryptedKeys)");
-    expect(platformSource).toContain("tx.delete(agentWallets)");
+    // #966: agent creation is one committed ordered vault unit whose
+    // completion audit shares the creation's rollback boundary, so there is
+    // no compensating delete helper to keep in sync with the schema.
+    expect(platformSource).not.toContain("deletePlatformCreatedAgent");
 
     const tenantCreateStart = platformSource.indexOf('platform.post("/tenants"');
     const tenantCreateRoute = platformSource.slice(
@@ -322,16 +322,23 @@ describe("platform security hardening", () => {
     );
     const createAgent = agentCreateRoute.indexOf("vault().createAgent");
     const finalAgentAudit = agentCreateRoute.indexOf('action: "agent.create"', createAgent);
-    const agentRollback = agentCreateRoute.indexOf("deletePlatformCreatedAgent(body.id, tenantId)");
-    expect(createAgent).toBeGreaterThanOrEqual(0);
-    expect(finalAgentAudit).toBeGreaterThan(createAgent);
-    expect(agentRollback).toBeGreaterThan(finalAgentAudit);
+    const committedUnit = agentCreateRoute.indexOf("runCommittedUnit(tenantId");
+    const withinUnit = agentCreateRoute.indexOf("withinUnit:", createAgent);
+    const unitAppend = agentCreateRoute.indexOf("appendRequiredAuditOnTransaction(tx", withinUnit);
+    expect(committedUnit).toBeGreaterThanOrEqual(0);
+    expect(createAgent).toBeGreaterThan(committedUnit);
+    // The completion audit is appended inside the vault unit, on its tx.
+    expect(withinUnit).toBeGreaterThan(createAgent);
+    expect(unitAppend).toBeGreaterThan(withinUnit);
+    expect(finalAgentAudit).toBeGreaterThan(unitAppend);
+    expect(agentCreateRoute).not.toContain("writeAuditEvent(");
   });
 
   it("keeps membership role and linked-account transfer updates audit-atomic", () => {
     const roleStart = platformSource.indexOf('platform.patch("/tenants/:id/members/:userId"');
     const roleRoute = platformSource.slice(roleStart);
-    expect(roleRoute).toContain("withTenantAuditedTransaction(");
+    // Deferred-chain audited unit (#966): same atomicity, chain lock last.
+    expect(roleRoute).toContain("withOrderedAuditedTransaction(");
     expect(roleRoute).toContain("appendRequiredAudit");
     expect(roleRoute).not.toContain("set({ role: updated.previousRole })");
     const transferStart = platformSource.indexOf(

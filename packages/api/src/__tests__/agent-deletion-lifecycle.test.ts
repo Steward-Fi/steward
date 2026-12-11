@@ -6,10 +6,13 @@ import { revocationStore } from "@stwd/auth";
 import {
   __resetAuditHmacKeyCacheForTests,
   agents,
+  agentWallets,
   auditEvents,
+  encryptedChainKeys,
   getDb,
   intents,
   pendingProxyRequests,
+  policies,
   providerAccounts,
   providerActionBindings,
   providerOperations,
@@ -575,6 +578,85 @@ describe("agent deletion upstream credential boundary", () => {
       await getDb().delete(agents).where(eq(agents.id, agentId));
       await getDb().delete(tenants).where(eq(tenants.id, tenantId));
     }
+  });
+
+  it("deletes a plugin-populated tenant: linked transactions are locked before capability cleanup (#966)", async () => {
+    const tenantId = `plugin-populated-${crypto.randomUUID()}`;
+    const agentId = `plugin-populated-agent-${crypto.randomUUID()}`;
+    await getDb()
+      .insert(tenants)
+      .values({ id: tenantId, name: tenantId, apiKeyHash: `hash-${tenantId}` });
+    await getDb().insert(agents).values({
+      id: agentId,
+      tenantId,
+      name: agentId,
+      walletAddress: "0x1234567890123456789012345678901234567890",
+    });
+    await getDb()
+      .insert(transactions)
+      .values({
+        id: `tx-${agentId}`.slice(0, 64),
+        agentId,
+        status: "confirmed",
+        toAddress: "0x1234567890123456789012345678901234567890",
+        value: "0",
+        chainId: 8453,
+      });
+    const capabilityId = crypto.randomUUID();
+    const routeId = crypto.randomUUID();
+    await getDb()
+      .insert(capabilities)
+      .values({
+        id: capabilityId,
+        tenantId,
+        name: `capability-${capabilityId}`,
+        secretId: crypto.randomUUID(),
+        host: "api.example.test",
+        pathPattern: "/v1/*",
+        method: "POST",
+        injectKey: "Authorization",
+      });
+    await getDb().insert(secretRoutes).values({
+      id: routeId,
+      tenantId,
+      agentId,
+      secretId: crypto.randomUUID(),
+      hostPattern: "api.example.test",
+      pathPattern: "/v1/*",
+      method: "POST",
+      injectAs: "header",
+      injectKey: "Authorization",
+    });
+    await getDb().insert(capabilityGrants).values({
+      id: crypto.randomUUID(),
+      tenantId,
+      agentId,
+      capabilityId,
+      secretRouteId: routeId,
+      status: "active",
+    });
+    // The request-scope checker is active on the platform router: capability
+    // rows (class 9) locked before linked transactions (class 8) would throw.
+    const response = await platformTenantDelete(tenantId);
+    expect(response.status).toBe(200);
+    expect(await getDb().select().from(tenants).where(eq(tenants.id, tenantId))).toHaveLength(0);
+    expect(
+      await getDb().select().from(capabilities).where(eq(capabilities.tenantId, tenantId)),
+    ).toHaveLength(0);
+    expect(
+      await getDb().select().from(capabilityGrants).where(eq(capabilityGrants.tenantId, tenantId)),
+    ).toHaveLength(0);
+    expect(
+      await getDb().select().from(transactions).where(eq(transactions.agentId, agentId)),
+    ).toHaveLength(0);
+    const [deletion] = await getDb()
+      .select({ metadata: auditEvents.metadata })
+      .from(auditEvents)
+      .where(and(eq(auditEvents.tenantId, tenantId), eq(auditEvents.action, "tenant.delete")));
+    expect(
+      (deletion?.metadata as { capabilityCleanup?: { capabilitiesRemoved?: number } } | null)
+        ?.capabilityCleanup?.capabilitiesRemoved,
+    ).toBe(1);
   });
 
   it("blocks tenant deletion on approved execution before revocation or deletion audit", async () => {
@@ -1199,6 +1281,111 @@ describe("agent deletion upstream credential boundary", () => {
       .set({ status: "stub_failed" })
       .where(eq(providerActionBindings.intentId, intentId));
     expect((await tenantDelete(agentId)).status).toBe(200);
+  });
+
+  it("refuses tenant, platform and direct deletion of a protected agent and keeps its rows (#966)", async () => {
+    const agentId = `protected-${crypto.randomUUID()}`;
+    await createAgent(agentId);
+    await getDb()
+      .update(agents)
+      .set({
+        isProtected: true,
+        protectedConfig: {
+          version: 1,
+          pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+          officerUserIds: [crypto.randomUUID()],
+          requiredApprovals: 1,
+          reviewDigestPolicy: "required",
+        },
+      })
+      .where(eq(agents.id, agentId));
+    await getDb().insert(encryptedChainKeys).values({
+      agentId,
+      chainFamily: "evm",
+      venue: null,
+      ciphertext: "c",
+      iv: "i",
+      tag: "t",
+      salt: "s",
+    });
+    await getDb().insert(agentWallets).values({
+      agentId,
+      chainFamily: "evm",
+      venue: null,
+      address: "0x1234567890123456789012345678901234567890",
+    });
+    await getDb().insert(policies).values({
+      id: crypto.randomUUID(),
+      agentId,
+      type: "allowed-chains",
+      enabled: true,
+      config: {},
+    });
+
+    for (const response of [await tenantDelete(agentId), await platformDelete(agentId)]) {
+      expect(response.status).toBe(403);
+      expect(((await response.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+    }
+    const { deleteAgentAuthority } = await import("../services/agent-deletion");
+    expect(
+      await deleteAgentAuthority({
+        tenantId: TENANT_ID,
+        agentId,
+        completionAudit: {
+          tenantId: TENANT_ID,
+          actorType: "platform",
+          action: "agent.delete",
+          resourceType: "agent",
+          resourceId: agentId,
+          metadata: {},
+        },
+      }),
+    ).toBe("protected");
+
+    const count = async (
+      table: typeof agents | typeof encryptedChainKeys | typeof agentWallets | typeof policies,
+    ) =>
+      (
+        await getDb()
+          .select({ n: sql<number>`count(*)::int` })
+          .from(table)
+          .where(
+            table === agents
+              ? eq(agents.id, agentId)
+              : eq((table as typeof policies).agentId, agentId),
+          )
+      )[0]?.n;
+    expect(await count(agents)).toBe(1);
+    expect(await count(encryptedChainKeys)).toBe(1);
+    expect(await count(agentWallets)).toBe(1);
+    expect(await count(policies)).toBe(1);
+    const deletionAudits = await getDb()
+      .select({ action: auditEvents.action })
+      .from(auditEvents)
+      .where(
+        and(
+          eq(auditEvents.tenantId, TENANT_ID),
+          eq(auditEvents.resourceId, agentId),
+          eq(auditEvents.action, "agent.delete"),
+        ),
+      );
+    expect(deletionAudits).toEqual([]);
+
+    // An unprotected sibling still deletes through the same path.
+    const ordinary = `ordinary-${crypto.randomUUID()}`;
+    await createAgent(ordinary);
+    expect((await platformDelete(ordinary)).status).toBe(200);
+    expect(await getDb().select().from(agents).where(eq(agents.id, ordinary))).toEqual([]);
+
+    // The suite shares TENANT_ID. A protected agent left behind makes every
+    // later tenant deletion refuse with the protected-agent 403, which takes
+    // precedence over lease and provider conflicts, so the later tenant
+    // deletion cases would observe this fixture instead of their own state.
+    await getDb()
+      .update(agents)
+      .set({ isProtected: false, protectedConfig: null })
+      .where(eq(agents.id, agentId));
+    await getDb().delete(agents).where(eq(agents.id, agentId));
   });
 
   it("retains resolved intent-only provider evidence after agent deletion", async () => {

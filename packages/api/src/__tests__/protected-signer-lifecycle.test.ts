@@ -200,6 +200,50 @@ describe("Protected Signer API lifecycle", () => {
     expect(invalidJson.code).toBe("PROTECTED_CONFIG_INVALID");
   });
 
+  it("rolls back agent, keys, posture and policies when the completion audit fails (#966)", async () => {
+    const db = getDb();
+    const suffix = crypto.randomUUID();
+    const id = `audit-fail-${suffix}`;
+    const trigger = sql.identifier(`fail_completion_${suffix.replaceAll("-", "")}`);
+    // Fail only the completion audit row; the committed authorization audit
+    // and every other insert still succeed.
+    await db.execute(
+      sql`CREATE FUNCTION ${trigger}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''injected completion audit failure''; END'`,
+    );
+    try {
+      await db.execute(sql`CREATE TRIGGER ${trigger} BEFORE INSERT ON audit_events
+        FOR EACH ROW WHEN (NEW.action = 'agent.protected.create' AND NEW.resource_id = ${sql.raw(`'${id}'`)}) EXECUTE FUNCTION ${trigger}()`);
+      const res = await app.request("/agents/protected", {
+        method: "POST",
+        headers: authedHeaders(officer1Token),
+        body: JSON.stringify({
+          id,
+          name: "Audit failure",
+          pinnedAdminByChain: { "8453": PINNED_ADMIN_BASE },
+          officerUserIds: [OFFICER_1_ID, OFFICER_2_ID],
+          requiredApprovals: 2,
+        }),
+      });
+      expect(res.status).toBe(400);
+      expect(await db.select({ id: agents.id }).from(agents).where(eq(agents.id, id))).toHaveLength(
+        0,
+      );
+      for (const table of [encryptedKeys, encryptedChainKeys, agentWallets, policies] as const) {
+        expect(
+          await db.select({ agentId: table.agentId }).from(table).where(eq(table.agentId, id)),
+        ).toHaveLength(0);
+      }
+      const events = await db
+        .select({ action: auditEvents.action })
+        .from(auditEvents)
+        .where(and(eq(auditEvents.tenantId, TEST_TENANT), eq(auditEvents.resourceId, id)));
+      expect(events).toEqual([{ action: "agent.protected.create.authorized" }]);
+    } finally {
+      await db.execute(sql`DROP TRIGGER IF EXISTS ${trigger} ON audit_events`);
+      await db.execute(sql`DROP FUNCTION ${trigger}()`);
+    }
+  });
+
   it("fails creation and removes the pending agent and keys when no row gains protection", async () => {
     const db = getDb();
     const id = `skipped-${unique}`;
@@ -325,6 +369,74 @@ describe("Protected Signer API lifecycle", () => {
     });
     expect(quorumRes.status).toBe(403);
     expect(((await quorumRes.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+  });
+
+  it("refuses an admin rule write on the locked protected row when the route precheck is stale (#966)", async () => {
+    const db = getDb();
+    // Simulate protection landing between the unlocked route precheck and the
+    // canonical lock: the precheck passes, the locked-row check must refuse.
+    const guardModule = await import("../middleware/protected-agent");
+    const precheck = spyOn(guardModule, "rejectIfProtectedAgent").mockResolvedValue(null);
+    const beforePolicies = await db
+      .select({ id: policies.id })
+      .from(policies)
+      .where(eq(policies.agentId, protectedAgentId));
+    const ruleId = `locked-refusal-${unique}`;
+    try {
+      const res = await app.request(`/agents/${protectedAgentId}/policies/rules`, {
+        method: "POST",
+        headers: authedHeaders(officer1Token),
+        body: JSON.stringify({
+          id: ruleId,
+          type: "allowed-chains",
+          enabled: true,
+          config: { chains: ["eip155:8453"] },
+        }),
+      });
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+    } finally {
+      precheck.mockRestore();
+    }
+    expect(
+      await db
+        .select({ id: policies.id })
+        .from(policies)
+        .where(eq(policies.agentId, protectedAgentId)),
+    ).toEqual(beforePolicies);
+    // Rule audits use the server-generated RULE id as resourceId and carry
+    // the agent in metadata, so select by that pair rather than by agent id.
+    // The refused attempt keeps its authorization evidence (which proves the
+    // query matches rule audits at all) and has no completion event.
+    const ruleAudits = (
+      await db
+        .select({
+          action: auditEvents.action,
+          resourceType: auditEvents.resourceType,
+          resourceId: auditEvents.resourceId,
+          metadata: auditEvents.metadata,
+        })
+        .from(auditEvents)
+        .where(
+          and(eq(auditEvents.tenantId, TEST_TENANT), eq(auditEvents.resourceType, "policy_rule")),
+        )
+    ).filter((row) => (row.metadata as { agentId?: string } | null)?.agentId === protectedAgentId);
+    expect(ruleAudits.map((row) => row.action)).toEqual(["agent.policy_rule.create.authorized"]);
+    const attemptedRuleId = ruleAudits[0]?.resourceId;
+    expect(attemptedRuleId).toBeTruthy();
+    expect(attemptedRuleId).not.toBe(protectedAgentId);
+    expect(
+      await db
+        .select({ id: auditEvents.id })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.tenantId, TEST_TENANT),
+            eq(auditEvents.resourceId, attemptedRuleId as string),
+            eq(auditEvents.action, "agent.policy_rule.create"),
+          ),
+        ),
+    ).toHaveLength(0);
   });
 
   it("rejects unpinned chains and mismatched admin targets on POST /vault/:agentId/sign", async () => {

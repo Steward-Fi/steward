@@ -26,7 +26,7 @@ import type {
 import { isAddress, parseEther } from "viem";
 
 import { type EnvSource, getUserWalletRateLimitConfig, type WarnFn } from "./user-wallet-config";
-import type { Vault } from "./vault";
+import type { CustodyUnitOutcome, CustodyUnitTx, Vault } from "./vault";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -467,6 +467,7 @@ export async function provisionRecoverableUserWallet(
   mnemonic: string,
   tenantId?: string,
   walletIndex = 0,
+  withinUnit?: (tx: CustodyUnitTx, agentId: string) => Promise<void>,
 ): Promise<UserWalletResult> {
   if (!userId || userId.trim().length === 0) {
     throw new Error("userId is required");
@@ -489,9 +490,14 @@ export async function provisionRecoverableUserWallet(
       evmIndex: normalizedWalletIndex,
       solanaAccount: normalizedWalletIndex,
     },
+    {
+      // Defaults and completion evidence share the ordered creation unit (#966).
+      withinUnit: async (tx) => {
+        await applyUserWalletDefaults(userId, resolvedTenantId, normalizedWalletIndex, tx);
+        await withinUnit?.(tx, agentId);
+      },
+    },
   );
-
-  await applyUserWalletDefaults(userId, resolvedTenantId, normalizedWalletIndex);
 
   return {
     userId,
@@ -517,6 +523,7 @@ export async function restoreRecoverableUserWallet(
   mnemonic: string,
   tenantId?: string,
   walletIndex = 0,
+  withinUnit?: (tx: CustodyUnitTx, agentId: string, outcome: CustodyUnitOutcome) => Promise<void>,
 ): Promise<UserWalletRestoreResult> {
   if (!userId || userId.trim().length === 0) {
     throw new Error("userId is required");
@@ -528,6 +535,8 @@ export async function restoreRecoverableUserWallet(
   const normalizedWalletIndex = normalizeUserWalletIndex(walletIndex);
   const agentId = agentIdFor(userId, normalizedWalletIndex);
   const resolvedTenantId = tenantIdFor(userId, tenantId);
+  // Defaults and the caller's completion evidence run inside the vault's
+  // ordered custody unit, on the locked generation (#966).
   const agent = await vault.restoreAgentFromMnemonic(
     resolvedTenantId,
     agentId,
@@ -539,9 +548,13 @@ export async function restoreRecoverableUserWallet(
       evmIndex: normalizedWalletIndex,
       solanaAccount: normalizedWalletIndex,
     },
+    {
+      withinUnit: async (tx, outcome) => {
+        await applyUserWalletDefaults(userId, resolvedTenantId, normalizedWalletIndex, tx);
+        await withinUnit?.(tx, agentId, outcome);
+      },
+    },
   );
-
-  await applyUserWalletDefaults(userId, resolvedTenantId, normalizedWalletIndex);
 
   return {
     userId,
@@ -586,15 +599,20 @@ export async function getUserWallet(
  */
 export async function applyUserWalletDefaults(
   userId: string,
-  _tenantId?: string,
+  tenantId?: string,
   walletIndex = 0,
+  tx?: CustodyUnitTx,
 ): Promise<void> {
   const normalizedWalletIndex = normalizeUserWalletIndex(walletIndex);
   const agentId = agentIdFor(userId, normalizedWalletIndex);
-  const db = getDb();
+  const db = (tx ?? getDb()) as ReturnType<typeof getDb>;
+  const resolvedTenantId = tenantIdFor(userId, tenantId);
 
-  // Ensure the agent exists in the DB before inserting policies
-  const [agentRow] = await db.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId));
+  // Ensure the tenant-scoped agent exists before replacing its policies.
+  const [agentRow] = await db
+    .select({ id: agents.id })
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.tenantId, resolvedTenantId)));
 
   if (!agentRow) {
     throw new Error(`Cannot apply default policies: agent "${agentId}" not found in database`);
