@@ -193,7 +193,7 @@ fi
 # then binds that same digest to the exact Railway deployment id.
 if [[ "${RAILWAY_REQUIRE_READY:-false}" == "true" ]]; then
   PROVENANCE_TAG="${IMAGE_REPO}:sha-${EXPECTED_REVISION}"
-  PROVENANCE_MANIFEST=$(docker buildx imagetools inspect \
+  PROVENANCE_MANIFEST=$(timeout -k 5s 60s docker buildx imagetools inspect \
     "$PROVENANCE_TAG" --format '{{json .Manifest}}' 2>/dev/null) || {
     fail "Could not inspect the exact-revision image manifest"
     exit 1
@@ -208,7 +208,7 @@ if [[ "${RAILWAY_REQUIRE_READY:-false}" == "true" ]]; then
     fail "Exact-revision image tag does not resolve to RAILWAY_IMAGE_DIGEST"
     exit 1
   fi
-  IMAGE_PROVENANCE=$(docker buildx imagetools inspect \
+  IMAGE_PROVENANCE=$(timeout -k 5s 60s docker buildx imagetools inspect \
     "$PROVENANCE_TAG" \
     --format '{{json .Provenance.SLSA.buildDefinition.externalParameters.request.args}}' \
     2>/dev/null) || {
@@ -225,7 +225,7 @@ if [[ "${RAILWAY_REQUIRE_READY:-false}" == "true" ]]; then
     exit 1
   fi
   # Close the tag-movement window between the manifest and provenance reads.
-  RECHECK_MANIFEST=$(docker buildx imagetools inspect \
+  RECHECK_MANIFEST=$(timeout -k 5s 60s docker buildx imagetools inspect \
     "$PROVENANCE_TAG" --format '{{json .Manifest}}' 2>/dev/null) || {
     fail "Could not recheck the exact-revision image manifest"
     exit 1
@@ -248,7 +248,7 @@ fi
 # ---------------------------------------------------------------------------
 gql() {
   local query="$1"
-  curl -sf -X POST "$API" \
+  curl -sf --max-time 30 -X POST "$API" \
     -H "Authorization: Bearer ${RAILWAY_TOKEN}" \
     -H "Content-Type: application/json" \
     -d "$query"
@@ -520,7 +520,7 @@ DEPLOY_ID=""
 # and prints RAW responses so a wrong field name / auth-scope problem is still
 # visible rather than silently swallowed.
 gql_raw() {
-  curl -s -X POST "$API" \
+  curl -s --max-time 30 -X POST "$API" \
     -H "Authorization: Bearer ${RAILWAY_TOKEN}" \
     -H "Content-Type: application/json" \
     -d "$1" 2>/dev/null
@@ -735,7 +735,7 @@ else
   log "Verifying public health endpoint: ${BASE_URL}/health"
   HEALTH_OK=false
   for i in 1 2 3; do
-    HTTP_CODE=$(curl -sf -o /dev/null -w "%{http_code}" "${BASE_URL}/health" 2>/dev/null) || HTTP_CODE="000"
+    HTTP_CODE=$(curl -sf --max-time 20 -o /dev/null -w "%{http_code}" "${BASE_URL}/health" 2>/dev/null) || HTTP_CODE="000"
     if [[ "$HTTP_CODE" == "200" ]]; then
       HEALTH_OK=true
       break
