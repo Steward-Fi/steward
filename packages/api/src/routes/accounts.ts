@@ -5,6 +5,7 @@
  */
 
 import {
+  acquireOrderedLocks,
   agentKeyQuorums,
   agentSigners,
   agents,
@@ -13,9 +14,13 @@ import {
   digitalAssetAccounts,
   digitalAssetAccountWalletLifecycles,
   digitalAssetAccountWallets,
+  LockClass,
+  noteRowLock,
   policies,
+  runInRequestLockOrderScope,
   users,
   userTenants,
+  withOrderedAuditedTransaction,
 } from "@stwd/db";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
@@ -38,9 +43,12 @@ import {
   vault,
 } from "../services/context";
 import { resolveRuntimeChainId } from "../services/custody-runtime";
+import { type CommittedUnitPrincipal, runCommittedUnit } from "../services/ordered-audit";
 import { redactWalletMetadataSecrets } from "../services/wallet-metadata";
 
 export const accountRoutes = new Hono<{ Variables: AppVariables }>();
+// Lock-order checker under request scope (#966); see routes/agents.ts.
+accountRoutes.use("*", (_c, next) => runInRequestLockOrderScope(next));
 
 const MAX_ACCOUNT_WALLETS = 5;
 const MAX_CUSTOM_TOKEN_BALANCES = 25;
@@ -584,8 +592,14 @@ async function configuredWalletMemberships(
   accountId: string,
   configs: WalletConfiguration[],
   stagedWallets: StagedAccountWallet[],
+  principal: CommittedUnitPrincipal,
 ): Promise<AccountMembershipInput[] | string> {
   const memberships: AccountMembershipInput[] = [];
+  const planned: Array<{
+    walletAgentId: string;
+    chainFamily: "evm" | "solana";
+    name: string;
+  }> = [];
   for (const [index, config] of configs.entries()) {
     const chainFamily = normalizeChainFamily(config.chain_type ?? config.chainType);
     if (
@@ -615,47 +629,64 @@ async function configuredWalletMemberships(
       typeof config.name === "string" && config.name.trim()
         ? config.name.trim()
         : `${accountId} ${chainFamily} wallet`;
+    planned.push({ walletAgentId, chainFamily, name });
+    memberships.push({ walletAgentId, chainFamily });
+  }
+  // Provision in ascending wallet id order (#966), one committed ordered unit
+  // per wallet. The vault unit takes tenant parent (3), authority (5),
+  // custody (6) and the agent row (7), writes the keys, and the lifecycle
+  // reservation (9) is inserted on that same transaction, so the authority
+  // and its durable recovery row commit or roll back together. Each unit
+  // commits before the next wallet's locks, and the request transaction
+  // holds none of them, so the later adoption and any inline retirement
+  // start from a clean lock state.
+  for (const wallet of [...planned].sort((left, right) =>
+    left.walletAgentId < right.walletAgentId
+      ? -1
+      : left.walletAgentId > right.walletAgentId
+        ? 1
+        : 0,
+  )) {
     try {
       const ownerToken = crypto.randomUUID();
-      const [lifecycle] = await db
-        .insert(digitalAssetAccountWalletLifecycles)
-        .values({
+      const lifecycleId = crypto.randomUUID();
+      await runCommittedUnit(tenantId, principal, () =>
+        vault.createAgent(
           tenantId,
-          accountId,
-          walletAgentId,
-          chainFamily,
-          state: "staging",
-          ownerToken,
-          leaseExpiresAt: new Date(Date.now() + 2 * 60_000),
-        })
-        .returning({ id: digitalAssetAccountWalletLifecycles.id });
-      if (!lifecycle) throw new Error("Failed to reserve configured wallet authority");
-      const staged = { lifecycleId: lifecycle.id, tenantId, accountId, walletAgentId, ownerToken };
-      stagedWallets.push(staged);
-      await vault.createAgent(
-        tenantId,
-        walletAgentId,
-        name,
-        `account-provision:${lifecycle.id}`,
-        chainFamily,
+          wallet.walletAgentId,
+          wallet.name,
+          `account-provision:${lifecycleId}`,
+          wallet.chainFamily,
+          {
+            withinUnit: async (txRaw) => {
+              const tx = txRaw as unknown as typeof db;
+              noteRowLock(tx, LockClass.childRows);
+              await tx.insert(digitalAssetAccountWalletLifecycles).values({
+                id: lifecycleId,
+                tenantId,
+                accountId,
+                walletAgentId: wallet.walletAgentId,
+                chainFamily: wallet.chainFamily,
+                state: "provisioned",
+                ownerToken,
+                provisionedAt: new Date(),
+                leaseExpiresAt: new Date(Date.now() + 2 * 60_000),
+              });
+            },
+          },
+        ),
       );
-      const [provisioned] = await db
-        .update(digitalAssetAccountWalletLifecycles)
-        .set({ state: "provisioned", provisionedAt: new Date(), updatedAt: new Date() })
-        .where(
-          and(
-            eq(digitalAssetAccountWalletLifecycles.id, lifecycle.id),
-            eq(digitalAssetAccountWalletLifecycles.ownerToken, ownerToken),
-            eq(digitalAssetAccountWalletLifecycles.state, "staging"),
-          ),
-        )
-        .returning({ id: digitalAssetAccountWalletLifecycles.id });
-      if (!provisioned) throw new Error("Configured wallet provisioning lease was lost");
+      stagedWallets.push({
+        lifecycleId,
+        tenantId,
+        accountId,
+        walletAgentId: wallet.walletAgentId,
+        ownerToken,
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Failed to create configured wallet";
       return message;
     }
-    memberships.push({ walletAgentId, chainFamily });
   }
   return memberships;
 }
@@ -665,6 +696,7 @@ async function buildMemberships(
   accountId: string,
   body: AccountMutationBody,
   stagedWallets: StagedAccountWallet[] = [],
+  principal: CommittedUnitPrincipal = {},
 ): Promise<AccountMembershipInput[] | undefined | string> {
   const walletIds = normalizeWalletIds(body);
   const userWalletIds = normalizeUserWalletIds(body);
@@ -695,6 +727,7 @@ async function buildMemberships(
       accountId,
       walletConfigs,
       stagedWallets,
+      principal,
     );
     if (typeof configured === "string") return configured;
     memberships.push(...configured);
@@ -705,6 +738,45 @@ async function buildMemberships(
     return `accounts can contain at most ${MAX_ACCOUNT_WALLETS} wallets`;
   }
   return deduped;
+}
+
+/**
+ * Ordered account mutation (#966). In one deferred-chain unit: tenant parent
+ * key share (3, the FK of the account and membership inserts), the authority
+ * keys of the staged wallets (5) ascending, the account advisory, every
+ * wallet agent row the mutation attaches or adopts (7) in one ORDER BY id
+ * statement, then the account, membership and lifecycle rows (9) written by
+ * `mutate`, and the audit chain (10) at the append the caller makes LAST.
+ */
+function withOrderedAccountMutation<T>(
+  tenantId: string,
+  accountId: string,
+  walletAgentIds: readonly string[],
+  stagedWallets: readonly StagedAccountWallet[],
+  mutate: (tx: typeof db) => Promise<T>,
+  completion: (result: T) => ReturnType<typeof accountAudit> | null,
+): Promise<T> {
+  return withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    const tx = txRaw as typeof db;
+    const ordered = txRaw as Parameters<typeof acquireOrderedLocks>[0];
+    const first = await acquireOrderedLocks(ordered, tenantId, {
+      tenantParent: "key share",
+      authorities: stagedWallets.map((staged) => staged.walletAgentId),
+    });
+    if (!first.tenantPresent) throw new Error("Tenant not found");
+    await lockAccountMutation(tx, tenantId, accountId);
+    await acquireOrderedLocks(ordered, tenantId, {
+      agentRows: {
+        ids: [...walletAgentIds, ...stagedWallets.map((staged) => staged.walletAgentId)],
+        mode: "update",
+      },
+    });
+    noteRowLock(tx, LockClass.childRows);
+    const result = await mutate(tx);
+    const event = completion(result);
+    if (event) await appendRequiredAudit(event);
+    return result;
+  });
 }
 
 async function adoptStagedAccountWallets(tx: typeof db, stagedWallets: StagedAccountWallet[]) {
@@ -1160,7 +1232,10 @@ accountRoutes.post("/", async (c) => {
   let memberships: AccountMembershipInput[] | undefined | string;
   const stagedWallets: StagedAccountWallet[] = [];
   try {
-    memberships = await buildMemberships(tenantId, accountId, body, stagedWallets);
+    memberships = await buildMemberships(tenantId, accountId, body, stagedWallets, {
+      authType: c.get("authType"),
+      userId: c.get("userId"),
+    });
   } catch (error) {
     await retireStagedAccountWallets(stagedWallets);
     // SEC-210: membership building can surface vault/DB internals — sanitize.
@@ -1192,27 +1267,31 @@ accountRoutes.post("/", async (c) => {
       : mergeAccountAuthorizationMetadata(metadata ?? {}, authorization);
 
   try {
-    await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
-      const tx = txRaw as typeof db;
-      await lockAccountMutation(tx, tenantId, accountId);
-      await tx.insert(digitalAssetAccounts).values({
-        id: accountId,
-        tenantId,
-        displayName,
-        metadata: storedMetadata,
-      });
-      if (memberships.length > 0) {
-        await tx.insert(digitalAssetAccountWallets).values(
-          memberships.map((membership) => ({
-            tenantId,
-            accountId,
-            walletAgentId: membership.walletAgentId,
-            chainFamily: membership.chainFamily,
-          })),
-        );
-      }
-      await adoptStagedAccountWallets(tx, stagedWallets);
-      await appendRequiredAudit(
+    await withOrderedAccountMutation(
+      tenantId,
+      accountId,
+      memberships.map((membership) => membership.walletAgentId),
+      stagedWallets,
+      async (tx) => {
+        await tx.insert(digitalAssetAccounts).values({
+          id: accountId,
+          tenantId,
+          displayName,
+          metadata: storedMetadata,
+        });
+        if (memberships.length > 0) {
+          await tx.insert(digitalAssetAccountWallets).values(
+            memberships.map((membership) => ({
+              tenantId,
+              accountId,
+              walletAgentId: membership.walletAgentId,
+              chainFamily: membership.chainFamily,
+            })),
+          );
+        }
+        await adoptStagedAccountWallets(tx, stagedWallets);
+      },
+      () =>
         accountAudit({
           tenantId,
           action: "account.create",
@@ -1220,8 +1299,7 @@ accountRoutes.post("/", async (c) => {
           resourceId: accountId,
           metadata: { walletCount: memberships.length },
         }),
-      );
-    });
+    );
   } catch (error) {
     await retireStagedAccountWallets(stagedWallets);
     return c.json<ApiResponse>({ ok: false, error: sanitizeErrorMessage(error) }, 400);
@@ -1548,7 +1626,10 @@ accountRoutes.patch("/:accountId", async (c) => {
   let memberships: AccountMembershipInput[] | undefined | string;
   const stagedWallets: StagedAccountWallet[] = [];
   try {
-    memberships = await buildMemberships(tenantId, accountId, body, stagedWallets);
+    memberships = await buildMemberships(tenantId, accountId, body, stagedWallets, {
+      authType: c.get("authType"),
+      userId: c.get("userId"),
+    });
   } catch (error) {
     await retireStagedAccountWallets(stagedWallets);
     // SEC-210: membership building can surface vault/DB internals — sanitize.
@@ -1586,12 +1667,23 @@ accountRoutes.patch("/:accountId", async (c) => {
   }
 
   try {
-    await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
-      const tx = txRaw as typeof db;
-      await lockAccountMutation(tx, tenantId, accountId);
-      await applyAccountUpdates(tx, tenantId, accountId, updates, memberships, existing.updatedAt);
-      await adoptStagedAccountWallets(tx, stagedWallets);
-      await appendRequiredAudit(
+    await withOrderedAccountMutation(
+      tenantId,
+      accountId,
+      (memberships ?? []).map((membership) => membership.walletAgentId),
+      stagedWallets,
+      async (tx) => {
+        await applyAccountUpdates(
+          tx,
+          tenantId,
+          accountId,
+          updates,
+          memberships,
+          existing.updatedAt,
+        );
+        await adoptStagedAccountWallets(tx, stagedWallets);
+      },
+      () =>
         accountAudit({
           tenantId,
           action: "account.update",
@@ -1602,8 +1694,7 @@ accountRoutes.patch("/:accountId", async (c) => {
             fields: Object.keys(updates),
           },
         }),
-      );
-    });
+    );
   } catch (error) {
     await retireStagedAccountWallets(stagedWallets);
     // SEC-210: DB-write failures must not leak constraint names/internals.

@@ -9,6 +9,7 @@ import {
   lockTenantDeletionFence,
   noteRowLock,
   runInLockOrderScope,
+  transactions,
   withIndependentDatabase,
   withOrderedAuditedTransaction,
 } from "@stwd/db";
@@ -101,6 +102,15 @@ async function reconcileLifecycle(input: {
       .select({ platformId: agents.platformId, isProtected: agents.isProtected })
       .from(agents)
       .where(and(eq(agents.tenantId, input.tenantId), eq(agents.id, named.walletAgentId)))
+      .for("update");
+    // Retiring the wallet agent cascades to its linked transactions (class
+    // 8): lock them in id order before the lifecycle child row (class 9).
+    noteRowLock(tx, LockClass.linkedTransaction);
+    await tx
+      .select({ id: transactions.id })
+      .from(transactions)
+      .where(eq(transactions.agentId, named.walletAgentId))
+      .orderBy(transactions.id)
       .for("update");
     noteRowLock(tx, LockClass.childRows);
     const [current] = await tx
@@ -257,13 +267,18 @@ async function reconcileLifecycle(input: {
 export async function retireStagedAccountWallets(stagedWallets: StagedAccountWallet[]) {
   for (const staged of stagedWallets) {
     try {
-      await reconcileLifecycle({
-        tenantId: staged.tenantId,
-        lifecycleId: staged.lifecycleId,
-        expectedOwnerToken: staged.ownerToken,
-        allowFreshLease: true,
-        now: new Date(),
-      });
+      // Each retirement is its own committed unit (#966): it starts at the
+      // deletion fence with no later class held by the request, and its
+      // chain append is released before the next wallet's authority lock.
+      await runRecoveryUnit(staged.tenantId, () =>
+        reconcileLifecycle({
+          tenantId: staged.tenantId,
+          lifecycleId: staged.lifecycleId,
+          expectedOwnerToken: staged.ownerToken,
+          allowFreshLease: true,
+          now: new Date(),
+        }),
+      );
     } catch (error) {
       const classified = redactedThrownDiagnostics(error);
       try {
