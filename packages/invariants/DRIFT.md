@@ -3,11 +3,14 @@
 The following models still have their old freshness headers intentionally. Passing
 Quint simulations or replaying the existing adapters does not resolve these differences.
 
-- **Protected signing:** `packages/vault/src/protected-signer.ts` checks officer
-  eligibility and each vote's digest against the current configuration, with a
-  configured threshold and pinned admin per chain. A proposer read-back followed
-  by two distinct votes does not model those checks. Include the signer core in
-  coverage when remodeling the voting and execution transitions.
+- **Protected signing (slice 3 target):** The model now checks configured
+  eligibility, per-person digest-bound votes, per-chain pins, atomic claim,
+  private handoff, spent outcomes and cleanup. It is ahead of the implementation.
+  Replay uses the real pure signer functions, not a production claim coordinator.
+  The pin at `68e6ae4f` is the introduction of that pure core, not a declaration
+  of coordinator parity. The covered paths now track the route, gateway, signer
+  core and raw vault, not downstream broadcast. Do not advance the pin until
+  slice 3 replaces the reference transitions and passes the real PG schedules.
 - **Trade settlement:** `TradeSessionManager.reserveSpend` still gates new spend
   atomically, but its submission fence releases the database lock before venue
   I/O. `packages/plugin-trading/src/routes/trade.ts` distinguishes a pre-submit

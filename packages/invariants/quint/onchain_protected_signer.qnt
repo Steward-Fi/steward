@@ -1,247 +1,147 @@
-// covered_files: packages/vault/src/governed-vault.ts, packages/vault/src/local-evm-broadcast.ts, packages/api/src/routes/vault.ts
-// last_checked_sha: 0c85efa0
-//
-// Protocol: governed signing for a protected (institutional, self-hosted) wallet.
-//
-// proposal -> read-back of the exact payload digest -> approvals from two distinct
-// officers who are not the proposer (maker/checker separation of duties) ->
-// sign once under an executionRef (a retry with the same ref is idempotent and
-// never signs twice, a different ref is rejected) -> durable broadcast checkpoint
-// of the deterministic transaction hash -> exactly one broadcast.
-// Alternate signing paths (direct raw-vault signing) are denied on protected wallets.
-//
-// Officer aliases map to people: person(alias) = alias / 2, so aliases 0 and 1
-// are the same human and must never count as two approvals.
+// covered_files: packages/vault/src/governed-vault.ts, packages/vault/src/protected-signer.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts
+// last_checked_sha: 68e6ae4f
+// TARGET of protected-agent-quorum-claim.md, not a certification of develop.
+// Pin at introduction of the pure evaluator; coordinator and raw boundary still drift.
+// One fixed (tenant, agent, queue, linked primary EVM tx). Transitions linearize
+// at top-level commit, private handoff, first signer I/O, or result commit.
+// Alias / 2 is the authenticated user, not a second credential's identity.
 module onchain_protected_signer {
-  pure val PROPOSALS = 0.to(1)
-  pure val ALIASES = 0.to(5)
-  pure val REFS = Set(1, 2)
-  pure val NO_REF = 0
+  type Vote = { user: int, digest: int }
+  type Row = { queue: str, tx: str, votes: Set[Vote], consumed: bool }
+  var row: Row
+  var cfg: { officers: Set[int], threshold: int, chain: int, admin: int, separated: bool }
+  // Worker id, or -1. Only the worker observing commit owns the capability.
+  var permit: int
+  var prepared: int
+  var claims: int
+  var uses: int
+  var calls: int
+  var sealedVotes: Set[Vote]
+  var unknownCalls: int
+  // Action inputs (also present on deterministic witness ITFs without MBT metadata).
+  type Command = { op: str, actor: int, digest: int }
+  var event: Command
+  pure def cmd(op: str, actor: int, digest: int): Command = { op: op, actor: actor, digest: digest }
+  pure def pinned(chain: int): int = if (chain == 1) 11 else 22
+  pure def ballot(user: int, digest: int): Vote = { user: user, digest: digest }
+  pure def pool(m: int): Set[int] = if (m == 1) Set(0, 2, 3) else Set(0, 1, 2, 3)
+  // Fixed proposer user 0. Digest 1 denotes the locked review payload, 2 a different payload.
+  def binding(vs: Set[Vote]): Set[int] = vs.filter(v => cfg.officers.contains(v.user)
+    and v.user != 0 and v.digest == 1).map(v => v.user)
 
-  pure def person(alias: int): int = alias / 2
-
-  var status: int -> str
-  var proposer: int -> int
-  var readBackOk: int -> bool
-  var approvals: int -> Set[int]
-  var execRef: int -> int
-  var signCount: int -> int
-  var checkpointed: int -> bool
-  var broadcastCount: int -> int
-  var protectedDirectSigs: int
-  var openDirectSigs: int
-  var lastOutcome: str
-
-  pure def approverPeople(apps: Set[int], maker: int): Set[int] =
-    apps.map(a => person(a)).exclude(Set(person(maker)))
-
-  def quorumMet(p: int): bool = approverPeople(approvals.get(p), proposer.get(p)).size() >= 2
-
-  action init = all {
-    status' = PROPOSALS.mapBy(_ => "none"),
-    proposer' = PROPOSALS.mapBy(_ => 0),
-    readBackOk' = PROPOSALS.mapBy(_ => false),
-    approvals' = PROPOSALS.mapBy(_ => Set()),
-    execRef' = PROPOSALS.mapBy(_ => NO_REF),
-    signCount' = PROPOSALS.mapBy(_ => 0),
-    checkpointed' = PROPOSALS.mapBy(_ => false),
-    broadcastCount' = PROPOSALS.mapBy(_ => 0),
-    protectedDirectSigs' = 0,
-    openDirectSigs' = 0,
-    lastOutcome' = "init",
+  action beginRow(m: int, chain: int, admin: int, separated: bool, legacy: bool, stale: bool): bool = all {
+    cfg' = { officers: pool(m), threshold: m, chain: chain, admin: admin, separated: separated },
+    row' = { queue: if (legacy) "approved" else "pending", tx: "pending",
+      votes: if (legacy) Set(ballot(2,1), ballot(3,1)) else if (stale) Set(ballot(3,2)) else Set(), consumed: false },
+    permit' = -1, prepared' = -1, claims' = 0, uses' = 0, calls' = 0,
+    sealedVotes' = Set(), unknownCalls' = -1, event' = cmd("init", -1, 0),
+  }
+  action start(m: int, chain: int, admin: int, separated: bool, legacy: bool): bool =
+    beginRow(m, chain, admin, separated, legacy, false)
+  action init = {
+    nondet m = Set(1, 2, 3).oneOf()
+    nondet chain = Set(1, 2).oneOf()
+    nondet admin = Set(11,22).oneOf()
+    nondet separate = Set(true, false).oneOf()
+    nondet legacy = Set(true, false).oneOf()
+    nondet stale = Set(true, false).oneOf()
+    beginRow(m, chain, admin, separate, legacy, stale)
   }
 
-  action propose(p: int, maker: int): bool = {
-    val ok = status.get(p) == "none"
+  // A failed nonce/audit or missing commit rolls back the ENTIRE vote (abortVote).
+  // A lost acknowledgement after commit is covered by unknown without dispatch.
+  action vote(op: str, actor: int, digest: int): bool = {
+    val user = actor / 2
+    val votes = row.votes.union(Set(ballot(user,digest)))
+    val quorum = binding(votes).size() >= cfg.threshold
+    val valid = row.queue == "pending" and not(row.consumed) and row.tx == "pending"
+      and cfg.admin == pinned(cfg.chain) and cfg.officers.contains(user) and user != 0
+      and not(row.votes.exists(v => v.user == user)) and digest == 1
+      and op == "vote" and (not(quorum) or cfg.separated)
+    val won = valid and quorum
     all {
-      status' = if (ok) status.set(p, "proposed") else status,
-      proposer' = if (ok) proposer.set(p, maker) else proposer,
-      readBackOk' = readBackOk,
-      approvals' = approvals,
-      execRef' = execRef,
-      signCount' = signCount,
-      checkpointed' = checkpointed,
-      broadcastCount' = broadcastCount,
-      protectedDirectSigs' = protectedDirectSigs,
-      openDirectSigs' = openDirectSigs,
-      lastOutcome' = if (ok) "proposed" else "propose_denied",
+      row' = if (won) { ...row, votes: votes, queue: "approved", consumed: true }
+        else if (valid) { ...row, votes: votes } else row,
+      claims' = if (won) claims + 1 else claims,
+      permit' = if (won) actor else permit,
+      sealedVotes' = if (won) votes else sealedVotes,
+      cfg' = cfg, prepared' = prepared, calls' = calls, uses' = uses,
+      unknownCalls' = unknownCalls, event' = cmd(op, actor, digest),
     }
   }
-
-  // The proposer reads back the stored payload; only an exact digest match arms approvals.
-  action readBack(p: int, digestMatches: bool): bool = {
-    val ok = status.get(p) == "proposed" and digestMatches
+  // 'take' is synchronous consumption before async dispatch. 'refuse' proves
+  // no I/O happened. No public direct path (tx, typed data, message) can take.
+  action effect(op: str, actor: int): bool = {
+    val live = row.consumed and row.tx == "pending"
+    val take = live and op == "take" and permit == actor
+    val ready = live and prepared == actor
+    val send = ready and op == "dispatch"
+    val refuse = ready and op == "refuse"
+    val unknown = live and op == "unknown"
+    val success = live and calls == 1 and op == "success"
+    val expire = not(row.consumed) and row.tx == "pending" and op == "expire"
     all {
-      status' = if (ok) status.set(p, "pending_approval") else status,
-      proposer' = proposer,
-      readBackOk' = if (ok) readBackOk.set(p, true) else readBackOk,
-      approvals' = approvals,
-      execRef' = execRef,
-      signCount' = signCount,
-      checkpointed' = checkpointed,
-      broadcastCount' = broadcastCount,
-      protectedDirectSigs' = protectedDirectSigs,
-      openDirectSigs' = openDirectSigs,
-      lastOutcome' = if (ok) "read_back" else "read_back_denied",
+      row' = if (unknown) { ...row, tx: "outcome_unknown" }
+        else if (success) { ...row, tx: "signed" }
+        else if (refuse) { ...row, tx: "failed" }
+        else if (expire) { ...row, tx: "expired" } else row,
+      permit' = if (take or unknown) -1 else permit,
+      prepared' = if (take) actor else if (send or refuse or unknown) -1 else prepared,
+      uses' = if (take) uses + 1 else uses,
+      calls' = if (send) calls + 1 else calls,
+      unknownCalls' = if (unknown) calls else unknownCalls,
+      claims' = claims, sealedVotes' = sealedVotes, cfg' = cfg, event' = cmd(op, actor, 0),
     }
   }
-
-  action approve(p: int, officer: int): bool = {
-    val pending = status.get(p) == "pending_approval"
-    val sod = person(officer) != person(proposer.get(p))
-    val dupPerson = approvals.get(p).exists(a => person(a) == person(officer))
-    val ok = pending and sod and not(dupPerson)
-    val newApps = if (ok) approvals.get(p).union(Set(officer)) else approvals.get(p)
-    val reached = approverPeople(newApps, proposer.get(p)).size() >= 2
-    all {
-      status' = if (ok and reached) status.set(p, "approved") else status,
-      proposer' = proposer,
-      readBackOk' = readBackOk,
-      approvals' = approvals.set(p, newApps),
-      execRef' = execRef,
-      signCount' = signCount,
-      checkpointed' = checkpointed,
-      broadcastCount' = broadcastCount,
-      protectedDirectSigs' = protectedDirectSigs,
-      openDirectSigs' = openDirectSigs,
-      lastOutcome' =
-        if (not(pending)) "approve_not_pending"
-        else if (not(sod)) "sod_rejected"
-        else if (dupPerson) "duplicate_person"
-        else "approved_one",
-    }
-  }
-
-  // Sign under an executionRef. Same ref after signing is an idempotent replay.
-  action execute(p: int, ref: int): bool = {
-    val fresh = status.get(p) == "approved"
-    val signedAlready = Set("signed", "checkpointed", "broadcast").contains(status.get(p))
-    val replay = signedAlready and execRef.get(p) == ref
-    all {
-      status' = if (fresh) status.set(p, "signed") else status,
-      proposer' = proposer,
-      readBackOk' = readBackOk,
-      approvals' = approvals,
-      execRef' = if (fresh) execRef.set(p, ref) else execRef,
-      signCount' = if (fresh) signCount.setBy(p, c => c + 1) else signCount,
-      checkpointed' = checkpointed,
-      broadcastCount' = broadcastCount,
-      protectedDirectSigs' = protectedDirectSigs,
-      openDirectSigs' = openDirectSigs,
-      lastOutcome' =
-        if (fresh) "signed"
-        else if (replay) "idempotent_replay"
-        else if (signedAlready) "ref_conflict"
-        else "execute_denied",
-    }
-  }
-
-  action checkpoint(p: int): bool = {
-    val ok = status.get(p) == "signed"
-    all {
-      status' = if (ok) status.set(p, "checkpointed") else status,
-      proposer' = proposer,
-      readBackOk' = readBackOk,
-      approvals' = approvals,
-      execRef' = execRef,
-      signCount' = signCount,
-      checkpointed' = if (ok) checkpointed.set(p, true) else checkpointed,
-      broadcastCount' = broadcastCount,
-      protectedDirectSigs' = protectedDirectSigs,
-      openDirectSigs' = openDirectSigs,
-      lastOutcome' = if (ok) "checkpointed" else "checkpoint_denied",
-    }
-  }
-
-  action broadcast(p: int): bool = {
-    val ok = status.get(p) == "checkpointed"
-    all {
-      status' = if (ok) status.set(p, "broadcast") else status,
-      proposer' = proposer,
-      readBackOk' = readBackOk,
-      approvals' = approvals,
-      execRef' = execRef,
-      signCount' = signCount,
-      checkpointed' = checkpointed,
-      broadcastCount' = if (ok) broadcastCount.setBy(p, c => c + 1) else broadcastCount,
-      protectedDirectSigs' = protectedDirectSigs,
-      openDirectSigs' = openDirectSigs,
-      lastOutcome' =
-        if (ok) "broadcast"
-        else if (status.get(p) == "signed") "broadcast_not_checkpointed"
-        else "broadcast_denied",
-    }
-  }
-
-  // Alternate (non-governed) signing path. Allowed only on unprotected wallets.
-  action directSign(isProtected: bool): bool = all {
-    status' = status,
-    proposer' = proposer,
-    readBackOk' = readBackOk,
-    approvals' = approvals,
-    execRef' = execRef,
-    signCount' = signCount,
-    checkpointed' = checkpointed,
-    broadcastCount' = broadcastCount,
-    protectedDirectSigs' = protectedDirectSigs,
-    openDirectSigs' = if (isProtected) openDirectSigs else openDirectSigs + 1,
-    lastOutcome' = if (isProtected) "direct_denied" else "direct_signed",
-  }
-
   action step = {
-    nondet p = PROPOSALS.oneOf()
-    nondet officer = ALIASES.oneOf()
-    nondet ref = REFS.oneOf()
-    nondet flag = Set(true, false).oneOf()
-    any {
-      propose(p, officer),
-      readBack(p, flag),
-      approve(p, officer),
-      execute(p, ref),
-      checkpoint(p),
-      broadcast(p),
-      directSign(flag),
-    }
+    nondet actor = 0.to(9).oneOf()
+    nondet digest = Set(1,2).oneOf()
+    nondet op = Set("take","dispatch","refuse","unknown","success","expire","directTx","typedData","message").oneOf()
+    any { vote("vote",actor,digest), vote("abortVote",actor,digest), vote("changedPayload",actor,digest), effect(op,actor) }
   }
 
-  // Safety: no signature without read-back and a 2-person quorum excluding the
-  // proposer, at most one signature and one broadcast per proposal, broadcast
-  // only after a checkpoint, and never a direct signature on a protected wallet.
-  val inv = protectedDirectSigs == 0 and PROPOSALS.forall(p =>
-    signCount.get(p) <= 1
-    and broadcastCount.get(p) <= 1
-    and (signCount.get(p) == 1 implies (readBackOk.get(p) and quorumMet(p) and execRef.get(p) != NO_REF))
-    and (broadcastCount.get(p) == 1 implies (checkpointed.get(p) and signCount.get(p) == 1))
-    and approvals.get(p).forall(a => person(a) != person(proposer.get(p)))
-  )
+  val soleWinner = claims <= 1 and (row.consumed == (claims == 1))
+  val spentQuorum = row.consumed implies (row.votes == sealedVotes and row.queue == "approved"
+    and binding(row.votes).size() >= cfg.threshold and cfg.admin == pinned(cfg.chain))
+  val authorizedDispatch = calls <= uses and uses <= claims and
+    (permit >= 0 implies (row.consumed and uses == 0)) and
+    (prepared >= 0 implies (uses == 1 and permit == -1 and calls == 0))
+  val unknownTerminal = unknownCalls >= 0 implies (row.tx == "outcome_unknown" and
+    calls == unknownCalls and permit == -1 and prepared == -1)
+  val durableBoundary = not(cfg.separated) implies (claims == 0 and calls == 0)
+  val inv = soleWinner and spentQuorum and authorizedDispatch and unknownTerminal and durableBoundary
 
-  // Reachability: full governed path to a single broadcast, plus an idempotent retry.
-  run protectedSignerReachableTest = init
-    .then(propose(0, 0)).expect(status.get(0) == "proposed" and inv)
-    .then(readBack(0, true)).expect(status.get(0) == "pending_approval" and inv)
-    .then(approve(0, 2)).expect(status.get(0) == "pending_approval" and inv)
-    .then(approve(0, 4)).expect(status.get(0) == "approved" and inv)
-    .then(execute(0, 1)).expect(signCount.get(0) == 1 and execRef.get(0) == 1 and inv)
-    .then(execute(0, 1)).expect(signCount.get(0) == 1 and lastOutcome == "idempotent_replay" and inv)
-    .then(checkpoint(0)).expect(checkpointed.get(0) and inv)
-    .then(broadcast(0)).expect(broadcastCount.get(0) == 1 and status.get(0) == "broadcast" and inv)
-    .then(directSign(false)).expect(openDirectSigs == 1 and inv)
-
-  // Adversarial rejection: proposer self-approval, a second alias of an approver,
-  // signing before quorum, a different executionRef, broadcast before checkpoint,
-  // and direct signing on a protected wallet are all rejected.
-  run protectedSignerRejectTest = init
-    .then(propose(0, 0))
-    .then(approve(0, 2)).expect(lastOutcome == "approve_not_pending" and approvals.get(0) == Set() and inv)
-    .then(readBack(0, false)).expect(status.get(0) == "proposed" and lastOutcome == "read_back_denied" and inv)
-    .then(readBack(0, true))
-    .then(approve(0, 1)).expect(lastOutcome == "sod_rejected" and approvals.get(0) == Set() and inv)
-    .then(approve(0, 2))
-    .then(approve(0, 3)).expect(lastOutcome == "duplicate_person" and status.get(0) == "pending_approval" and inv)
-    .then(execute(0, 1)).expect(signCount.get(0) == 0 and lastOutcome == "execute_denied" and inv)
-    .then(approve(0, 5))
-    .then(execute(0, 1))
-    .then(execute(0, 2)).expect(signCount.get(0) == 1 and lastOutcome == "ref_conflict" and inv)
-    .then(broadcast(0)).expect(broadcastCount.get(0) == 0 and lastOutcome == "broadcast_not_checkpointed" and inv)
-    .then(directSign(true)).expect(protectedDirectSigs == 0 and lastOutcome == "direct_denied" and inv)
+  action fresh = start(2,1,11,true,false)
+  action first = vote("vote",2,1)
+  action decide = vote("vote",4,1)
+  run signerReachableTest = fresh.then(first).expect(row.queue == "pending" and row.votes.size() == 1 and permit == -1 and inv)
+    .then(decide).expect(row.consumed and permit == 4 and row.tx == "pending" and inv)
+    .then(effect("take",4)).then(effect("dispatch",4)).then(effect("success",4)).expect(row.tx == "signed" and calls == 1 and inv)
+  run refusalReachableTest = fresh.then(first).then(decide).then(effect("take",4)).then(effect("refuse",4))
+    .expect(row.tx == "failed" and calls == 0 and inv)
+  run timeoutReachableTest = fresh.then(first).then(decide).then(effect("take",4)).then(effect("dispatch",4))
+    .then(effect("unknown",4)).then(effect("take",4)).then(effect("dispatch",4)).then(effect("success",4))
+    .expect(row.tx == "outcome_unknown" and calls == 1 and inv)
+  run lostAckRejectTest = fresh.then(first).then(decide).then(effect("unknown",4)).then(effect("take",4)).then(effect("dispatch",4))
+    .expect(row.tx == "outcome_unknown" and calls == 0 and inv)
+  run officerRejectTest = fresh.then(vote("vote",1,1)).then(vote("vote",8,1)).then(vote("vote",2,2))
+    .expect(row.votes == Set() and inv).then(first).then(vote("vote",3,1)).then(vote("abortVote",4,1)).then(vote("changedPayload",4,1))
+    .expect(row.votes == Set(ballot(1,1)) and not(row.consumed) and inv)
+  run raceRejectTest = fresh.then(first).then(decide).then(vote("vote",6,1)).then(effect("take",6))
+    .then(effect("expire",6)).then(effect("directTx",4)).then(effect("typedData",4)).then(effect("message",4))
+    .expect(claims == 1 and permit == 4 and row.tx == "pending" and calls == 0 and inv)
+    .then(effect("take",4)).then(effect("take",4)).then(effect("dispatch",4)).then(effect("dispatch",4))
+    .expect(uses == 1 and calls == 1 and inv)
+  run expiryFirstRejectTest = fresh.then(first).then(effect("expire",6)).then(decide)
+    .expect(row.tx == "expired" and not(row.consumed) and inv)
+  run legacyRejectTest = start(2,1,11,true,true).then(vote("vote",2,1)).then(effect("take",2)).then(effect("dispatch",2))
+    .expect(binding(row.votes).size() == 2 and row.queue == "approved" and not(row.consumed) and calls == 0 and inv)
+  run embeddedRejectTest = start(2,1,11,false,false).then(first).then(decide).then(effect("directTx",4))
+    .expect(row.votes == Set(ballot(1,1)) and permit == -1 and calls == 0 and inv)
+  run pinRejectTest = start(1,2,11,true,false).then(decide).expect(row.votes == Set() and inv)
+  run staleVotesReachableTest = beginRow(2,1,11,true,false,true).then(first)
+    .expect(row.votes.size() == 2 and not(row.consumed) and inv).then(decide)
+    .expect(row.consumed and binding(row.votes).size() == 2 and inv)
+  run configuredReachableTest = start(1,2,22,true,false).then(first).expect(row.votes == Set() and inv)
+    .then(decide).expect(row.consumed and row.votes.size() == 1 and inv)
 }
