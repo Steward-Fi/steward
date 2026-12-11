@@ -260,7 +260,10 @@ function payloadWithoutAuthorizationBaseline(payload: Record<string, unknown>) {
 }
 
 function intentNotExpiredPredicate() {
-  return sql`${intents.expiresAt} is null or ${intents.expiresAt} > now()`;
+  // Keep the parentheses: drizzle's and() does not wrap each element, so an
+  // unparenthesized OR here would bind looser than the id/tenant/status
+  // guards and match every intent with a future expiry.
+  return sql`(${intents.expiresAt} is null or ${intents.expiresAt} > now())`;
 }
 
 function normalizeIntentExpiry(value: unknown, ttlSeconds: unknown): Date | null {
