@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type AgentProtectedConfig, createDb, createPostgresClient } from "@stwd/db";
 import { sql } from "drizzle-orm";
 import { applyProtectedAgentPosture } from "../services/protected-agent-creation";
-import { fixtureSecrets, redactedTail } from "./pg-output-redaction";
+import { fixtureSecrets, redactedTail, runSecretStatement } from "./pg-output-redaction";
 
 const source = process.env.DATABASE_URL;
 if (
@@ -180,7 +180,9 @@ describe("protected agent deletion under the personal tenant parent lock", () =>
     );
     await operator("rls-bootstrap", isolatedUrl.href);
     for (const role of [roles.app, roles.platform, roles.migration]) {
-      await control.unsafe(`alter role ${role} password '${passwords[role]}'`);
+      await runSecretStatement(`alter role ${role} password`, () =>
+        control.unsafe(`alter role ${role} password '${passwords[role]}'`),
+      );
     }
     await operator("rls-prepare-personal-lifecycle", isolatedUrl.href);
     await migrate(

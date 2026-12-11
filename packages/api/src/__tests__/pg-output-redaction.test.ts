@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { fixtureSecrets, redactedTail, redactPgOutput } from "./pg-output-redaction";
+import {
+  fixtureSecrets,
+  redactedTail,
+  redactPgOutput,
+  runSecretStatement,
+} from "./pg-output-redaction";
 
 const SECRET_MARKERS = ["s3cr", "demo", "x9!", "p%40ss", "p@ss", "hunter"];
 function expectClean(output: string) {
@@ -54,5 +59,36 @@ describe("real-PG fixture output redaction", () => {
     expect(out).toContain("suffix");
     const naive = redactPgOutput(text.split("\n").slice(-1).join("\n"), [secret]);
     expect(naive).toContain("line-two-secret");
+  });
+
+  test("secret-bearing statements fail without exposing the driver error or its query", async () => {
+    const sentinel = "sentinel-role-pw-7Q";
+    const driverError = Object.assign(new Error(`role rejected: ${sentinel}`), {
+      query: `alter role app password '${sentinel}'`,
+      parameters: [sentinel],
+    });
+    let caught: unknown;
+    try {
+      await runSecretStatement("alter role app password", async () => {
+        throw driverError;
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const err = caught as Error & Record<string, unknown>;
+    expect(err.cause).toBeUndefined();
+    expect(err.query).toBeUndefined();
+    const rendered = `${err.message}\n${err.stack ?? ""}\n${JSON.stringify(err)}\n${Bun.inspect(err)}`;
+    expect(rendered).not.toContain(sentinel);
+    expect(err.message).toContain("statement withheld");
+  });
+
+  test("secret-bearing statements pass through on success", async () => {
+    let ran = false;
+    await runSecretStatement("ok", async () => {
+      ran = true;
+    });
+    expect(ran).toBe(true);
   });
 });

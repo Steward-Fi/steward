@@ -59,3 +59,21 @@ export function fixtureSecrets(
 export function redactedTail(text: string, knownSecrets: readonly string[], lines = 25): string {
   return redactPgOutput(text, knownSecrets).split("\n").slice(-lines).join("\n");
 }
+
+/**
+ * Run a statement that embeds a secret (e.g. ALTER ROLE ... PASSWORD). Driver
+ * errors may carry the SQL text in enumerable fields such as `query`, so a
+ * rejection is replaced by a fixed message with no cause or driver fields.
+ */
+export async function runSecretStatement(
+  label: string,
+  run: () => Promise<unknown>,
+): Promise<void> {
+  let failed = false;
+  try {
+    await run();
+  } catch {
+    failed = true;
+  }
+  if (failed) throw new Error(`${label} failed (statement withheld: contains a secret)`);
+}
