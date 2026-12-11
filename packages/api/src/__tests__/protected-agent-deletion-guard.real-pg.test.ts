@@ -139,7 +139,7 @@ describe("protected agent deletion under the personal tenant parent lock", () =>
     // (docs/runbooks/institutional-self-hosting.md 3.2, docker-compose.yml):
     // admin through 0112, bootstrap, prepare-0113, migrator through 0113,
     // upgrade-pre, migrator through 0129 (the already-deployed release), then
-    // 0130 as the restricted migrator, bootstrap-final, upgrade-final, activate.
+    // 0130 and 0131 as the restricted migrator, bootstrap-final, upgrade-final, activate.
     const migrate = (label: string, url: string, throughTag?: string) =>
       command(
         label,
@@ -198,7 +198,7 @@ describe("protected agent deletion under the personal tenant parent lock", () =>
     );
     await operator("rls-bootstrap", isolatedUrl.href);
     await operator("rls-upgrade-personal-lifecycle", isolatedUrl.href);
-    await migrate("restricted 0130 migration", login(roles.migration));
+    await migrate("restricted 0130 and 0131 migrations", login(roles.migration));
     await operator("rls-bootstrap", isolatedUrl.href);
     await operator("rls-upgrade-personal-lifecycle", isolatedUrl.href);
     // Activation requires both current_user and session_user to be the migrator.

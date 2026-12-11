@@ -179,7 +179,7 @@ describe("protected agent canonical lock order (#966 slice 2)", () => {
     // (docs/runbooks/institutional-self-hosting.md 3.2, docker-compose.yml):
     // admin through 0112, bootstrap, prepare-0113, migrator through 0113,
     // upgrade-pre, migrator through 0129 (the already-deployed release), then
-    // 0130 as the restricted migrator, bootstrap-final, upgrade-final, activate.
+    // 0130 and 0131 as the restricted migrator, bootstrap-final, upgrade-final, activate.
     const migrate = (label: string, url: string, throughTag?: string) =>
       command(
         label,
@@ -238,7 +238,7 @@ describe("protected agent canonical lock order (#966 slice 2)", () => {
     );
     await operator("rls-bootstrap", isolatedUrl.href);
     await operator("rls-upgrade-personal-lifecycle", isolatedUrl.href);
-    await migrate("restricted 0130 migration", login(roles.migration));
+    await migrate("restricted 0130 and 0131 migrations", login(roles.migration));
     await operator("rls-bootstrap", isolatedUrl.href);
     await operator("rls-upgrade-personal-lifecycle", isolatedUrl.href);
     // Activation requires both current_user and session_user to be the migrator.
@@ -808,6 +808,97 @@ describe("protected agent canonical lock order (#966 slice 2)", () => {
       await applyProtectedAgentPosture(getDb() as never, tenant, tenant, posture(tenant));
       await whileHolding?.();
     });
+
+  // Agent generation (migration 0131) on the RESTRICTED app role: every
+  // statement below draws from agents_generation_seq through the invoker
+  // trigger, so it also proves the bootstrap's sequence grant reaches the
+  // role that writes agents. The compare is the production vault unit's.
+  test("agent generation: assigned by the database on insert and on every update, never by the caller", async () => {
+    const tenant = await fixture();
+    await app.begin((tx) => insert(tx, tenant, false));
+    const generation = async () => {
+      const [row] =
+        await inspector`select generation::text as generation from agents where id=${tenant}`;
+      return BigInt(String(row?.generation));
+    };
+    const created = await generation();
+    expect(created > 0n).toBe(true);
+    const asApp = (statement: (tx: Tx) => Promise<unknown>) =>
+      app.begin(async (tx) => {
+        await tx`select set_config('steward.tenant_id',${tenant},true)`;
+        await statement(tx);
+      });
+    // A real change advances it.
+    await asApp((tx) => tx`update agents set name='Renamed' where id=${tenant}`);
+    const renamed = await generation();
+    expect(renamed > created).toBe(true);
+    // A no-op update advances it too: no writer can skip the bump.
+    await asApp((tx) => tx`update agents set name=name where id=${tenant}`);
+    const noop = await generation();
+    expect(noop > renamed).toBe(true);
+    // A caller-supplied value is overridden on UPDATE and on INSERT.
+    await asApp((tx) => tx`update agents set generation=1 where id=${tenant}`);
+    const forgedUpdate = await generation();
+    expect(forgedUpdate > noop).toBe(true);
+    await asApp((tx) => tx`delete from agents where id=${tenant}`);
+    await asApp(
+      (tx) => tx`insert into agents (id,tenant_id,name,wallet_address,generation)
+        values (${tenant},${tenant},'Signer','0x0000000000000000000000000000000000000001',${created.toString()}::bigint)`,
+    );
+    // Recreated under the same id with the ORIGINAL generation supplied: the
+    // database assigns a new one, greater than every earlier value.
+    expect((await generation()) > forgedUpdate).toBe(true);
+    const [privileges] = await inspector`select
+      has_sequence_privilege(${roles.app}, 'public.agents_generation_seq', 'USAGE') as app_usage,
+      has_sequence_privilege(${roles.platform}, 'public.agents_generation_seq', 'USAGE') as platform_usage,
+      (select prosecdef from pg_proc
+        where oid = 'public.steward_assign_agent_generation()'::regprocedure) as definer`;
+    expect(privileges).toEqual({ app_usage: true, platform_usage: false, definer: false });
+  }, 20_000);
+
+  test("agent generation: a session bound at init is refused after a rename, a no-op update or a recreate", async () => {
+    const tenant = await fixture();
+    await app.begin((tx) => insert(tx, tenant, false));
+    const recordGeneration = () => onApp(tenant, () => vault.getAgentGeneration(tenant, tenant));
+    const submit = (sessionGeneration: number | null) =>
+      onApp(tenant, () =>
+        vault.importKey(tenant, tenant, generatePrivateKey(), "evm", {
+          expectedGeneration: { kind: "existing", authorize: () => {}, sessionGeneration },
+        }),
+      );
+    const asApp = (statement: (tx: Tx) => Promise<unknown>) =>
+      app.begin(async (tx) => {
+        await tx`select set_config('steward.tenant_id',${tenant},true)`;
+        await statement(tx);
+      });
+    const refused = "Agent changed concurrently";
+
+    // Modified between init and submit.
+    const beforeRename = (await recordGeneration()) as number;
+    expect(typeof beforeRename).toBe("number");
+    await asApp((tx) => tx`update agents set name='Renamed after init' where id=${tenant}`);
+    await expect(submit(beforeRename)).rejects.toThrow(refused);
+    // A no-op update between init and submit.
+    const beforeNoop = (await recordGeneration()) as number;
+    await asApp((tx) => tx`update agents set name=name where id=${tenant}`);
+    await expect(submit(beforeNoop)).rejects.toThrow(refused);
+    // Deleted and recreated with identical columns between init and submit.
+    const beforeRecreate = (await recordGeneration()) as number;
+    await asApp(async (tx) => {
+      await tx`delete from agents where id=${tenant}`;
+      await tx`insert into agents (id,tenant_id,name,wallet_address)
+        values (${tenant},${tenant},'Renamed after init','0x0000000000000000000000000000000000000001')`;
+    });
+    await expect(submit(beforeRecreate)).rejects.toThrow(refused);
+    // A session without a generation.
+    await expect(submit(null)).rejects.toThrow(refused);
+    expect(await custodyState(tenant)).toMatchObject({ is_protected: false, keys: 0 });
+
+    // Control: an unmodified agent accepts the generation recorded at init.
+    const current = (await recordGeneration()) as number;
+    await submit(current);
+    expect(await custodyState(tenant)).toMatchObject({ is_protected: false, keys: 1 });
+  }, 30_000);
 
   test("import first: protection waits on the import's locks, then commits", async () => {
     const tenant = await fixture();
