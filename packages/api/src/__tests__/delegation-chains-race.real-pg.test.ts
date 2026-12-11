@@ -9,6 +9,8 @@
  *    append, so the grant SELECT ... FOR UPDATE locks alone must serialize.
  * A blocker session holds the first lock each racer needs; the test waits
  * until every racer is parked behind it on its own backend, then releases.
+ * Two-party races (c) and (d) park racers one at a time so the lock queue
+ * order, and therefore the winner, is deterministic per round.
  * Each race is repeated several rounds.
  *
  * Skips cleanly without a real-Postgres DATABASE_URL.
@@ -106,27 +108,44 @@ async function waitForParkedRacers(racerPids: readonly number[]): Promise<void> 
   throw new Error(`timed out waiting for ${racerPids.length} parked delegation racers`);
 }
 
+interface Entrant<T> {
+  pid: number;
+  run: () => Promise<T>;
+}
+
 /**
  * Barrier: a blocker session takes the lock every racer needs first (the
- * tenant audit advisory lock, or the root grant row FOR UPDATE). All racers
- * start, the test waits until each one is parked behind the blocker on its own
- * backend, then the blocker commits so they contend simultaneously.
+ * tenant audit advisory lock, or the root grant row FOR UPDATE). Racers start,
+ * the test waits until each one is parked on its own backend, then the blocker
+ * commits so they contend simultaneously.
+ *
+ * With `ordered`, entrants launch one at a time and each is parked before the
+ * next starts, so the lock queue order equals the entrant order. The ordered
+ * cases race operations that lock the same first lock: the tenant advisory
+ * lock in audit-lock-first mode, and in row-locks-only mode the lowest-id row
+ * of one shared grant set (lockGrants sorts ids). The first entrant either
+ * holds that row or is ahead of the second in its queue, and Postgres grants
+ * queued lock waiters in arrival order, so the first entrant acquires first.
  */
 async function race<T>(
   mode: LockMode,
   tenantId: string,
   rootGrantId: string,
-  racerPids: readonly number[],
-  racers: ReadonlyArray<() => Promise<T>>,
+  entrants: ReadonlyArray<Entrant<T>>,
+  ordered = false,
 ): Promise<PromiseSettledResult<T>[]> {
   if (!blocker) throw new Error("real PostgreSQL blocker is unavailable");
   let release!: () => void;
   const released = new Promise<void>((resolve) => {
     release = resolve;
   });
+  let isLocked = false;
   let locked!: () => void;
   const holding = new Promise<void>((resolve) => {
-    locked = resolve;
+    locked = () => {
+      isLocked = true;
+      resolve();
+    };
   });
   const held = blocker.begin(async (tx) => {
     if (mode === "audit-lock-first") {
@@ -141,14 +160,40 @@ async function race<T>(
     locked();
     await released;
   });
-  await holding;
-  const settled = Promise.allSettled(racers.map((racer) => racer()));
+  // A blocker that fails before taking its lock must fail the race, not hang.
+  await Promise.race([
+    holding,
+    held.then(() => {
+      if (!isLocked) throw new Error("blocker transaction ended before taking its lock");
+    }),
+  ]);
+  const launched: Promise<T>[] = [];
+  const launch = (entrant: Entrant<T>) => {
+    const pending = entrant.run();
+    pending.catch(() => {});
+    launched.push(pending);
+  };
+  let failure: { error: unknown } | null = null;
   try {
-    await waitForParkedRacers(racerPids);
-  } finally {
-    release();
-    await held;
+    if (ordered) {
+      for (let i = 0; i < entrants.length; i += 1) {
+        launch(entrants[i] as Entrant<T>);
+        await waitForParkedRacers(entrants.slice(0, i + 1).map((e) => e.pid));
+      }
+    } else {
+      for (const entrant of entrants) launch(entrant);
+      await waitForParkedRacers(entrants.map((e) => e.pid));
+    }
+  } catch (error) {
+    failure = { error };
   }
+  release();
+  // Always drain the blocker and every launched racer before returning or
+  // rethrowing, so teardown never races their writes.
+  const [blockerResult] = await Promise.allSettled([held]);
+  const settled = await Promise.allSettled(launched);
+  if (failure) throw failure.error;
+  if (blockerResult?.status === "rejected") throw blockerResult.reason;
   return settled;
 }
 
@@ -225,7 +270,6 @@ suite("delegation chain races across real PostgreSQL connections", () => {
     const services = await Promise.all(
       Array.from({ length: SIBLINGS }, () => isolatedService(mode)),
     );
-    const pids = services.map((racer) => racer.pid);
     for (let round = 0; round < ROUNDS; round += 1) {
       // Root headroom 100 admits exactly 3 of 5 reservations of 30.
       const root = await setup.createDelegationGrant(actor, {
@@ -253,14 +297,14 @@ suite("delegation chain races across real PostgreSQL connections", () => {
         mode,
         actor.tenantId,
         root.id,
-        pids,
-        children.map(
-          (child, i) => () =>
+        children.map((child, i) => ({
+          pid: (services[i] as Racer).pid,
+          run: () =>
             (services[i] as Racer).service.reserveDelegationBudget(actor, child.id, {
               amountAtomic: "30",
               executionRef: `siblings-${round}-${i}-${suffix}`,
             }),
-        ),
+        })),
       );
       const ok = results.filter((r) => r.status === "fulfilled");
       const codes = results.map(delegationCode).filter((code) => code !== null);
@@ -277,7 +321,6 @@ suite("delegation chain races across real PostgreSQL connections", () => {
   )("(b) the same executionRef reserved concurrently yields one reservation [%s]", async (mode) => {
     const actor = await newTenant(`idempotent-${mode}`);
     const services = await Promise.all([isolatedService(mode), isolatedService(mode)]);
-    const pids = services.map((racer) => racer.pid);
     for (let round = 0; round < ROUNDS; round += 1) {
       const root = await setup.createDelegationGrant(actor, {
         granteeId: "agent-root",
@@ -300,15 +343,14 @@ suite("delegation chain races across real PostgreSQL connections", () => {
         mode,
         actor.tenantId,
         root.id,
-        pids,
-        services.map(
-          ({ service }) =>
-            () =>
-              service.reserveDelegationBudget(actor, child.id, {
-                amountAtomic: "40",
-                executionRef,
-              }),
-        ),
+        services.map(({ service, pid }) => ({
+          pid,
+          run: () =>
+            service.reserveDelegationBudget(actor, child.id, {
+              amountAtomic: "40",
+              executionRef,
+            }),
+        })),
       );
       expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
       const values = results.map((r) => (r.status === "fulfilled" ? r.value : null));
@@ -332,7 +374,6 @@ suite("delegation chain races across real PostgreSQL connections", () => {
     const actor = await newTenant(`terminal-${mode}`);
     const settler = await isolatedService(mode);
     const releaser = await isolatedService(mode);
-    const pids = [settler.pid, releaser.pid];
     for (let round = 0; round < ROUNDS; round += 1) {
       const root = await setup.createDelegationGrant(actor, {
         granteeId: "agent-root",
@@ -354,24 +395,36 @@ suite("delegation chain races across real PostgreSQL connections", () => {
         amountAtomic: "25",
         executionRef: `terminal-${round}-${suffix}`,
       });
-      // Alternate submission order so either side can win across rounds.
-      const ops = [
-        () => settler.service.settleDelegationBudget(actor, reservation.id),
-        () => releaser.service.releaseDelegationBudget(actor, reservation.id),
-      ];
+      // Deterministic queue order: settle first on even rounds, release first
+      // on odd rounds. Both lock the same grant set, so first-parked wins.
+      const settleEntrant: Entrant<unknown> = {
+        pid: settler.pid,
+        run: () => settler.service.settleDelegationBudget(actor, reservation.id),
+      };
+      const releaseEntrant: Entrant<unknown> = {
+        pid: releaser.pid,
+        run: () => releaser.service.releaseDelegationBudget(actor, reservation.id),
+      };
+      const settleFirst = round % 2 === 0;
       const results = await race(
         mode,
         actor.tenantId,
         root.id,
-        pids,
-        round % 2 === 0 ? ops : [...ops].reverse(),
+        settleFirst ? [settleEntrant, releaseEntrant] : [releaseEntrant, settleEntrant],
+        true,
       );
+      const [settleResult, releaseResult] = settleFirst ? results : [results[1], results[0]];
       expect(results.filter((r) => r.status === "fulfilled").length).toBe(1);
       expect(results.map(delegationCode).filter((code) => code !== null)).toEqual(["conflict"]);
+      // Tie the stored terminal status to the operation that actually won.
+      const expectedStatus = settleResult?.status === "fulfilled" ? "settled" : "released";
+      if (expectedStatus === "released") expect(releaseResult?.status).toBe("fulfilled");
+      // The ordered barrier makes the first-parked operation the winner.
+      expect(expectedStatus).toBe(settleFirst ? "settled" : "released");
       const [row] = (await reservations(actor.tenantId)).filter((r) => r.id === reservation.id);
-      expect(["settled", "released"]).toContain(row?.status as string);
+      expect(row?.status).toBe(expectedStatus);
       const counters = await grants(actor.tenantId, [root.id, child.id]);
-      const expectedSpent = row?.status === "settled" ? "25" : "0";
+      const expectedSpent = expectedStatus === "settled" ? "25" : "0";
       for (const id of [root.id, child.id]) {
         expect(counters.get(id)?.budgetReservedAtomic).toBe("0");
         expect(counters.get(id)?.budgetSpentAtomic).toBe(expectedSpent);
@@ -386,7 +439,6 @@ suite("delegation chain races across real PostgreSQL connections", () => {
     const actor = await newTenant(`revoke-${mode}`);
     const revoker = await isolatedService(mode);
     const reserver = await isolatedService(mode);
-    const pids = [revoker.pid, reserver.pid];
     for (let round = 0; round < ROUNDS; round += 1) {
       const root = await setup.createDelegationGrant(actor, {
         granteeId: "agent-root",
@@ -418,28 +470,51 @@ suite("delegation chain races across real PostgreSQL connections", () => {
         amountAtomic: "10",
         executionRef: `revoke-pre-${round}-${suffix}`,
       });
-      const ops: Array<() => Promise<unknown>> = [
-        () => revoker.service.revokeDelegationGrant(actor, root.id, "race"),
-        () =>
+      const raceRef = `revoke-race-${round}-${suffix}`;
+      // Deterministic queue order: reserve first on even rounds, revoke first
+      // on odd rounds. Both lock the same grant set (root, mid, leaf) in
+      // ascending id order behind the same first lock, so first-parked wins.
+      const revokeEntrant: Entrant<unknown> = {
+        pid: revoker.pid,
+        run: () => revoker.service.revokeDelegationGrant(actor, root.id, "race"),
+      };
+      const reserveEntrant: Entrant<unknown> = {
+        pid: reserver.pid,
+        run: () =>
           reserver.service.reserveDelegationBudget(actor, leaf.id, {
             amountAtomic: "20",
-            executionRef: `revoke-race-${round}-${suffix}`,
+            executionRef: raceRef,
           }),
-      ];
+      };
+      const reserveFirst = round % 2 === 0;
       const results = await race(
         mode,
         actor.tenantId,
         root.id,
-        pids,
-        round % 2 === 0 ? ops : [...ops].reverse(),
+        reserveFirst ? [reserveEntrant, revokeEntrant] : [revokeEntrant, reserveEntrant],
+        true,
       );
-      const revokeResult = results[round % 2 === 0 ? 0 : 1];
-      const reserveResult = results[round % 2 === 0 ? 1 : 0];
+      const [reserveResult, revokeResult] = reserveFirst ? results : [results[1], results[0]];
       expect(revokeResult?.status).toBe("fulfilled");
-      if (reserveResult?.status === "rejected") {
-        expect(reserveResult.reason).toBeInstanceOf(DelegationError);
-      }
       const all = await reservations(actor.tenantId);
+      const raced = all.filter((r) => r.executionRef === raceRef);
+      if (reserveFirst) {
+        // The reserve committed first; the revoke cascade must release it.
+        expect(reserveResult?.status).toBe("fulfilled");
+        const reservationId =
+          reserveResult?.status === "fulfilled"
+            ? (reserveResult.value as { reservation: { id: string } }).reservation.id
+            : null;
+        expect(raced.length).toBe(1);
+        expect(raced[0]?.id).toBe(reservationId as string);
+        expect(raced[0]?.status).toBe("released");
+      } else {
+        // The revoke committed first; the reserve must see a revoked ancestor.
+        expect(delegationCode(reserveResult as PromiseSettledResult<unknown>)).toBe(
+          "ancestor_revoked",
+        );
+        expect(raced).toEqual([]);
+      }
       const chainReservations = all.filter((r) => ids.includes(r.grantId));
       expect(chainReservations.filter((r) => r.status === "reserved")).toEqual([]);
       const counters = await grants(actor.tenantId, ids);
