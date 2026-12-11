@@ -95,11 +95,15 @@ async function waitForParkedRacers(racerPids: readonly number[]): Promise<void> 
   if (!inspector) throw new Error("real PostgreSQL inspector is unavailable");
   // A racer queued behind another racer on the same row is blocked by that
   // racer rather than the blocker, so wait on "every racer is lock-blocked".
+  // Bind the pid list as a text array literal and cast server-side. On a fresh
+  // client postgres.js has not fetched array type OIDs yet, so sql.array()
+  // would serialize as a bare "1,2,3" string and fail as a malformed literal.
+  const racerPidsLiteral = `{${racerPids.map((pid) => Math.trunc(pid)).join(",")}}`;
   for (let attempt = 0; attempt < 1_000; attempt += 1) {
     const [row] = await inspector<{ count: string }[]>`
       select count(*)::text as count
       from pg_stat_activity
-      where pid = any(${inspector.array([...racerPids])}::int[])
+      where pid = any(${racerPidsLiteral}::int[])
         and cardinality(pg_blocking_pids(pid)) > 0
     `;
     if (Number(row?.count) >= racerPids.length) return;
