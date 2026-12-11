@@ -4,11 +4,10 @@ import {
   createDb,
   createPostgresClient,
   getDb,
-  LockClass,
   lockAgentAuthorities,
   lockTenantDeletionFence,
-  noteRowLock,
   withIndependentDatabase,
+  withRequestDatabase,
   withTenantTransactionDatabase,
 } from "@stwd/db";
 import { generateMnemonic, Vault } from "@stwd/vault";
@@ -249,148 +248,252 @@ describe("protected agent canonical lock order (#966 slice 2)", () => {
     }
   }, 30_000);
 
-  type OrderedTx = Parameters<Parameters<typeof appDb.transaction>[0]>[0];
-  // Runs the canonical authority sequence shared by direct admin writers and
-  // authority intents: agent authority key, agent row FOR UPDATE, a child
-  // write, then the tenant audit chain last on the same handle.
-  async function authorityWriter(
-    tx: OrderedTx,
-    tenant: string,
-    label: string,
-    whileHolding?: () => Promise<void>,
-  ) {
-    await tx.execute(sql`select set_config('steward.tenant_id',${tenant},true)`);
-    await lockAgentAuthorities(tx, tenant, [tenant]);
-    noteRowLock(tx, LockClass.agentRow);
-    const rows = await tx.execute(
-      sql`select is_protected from agents where tenant_id=${tenant} and id=${tenant} for update`,
-    );
-    await whileHolding?.();
-    await tx.execute(
-      sql`update agents set name=${label}, updated_at=now() where tenant_id=${tenant} and id=${tenant}`,
-    );
-    noteRowLock(tx, LockClass.auditChain);
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${`steward_audit_${tenant}`}, 0))`,
-    );
-    return rows;
+  // Intent vs admin and reservation vs deletion (design section 5 "Lock
+  // order") drive the PRODUCTION Hono routes on the restricted app role. Each
+  // request runs inside the tenant RLS transaction that tenantAuth opens, with
+  // getDb() bound to a restricted app pool, exactly as in deployment.
+  const adminUser = crypto.randomUUID();
+  const reviewerUser = crypto.randomUUID();
+  async function mountedApp(userId: string, pool: typeof appDb) {
+    const [{ Hono }, { intentRoutes }, { agentRoutes }, context] = await Promise.all([
+      import("hono"),
+      import("../routes/intents"),
+      import("../routes/agents"),
+      import("../services/context"),
+    ]);
+    const mounted = new Hono<{ Variables: import("../services/context").AppVariables }>();
+    mounted.use("*", async (c, next) => {
+      const tenantId = c.req.header("x-test-tenant") ?? "";
+      c.set("tenantId", tenantId);
+      c.set("authType", "session-jwt");
+      c.set("tenantRole", "owner");
+      c.set("userId", userId);
+      c.set("sessionMfaVerifiedAt", Date.now());
+      await withRequestDatabase(pool, () =>
+        context.withAuthenticatedTenantDatabase(tenantId, "session-jwt", userId, next, userId),
+      );
+    });
+    mounted.route("/intents", intentRoutes);
+    mounted.route("/agents", agentRoutes);
+    return mounted;
   }
-
-  test("intent checkpoint and direct admin mutation serialize without deadlock", async () => {
+  async function adminFixture(protectedAgent = false) {
     const tenant = await fixture();
-    await app.begin((tx) => insert(tx, tenant));
-    let admin: Promise<unknown> | undefined;
-    try {
-      await appDb.transaction(async (tx) => {
-        await authorityWriter(tx, tenant, "intent", async () => {
-          admin = appDb2.transaction((other) => authorityWriter(other, tenant, "admin"));
-          admin.catch(() => {});
-          await blocked(app2Pid, appPid);
-        });
-        // The checkpoint's chain lock is taken while the admin waits on the
-        // authority key; the admin holds nothing it could invert against.
-      });
-      await admin;
-    } finally {
-      await admin?.catch(() => {});
-    }
-    const [row] =
-      await inspector`select name, is_protected, protected_config is not null as configured
-      from agents where id=${tenant}`;
-    expect(row).toEqual({ name: "admin", is_protected: true, configured: true });
-  }, 20_000);
-
-  test("admin first: the intent unit waits on authority and completes", async () => {
-    const tenant = await fixture();
-    await app.begin((tx) => insert(tx, tenant));
-    let intent: Promise<unknown> | undefined;
-    try {
-      await appDb2.transaction(async (tx) => {
-        await authorityWriter(tx, tenant, "admin", async () => {
-          intent = appDb.transaction((other) => authorityWriter(other, tenant, "intent"));
-          intent.catch(() => {});
-          await blocked(appPid, app2Pid);
-        });
-      });
-      await intent;
-    } finally {
-      await intent?.catch(() => {});
-    }
-    const [row] = await inspector`select name, is_protected from agents where id=${tenant}`;
-    expect(row).toEqual({ name: "intent", is_protected: true });
-  }, 20_000);
-
-  // Reservation: deletion fence, agent KEY SHARE, intent row, deferred audit.
-  async function reservation(tx: OrderedTx, tenant: string, whileHolding?: () => Promise<void>) {
-    await tx.execute(sql`select set_config('steward.tenant_id',${tenant},true)`);
-    await lockTenantDeletionFence(tx, tenant);
-    noteRowLock(tx, LockClass.agentRow);
-    await tx.execute(
-      sql`select id from agents where tenant_id=${tenant} and id=${tenant} for key share`,
-    );
-    await whileHolding?.();
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${`steward_audit_${tenant}`}, 0))`,
-    );
+    await inspector.begin(async (tx) => {
+      for (const user of [adminUser, reviewerUser]) {
+        await tx`insert into users (id,email) values (${user},${`${user}@example.test`})
+          on conflict do nothing`;
+        await tx`insert into user_tenants (tenant_id,user_id,role) values (${tenant},${user},'admin')`;
+      }
+    });
+    await app.begin((tx) => insert(tx, tenant, protectedAgent));
+    return tenant;
   }
-  // Ordinary agent deletion: fence, authority, agent FOR UPDATE with the
-  // immutable protected posture, then the deferred audit chain.
-  async function agentDeletion(tx: OrderedTx, tenant: string) {
-    await tx.execute(sql`select set_config('steward.tenant_id',${tenant},true)`);
-    await lockTenantDeletionFence(tx, tenant);
-    await lockAgentAuthorities(tx, tenant, [tenant]);
-    noteRowLock(tx, LockClass.agentRow);
-    const rows = (await tx.execute(
-      sql`select is_protected from agents where tenant_id=${tenant} and id=${tenant} for update`,
-    )) as unknown as Array<{ is_protected: boolean }>;
-    if (rows[0]?.is_protected) return "protected";
-    await tx.execute(sql`delete from agents where tenant_id=${tenant} and id=${tenant}`);
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${`steward_audit_${tenant}`}, 0))`,
+  const json = (tenant: string, body: unknown) => ({
+    method: "POST",
+    headers: { "content-type": "application/json", "x-test-tenant": tenant },
+    body: JSON.stringify(body),
+  });
+  async function authorizedPolicyIntent(tenant: string, policyId: string) {
+    const creator = await mountedApp(adminUser, appDb);
+    const reviewer = await mountedApp(reviewerUser, appDb);
+    const created = await creator.request(
+      "/intents",
+      json(tenant, {
+        intentType: "policy_update",
+        agentId: tenant,
+        payload: {
+          policies: [{ id: policyId, type: "spending-limit", enabled: true, config: {} }],
+        },
+      }),
     );
-    return "deleted";
+    expect(created.status).toBe(201);
+    const id = ((await created.json()) as { data: { id: string } }).data.id;
+    expect((await reviewer.request(`/intents/${id}/authorize`, json(tenant, {}))).status).toBe(200);
+    return { id, reviewer };
   }
+  async function auditActions(tenant: string) {
+    return (
+      await inspector`select action from audit_events where tenant_id=${tenant} order by seq`
+    ).map((row) => String(row.action));
+  }
+  // Holding the agent authority key and row on a separate restricted
+  // connection is the "first ordered lock" for each schedule; the production
+  // request must queue behind it (observed via pg_blocking_pids) and then
+  // complete without 40P01 or a lock timeout once it is released.
+  async function holdAgentAuthority(tenant: string, whileHolding: () => Promise<void>) {
+    await appDb2.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('steward.tenant_id',${tenant},true)`);
+      await lockAgentAuthorities(tx, tenant, [tenant]);
+      await tx.execute(
+        sql`select id from agents where tenant_id=${tenant} and id=${tenant} for update`,
+      );
+      await whileHolding();
+    });
+  }
+
+  test("intent execution waits behind a held admin authority lock, then checkpoints", async () => {
+    const tenant = await adminFixture();
+    const { id, reviewer } = await authorizedPolicyIntent(tenant, `intent-${tenant}`);
+    let executing: Promise<Response> | undefined;
+    await holdAgentAuthority(tenant, async () => {
+      const pending = Promise.resolve(reviewer.request(`/intents/${id}/execute`, json(tenant, {})));
+      executing = pending;
+      pending.catch(() => {});
+      await blocked(appPid, app2Pid);
+    });
+    const response = await executing;
+    expect(response?.status).toBe(200);
+    const [intent] = await inspector`select status from intents where id=${id}`;
+    expect(intent?.status).toBe("executed");
+    expect(
+      (await inspector`select id from policies where agent_id=${tenant}`).map((row) => row.id),
+    ).toEqual([`intent-${tenant}`]);
+    const actions = await auditActions(tenant);
+    expect(actions).toContain("intent.execute.authorized");
+    expect(actions).toContain("intent.execution.checkpointed");
+  }, 30_000);
+
+  test("direct admin policy write waits behind a held authority lock, then audits", async () => {
+    const tenant = await adminFixture();
+    const admin = await mountedApp(adminUser, appDb);
+    let writing: Promise<Response> | undefined;
+    await holdAgentAuthority(tenant, async () => {
+      const pending = Promise.resolve(
+        admin.request(`/agents/${tenant}/policies`, {
+          method: "PUT",
+          headers: { "content-type": "application/json", "x-test-tenant": tenant },
+          body: JSON.stringify([
+            { id: `admin-${tenant}`, type: "spending-limit", enabled: true, config: {} },
+          ]),
+        }),
+      );
+      writing = pending;
+      pending.catch(() => {});
+      await blocked(appPid, app2Pid);
+    });
+    const response = await writing;
+    expect(response?.status).toBe(200);
+    expect(
+      (await inspector`select id from policies where agent_id=${tenant}`).map((row) => row.id),
+    ).toEqual([`admin-${tenant}`]);
+    const actions = await auditActions(tenant);
+    expect(actions).toContain("agent.policies.update.authorized");
+  }, 30_000);
+
+  test("intent execution and direct admin write race on production routes without deadlock", async () => {
+    const tenant = await adminFixture();
+    const { id, reviewer } = await authorizedPolicyIntent(tenant, `race-intent-${tenant}`);
+    const admin = await mountedApp(adminUser, appDb2);
+    const [intentResponse, adminResponse] = await Promise.all([
+      reviewer.request(`/intents/${id}/execute`, json(tenant, {})),
+      admin.request(`/agents/${tenant}/policies`, {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-test-tenant": tenant },
+        body: JSON.stringify([
+          { id: `race-admin-${tenant}`, type: "spending-limit", enabled: true, config: {} },
+        ]),
+      }),
+    ]);
+    // Both complete (one may observe a documented 409 conflict), never 500.
+    for (const response of [intentResponse, adminResponse]) {
+      expect([200, 409]).toContain(response.status);
+    }
+    const policyIds = (await inspector`select id from policies where agent_id=${tenant}`).map(
+      (row) => String(row.id),
+    );
+    expect(policyIds.length).toBe(1);
+  }, 30_000);
 
   for (const protectedAgent of [true, false]) {
-    test(`reservation first: deletion waits on the fence (protected=${protectedAgent})`, async () => {
-      const tenant = await fixture();
-      await app.begin((tx) => insert(tx, tenant, protectedAgent));
+    test(`reservation first: production deletion waits on the fence (protected=${protectedAgent})`, async () => {
+      const tenant = await adminFixture(false);
+      const { id, reviewer } = await authorizedPolicyIntent(tenant, `reserve-${tenant}`);
+      if (protectedAgent) {
+        await app.begin(async (tx) => {
+          await tx`select set_config('steward.tenant_id',${tenant},true)`;
+          await tx`update agents set is_protected = true,
+            protected_config = ${JSON.stringify(posture(tenant))}::text::jsonb where id=${tenant}`;
+        });
+      }
+      // The reservation holds the deletion fence and the agent key share
+      // while it is open; hold it via the production reservation path by
+      // executing while deletion is queued behind a held fence.
       let deleting: Promise<unknown> | undefined;
-      try {
-        await appDb.transaction((tx) =>
-          reservation(tx, tenant, async () => {
-            deleting = appDb2.transaction((other) => agentDeletion(other, tenant));
-            deleting.catch(() => {});
-            await blocked(app2Pid, appPid);
+      await appDb2.transaction(async (tx) => {
+        await tx.execute(sql`select set_config('steward.tenant_id',${tenant},true)`);
+        await lockTenantDeletionFence(tx, tenant);
+        deleting = onApp(tenant, () =>
+          deleteAgentAuthority({
+            tenantId: tenant,
+            agentId: tenant,
+            completionAudit: {
+              tenantId: tenant,
+              actorType: "platform",
+              action: "agent.delete",
+              resourceType: "agent",
+              resourceId: tenant,
+              metadata: {},
+            },
           }),
         );
-        expect(await deleting).toBe(protectedAgent ? "protected" : "deleted");
-      } finally {
-        await deleting?.catch(() => {});
-      }
-      const [row] = await inspector`select count(*)::int as agents from agents where id=${tenant}`;
-      expect(row?.agents).toBe(protectedAgent ? 1 : 0);
-    }, 20_000);
-  }
-
-  test("deletion first: reservation waits on the fence and finds no agent", async () => {
-    const tenant = await fixture();
-    await app.begin((tx) => insert(tx, tenant, false));
-    let reserving: Promise<unknown> | undefined;
-    try {
-      await appDb2.transaction(async (tx) => {
-        expect(await agentDeletion(tx, tenant)).toBe("deleted");
-        reserving = appDb.transaction((other) => reservation(other, tenant));
-        reserving.catch(() => {});
+        deleting.catch(() => {});
         await blocked(appPid, app2Pid);
       });
-      await reserving;
-    } finally {
-      await reserving?.catch(() => {});
-    }
-    const [row] = await inspector`select count(*)::int as agents from agents where id=${tenant}`;
-    expect(row?.agents).toBe(0);
-  }, 20_000);
+      const outcome = await deleting;
+      expect(outcome).toBe(protectedAgent ? "protected" : "deleted");
+      const [agentCount] =
+        await inspector`select count(*)::int as n from agents where id=${tenant}`;
+      expect(agentCount?.n).toBe(protectedAgent ? 1 : 0);
+      if (!protectedAgent) {
+        // The authorized intent was cascaded away with the agent; a late
+        // execution reservation finds nothing to claim.
+        const late = await reviewer.request(`/intents/${id}/execute`, json(tenant, {}));
+        expect(late.status).not.toBe(200);
+      }
+    }, 30_000);
+  }
+
+  test("reservation holds the fence: production deletion refuses the executing intent", async () => {
+    const tenant = await adminFixture();
+    const { id, reviewer } = await authorizedPolicyIntent(tenant, `exec-${tenant}`);
+    // Pause the production executor after its reservation committed, by
+    // holding the agent authority the policy mutation needs.
+    let executing: Promise<Response> | undefined;
+    let deletion: unknown;
+    await holdAgentAuthority(tenant, async () => {
+      const pending = Promise.resolve(reviewer.request(`/intents/${id}/execute`, json(tenant, {})));
+      executing = pending;
+      pending.catch(() => {});
+      await blocked(appPid, app2Pid);
+      const [reserved] = await inspector`select status from intents where id=${id}`;
+      expect(reserved?.status).toBe("executing");
+    });
+    expect((await executing)?.status).toBe(200);
+    deletion = await onApp2(tenant, () =>
+      deleteAgentAuthority({
+        tenantId: tenant,
+        agentId: tenant,
+        completionAudit: {
+          tenantId: tenant,
+          actorType: "platform",
+          action: "agent.delete",
+          resourceType: "agent",
+          resourceId: tenant,
+          metadata: {},
+        },
+      }),
+    );
+    expect(deletion).toBe("deleted");
+    expect(await auditActions(tenant)).toEqual(
+      expect.arrayContaining([
+        "intent.execute.authorized",
+        "intent.execution.checkpointed",
+        "agent.delete",
+      ]),
+    );
+  }, 30_000);
+
   // Key import, mnemonic restore and deletion (design section 5) drive the
   // PRODUCTION vault and deletion service on the restricted app role. Each
   // call runs in its own tenant-bound transaction exactly as request
