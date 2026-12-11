@@ -190,6 +190,7 @@ export {
   PKCS11_EXTERNAL_CUSTODY_PROVIDER_ID,
   Pkcs11ExternalKeyCustodyProvider,
 } from "./pkcs11-external-custody";
+export * from "./pqc-keystore";
 export type {
   OfficerApprovalStepInput,
   OfficerApprovalStepResult,

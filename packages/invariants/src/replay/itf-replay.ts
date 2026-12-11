@@ -8,6 +8,7 @@
  * - `policy_approval_lifecycle.qnt`  -> `@stwd/policy-engine` (`PolicyEngine`)
  * - `trading_session_policy.qnt`     -> `@stwd/trade-sessions` (`checkOrderAllowed`)
  * - `credential_proxy_capability.qnt` -> `@stwd/proxy` + `@stwd/plugin-capabilities` (in-memory PGLite)
+ * - `pqc_crypto_agility.qnt`         -> `@stwd/shared/pqc` + `@stwd/vault` (`HybridPqKeystoreBackend`)
  *
  * State and verdict parity is asserted after EVERY transition.
  *
@@ -24,27 +25,35 @@ import {
   type CredentialProxyMutant,
   replayCredentialProxyCapability,
 } from "./credential-proxy-capability-adapter";
-import { generateMbtTraces, type ItfTrace, ReplayDivergence } from "./itf";
+import {
+  generateMbtTraces,
+  generateTestWitnessTraces,
+  type ItfTrace,
+  ReplayDivergence,
+} from "./itf";
 import { POLICY_MUTANTS, type PolicyMutant, replayPolicyApproval } from "./policy-approval-adapter";
+import { PQC_MUTANTS, type PqcMutant, replayPqcCryptoAgility } from "./pqc-crypto-agility-adapter";
 import {
   replayTradingSession,
   TRADING_MUTANTS,
   type TradingMutant,
 } from "./trading-session-adapter";
 
-export type ReplayMutant = PolicyMutant | TradingMutant | CredentialProxyMutant;
+export type ReplayMutant = PolicyMutant | TradingMutant | CredentialProxyMutant | PqcMutant;
 
 export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...POLICY_MUTANTS,
   ...TRADING_MUTANTS,
   ...CREDENTIAL_PROXY_MUTANTS,
+  ...PQC_MUTANTS,
 ];
 
 export interface ReplaySummary {
   readonly protocol:
     | "policy_approval_lifecycle"
     | "trading_session_policy"
-    | "credential_proxy_capability";
+    | "credential_proxy_capability"
+    | "pqc_crypto_agility";
   readonly seed: string;
   readonly traces: number;
   readonly stepsReplayed: number;
@@ -57,6 +66,7 @@ export interface ReplayOptions {
   readonly policyTraces?: number;
   readonly tradingTraces?: number;
   readonly credentialProxyTraces?: number;
+  readonly pqcTraces?: number;
   readonly maxSteps?: number;
 }
 
@@ -96,7 +106,23 @@ interface TraceCorpus {
   readonly policy: readonly ItfTrace[];
   readonly trading: readonly ItfTrace[];
   readonly credentialProxy: readonly ItfTrace[];
+  readonly pqc: readonly ItfTrace[];
 }
+
+// Every model operation must be replayed with the verdict the model requires.
+const REQUIRED_PQC_OUTCOMES = [
+  "rewrap3:accepted",
+  "rewrap3:rejected",
+  "rewrap5:accepted",
+  "wrapRetired:rejected",
+  "open:accepted",
+  "openLegacyDisabled:rejected",
+  "openLegacyMigration:accepted",
+  "verifyHybridBoth:accepted",
+  "verifyPqOnly:accepted",
+  "verifyHybridClassical:rejected",
+  "verifyHybridPq:rejected",
+];
 
 /** Generates the live MBT trace corpus for all replayed protocols. */
 export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
@@ -145,7 +171,21 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         step: "invokeStep",
       }),
     ],
+    pqc: [
+      // Named witnesses pin the upgrade-then-downgrade path deterministically.
+      ...generateTestWitnessTraces("pqc_crypto_agility.qnt"),
+      ...generateMbtTraces({
+        spec: "pqc_crypto_agility.qnt",
+        seed,
+        traces: opts.pqcTraces ?? 60,
+        maxSteps: 12,
+      }),
+    ],
   };
+}
+
+function isPqcMutant(m: ReplayMutant): m is PqcMutant {
+  return m === "none" || (PQC_MUTANTS as readonly string[]).includes(m);
 }
 
 function isPolicyMutant(m: ReplayMutant): m is PolicyMutant {
@@ -217,6 +257,20 @@ export async function replayCorpus(
       protocol: "credential_proxy_capability",
       seed,
       traces: corpus.credentialProxy.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
+  if (isPqcMutant(mutant)) {
+    const res = await replayPqcCryptoAgility(corpus.pqc, mutant);
+    if (mutant === "none") {
+      assertCoverage("pqc_crypto_agility", res.outcomes, REQUIRED_PQC_OUTCOMES);
+    }
+    summaries.push({
+      protocol: "pqc_crypto_agility",
+      seed,
+      traces: corpus.pqc.length,
       stepsReplayed: res.steps,
       mutant,
       outcomes: res.outcomes,

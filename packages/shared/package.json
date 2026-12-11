@@ -21,6 +21,10 @@
     "./runtime-env": {
       "types": "./dist/runtime-env.d.ts",
       "import": "./dist/runtime-env.js"
+    },
+    "./pqc": {
+      "types": "./dist/pqc/index.d.ts",
+      "import": "./dist/pqc/index.js"
     }
   },
   "files": [
@@ -58,5 +62,11 @@
   },
   "devDependencies": {
     "@types/bun": "1.3.14"
+  },
+  "dependencies": {
+    "@noble/ciphers": "2.5.0",
+    "@noble/curves": "2.5.0",
+    "@noble/hashes": "2.5.0",
+    "@noble/post-quantum": "0.8.0"
   }
 }

@@ -79,3 +79,23 @@ the Rust evaluator. Run standalone at 20cc840e:
 
 The checker has no baseline or allowlist mechanism, and none was added. This
 drift is real, so the gate stays red until the remodels land.
+
+## PQC crypto agility coverage
+
+`pqc_crypto_agility.qnt` covers `packages/shared/src/pqc/{suites,envelope,signatures}.ts`
+and `packages/vault/src/pqc-keystore.ts`. Model level 3 maps to the
+X25519 + ML-KEM-768 suite and level 5 to X25519 + ML-KEM-1024. The replay
+adapter (`src/replay/pqc-crypto-agility-adapter.ts`) runs every step through
+real `rewrapHybridEnvelope`, `openHybridEnvelope`, `verifyPq` and
+`HybridPqKeystoreBackend`, including the scrypt legacy-record migration path.
+The corpus is the two named `quint test` witnesses plus 60 MBT traces.
+
+Mutants killed by replay:
+
+- `pqc_allow_downgrade`: rewrap re-seals without the suite downgrade check.
+- `pqc_accept_classical_half`: a hybrid signature passes when only Ed25519 verifies.
+- `pqc_legacy_fallback_always`: legacy scrypt decrypt is enabled without the migration switch.
+
+Not modelled: key generation, KMS or HSM custody, backup bundle transport, and
+per-tenant suite policy rollout. The model has one recipient record and one
+signer.
