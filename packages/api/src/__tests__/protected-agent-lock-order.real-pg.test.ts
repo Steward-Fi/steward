@@ -9,6 +9,7 @@ import {
   noteRowLock,
 } from "@stwd/db";
 import { sql } from "drizzle-orm";
+import { applyProtectedAgentPosture } from "../services/protected-agent-creation";
 
 const source = process.env.DATABASE_URL;
 if (
@@ -337,5 +338,119 @@ describe("protected agent canonical lock order (#966 slice 2)", () => {
     }
     const [row] = await inspector`select count(*)::int as agents from agents where id=${tenant}`;
     expect(row?.agents).toBe(0);
+  }, 20_000);
+  // Key import and mnemonic restore (design section 5): replay the vault's
+  // locked sequence on the restricted role. Authority key, sorted custody
+  // tuples, then the tenant agent row FOR UPDATE carrying the posture.
+  type Family = "evm" | "solana";
+  async function custodyWriter(
+    tx: OrderedTx,
+    tenant: string,
+    families: Family[],
+    whileHolding?: () => Promise<void>,
+  ) {
+    await tx.execute(sql`select set_config('steward.tenant_id',${tenant},true)`);
+    await lockAgentAuthorities(tx, tenant, [tenant]);
+    await lockCustodyTuples(
+      tx,
+      tenant,
+      tenant,
+      families.map((chainFamily) => ({ chainFamily, venue: null })),
+    );
+    noteRowLock(tx, LockClass.agentRow);
+    const rows = (await tx.execute(
+      sql`select is_protected from agents where tenant_id=${tenant} and id=${tenant} for update`,
+    )) as unknown as Array<{ is_protected: boolean }>;
+    await whileHolding?.();
+    if (rows.length !== 1) return "missing";
+    if (rows[0]?.is_protected) return "protected";
+    const external = (await tx.execute(
+      sql`select 1 from agent_wallets where agent_id=${tenant} and venue is null
+        and metadata->>'custody' = 'external'`,
+    )) as unknown as unknown[];
+    if (external.length > 0) return "external";
+    for (const family of families) {
+      await tx.execute(sql`insert into encrypted_chain_keys
+        (agent_id, chain_family, venue, ciphertext, iv, tag, salt)
+        values (${tenant}, ${family}, null, 'local', 'i', 't', 's')`);
+    }
+    return "written";
+  }
+  async function protectAgent(tenant: string, whileHolding?: () => Promise<void>) {
+    await appDb2.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('steward.tenant_id',${tenant},true)`);
+      await applyProtectedAgentPosture(tx, tenant, tenant, posture(tenant));
+      await whileHolding?.();
+    });
+  }
+  async function custodyState(tenant: string) {
+    const [row] = await inspector`select a.is_protected,
+      (select count(*)::int from encrypted_chain_keys k where k.agent_id=a.id) as keys
+      from agents a where a.id=${tenant}`;
+    return row;
+  }
+
+  test("import first: protection waits on authority, then commits over a coherent generation", async () => {
+    const tenant = await fixture();
+    await app.begin((tx) => insert(tx, tenant, false));
+    let protecting: Promise<void> | undefined;
+    let outcome: unknown;
+    try {
+      await appDb.transaction(async (tx) => {
+        outcome = await custodyWriter(tx, tenant, ["evm"], async () => {
+          protecting = protectAgent(tenant);
+          protecting.catch(() => {});
+          await blocked(app2Pid, appPid);
+        });
+      });
+      await protecting;
+    } finally {
+      await protecting?.catch(() => {});
+    }
+    expect(outcome).toBe("written");
+    // The key belongs to the generation that existed before protection; no
+    // key was written after the posture became protected.
+    expect(await custodyState(tenant)).toEqual({ is_protected: true, keys: 1 });
+  }, 20_000);
+
+  test("protection first: import waits, re-reads under its lock and refuses", async () => {
+    const tenant = await fixture();
+    await app.begin((tx) => insert(tx, tenant, false));
+    let importing: Promise<unknown> | undefined;
+    try {
+      await protectAgent(tenant, async () => {
+        importing = appDb.transaction((tx) => custodyWriter(tx, tenant, ["evm"]));
+        importing.catch(() => {});
+        await blocked(appPid, app2Pid);
+      });
+      expect(await importing).toBe("protected");
+    } finally {
+      await importing?.catch(() => {});
+    }
+    expect(await custodyState(tenant)).toEqual({ is_protected: true, keys: 0 });
+  }, 20_000);
+
+  test("restore takes both sorted custody locks; a second-family writer serializes without deadlock", async () => {
+    const tenant = await fixture();
+    await app.begin((tx) => insert(tx, tenant, false));
+    let restoring: Promise<unknown> | undefined;
+    try {
+      // An external handle import holds the Solana tuple and registers an
+      // external wallet. Restore already holds EVM and waits on Solana.
+      await appDb2.transaction(async (tx) => {
+        await tx.execute(sql`select set_config('steward.tenant_id',${tenant},true)`);
+        await lockCustodyTuples(tx, tenant, tenant, [{ chainFamily: "solana", venue: null }]);
+        restoring = appDb.transaction((other) => custodyWriter(other, tenant, ["solana", "evm"]));
+        restoring.catch(() => {});
+        await blocked(appPid, app2Pid);
+        await tx.execute(sql`insert into agent_wallets (agent_id, chain_family, venue, address, metadata)
+          values (${tenant}, 'solana', null, 'ExternalSolanaAddress',
+            ${JSON.stringify({ custody: "external", externalKey: { providerId: "hsm" } })}::text::jsonb)`);
+      });
+      expect(await restoring).toBe("external");
+    } finally {
+      await restoring?.catch(() => {});
+    }
+    expect(await custodyState(tenant)).toEqual({ is_protected: false, keys: 0 });
   }, 20_000);
 });
