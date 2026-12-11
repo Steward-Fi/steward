@@ -115,6 +115,8 @@ const REQUIRED_PQC_OUTCOMES = [
   "rewrap3:rejected",
   "rewrap5:accepted",
   "wrapRetired:rejected",
+  "openWrongContext:rejected",
+  "openTampered:rejected",
   "open:accepted",
   "openLegacyDisabled:rejected",
   "openLegacyMigration:accepted",

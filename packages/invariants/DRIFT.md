@@ -86,16 +86,31 @@ drift is real, so the gate stays red until the remodels land.
 and `packages/vault/src/pqc-keystore.ts`. Model level 3 maps to the
 X25519 + ML-KEM-768 suite and level 5 to X25519 + ML-KEM-1024. The replay
 adapter (`src/replay/pqc-crypto-agility-adapter.ts`) runs every step through
-real `rewrapHybridEnvelope`, `openHybridEnvelope`, `verifyPq` and
-`HybridPqKeystoreBackend`, including the scrypt legacy-record migration path.
-The corpus is the two named `quint test` witnesses plus 60 MBT traces.
+real `rewrapHybridEnvelope`, `openHybridEnvelope`, `sealHybridEnvelope`,
+`verifyPq`, and `HybridPqKeystoreBackend` (including writer MAC verification,
+context isolation, retired-suite lifecycle checks, and the scrypt legacy-record
+migration path). Every rejected operation asserts that the stored envelope and
+keystore record remain unchanged and still decrypt to the original plaintext.
+The corpus is the three named `quint test` witnesses (`upgradeReachableTest`,
+`downgradeRejectTest`, `isolationAndTamperRejectTest`) plus 60 MBT traces.
 
 Mutants killed by replay:
 
+- `pqc_ignore_retired_lifecycle`: skips only the retired-suite lifecycle check
+  while using a valid ML-KEM-1024 public key.
+- `pqc_skip_writer_auth`: accepts a validly sealed record produced by an
+  unauthorized writer key for the same recipient and context.
 - `pqc_allow_downgrade`: rewrap re-seals without the suite downgrade check.
 - `pqc_accept_classical_half`: a hybrid signature passes when only Ed25519 verifies.
 - `pqc_legacy_fallback_always`: legacy scrypt decrypt is enabled without the migration switch.
 
-Not modelled: key generation, KMS or HSM custody, backup bundle transport, and
-per-tenant suite policy rollout. The model has one recipient record and one
-signer.
+Covered by unit tests (not modelled in Quint): signed PQ backup manifests
+(`sealPqBackupBundle` / `openPqBackupBundle` schema, writer key ID, and hybrid
+signature verification), `rewrapRecord` mutable-context snapshotting across
+`await`, type-tagged AAD framing (`undefined` vs `null` vs number vs string),
+creation-time `CryptoAgilityPolicy` enforcement on `sealHybridEnvelope` and
+`signPq`, and exception-path shared-secret zeroization.
+
+Out of scope for Phase 1: key generation lifecycle, KMS or HSM custody, backup
+bundle transport, multi-recipient rotation, and per-tenant suite policy rollout.
+The model has one recipient record and one signer.

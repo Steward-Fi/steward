@@ -5,8 +5,8 @@ import { slh_dsa_sha2_128s } from "@noble/post-quantum/slh-dsa.js";
 import { bounded, EMPTY, frame, MAX_BYTES } from "./bytes.js";
 import { type CryptoAgilityPolicy, requireSuite, type SignatureSuite } from "./suites.js";
 
-function params(s: SignatureSuite) {
-  requireSuite(s, "signature");
+function params(s: SignatureSuite, policy?: CryptoAgilityPolicy) {
+  requireSuite(s, "signature", policy);
   switch (s) {
     case "ed25519-mldsa65-v1":
     case "ml-dsa-65":
@@ -40,8 +40,9 @@ export function signPq(
   sk: Uint8Array,
   m: Uint8Array,
   domain: Uint8Array = EMPTY,
+  policy?: CryptoAgilityPolicy,
 ) {
-  const p = params(s),
+  const p = params(s, policy),
     offset = s.startsWith("ed25519-") ? 32 : 0;
   bounded(sk, offset + Number(p.lengths.secretKey));
   const msg = message(s, m, domain);
@@ -57,8 +58,7 @@ export function verifyPq(
   policy?: CryptoAgilityPolicy,
 ) {
   try {
-    requireSuite(s, "signature", policy);
-    const p = params(s),
+    const p = params(s, policy),
       hybrid = s.startsWith("ed25519-");
     bounded(pk, (hybrid ? 32 : 0) + Number(p.lengths.publicKey));
     bounded(sig, (hybrid ? 64 : 0) + Number(p.lengths.signature));

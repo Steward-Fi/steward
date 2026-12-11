@@ -7,9 +7,9 @@ import { ml_kem768, ml_kem1024 } from "@noble/post-quantum/ml-kem.js";
 import { bounded, EMPTY, frame, MAX_BYTES } from "./bytes.js";
 import {
   type CryptoAgilityPolicy,
-  KEM768,
   KEM1024,
   type KemSuite,
+  type KemSuiteId,
   requireSuite,
 } from "./suites.js";
 export interface HybridEnvelope {
@@ -21,9 +21,9 @@ export interface HybridEnvelope {
   nonce: Uint8Array;
   ciphertext: Uint8Array;
 }
-function kem(s: KemSuite) {
-  requireSuite(s, "kem");
-  return s === KEM768 ? ml_kem768 : ml_kem1024;
+/** Resolves the ML-KEM parameter set only after registry, lifecycle and policy checks pass. */
+function kem(s: KemSuiteId, policy?: CryptoAgilityPolicy) {
+  return requireSuite(s, "kem", policy).parameterSet === "ml-kem-768" ? ml_kem768 : ml_kem1024;
 }
 export function generateHybridKemKeypair(suite: KemSuite) {
   const k = kem(suite).keygen(),
@@ -38,11 +38,12 @@ export function generateHybridKemKeypair(suite: KemSuite) {
     k.secretKey.fill(0);
   }
 }
-function kid(s: KemSuite, pk: Uint8Array) {
+function kid(s: KemSuiteId, pk: Uint8Array) {
   return bytesToHex(sha384(frame("stwd/recipient/v1", utf8ToBytes(s), pk)));
 }
+/** Derives the AES key. Callers own and zero the shared secrets `x` and `p`. */
 function key(
-  s: KemSuite,
+  s: KemSuiteId,
   pk: Uint8Array,
   e: Uint8Array,
   c: Uint8Array,
@@ -60,11 +61,9 @@ function key(
     );
   } finally {
     ikm.fill(0);
-    x.fill(0);
-    p.fill(0);
   }
 }
-function header(s: KemSuite, id: string, aad: Uint8Array) {
+function header(s: KemSuiteId, id: string, aad: Uint8Array) {
   return frame(
     "stwd/envelope",
     Uint8Array.of(1),
@@ -73,43 +72,46 @@ function header(s: KemSuite, id: string, aad: Uint8Array) {
     bounded(aad, 0, 65536),
   );
 }
+/**
+ * Seals `plaintext` to a hybrid X25519 + ML-KEM recipient. The optional
+ * `policy` lets callers enforce a local suite allowlist at creation time, not
+ * only when opening.
+ */
 export function sealHybridEnvelope(
-  suite: KemSuite,
+  suite: KemSuiteId,
   pk: Uint8Array,
   plaintext: Uint8Array,
   aad: Uint8Array = EMPTY,
+  policy?: CryptoAgilityPolicy,
 ): HybridEnvelope {
-  const k = kem(suite);
+  const k = kem(suite, policy);
   bounded(pk, 32 + Number(k.lengths.publicKey));
   bounded(plaintext, 0, MAX_BYTES);
   const keyId = kid(suite, pk),
     ad = header(suite, keyId, aad);
   const x = x25519.keygen();
+  let xs: Uint8Array | undefined;
+  let ps: Uint8Array | undefined;
+  let aes: Uint8Array | undefined;
   try {
     const { cipherText, sharedSecret } = k.encapsulate(pk.subarray(32));
-    const aes = key(
-      suite,
-      pk,
-      x.publicKey,
-      cipherText,
-      x25519.getSharedSecret(x.secretKey, pk.subarray(0, 32)),
-      sharedSecret,
-    );
-    try {
-      const nonce = randomBytes(12);
-      return {
-        version: 1,
-        suite,
-        keyId,
-        ephemeral: x.publicKey,
-        encapsulation: cipherText,
-        nonce,
-        ciphertext: gcm(aes, nonce, ad).encrypt(plaintext),
-      };
-    } finally {
-      aes.fill(0);
-    }
+    ps = sharedSecret;
+    xs = x25519.getSharedSecret(x.secretKey, pk.subarray(0, 32));
+    aes = key(suite, pk, x.publicKey, cipherText, xs, ps);
+    const nonce = randomBytes(12);
+    return {
+      version: 1,
+      suite: suite as KemSuite,
+      keyId,
+      ephemeral: x.publicKey,
+      encapsulation: cipherText,
+      nonce,
+      ciphertext: gcm(aes, nonce, ad).encrypt(plaintext),
+    };
   } finally {
+    xs?.fill(0);
+    ps?.fill(0);
+    aes?.fill(0);
     x.secretKey.fill(0);
   }
 }
@@ -119,10 +121,12 @@ export function openHybridEnvelope(
   aad: Uint8Array = EMPTY,
   policy?: CryptoAgilityPolicy,
 ) {
+  let xs: Uint8Array | undefined;
+  let ps: Uint8Array | undefined;
+  let aes: Uint8Array | undefined;
   try {
     const { version, suite, keyId, ephemeral, encapsulation, nonce, ciphertext } = env;
-    requireSuite(suite, "kem", policy);
-    const k = kem(suite);
+    const k = kem(suite, policy);
     if (version !== 1) throw new Error();
     bounded(sk, 32 + Number(k.lengths.secretKey));
     bounded(ephemeral, 32);
@@ -133,28 +137,23 @@ export function openHybridEnvelope(
       p = sk.subarray(32),
       pk = concatBytes(x25519.getPublicKey(x), k.getPublicKey(p));
     if (keyId !== kid(suite, pk)) throw new Error();
-    const ad = header(suite, keyId, aad),
-      aes = key(
-        suite,
-        pk,
-        ephemeral,
-        encapsulation,
-        x25519.getSharedSecret(x, ephemeral),
-        k.decapsulate(encapsulation, p),
-      );
-    try {
-      return gcm(aes, nonce, ad).decrypt(ciphertext);
-    } finally {
-      aes.fill(0);
-    }
+    const ad = header(suite, keyId, aad);
+    xs = x25519.getSharedSecret(x, ephemeral);
+    ps = k.decapsulate(encapsulation, p);
+    aes = key(suite, pk, ephemeral, encapsulation, xs, ps);
+    return gcm(aes, nonce, ad).decrypt(ciphertext);
   } catch {
     throw new Error("Envelope rejected");
+  } finally {
+    xs?.fill(0);
+    ps?.fill(0);
+    aes?.fill(0);
   }
 }
 export function rewrapHybridEnvelope(
   env: HybridEnvelope,
   sk: Uint8Array,
-  target: KemSuite,
+  target: KemSuiteId,
   pk: Uint8Array,
   aad: Uint8Array = EMPTY,
   policy?: CryptoAgilityPolicy,
@@ -163,7 +162,7 @@ export function rewrapHybridEnvelope(
   if (env.suite === KEM1024 && target !== KEM1024) throw new Error("Suite downgrade rejected");
   const data = openHybridEnvelope(env, sk, aad, policy);
   try {
-    return sealHybridEnvelope(target, pk, data, aad);
+    return sealHybridEnvelope(target, pk, data, aad, policy);
   } finally {
     data.fill(0);
   }

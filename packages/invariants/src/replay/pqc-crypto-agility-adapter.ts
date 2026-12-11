@@ -23,7 +23,7 @@
  * after every step. Mutants replace a single protocol seam in the adapter with
  * a plausible regression built from the same real primitives.
  */
-import { createPublicKey, verify as nodeVerify } from "node:crypto";
+import { createPublicKey, verify as nodeVerify, randomBytes } from "node:crypto";
 import {
   generateHybridKemKeypair,
   generatePqSigningKeypair,
@@ -32,6 +32,7 @@ import {
   KEM1024,
   type KemSuite,
   openHybridEnvelope,
+  RETIRED_KEM_EXAMPLE,
   rewrapHybridEnvelope,
   type SignatureSuite,
   sealHybridEnvelope,
@@ -60,9 +61,13 @@ export type PqcMutant =
   | "none"
   | "pqc_allow_downgrade"
   | "pqc_accept_classical_half"
+  | "pqc_ignore_retired_lifecycle"
+  | "pqc_skip_writer_auth"
   | "pqc_legacy_fallback_always";
 
 export const PQC_MUTANTS: readonly PqcMutant[] = [
+  "pqc_ignore_retired_lifecycle",
+  "pqc_skip_writer_auth",
   "pqc_allow_downgrade",
   "pqc_accept_classical_half",
   "pqc_legacy_fallback_always",
@@ -70,8 +75,7 @@ export const PQC_MUTANTS: readonly PqcMutant[] = [
 
 const HYBRID_SIG: SignatureSuite = "ed25519-mldsa65-v1";
 const PQ_SIG: SignatureSuite = "ml-dsa-65";
-// Registered but not an active KEM suite, so the registry must refuse it.
-const NON_ACTIVE_SUITE = "aes-256-gcm@scrypt" as KemSuite;
+
 const CONTEXT: KeystoreContext = { tenantId: "replay-tenant", agentId: "replay-agent" };
 const PRIVATE_KEY = "replay-private-key";
 
@@ -101,6 +105,8 @@ function frame(label: string, ...fields: Uint8Array[]): Uint8Array {
 interface Fixtures {
   readonly kem: Readonly<Record<3 | 5, { publicKey: Uint8Array; secretKey: Uint8Array }>>;
   readonly backends: Readonly<Record<3 | 5, KeystoreBackend>>;
+  readonly writerMacKey: Uint8Array;
+  readonly otherWriter: Readonly<Record<3 | 5, KeystoreBackend>>;
   readonly legacyBackend: KeystoreBackend;
   readonly legacyRecord: EncryptedKey;
   readonly plaintext: Uint8Array;
@@ -118,9 +124,15 @@ interface Fixtures {
 
 function buildFixtures(): Fixtures {
   const kem = { 3: generateHybridKemKeypair(KEM768), 5: generateHybridKemKeypair(KEM1024) };
+  const writerMacKey = randomBytes(48);
+  const otherKey = randomBytes(48);
+  const otherWriter = {
+    3: new HybridPqKeystoreBackend({ suite: KEM768, ...kem[3], writerMacKey: otherKey }),
+    5: new HybridPqKeystoreBackend({ suite: KEM1024, ...kem[5], writerMacKey: otherKey }),
+  };
   const backends = {
-    3: new HybridPqKeystoreBackend({ suite: KEM768, ...kem[3] }),
-    5: new HybridPqKeystoreBackend({ suite: KEM1024, ...kem[5] }),
+    3: new HybridPqKeystoreBackend({ suite: KEM768, ...kem[3], writerMacKey }),
+    5: new HybridPqKeystoreBackend({ suite: KEM1024, ...kem[5], writerMacKey }),
   };
   const legacyBackend = backendFromKeyStore(new KeyStore("replay", "01".repeat(32)));
   const message = encoder.encode("stwd replay message");
@@ -132,9 +144,11 @@ function buildFixtures(): Fixtures {
   return {
     kem,
     backends,
+    writerMacKey,
+    otherWriter,
     legacyBackend,
     legacyRecord: legacyBackend.encrypt(PRIVATE_KEY, CONTEXT) as EncryptedKey,
-    plaintext: encoder.encode("stwd replay secret"),
+    plaintext: encoder.encode(PRIVATE_KEY),
     aad: encoder.encode("stwd replay aad"),
     message,
     hybridPublicKey: hybrid.publicKey,
@@ -176,17 +190,13 @@ class PqcSut {
     return rewrapHybridEnvelope(this.envelope, sk, target, publicKey, this.fx.aad);
   }
 
-  private async tryRewrap(target: KemSuite, targetLevel: 3 | 5 | null): Promise<boolean> {
+  private async tryRewrap(target: KemSuite, targetLevel: 3 | 5): Promise<boolean> {
     let next: HybridEnvelope;
     try {
-      next = this.rewrap(
-        target,
-        targetLevel === null ? new Uint8Array() : this.fx.kem[targetLevel].publicKey,
-      );
+      next = this.rewrap(target, this.fx.kem[targetLevel].publicKey);
     } catch {
       return false;
     }
-    if (targetLevel === null) return true;
     const opened = openHybridEnvelope(next, this.fx.kem[targetLevel].secretKey, this.fx.aad);
     if (!sameBytes(opened, this.fx.plaintext)) throw new Error("rewrapped envelope lost plaintext");
     const key = await this.fx.backends[this.level as 3 | 5].decrypt(this.record, CONTEXT);
@@ -201,7 +211,9 @@ class PqcSut {
       const sk = this.fx.kem[this.level as 3 | 5].secretKey;
       const opened = openHybridEnvelope(this.envelope, sk, this.fx.aad);
       const key = await this.fx.backends[this.level as 3 | 5].decrypt(this.record, CONTEXT);
-      return sameBytes(opened, this.fx.plaintext) && key === PRIVATE_KEY;
+      return (
+        sameBytes(opened, this.fx.plaintext) && sameBytes(encoder.encode(key), this.fx.plaintext)
+      );
     } catch {
       return false;
     }
@@ -212,6 +224,7 @@ class PqcSut {
     const backend = new HybridPqKeystoreBackend({
       suite: lvl === 5 ? KEM1024 : KEM768,
       ...this.fx.kem[lvl],
+      writerMacKey: this.fx.writerMacKey,
       fallbackBackend: this.fx.legacyBackend,
       // MUTANT: legacy decrypt is enabled regardless of the migration switch.
       allowLegacyDecrypt: migration || this.mutant === "pqc_legacy_fallback_always",
@@ -253,6 +266,8 @@ class PqcSut {
 
   async apply(op: string): Promise<void> {
     const before = this.level;
+    const lvl = before as 3 | 5;
+    const stored = JSON.stringify([this.envelope, this.record]);
     let ok: boolean;
     switch (op) {
       case "rewrap3":
@@ -262,7 +277,49 @@ class PqcSut {
         ok = await this.tryRewrap(KEM1024, 5);
         break;
       case "wrapRetired":
-        ok = await this.tryRewrap(NON_ACTIVE_SUITE, null);
+        try {
+          // Active control uses the same parameter set and public key as the retired suite.
+          sealHybridEnvelope(
+            this.mutant === "pqc_ignore_retired_lifecycle" ? KEM1024 : RETIRED_KEM_EXAMPLE,
+            this.fx.kem[5].publicKey,
+            this.fx.plaintext,
+            this.fx.aad,
+          );
+          ok = true;
+        } catch {
+          ok = false;
+        }
+        break;
+      case "openWrongContext":
+        try {
+          await this.fx.backends[lvl].decrypt(this.record, {
+            ...CONTEXT,
+            tenantId: "other-tenant",
+          });
+          ok = true;
+        } catch {
+          ok = false;
+        }
+        break;
+      case "openTampered":
+        {
+          // Independent writer, same recipient and row. Its authenticated record
+          // is a positive control, without introducing a production verifier bypass.
+          const other = this.fx.otherWriter[lvl];
+          const candidate = await other.encrypt("other fixture", CONTEXT);
+          if ((await other.decrypt(candidate, CONTEXT)) !== "other fixture")
+            throw new Error("invalid alternate writer fixture");
+          try {
+            await (this.mutant === "pqc_skip_writer_auth" ? other : this.fx.backends[lvl]).decrypt(
+              candidate,
+              CONTEXT,
+            );
+            ok = true;
+          } catch {
+            ok = false;
+          }
+        }
+
         break;
       case "open":
         ok = await this.open();
@@ -288,6 +345,8 @@ class PqcSut {
       default:
         throw new Error(`unknown operation '${op}'`);
     }
+    if (!ok && (stored !== JSON.stringify([this.envelope, this.record]) || !(await this.open())))
+      throw new Error("Rejected operation changed stored data or plaintext");
     this.prior = before;
     this.operation = op;
     this.accepted = ok;
