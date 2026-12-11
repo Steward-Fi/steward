@@ -23,9 +23,12 @@
  * after every step. Mutants replace a single protocol seam in the adapter with
  * a plausible regression built from the same real primitives.
  */
-import { createDecipheriv, createPublicKey, verify as nodeVerify, randomBytes } from "node:crypto";
+import { createPublicKey, verify as nodeVerify, randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  describeSuite,
   generateHybridKemKeypair,
   generatePqSigningKeypair,
   type HybridEnvelope,
@@ -34,7 +37,6 @@ import {
   type KemSuite,
   openHybridEnvelope,
   RETIRED_KEM_EXAMPLE,
-  requireSuite,
   rewrapHybridEnvelope,
   type SignatureSuite,
   sealHybridEnvelope,
@@ -45,6 +47,7 @@ import {
   backendFromKeyStore,
   type EncryptedKey,
   HybridPqKeystoreBackend,
+  type HybridPqKeystoreOptions,
   KeyStore,
   type KeystoreBackend,
   type KeystoreContext,
@@ -104,9 +107,85 @@ function frame(label: string, ...fields: Uint8Array[]): Uint8Array {
   return Buffer.concat(parts);
 }
 
+interface MutatedSealModule {
+  sealHybridEnvelope: typeof sealHybridEnvelope;
+}
+
+interface MutatedKeystoreModule {
+  HybridPqKeystoreBackend: new (opts: HybridPqKeystoreOptions) => KeystoreBackend;
+}
+
+const SHARED_ENVELOPE_PATH = fileURLToPath(
+  new URL("../../../shared/src/pqc/envelope.ts", import.meta.url),
+);
+const SHARED_SUITES_PATH = fileURLToPath(
+  new URL("../../../shared/src/pqc/suites.ts", import.meta.url),
+);
+const VAULT_PQC_KEYSTORE_PATH = fileURLToPath(
+  new URL("../../../vault/src/pqc-keystore.ts", import.meta.url),
+);
+
+/**
+ * Builds a test-only ESM bundle of the real production module with exactly one
+ * source predicate replaced, failing loudly if the target snippet does not
+ * appear once. Uses an ephemeral temp file under `os.tmpdir()` cleaned up in
+ * `finally` and never adds bypass hooks to production code.
+ */
+async function loadMutatedModule<T>(
+  entrypoint: string,
+  targetFile: string,
+  needle: string,
+  replacement: string,
+  label: string,
+): Promise<T> {
+  const expectedPath = resolve(targetFile);
+  let matched = false;
+  const built = await Bun.build({
+    entrypoints: [resolve(entrypoint)],
+    target: "bun",
+    format: "esm",
+    plugins: [
+      {
+        name: `mutant-${label}`,
+        setup(build) {
+          build.onLoad({ filter: /\.ts$/ }, (args) => {
+            if (resolve(args.path) !== expectedPath) return undefined;
+            const source = readFileSync(args.path, "utf8");
+            const parts = source.split(needle);
+            if (parts.length !== 2) {
+              throw new Error(
+                `[${label}] expected 1 occurrence of mutation target in ${expectedPath}, found ${String(parts.length - 1)}`,
+              );
+            }
+            matched = true;
+            return { contents: parts.join(replacement), loader: "ts" };
+          });
+        },
+      },
+    ],
+  });
+  if (!matched || !built.success || built.outputs.length === 0) {
+    const logs = built.logs.map((l) => l.message).join("; ");
+    throw new Error(
+      `[${label}] failed to build mutated test module: ${logs || "target not loaded"}`,
+    );
+  }
+  const code = await built.outputs[0].text();
+  const dir = mkdtempSync(join(tmpdir(), "stwd-pqc-mutant-"));
+  const outFile = join(dir, `${label}.mjs`);
+  try {
+    writeFileSync(outFile, code, "utf8");
+    return (await import(pathToFileURL(outFile).href)) as T;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 interface Fixtures {
   readonly kem: Readonly<Record<3 | 5, { publicKey: Uint8Array; secretKey: Uint8Array }>>;
   readonly backends: Readonly<Record<3 | 5, KeystoreBackend>>;
+  readonly mutatedNoWriterAuthBackends?: Readonly<Record<3 | 5, KeystoreBackend>>;
+  readonly mutatedSealHybridEnvelope?: typeof sealHybridEnvelope;
   readonly writerMacKey: Uint8Array;
   readonly otherWriter: Readonly<Record<3 | 5, KeystoreBackend>>;
   readonly legacyBackend: KeystoreBackend;
@@ -124,7 +203,7 @@ interface Fixtures {
   readonly pqOnlyHalfSig: Uint8Array;
 }
 
-function buildFixtures(): Fixtures {
+async function buildFixtures(mutant: PqcMutant): Promise<Fixtures> {
   const kem = { 3: generateHybridKemKeypair(KEM768), 5: generateHybridKemKeypair(KEM1024) };
   const writerMacKey = randomBytes(48);
   const otherKey = randomBytes(48);
@@ -136,6 +215,34 @@ function buildFixtures(): Fixtures {
     3: new HybridPqKeystoreBackend({ suite: KEM768, ...kem[3], writerMacKey }),
     5: new HybridPqKeystoreBackend({ suite: KEM1024, ...kem[5], writerMacKey }),
   };
+
+  let mutatedSealHybridEnvelope: typeof sealHybridEnvelope | undefined;
+  if (mutant === "pqc_ignore_retired_lifecycle") {
+    const mod = await loadMutatedModule<MutatedSealModule>(
+      SHARED_ENVELOPE_PATH,
+      SHARED_SUITES_PATH,
+      'if (entry.lifecycle !== "active") throw new Error("Suite lifecycle not active");',
+      "/* MUTANT: pqc_ignore_retired_lifecycle */",
+      "pqc_ignore_retired_lifecycle",
+    );
+    mutatedSealHybridEnvelope = mod.sealHybridEnvelope;
+  }
+
+  let mutatedNoWriterAuthBackends: Readonly<Record<3 | 5, KeystoreBackend>> | undefined;
+  if (mutant === "pqc_skip_writer_auth") {
+    const mod = await loadMutatedModule<MutatedKeystoreModule>(
+      VAULT_PQC_KEYSTORE_PATH,
+      VAULT_PQC_KEYSTORE_PATH,
+      "if (writerMac.length !== expectedMac.length || !timingSafeEqual(writerMac, expectedMac)) {",
+      "if (false /* MUTANT: pqc_skip_writer_auth */) {",
+      "pqc_skip_writer_auth",
+    );
+    mutatedNoWriterAuthBackends = {
+      3: new mod.HybridPqKeystoreBackend({ suite: KEM768, ...kem[3], writerMacKey }),
+      5: new mod.HybridPqKeystoreBackend({ suite: KEM1024, ...kem[5], writerMacKey }),
+    };
+  }
+
   const legacyBackend = backendFromKeyStore(new KeyStore("replay", "01".repeat(32)));
   const message = encoder.encode("stwd replay message");
   const other = encoder.encode("stwd replay other message");
@@ -146,6 +253,8 @@ function buildFixtures(): Fixtures {
   return {
     kem,
     backends,
+    mutatedNoWriterAuthBackends,
+    mutatedSealHybridEnvelope,
     writerMacKey,
     otherWriter,
     legacyBackend,
@@ -267,29 +376,17 @@ class PqcSut {
   }
 
   private wrapRetired(): boolean {
+    const seal =
+      this.mutant === "pqc_ignore_retired_lifecycle"
+        ? this.fx.mutatedSealHybridEnvelope
+        : sealHybridEnvelope;
+    if (!seal) throw new Error("missing mutated sealHybridEnvelope fixture");
     try {
-      sealHybridEnvelope(
-        RETIRED_KEM_EXAMPLE,
-        this.fx.kem[5].publicKey,
-        this.fx.plaintext,
-        this.fx.aad,
-      );
+      seal(RETIRED_KEM_EXAMPLE, this.fx.kem[5].publicKey, this.fx.plaintext, this.fx.aad);
       return true;
     } catch {
-      if (this.mutant !== "pqc_ignore_retired_lifecycle") return false;
-    }
-    // MUTANT: hold RETIRED_KEM_EXAMPLE and the ML-KEM-1024 public key fixed,
-    // enforce registry/kind/key-length checks, and remove ONLY the lifecycle gate.
-    const entry = describeSuite(RETIRED_KEM_EXAMPLE);
-    if (!entry || entry.kind !== "kem" || entry.parameterSet !== "ml-kem-1024") return false;
-    if (this.fx.kem[5].publicKey.length !== 32 + 1568) return false;
-    try {
-      requireSuite(RETIRED_KEM_EXAMPLE, "kem");
       return false;
-    } catch (err) {
-      if (!(err instanceof Error) || err.message !== "Suite lifecycle not active") return false;
     }
-    return true;
   }
 
   private async openTampered(lvl: 3 | 5): Promise<boolean> {
@@ -298,50 +395,16 @@ class PqcSut {
       "other fixture",
       CONTEXT,
     )) as EncryptedKey;
+    const backend =
+      this.mutant === "pqc_skip_writer_auth"
+        ? this.fx.mutatedNoWriterAuthBackends?.[lvl]
+        : this.fx.backends[lvl];
+    if (!backend) throw new Error("missing mutated keystore backend fixture");
     try {
-      await this.fx.backends[lvl].decrypt(candidate, CONTEXT);
+      await backend.decrypt(candidate, CONTEXT);
       return true;
     } catch {
-      if (this.mutant !== "pqc_skip_writer_auth") return false;
-    }
-    // MUTANT: hold `candidate`, `CONTEXT`, and the victim's recipient secret key fixed,
-    // executing the real envelope open + AES-256-GCM decrypt with ONLY the writer MAC check omitted.
-    const suite: KemSuite = lvl === 5 ? KEM1024 : KEM768;
-    if (!candidate.salt.startsWith("pqc:v1:")) return false;
-    const parts = candidate.salt.slice("pqc:v1:".length).split(":");
-    if (parts.length !== 7 || parts[0] !== suite) return false;
-    const encodeStr = (s: string) => Buffer.concat([Uint8Array.of(2), encoder.encode(s)]);
-    const ad = frame(
-      "stwd/record",
-      Uint8Array.of(1),
-      encoder.encode(suite),
-      encodeStr(CONTEXT.tenantId ?? ""),
-      encodeStr(CONTEXT.agentId ?? ""),
-      Uint8Array.of(0),
-      Uint8Array.of(0),
-      Uint8Array.of(0),
-      Uint8Array.of(0),
-    );
-    const envelope: HybridEnvelope = {
-      version: 1,
-      suite,
-      keyId: parts[1] ?? "",
-      ephemeral: Buffer.from(parts[2] ?? "", "hex"),
-      encapsulation: Buffer.from(parts[3] ?? "", "hex"),
-      nonce: Buffer.from(parts[4] ?? "", "hex"),
-      ciphertext: Buffer.from(parts[5] ?? "", "hex"),
-    };
-    const dek = openHybridEnvelope(envelope, this.fx.kem[lvl].secretKey, ad);
-    try {
-      const decipher = createDecipheriv("aes-256-gcm", dek, Buffer.from(candidate.iv, "hex"));
-      decipher.setAAD(ad);
-      decipher.setAuthTag(Buffer.from(candidate.tag, "hex"));
-      const plain =
-        decipher.update(Buffer.from(candidate.ciphertext, "hex"), undefined, "utf8") +
-        decipher.final("utf8");
-      return plain === "other fixture";
-    } finally {
-      dek.fill(0);
+      return false;
     }
   }
 
@@ -431,7 +494,7 @@ export async function replayPqcCryptoAgility(
   traces: readonly ItfTrace[],
   mutant: PqcMutant,
 ): Promise<{ steps: number; outcomes: Record<string, number> }> {
-  const fx = buildFixtures();
+  const fx = await buildFixtures(mutant);
   let steps = 0;
   const outcomes: Record<string, number> = {};
   for (const trace of traces) {

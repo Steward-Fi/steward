@@ -7,7 +7,8 @@ import { ml_kem768, ml_kem1024 } from "@noble/post-quantum/ml-kem.js";
 import { bounded, EMPTY, frame, MAX_BYTES } from "./bytes.js";
 import {
   type CryptoAgilityPolicy,
-  KEM1024,
+  describeSuite,
+  type KemParameterSet,
   type KemSuite,
   type KemSuiteId,
   requireSuite,
@@ -25,16 +26,23 @@ export interface HybridEnvelope {
 function kem(s: KemSuiteId, policy?: CryptoAgilityPolicy) {
   return requireSuite(s, "kem", policy).parameterSet === "ml-kem-768" ? ml_kem768 : ml_kem1024;
 }
+/** Returns the NIST security category for a registered ML-KEM parameter set. */
+function kemCategory(parameterSet: KemParameterSet | undefined): number {
+  if (parameterSet === "ml-kem-1024") return 5;
+  if (parameterSet === "ml-kem-768") return 3;
+  throw new Error("Suite not registered");
+}
 export function generateHybridKemKeypair(suite: KemSuite) {
-  const k = kem(suite).keygen(),
-    x = x25519.keygen();
+  const k = kem(suite).keygen();
+  let x: ReturnType<typeof x25519.keygen> | undefined;
   try {
+    x = x25519.keygen();
     return {
       publicKey: concatBytes(x.publicKey, k.publicKey),
       secretKey: concatBytes(x.secretKey, k.secretKey),
     };
   } finally {
-    x.secretKey.fill(0);
+    x?.secretKey.fill(0);
     k.secretKey.fill(0);
   }
 }
@@ -166,6 +174,12 @@ export function openHybridEnvelope(
     aes?.fill(0);
   }
 }
+/**
+ * Re-seals an envelope to `target` without allowing security-category
+ * downgrades. When `policy` is supplied, it applies to both the source and
+ * target suites (include both suites in `policy.allowedSuites` during
+ * migration).
+ */
 export function rewrapHybridEnvelope(
   env: HybridEnvelope,
   sk: Uint8Array,
@@ -174,9 +188,15 @@ export function rewrapHybridEnvelope(
   aad: Uint8Array = EMPTY,
   policy?: CryptoAgilityPolicy,
 ) {
-  requireSuite(target, "kem", policy);
+  const targetDesc = requireSuite(target, "kem", policy);
   const snap = snapshotEnvelope(env);
-  if (snap.suite === KEM1024 && target !== KEM1024) throw new Error("Suite downgrade rejected");
+  const sourceDesc = describeSuite(snap.suite);
+  if (
+    sourceDesc?.kind === "kem" &&
+    kemCategory(targetDesc.parameterSet) < kemCategory(sourceDesc.parameterSet)
+  ) {
+    throw new Error("Suite downgrade rejected");
+  }
   const data = openHybridEnvelope(snap, sk, aad, policy);
   try {
     return sealHybridEnvelope(target, pk, data, aad, policy);

@@ -319,7 +319,7 @@ export class HybridPqKeystoreBackend implements KeystoreBackend {
       opts.writerMacKey.length < WRITER_MAC_KEY_MIN_BYTES ||
       opts.writerMacKey.length > WRITER_MAC_KEY_MAX_BYTES
     ) {
-      rejectRecord();
+      throw new Error("Invalid writer MAC key");
     }
     this.id = `hybrid-pqc:${this.suite}`;
     this.opts = {

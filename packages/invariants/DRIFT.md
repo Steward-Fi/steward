@@ -82,7 +82,7 @@ drift is real, so the gate stays red until the remodels land.
 
 ## PQC crypto agility coverage
 
-`pqc_crypto_agility.qnt` covers `packages/shared/src/pqc/{suites,envelope,signatures}.ts`
+`pqc_crypto_agility.qnt` covers `packages/shared/src/pqc/{bytes,suites,envelope,signatures}.ts`
 and `packages/vault/src/pqc-keystore.ts`. Model level 3 maps to the
 X25519 + ML-KEM-768 suite and level 5 to X25519 + ML-KEM-1024. The replay
 adapter (`src/replay/pqc-crypto-agility-adapter.ts`) runs every step through
@@ -96,10 +96,14 @@ The corpus is the three named `quint test` witnesses (`upgradeReachableTest`,
 
 Mutants killed by replay:
 
-- `pqc_ignore_retired_lifecycle`: skips only the retired-suite lifecycle check
-  while using a valid ML-KEM-1024 public key.
-- `pqc_skip_writer_auth`: accepts a validly sealed record produced by an
-  unauthorized writer key for the same recipient and context.
+- `pqc_ignore_retired_lifecycle`: runs a test-only build of
+  `packages/shared/src/pqc/envelope.ts` + `suites.ts` with only the
+  `entry.lifecycle !== "active"` check removed while holding `RETIRED_KEM_EXAMPLE`
+  and the valid ML-KEM-1024 public key fixed.
+- `pqc_skip_writer_auth`: runs a test-only build of
+  `packages/vault/src/pqc-keystore.ts` with only the constant-time writer MAC
+  check removed, keeping strict record parsing, hex validation, context AAD,
+  and envelope decryption identical to production.
 - `pqc_allow_downgrade`: rewrap re-seals without the suite downgrade check.
 - `pqc_accept_classical_half`: a hybrid signature passes when only Ed25519 verifies.
 - `pqc_legacy_fallback_always`: legacy scrypt decrypt is enabled without the migration switch.

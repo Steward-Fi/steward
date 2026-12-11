@@ -24,14 +24,15 @@ function message(s: SignatureSuite, m: Uint8Array, d: Uint8Array) {
 export function generatePqSigningKeypair(s: SignatureSuite) {
   const p = params(s).keygen();
   if (!s.startsWith("ed25519-")) return p;
-  const e = ed25519.keygen();
+  let e: ReturnType<typeof ed25519.keygen> | undefined;
   try {
+    e = ed25519.keygen();
     return {
       publicKey: concatBytes(e.publicKey, p.publicKey),
       secretKey: concatBytes(e.secretKey, p.secretKey),
     };
   } finally {
-    e.secretKey.fill(0);
+    e?.secretKey.fill(0);
     p.secretKey.fill(0);
   }
 }
