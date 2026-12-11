@@ -56,6 +56,7 @@ import {
   authenticators,
   getDb,
   LockClass,
+  LockOrderViolation,
   noteRowLock,
   type OrderedLockPlan,
   type OrderedLocks,
@@ -2416,19 +2417,27 @@ user.get("/me", async (c) => {
     if (!wallet && embeddedWalletConfig.createOnLogin !== "off") {
       const displayName = (session.address as string | undefined) ?? userId;
       const walletId = `user-wallet-${userId}`;
-      await writeUserAudit(c, {
-        tenantId: personalTenantId(userId),
-        actorType: "user",
-        actorId: userId,
-        action: "user.wallet.create_on_login.authorized",
-        resourceType: "wallet",
-        resourceId: walletId,
-        metadata: {
-          configuredTenantId: embeddedWalletConfig.tenantId,
-          configuredClientId: embeddedWalletConfig.clientId,
-          createOnLogin: embeddedWalletConfig.createOnLogin,
-        },
-      });
+      // Canonical order (#966): the authorization evidence commits as its own
+      // unit before provisioning takes the tenant parent, authority, custody
+      // and agent locks, so the request never holds the audit chain (class
+      // 10) while the vault requests the tenant parent (class 3). The
+      // completion audit below is appended after provisioning.
+      await commitPreflightAudit(
+        userAuditEvent(c, {
+          tenantId: await ensurePersonalTenant(userId, displayName),
+          actorType: "user",
+          actorId: userId,
+          action: "user.wallet.create_on_login.authorized",
+          resourceType: "wallet",
+          resourceId: walletId,
+          metadata: {
+            configuredTenantId: embeddedWalletConfig.tenantId,
+            configuredClientId: embeddedWalletConfig.clientId,
+            createOnLogin: embeddedWalletConfig.createOnLogin,
+          },
+        }),
+        { authType: c.get("authType"), userId },
+      );
       wallet = await provisionEmbeddedUserWallet(
         vault,
         userId,
@@ -2458,8 +2467,16 @@ user.get("/me", async (c) => {
     if (wallet) {
       walletInfo = { address: wallet.walletAddress, agentId: wallet.id };
     }
-  } catch {
-    // Non-fatal — wallet may not be provisioned yet
+  } catch (error) {
+    // A lock-order violation is a programming error in this request's
+    // acquisition order: surface it instead of reporting "no wallet".
+    if (error instanceof LockOrderViolation) throw error;
+    // Wallet lookup and create-on-login stay best-effort for the session
+    // bootstrap, but a failure is logged (class and code only, no raw text).
+    console.error(
+      "[user] create-on-login wallet bootstrap failed",
+      redactedThrownDiagnostics(error),
+    );
   }
 
   return c.json<
