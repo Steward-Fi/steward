@@ -1,10 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { auditQuintSpec, parseDriftHeader } from "../check-formal-vacuity";
 import { scanContent } from "../check-hygiene";
-import { evaluateVerdictsFailClosed, type GateStepSpec, runGate } from "../gate";
+import { defaultGateSpecs, evaluateVerdictsFailClosed, type GateStepSpec, runGate } from "../gate";
 
 const REPO = resolve(import.meta.dir, "../..");
 
@@ -41,6 +41,86 @@ describe("gate.ts fail-closed semantics", () => {
       expect(readdirSync(join(runsDir, "cache"))).toEqual([]);
     }));
 
+  it("records downstream results without turning vacuity failure into a pass", () =>
+    withTmp((runsDir) => {
+      const specs = defaultGateSpecs(REPO).map((spec) => {
+        const exit = spec.name === "formal-vacuity" ? 1 : (spec.expectExitCode ?? 0);
+        return {
+          ...spec,
+          inputGlobs: [],
+          requiredTool: undefined,
+          command: [
+            process.execPath,
+            "-e",
+            'console.log(process.argv[1]); console.error("diagnostic"); process.exit(Number(process.argv[2]))',
+            spec.name,
+            String(exit),
+          ],
+          env: { NODE_ENV: "test" },
+          timeoutMs: 1000,
+        };
+      });
+      const opts = { root: REPO, specs, runsDir, strictTools: true };
+      for (const noCache of [false, true]) {
+        const r = runGate({ ...opts, noCache });
+        expect(r.status).toBe("fail");
+        expect(r.failureReason).toBe("formal-vacuity: fail");
+        expect(r.missingTargets).toEqual([]);
+        expect(r.steps.map((s) => [s.name, s.status, s.exitCode])).toEqual([
+          ["hygiene", "pass", 0],
+          ["formal-vacuity", "fail", 1],
+          ["quint-check", "pass", 0],
+          ["itf-replay", "pass", 0],
+          ["itf-mutant", "pass", 1],
+          ["trace-checker", "pass", 0],
+        ]);
+        for (const s of r.steps) {
+          expect(s.stdoutTail).toBe(s.name);
+          expect(s.stderrTail).toBe("diagnostic");
+        }
+      }
+      const warm = runGate(opts);
+      expect(warm.status).toBe("fail");
+      expect(warm.steps.map((s) => s.status)).toEqual([
+        "pass",
+        "fail",
+        "cached",
+        "cached",
+        "cached",
+        "cached",
+      ]);
+    }));
+
+  it("reports a missing required downstream tool even with a warm pass cache", () =>
+    withTmp((runsDir) => {
+      const tool = "test-only-gate-tool";
+      const options = { timeoutMs: 1000, env: { NODE_ENV: "test" } };
+      const specs = [
+        step("formal-vacuity", ["false"], { ...options, continueOnFailure: true }),
+        step("quint-check", ["true"], {
+          ...options,
+          dependsOn: ["formal-vacuity"],
+          requiredTool: tool,
+          toolSearchDirs: [runsDir],
+        }),
+        step("itf-replay", ["true"], { ...options, dependsOn: ["quint-check"] }),
+      ];
+      symlinkSync(process.execPath, join(runsDir, tool));
+      const opts = { root: REPO, specs, runsDir, strictTools: true };
+      expect(runGate(opts).steps[1]?.status).toBe("pass");
+      unlinkSync(join(runsDir, tool));
+      const r = runGate(opts);
+      expect(r.status).toBe("fail");
+      expect(r.steps[1]).toMatchObject({
+        name: "quint-check",
+        status: "infra_fail",
+        exitCode: 127,
+      });
+      expect(r.failureReason).toContain("quint-check: infra_fail");
+      expect(r.failureReason).toContain("formal-vacuity: fail");
+      expect(r.missingTargets).toEqual(["itf-replay"]);
+    }));
+
   it("kills a step past its deadline with SIGKILL and reports infra_fail", () =>
     withTmp((runsDir) => {
       const specs = [step("slow", ["sleep", "5"], { timeoutMs: 300 })];
@@ -67,6 +147,42 @@ describe("gate.ts fail-closed semantics", () => {
       const r = runGate({ root: REPO, specs, runsDir });
       expect(r.status).toBe("fail");
       expect(r.missingTargets).toEqual(["b"]);
+    }));
+
+  it("stops the plan on an ordinary failure unless the spec sets continueOnFailure", () =>
+    withTmp((runsDir) => {
+      const options = { timeoutMs: 1000, env: { NODE_ENV: "test" } };
+      // Names alone grant nothing: even a step called formal-vacuity stops the
+      // plan when continueOnFailure is unset.
+      for (const failing of ["quint-check", "formal-vacuity"]) {
+        const specs = [
+          step("hygiene", ["true"], options),
+          step(failing, ["false"], options),
+          step("itf-replay", ["true"], { ...options, dependsOn: [failing] }),
+          step("trace-checker", ["true"], { ...options, dependsOn: ["itf-replay"] }),
+        ];
+        const r = runGate({ root: REPO, specs, runsDir, strictTools: true, noCache: true });
+        expect(r.status).toBe("fail");
+        expect(r.steps.map((s) => [s.name, s.status])).toEqual([
+          ["hygiene", "pass"],
+          [failing, "fail"],
+        ]);
+        expect(r.missingTargets).toEqual(["itf-replay", "trace-checker"]);
+        expect(r.failureReason).toContain(`${failing}: fail`);
+      }
+    }));
+
+  it("stops on infra_fail even when the spec sets continueOnFailure", () =>
+    withTmp((runsDir) => {
+      const specs = [
+        step("formal-vacuity", ["sleep", "5"], { timeoutMs: 300, continueOnFailure: true }),
+        step("quint-check", ["true"], { dependsOn: ["formal-vacuity"], timeoutMs: 1000 }),
+      ];
+      const r = runGate({ root: REPO, specs, runsDir, strictTools: true, noCache: true });
+      expect(r.status).toBe("fail");
+      expect(r.steps.map((s) => [s.name, s.status])).toEqual([["formal-vacuity", "infra_fail"]]);
+      expect(r.steps[0]?.timedOut).toBe(true);
+      expect(r.missingTargets).toEqual(["quint-check"]);
     }));
 
   it("honours expectExitCode (mutant runs must fail)", () =>
