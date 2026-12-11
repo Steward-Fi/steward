@@ -5284,6 +5284,9 @@ export class Vault {
     purpose?: string;
     bitcoin?: BitcoinCreateOptions;
     monero?: MoneroCreateOptions;
+    /** Runs after the wallet rows are written, on the same transaction and
+     * before commit, so completion evidence shares the rollback boundary. */
+    withinUnit?: (tx: CustodyUnitTx, wallet: WalletRowResult) => Promise<void>;
   }): Promise<WalletRowResult> {
     const { agentId, chainType, purpose } = args;
     if (
@@ -5439,6 +5442,15 @@ export class Vault {
         address,
         metadata,
         createdAt,
+      });
+      noteRowLock(tx, LockClass.childRows);
+      await args.withinUnit?.(tx, {
+        agentId,
+        chainFamily: chainType,
+        venue,
+        purpose: purpose ?? null,
+        address,
+        metadata,
       });
     });
 

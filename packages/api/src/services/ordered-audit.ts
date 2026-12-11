@@ -61,3 +61,28 @@ export function commitPreflightAudit(
     principal.userId,
   );
 }
+
+/**
+ * Run `fn` as one committed unit separate from the request transaction, with
+ * its own lock-order scope. Use this when another module (the vault) opens
+ * the transaction: `fn` calls it once and passes a `withinUnit` hook that
+ * does the child writes and appends completion evidence last, so creation
+ * and its audit share the vault's rollback boundary on every driver. On
+ * PostgreSQL the unit is an independent tenant transaction; embedded PGlite
+ * runs it inline, where the vault's own transaction is the boundary.
+ */
+export function runCommittedUnit<T>(
+  tenantId: string,
+  principal: CommittedUnitPrincipal,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const unit = () => runInLockOrderScope(fn);
+  if (embedded()) return unit();
+  return withIndependentAuthenticatedTenantDatabase(
+    tenantId,
+    principal.authType ?? "session",
+    principal.userId ?? tenantId,
+    unit,
+    principal.userId,
+  );
+}
