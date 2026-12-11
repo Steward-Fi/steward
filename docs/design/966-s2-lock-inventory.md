@@ -112,7 +112,7 @@ Callers:
 
 Stated consequence: in a single request, an unprotected agent recreated under the same id before the lock is the current target and is written to if it passes the same authorization. That is the locked-first contract; it does not pin an incarnation.
 
-### Single-request replacement: ACCEPTED locked-first semantics (Sol, 2026-12-11 16:2xZ)
+### Single-request replacement: ACCEPTED locked-first semantics (maintainers, 2026-12-11)
 
 Decision: for single-request existing-only writes the row locked by the unit is the authority. An unprotected agent that was deleted and recreated under the same id before the lock is the current target of that request; it is authorized on the locked row and written, and the request succeeds. This applies to `POST /vault/:agentId/import`, the existing-wallet branch of `POST /user/me/wallet/import/submit`, and mnemonic restore. These routes bind nothing read before the lock, and they do not read or compare the generation. Unchanged: missing under the lock is 404 or 409, protected under the lock is 403, expected-absent finding a row is 409.
 
