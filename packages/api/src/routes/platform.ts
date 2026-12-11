@@ -2164,6 +2164,12 @@ platform.delete("/tenants/:tenantId/email-config", async (c) => {
   return c.json<ApiResponse>({ ok: true });
 });
 
+const protectedAgentTenantDeletionError = {
+  ok: false,
+  code: "PROTECTED_AGENT_IMMUTABLE",
+  error: "Tenant owns a protected signer agent and cannot be deleted",
+} as const;
+
 /**
  * DELETE /tenants/:id
  * Permanently deletes a tenant and all associated agents (cascade in DB).
@@ -2302,14 +2308,7 @@ platform.delete("/tenants/:id", async (c) => {
       );
     }
     if (personalResult.status === "blocked_by_protected_agent") {
-      return c.json<ApiResponse & { code: string }>(
-        {
-          ok: false,
-          code: "PROTECTED_AGENT_IMMUTABLE",
-          error: "Tenant owns a protected signer agent and cannot be deleted",
-        },
-        403,
-      );
+      return c.json(protectedAgentTenantDeletionError, 403);
     }
     if (personalResult.status === "blocked_by_personal_membership") {
       return c.json<ApiResponse>(
@@ -2347,10 +2346,13 @@ platform.delete("/tenants/:id", async (c) => {
       if (!existing) return { status: "missing" as const };
 
       const tenantAgents = await tx
-        .select({ id: agents.id })
+        .select({ id: agents.id, isProtected: agents.isProtected })
         .from(agents)
         .where(eq(agents.tenantId, tenantId))
         .for("update");
+      if (tenantAgents.some((agent) => agent.isProtected)) {
+        return { status: "blocked_by_protected_agent" as const };
+      }
       const tenantMembers = await tx
         .select({ userId: userTenants.userId })
         .from(userTenants)
@@ -2457,6 +2459,9 @@ platform.delete("/tenants/:id", async (c) => {
 
   if (result.status === "missing") {
     return c.json<ApiResponse>({ ok: false, error: "Tenant not found" }, 404);
+  }
+  if (result.status === "blocked_by_protected_agent") {
+    return c.json(protectedAgentTenantDeletionError, 403);
   }
   if (result.status === "blocked_by_lease") {
     return c.json<ApiResponse>(

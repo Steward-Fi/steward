@@ -3,6 +3,8 @@ import {
   agents,
   auditEvents,
   closeDb,
+  encryptedChainKeys,
+  encryptedKeys,
   getDb,
   refreshTokens,
   tenants,
@@ -10,7 +12,7 @@ import {
   userTenants,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
-import { eq, sql } from "drizzle-orm";
+import { eq, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 
 const PLATFORM_KEY = "platform-tenant-create-key";
@@ -221,14 +223,19 @@ describe("platform tenant creation", () => {
     expect(remaining).toEqual([]);
   });
 
-  for (const protectedAgent of [false, true]) {
-    it(`personal deletion ${protectedAgent ? "refuses a protected" : "deletes an eligible"} agent and tenant`, async () => {
+  for (const [kind, protectedAgent] of [
+    ["personal", false],
+    ["personal", true],
+    ["ordinary", false],
+    ["ordinary", true],
+  ] as const) {
+    it(`${kind} deletion ${protectedAgent ? "refuses a protected" : "deletes an eligible"} agent and tenant`, async () => {
       const userId = crypto.randomUUID();
-      const tenantId = `personal-${userId}`;
+      const tenantId = `${kind}-${userId}`;
       const db = getDb();
       await db.transaction(async (tx) => {
         await tx.insert(users).values({ id: userId, email: `${userId}@example.test` });
-        await tx.insert(tenants).values({ id: tenantId, name: "Personal", apiKeyHash: tenantId });
+        await tx.insert(tenants).values({ id: tenantId, name: kind, apiKeyHash: tenantId });
         await tx.insert(userTenants).values({ tenantId, userId, role: "owner" });
         await tx.insert(agents).values({
           id: userId,
@@ -246,6 +253,9 @@ describe("platform tenant creation", () => {
               }
             : null,
         });
+        const key = { agentId: userId, ciphertext: "fixture", iv: "iv", tag: "tag", salt: "salt" };
+        await tx.insert(encryptedKeys).values(key);
+        await tx.insert(encryptedChainKeys).values({ ...key, chainFamily: "evm" });
         await tx.insert(refreshTokens).values({
           id: userId,
           userId,
@@ -274,11 +284,16 @@ describe("platform tenant creation", () => {
         await db.select().from(agents).where(eq(agents.tenantId, tenantId)),
         await db.select().from(userTenants).where(eq(userTenants.tenantId, tenantId)),
         await db.select().from(refreshTokens).where(eq(refreshTokens.tenantId, tenantId)),
+        await db.select().from(encryptedKeys).where(eq(encryptedKeys.agentId, userId)),
+        await db.select().from(encryptedChainKeys).where(eq(encryptedChainKeys.agentId, userId)),
       ])
         expect(rows).toHaveLength(protectedAgent ? 1 : 0);
       if (protectedAgent)
         expect(
-          await db.select().from(auditEvents).where(eq(auditEvents.resourceId, tenantId)),
+          await db
+            .select()
+            .from(auditEvents)
+            .where(or(eq(auditEvents.resourceId, tenantId), eq(auditEvents.tenantId, tenantId))),
         ).toHaveLength(0);
     });
   }
