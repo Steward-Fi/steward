@@ -558,6 +558,10 @@ SELECT format(
   :'steward_migration_role'
 ) WHERE to_regprocedure('public.steward_guard_personal_membership_delete()') IS NOT NULL \gexec
 SELECT format(
+  'ALTER FUNCTION public.steward_assign_agent_generation() OWNER TO %I',
+  :'steward_migration_role'
+) WHERE to_regprocedure('public.steward_assign_agent_generation()') IS NOT NULL \gexec
+SELECT format(
   'ALTER FUNCTION public.steward_guard_personal_invitation_write() OWNER TO %I',
   :'steward_migration_role'
 ) WHERE to_regprocedure('public.steward_guard_personal_invitation_write()') IS NOT NULL \gexec

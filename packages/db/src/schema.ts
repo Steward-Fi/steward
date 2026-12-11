@@ -483,6 +483,14 @@ export const agents = pgTable(
     // a JSON object exactly when is_protected is true.
     isProtected: boolean("is_protected").notNull().default(false),
     protectedConfig: jsonb("protected_config").$type<AgentProtectedConfig | null>(),
+    // Migration 0131. Assigned by the database from agents_generation_seq on
+    // every INSERT and every UPDATE (trigger agents_assign_generation), so it
+    // is unique per row version and never reused by a recreated row. READ
+    // ONLY for the application: a value supplied in an INSERT or UPDATE is
+    // overwritten by the trigger. Compare it; never write it.
+    generation: bigint("generation", { mode: "number" })
+      .notNull()
+      .default(sql`nextval('agents_generation_seq'::regclass)`),
     ...timestamps,
   },
   (table) => ({
