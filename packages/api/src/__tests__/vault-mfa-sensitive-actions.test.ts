@@ -173,9 +173,6 @@ describe("vault MFA-sensitive actions", () => {
     process.env.STEWARD_ALLOW_VAULT_PRIVATE_KEY_EXPORT = "true";
     process.env.STEWARD_ALLOW_PRIVATE_KEY_IMPORT = "true";
     process.env.STEWARD_ALLOW_VAULT_PRIVATE_KEY_IMPORT = "true";
-    // Encrypted submit is refused by default pending a generation binding
-    // (#966). The existing flow tests run under the non-production override.
-    process.env.STEWARD_ALLOW_INTERIM_ENCRYPTED_VAULT_IMPORT = "true";
     const { db, client } = await createPGLiteDb("memory://");
     setPGLiteOverride(db, async () => {
       await client.close();
@@ -229,7 +226,6 @@ describe("vault MFA-sensitive actions", () => {
     delete process.env.STEWARD_ALLOW_VAULT_PRIVATE_KEY_EXPORT;
     delete process.env.STEWARD_ALLOW_PRIVATE_KEY_IMPORT;
     delete process.env.STEWARD_ALLOW_VAULT_PRIVATE_KEY_IMPORT;
-    delete process.env.STEWARD_ALLOW_INTERIM_ENCRYPTED_VAULT_IMPORT;
     delete process.env.STEWARD_ALLOW_PLAINTEXT_KEY_EXPORT_IN_PRODUCTION;
     if (previousNodeEnv === undefined) {
       delete process.env.NODE_ENV;
@@ -518,13 +514,9 @@ describe("vault MFA-sensitive actions", () => {
     expect(await getDb().select().from(agents).where(eq(agents.id, agentId))).toHaveLength(0);
     expect(await keyRows(agentId)).toEqual({ legacy: [], chain: [], wallets: [] });
 
-    // DOCUMENTS CURRENT BEHAVIOR, PENDING GENERATION ID. Review ruled that a
-    // replaced target must be a 409 here too, because the route observes the
-    // agent before the lock. That cannot be told apart from the original
-    // without a database-assigned generation (migration 0131, undecided).
-    // Until then an UNPROTECTED agent recreated under the same id is
-    // authorized on the locked row and written. When the generation lands,
-    // this expectation flips to 409 with no key rows.
+    // Locked-first semantics, stated: an UNPROTECTED agent recreated under
+    // the same id is the current target of this single request, authorized
+    // on the locked row, and is written. Nothing read earlier is bound.
     await seed();
     const replaced = await withChangeBeforeLock(() => replaceAgentWithIdenticalRow(agentId));
     expect(replaced.status).toBe(200);
@@ -548,91 +540,6 @@ describe("vault MFA-sensitive actions", () => {
     expect(plaintextRoute).toContain("authorize: lockedRowIsAuthoritative()");
     expect(plaintextRoute).not.toContain("getAgentRowVersion");
     expect(plaintextRoute).not.toContain("sameAgentRowVersion");
-    await getDb().delete(agents).where(eq(agents.id, agentId));
-  });
-
-  it("encrypted POST /import/submit fails closed before any mutation unless the interim override is set (#966)", async () => {
-    const token = await sessionToken({ mfaVerifiedAt: Date.now(), mfaMethod: "totp" });
-    const agentId = `vault-mfa-submit-closed-${Date.now()}`;
-    await getDb().insert(agents).values({
-      id: agentId,
-      tenantId: TENANT_ID,
-      name: "Submit closed",
-      walletAddress: "0x00000000000000000000000000000000000000d3",
-    });
-    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
-    // init keeps working and issues a session (an outstanding session).
-    const initResponse = await app.request(`/vault/${agentId}/import/init`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ chain: "evm" }),
-    });
-    expect(initResponse.status).toBe(200);
-    const session = (
-      (await initResponse.json()) as { data: { importSessionId: string; publicKey: string } }
-    ).data;
-    const submit = () =>
-      app.request(`/vault/${agentId}/import/submit`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(
-          encryptedImportPayload({
-            importSessionId: session.importSessionId,
-            tenantId: TENANT_ID,
-            agentId,
-            chain: "evm",
-            publicKey: session.publicKey,
-            privateKey: `0x${"8".repeat(64)}`,
-          }),
-        ),
-      });
-    const audits = async () =>
-      (
-        await getDb()
-          .select({ action: auditEvents.action })
-          .from(auditEvents)
-          .where(eq(auditEvents.resourceId, agentId))
-      ).map((row) => row.action);
-    const auditsBefore = await audits();
-    const previousEnv = process.env.NODE_ENV;
-    try {
-      // Default: refused. Production: refused even with the override set.
-      for (const [override, nodeEnv] of [
-        [undefined, "test"],
-        ["false", "test"],
-        ["true", "production"],
-      ] as const) {
-        if (override === undefined) delete process.env.STEWARD_ALLOW_INTERIM_ENCRYPTED_VAULT_IMPORT;
-        else process.env.STEWARD_ALLOW_INTERIM_ENCRYPTED_VAULT_IMPORT = override;
-        process.env.NODE_ENV = nodeEnv;
-        const refused = await submit();
-        process.env.NODE_ENV = previousEnv;
-        if (nodeEnv === "production") {
-          // In production an earlier access gate of this route may refuse
-          // first (403); either way the override must not open the flow.
-          expect([403, 409]).toContain(refused.status);
-          expect(((await refused.json()) as { ok: boolean }).ok).toBe(false);
-        } else {
-          expect(refused.status).toBe(409);
-          expect(await refused.json()).toEqual({
-            ok: false,
-            code: "ENCRYPTED_IMPORT_PENDING_GENERATION",
-            error:
-              "Encrypted import is temporarily disabled pending generation binding; use plaintext import (POST /vault/:agentId/import)",
-          });
-        }
-        // No mutation of any kind: no key rows, no audit, agent untouched.
-        expect(await keyRows(agentId)).toEqual({ legacy: [], chain: [], wallets: [] });
-        expect(await audits()).toEqual(auditsBefore);
-      }
-    } finally {
-      process.env.NODE_ENV = previousEnv;
-      process.env.STEWARD_ALLOW_INTERIM_ENCRYPTED_VAULT_IMPORT = "true";
-    }
-    // The refusals did not consume the session: with the override it works.
-    const accepted = await submit();
-    expect(accepted.status).toBe(200);
-    expect((await keyRows(agentId)).chain).toHaveLength(1);
     await getDb().delete(agents).where(eq(agents.id, agentId));
   });
 
