@@ -1,9 +1,5 @@
-import { sql } from "drizzle-orm";
-import {
-  type AppendRequiredAudit,
-  type AuditTxLike,
-  withDeletionAuditedTransaction,
-} from "./audit-chain";
+import { type SQL, sql } from "drizzle-orm";
+import { type AppendRequiredAudit, withDeletionAuditedTransaction } from "./audit-chain";
 import { hasPGLiteOverride } from "./client";
 
 /**
@@ -31,6 +27,11 @@ export class LockOrderViolation extends Error {
     super(`lock order violation: class ${acquiring} requested after class ${held}`);
     this.name = "LockOrderViolation";
   }
+}
+
+/** Any drizzle transaction or database handle. */
+export interface LockTx {
+  execute(query: SQL): PromiseLike<unknown>;
 }
 
 const highestHeld = new WeakMap<object, LockClass>();
@@ -92,14 +93,14 @@ export function sortCustodyTuples<T extends CustodyTuple>(tuples: readonly T[]):
   });
 }
 
-export async function lockTenantDeletionFence(tx: AuditTxLike, tenantId: string): Promise<void> {
+export async function lockTenantDeletionFence(tx: LockTx, tenantId: string): Promise<void> {
   noteLockAcquisition(tx, LockClass.deletionFence);
   await tx.execute(sql`SELECT public.steward_lock_tenant_deletion(${tenantId})`);
 }
 
 /** Take the shared agent-authority advisory key for each agent, ascending. */
 export async function lockAgentAuthorities(
-  tx: AuditTxLike,
+  tx: LockTx,
   tenantId: string,
   agentIds: readonly string[],
 ): Promise<void> {
@@ -113,7 +114,7 @@ export async function lockAgentAuthorities(
 }
 
 export async function lockCustodyTuples(
-  tx: AuditTxLike,
+  tx: LockTx,
   tenantId: string,
   agentId: string,
   tuples: readonly CustodyTuple[],

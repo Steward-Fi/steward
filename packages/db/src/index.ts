@@ -54,6 +54,7 @@ export {
   custodyLockKey,
   LockClass,
   LockOrderViolation,
+  type LockTx,
   lockAgentAuthorities,
   lockCustodyTuples,
   lockTenantDeletionFence,

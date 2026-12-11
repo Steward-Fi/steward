@@ -53,6 +53,9 @@ import {
   auditEvents,
   authenticators,
   getDb,
+  LockClass,
+  lockAgentAuthorities,
+  noteRowLock,
   policies,
   pregeneratedWalletClaimLifecycles,
   refreshTokens,
@@ -68,6 +71,7 @@ import {
   userTenants,
   userWalletAppConsents,
   vaultSigningFreezes,
+  withOrderedAuditedTransaction,
 } from "@stwd/db";
 import { shouldUsePGLite } from "@stwd/db/pglite";
 import { PolicyEngine } from "@stwd/policy-engine";
@@ -1058,11 +1062,8 @@ async function lockUserWalletSignerAuthority(
   tenantId: string,
   agentId: string,
 ): Promise<boolean> {
-  if (!shouldUsePGLite()) {
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`steward_agent_authority_${tenantId}:${agentId}`}, 0))`,
-    );
-  }
+  await lockAgentAuthorities(tx, tenantId, [agentId]);
+  noteRowLock(tx, LockClass.agentRow);
   const [agent] = await tx
     .select({ id: agents.id })
     .from(agents)
@@ -5270,24 +5271,27 @@ user.post("/me/wallet/signers", async (c) => {
     );
   }
 
-  await writeUserAudit(c, {
-    tenantId,
-    actorType: "user",
-    actorId: userId,
-    action: "user.wallet.signer.create.authorized",
-    resourceType: "wallet",
-    resourceId: wallet.id,
-    metadata: { subjectType, subjectId, permissions, walletIndex: walletIndex.value },
-  });
-
   const credentialSecret = createUserWalletSignerSecret();
   try {
     const credentialHash = await createSignerCredentialHash(credentialSecret);
-    const mutation = await withTenantAuditedTransaction(
+    const mutation = await withOrderedAuditedTransaction(
       tenantId,
       async (txRaw, appendRequiredAudit) => {
         const tx = txRaw as ReturnType<typeof getDb>;
-        if (!(await lockUserWalletSignerAuthority(tx, tenantId, wallet.id))) {
+        // Resource locks precede the authorization audit (#966 canonical order).
+        const walletPresent = await lockUserWalletSignerAuthority(tx, tenantId, wallet.id);
+        await appendRequiredAudit(
+          userAuditEvent(c, {
+            tenantId,
+            actorType: "user",
+            actorId: userId,
+            action: "user.wallet.signer.create.authorized",
+            resourceType: "wallet",
+            resourceId: wallet.id,
+            metadata: { subjectType, subjectId, permissions, walletIndex: walletIndex.value },
+          }),
+        );
+        if (!walletPresent) {
           return { kind: "missing-wallet" as const };
         }
         const [duplicate] = await tx
@@ -5448,21 +5452,24 @@ user.delete("/me/wallet/signers/:signerId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Signer not found" }, 404);
   }
 
-  await writeUserAudit(c, {
-    tenantId,
-    actorType: "user",
-    actorId: userId,
-    action: "user.wallet.signer.revoke.authorized",
-    resourceType: "agent_signer",
-    resourceId: signerId,
-    metadata: { agentId: wallet.id, walletIndex: walletIndex.value },
-  });
-
-  const mutation = await withTenantAuditedTransaction(
+  const mutation = await withOrderedAuditedTransaction(
     tenantId,
     async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as ReturnType<typeof getDb>;
-      if (!(await lockUserWalletSignerAuthority(tx, tenantId, wallet.id))) {
+      // Resource locks precede the authorization audit (#966 canonical order).
+      const walletPresent = await lockUserWalletSignerAuthority(tx, tenantId, wallet.id);
+      await appendRequiredAudit(
+        userAuditEvent(c, {
+          tenantId,
+          actorType: "user",
+          actorId: userId,
+          action: "user.wallet.signer.revoke.authorized",
+          resourceType: "agent_signer",
+          resourceId: signerId,
+          metadata: { agentId: wallet.id, walletIndex: walletIndex.value },
+        }),
+      );
+      if (!walletPresent) {
         return { kind: "missing-wallet" as const };
       }
       const [locked] = await tx

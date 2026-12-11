@@ -4,7 +4,16 @@
  * Mount: app.route("/intents", intentRoutes)
  */
 
-import { toPersistedPolicyRule, users, userTenants } from "@stwd/db";
+import {
+  LockClass,
+  lockAgentAuthorities,
+  lockTenantDeletionFence,
+  noteRowLock,
+  toPersistedPolicyRule,
+  users,
+  userTenants,
+  withOrderedAuditedTransaction,
+} from "@stwd/db";
 import { type PolicyRule, redactedThrownDiagnostics } from "@stwd/shared";
 import { ExternalBroadcastOutcomeUnknownError } from "@stwd/vault";
 import { and, desc, eq, inArray, type SQL, sql } from "drizzle-orm";
@@ -1681,9 +1690,38 @@ async function executeQuorumUpdateIntent(row: typeof intents.$inferSelect) {
   return { handler: "quorum_update", action, quorum: toAgentKeyQuorumResponse(updated) };
 }
 
+const AUTHORITY_INTENT_TYPES = new Set([
+  "wallet_update",
+  "policy_update",
+  "policy_rule_create",
+  "policy_rule_delete",
+  "policy_rule_update",
+  "quorum_update",
+]);
+
+/** Authority mutations take the shared agent-authority key and the agent row
+ * before any child write, the same order as direct admin writers, so the later
+ * checkpoint audit on this unit never waits behind an admin that holds the
+ * agent (#966). The savepoint's locks persist until the unit commits. */
+async function lockIntentAgentAuthority(row: typeof intents.$inferSelect): Promise<void> {
+  const agentId = intentAgentId(row);
+  await db.transaction(async (txRaw) => {
+    const tx = txRaw as unknown as typeof db;
+    await lockAgentAuthorities(tx, row.tenantId, [agentId]);
+    noteRowLock(tx, LockClass.agentRow);
+    const [locked] = await tx
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.tenantId, row.tenantId)))
+      .for("update");
+    if (!locked) throw new IntentExecutionError("Agent not found", 404);
+  });
+}
+
 async function executeTypedIntent(
   row: typeof intents.$inferSelect,
 ): Promise<Record<string, unknown>> {
+  if (AUTHORITY_INTENT_TYPES.has(row.intentType)) await lockIntentAgentAuthority(row);
   if (row.intentType === "wallet_update") return executeWalletUpdateIntent(row);
   if (row.intentType === "policy_update") return executePolicyUpdateIntent(row);
   if (
@@ -1738,7 +1776,9 @@ async function reserveIntentExecution(
       executionDigest: await intentExecutionBindingDigest(recoveryBinding),
     };
 
-    const claimedId = await withTenantAuditedTransaction(
+    // Canonical order (#966): deletion fence, agent row, intent row, then the
+    // audit chain on the first append of this same handle.
+    const claimedId = await withOrderedAuditedTransaction(
       existing.tenantId,
       async (txRaw, appendRequiredAudit) => {
         const tx = txRaw as typeof db;
@@ -1746,7 +1786,8 @@ async function reserveIntentExecution(
         // parent agent. Holding a key-share lock through the reservation commit
         // prevents deletion from cascading away the non-replay fence between
         // authorization and external execution.
-        await tx.execute(sql`SELECT public.steward_lock_tenant_deletion(${existing.tenantId})`);
+        await lockTenantDeletionFence(tx, existing.tenantId);
+        noteRowLock(tx, LockClass.agentRow);
         if (current.agentId) {
           const [executionAgent] = await tx
             .select({ id: agents.id })
