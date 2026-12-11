@@ -893,6 +893,22 @@ async function lockTenantAgentForCustody(
       .orderBy(transactions.id)
       .for("update");
   }
+  // Two-request import: a valid session's generation is compared FIRST, on
+  // the row locked FOR UPDATE (no writer can change it until this unit
+  // commits, and the lock itself does not advance it). An agent that was
+  // modified or replaced after the session was issued is a generation
+  // conflict whatever it has become, including protected: protecting an
+  // agent is itself a write that advances the generation.
+  if (
+    expectedGeneration?.kind === "existing" &&
+    expectedGeneration.sessionGeneration !== undefined
+  ) {
+    const recorded = expectedGeneration.sessionGeneration;
+    if (!locked || recorded === null || locked.generation !== recorded) {
+      throw new AgentChangedError();
+    }
+  }
+  // Single-request callers supply no generation: posture decides.
   if (locked?.isProtected) {
     throw new ProtectedAgentCustodyError();
   }
@@ -903,12 +919,6 @@ async function lockTenantAgentForCustody(
     if (!locked) throw new AgentChangedError();
     // Authorization against the current row, under the row lock this
     // transaction keeps until it commits.
-    if (expectedGeneration.sessionGeneration !== undefined) {
-      // Compared on the row locked FOR UPDATE: no writer can change it until
-      // this unit commits, and the lock itself does not advance it.
-      const recorded = expectedGeneration.sessionGeneration;
-      if (recorded === null || locked.generation !== recorded) throw new AgentChangedError();
-    }
     await expectedGeneration.authorize(locked);
   }
   return locked;

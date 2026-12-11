@@ -30,7 +30,7 @@ import type {
   ExternalKeyHandleImportRequest,
   ExternalKeyHandleRegistration,
 } from "../external-key-custody";
-import { AgentChangedError, Vault } from "../vault";
+import { AgentChangedError, ProtectedAgentCustodyError, Vault } from "../vault";
 
 setDefaultTimeout(30000);
 
@@ -412,6 +412,35 @@ describe("Vault.importKey custody hardening", () => {
     const [recreatedRow] = await getDb().select().from(agents).where(eq(agents.id, agentId));
     expect({ ...recreatedRow, generation: 0 }).toEqual({ ...snapshot, generation: 0 });
     expect(recreatedRow.generation).toBeGreaterThan(recorded as number);
+    // Precedence: with a session generation the stale binding is reported
+    // even when the row has become protected; without one, posture decides.
+    await getDb()
+      .update(agents)
+      .set({
+        isProtected: true,
+        protectedConfig: {
+          version: 1,
+          pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+          officerUserIds: ["00000000-0000-4000-8000-0000000000ac"],
+          requiredApprovals: 1,
+          reviewDigestPolicy: "required",
+        },
+      })
+      .where(eq(agents.id, agentId));
+    await expect(
+      vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
+        expectedGeneration: { kind: "existing", authorize: () => {}, sessionGeneration: recorded },
+      }),
+    ).rejects.toBeInstanceOf(AgentChangedError);
+    await expect(
+      vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
+        expectedGeneration: { kind: "existing", authorize: () => {} },
+      }),
+    ).rejects.toBeInstanceOf(ProtectedAgentCustodyError);
+    await getDb()
+      .update(agents)
+      .set({ isProtected: false, protectedConfig: null })
+      .where(eq(agents.id, agentId));
     for (const sessionGeneration of [recorded, null]) {
       await expect(
         vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
@@ -447,6 +476,8 @@ describe("Vault.importKey custody hardening", () => {
     expect(
       helper.lastIndexOf("expectedGeneration.sessionGeneration !== undefined", compare),
     ).toBeGreaterThan(0);
+    // The generation compare precedes the protected refusal.
+    expect(helper.indexOf("throw new ProtectedAgentCustodyError()")).toBeGreaterThan(compare);
 
     // A single-request existing-only import is authorized on the locked row
     // and binds no generation.
@@ -488,7 +519,7 @@ describe("Vault.importKey custody hardening", () => {
     // the custody guard and the branch then use that locked row.
     const helper = source.slice(
       source.indexOf("async function lockTenantAgentForCustody("),
-      source.indexOf("async function lockTenantAgentForCustody(") + 3200,
+      source.indexOf("export function linkedTransactionsLockKey("),
     );
     const hParent = helper.indexOf('.for("key share")');
     const hAuthority = helper.indexOf("lockAgentAuthorities(");

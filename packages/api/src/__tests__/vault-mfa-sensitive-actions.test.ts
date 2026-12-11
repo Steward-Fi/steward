@@ -621,6 +621,63 @@ describe("vault MFA-sensitive actions", () => {
     const racing = await init();
     await expectConflict(await withReplacementBeforeLock(agentId, () => submit(racing)));
 
+    // Protected after init. Protecting is a write, so the session is stale:
+    // the generation conflict takes precedence over the protected refusal.
+    const protect = () =>
+      getDb()
+        .update(agents)
+        .set({
+          isProtected: true,
+          protectedConfig: {
+            version: 1,
+            pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+            officerUserIds: [crypto.randomUUID()],
+            requiredApprovals: 1,
+            reviewDigestPolicy: "required",
+          },
+        })
+        .where(eq(agents.id, agentId));
+    const unprotect = () =>
+      getDb()
+        .update(agents)
+        .set({ isProtected: false, protectedConfig: null })
+        .where(eq(agents.id, agentId));
+    // (a) protection lands before submit starts: the unlocked posture read
+    // sees a protected agent and must not pre-empt the valid session.
+    const protectedBeforeSubmit = await init();
+    await protect();
+    await expectConflict(await submit(protectedBeforeSubmit));
+    // Without a valid session the protected refusal is still the answer.
+    const noSession = await submit({
+      importSessionId: "not-a-session",
+      publicKey: stale.publicKey,
+    });
+    expect(noSession.status).toBe(403);
+    expect(((await noSession.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+    await unprotect();
+    // (b) protection lands inside submit, after its unlocked reads and before
+    // the vault lock: the locked compare runs before the posture check.
+    const protectedInsideSubmit = await init();
+    {
+      const { Vault } = await import("@stwd/vault");
+      const original = Vault.prototype.importKey;
+      let protectedInside = 0;
+      Vault.prototype.importKey = async function (...args) {
+        if (args[1] === agentId) {
+          protectedInside += 1;
+          await protect();
+        }
+        return original.apply(this, args);
+      };
+      try {
+        await expectConflict(await submit(protectedInsideSubmit));
+      } finally {
+        Vault.prototype.importKey = original;
+      }
+      expect(protectedInside).toBe(1);
+    }
+    await unprotect();
+
     // A session issued before generations existed carries none: refused.
     const legacy = await init();
     const {

@@ -13261,8 +13261,11 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  // Unlocked posture read. It must NOT pre-empt a valid session (#966): an
+  // agent protected after init has a newer generation, and the answer for a
+  // stale session is the generation conflict decided on the locked row, not
+  // this 403. It is still the answer when there is no valid session to bind.
   const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Key import");
-  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<{
     importSessionId?: unknown;
@@ -13273,9 +13276,11 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
     privateKey?: unknown;
   }>(c);
   if (!body) {
+    if (protectedBlock) return protectedBlock;
     return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
   }
   if (body.privateKey !== undefined) {
+    if (protectedBlock) return protectedBlock;
     return c.json<ApiResponse>(
       { ok: false, error: "Plaintext privateKey is not accepted by encrypted import submit" },
       400,
@@ -13284,8 +13289,10 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
 
   const session = await takeEncryptedImportSession(body.importSessionId, tenantId, agentId);
   if (typeof session === "string") {
+    if (protectedBlock) return protectedBlock;
     return c.json<ApiResponse>({ ok: false, error: session }, 400);
   }
+  // From here a valid session exists: the locked unit decides.
 
   let privateKey: string | null = null;
   try {
