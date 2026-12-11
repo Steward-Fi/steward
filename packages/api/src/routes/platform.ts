@@ -3117,6 +3117,9 @@ platform.post("/tenants/:id/agents/:agentId/token", async (c) => {
     // Ordered agent-row unit (#966): the completion audit is appended last,
     // under the agent locks, and a failed append withholds the token.
     const token = await createAgentTokenForExistingAgent(agentId, tenantId, expiresIn, scopes, {
+      // Unchanged platform policy: this route has never refused protected
+      // agents. Stated explicitly; whether it should is a separate question.
+      posture: "allow-protected",
       completion: {
         tenantId,
         actorType: "platform",

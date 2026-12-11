@@ -49,6 +49,8 @@ process.env.STEWARD_JWT_SECRET ??= ephemeralSecret();
 process.env.STEWARD_SIGNER_CREDENTIAL_PEPPER ??= ephemeralSecret();
 process.env.STEWARD_EXECUTION_AUTH_SECRET ??= `v2-lock-order-1:${ephemeralSecret()}`;
 delete process.env.STEWARD_ALLOW_DEV_SECRETS;
+// The legacy singular alias is an accepted opt-in too (packages/auth/src/jwt.ts).
+delete process.env.STEWARD_ALLOW_DEV_SECRET;
 const mountedSecrets = [
   process.env.STEWARD_JWT_SECRET,
   process.env.STEWARD_SIGNER_CREDENTIAL_PEPPER,

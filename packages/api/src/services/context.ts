@@ -171,23 +171,25 @@ export class ProtectedAgentTokenRefused extends Error {
  * append rolls the unit back and the token is never returned. Returns null
  * when the agent does not exist (the queued authorization is still recorded).
  *
- * `refuseProtected` applies the caller's posture rule to the row actually
- * locked: a caller whose endpoint forbids protected agents sets it, and a
- * protected row (including one that became protected, or replaced an
- * unprotected one, after the caller's unlocked precheck) throws
- * `ProtectedAgentTokenRefused` before anything is signed. Callers whose
- * policy does not forbid protected agents leave it unset.
+ * `posture` is REQUIRED so no caller can forget the decision. It is applied
+ * to the row actually locked:
+ *  - "refuse-protected": a protected row (including one that became
+ *    protected, or replaced an unprotected one, after the caller's unlocked
+ *    precheck) throws `ProtectedAgentTokenRefused` before anything is signed.
+ *  - "allow-protected": the caller's policy does not forbid protected agents.
  */
+export type AgentTokenMintPosture = "refuse-protected" | "allow-protected";
+
 export async function createAgentTokenForExistingAgent(
   agentId: string,
   tenantId: string,
-  expiresIn?: string,
-  scopes?: string[],
+  expiresIn: string | undefined,
+  scopes: string[] | undefined,
   evidence: {
+    posture: AgentTokenMintPosture;
     authorization?: AuditEventInput;
     completion?: AuditEventInput;
-    refuseProtected?: boolean;
-  } = {},
+  },
 ): Promise<string | null> {
   let refusedProtected = false;
   const token = await withOrderedMutation<string | null>(
@@ -200,7 +202,7 @@ export async function createAgentTokenForExistingAgent(
       await agentTokenMintUnderLockForTests?.();
       // Posture is read from the row this unit locked. The refusal RETURNS,
       // so the queued attempt evidence commits and no completion is written.
-      if (evidence.refuseProtected && locked.isProtected) {
+      if (evidence.posture === "refuse-protected" && locked.isProtected) {
         refusedProtected = true;
         return null;
       }

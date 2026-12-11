@@ -236,6 +236,8 @@ agentEnrollRoutes.post("/verify", async (c) => {
       resolvedTenant,
       ENROLL_TOKEN_TTL,
       ["agent"],
+      // Unchanged enrollment policy, stated explicitly.
+      { posture: "allow-protected" },
     );
     if (!minted) {
       return c.json<ApiResponse>({ ok: false, error: "enrollment denied" }, 401);

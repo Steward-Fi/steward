@@ -300,7 +300,11 @@ describe("agent admin mutations require human session + MFA (SEC-209)", () => {
     }
     // A missing agent mints nothing.
     const { createAgentTokenForExistingAgent } = await import("../services/context");
-    expect(await createAgentTokenForExistingAgent("no-such-agent", TENANT_ID, "1h")).toBeNull();
+    expect(
+      await createAgentTokenForExistingAgent("no-such-agent", TENANT_ID, "1h", undefined, {
+        posture: "refuse-protected",
+      }),
+    ).toBeNull();
     await getDb().delete(agents).where(eq(agents.id, mintAgentId));
   });
 
@@ -362,12 +366,21 @@ describe("agent admin mutations require human session + MFA (SEC-209)", () => {
         .where(and(eq(auditEvents.tenantId, TENANT_ID), eq(auditEvents.resourceId, agentId)))
     ).map((row) => row.action);
     expect(actions).toEqual(["agent.token.create.authorized"]);
-    // The service default is unchanged for callers that do not forbid
-    // protected agents (enrollment policy is not altered).
-    const { createAgentTokenForExistingAgent } = await import("../services/context");
-    expect(typeof (await createAgentTokenForExistingAgent(agentId, TENANT_ID, "1h"))).toBe(
-      "string",
+    // The posture is an explicit, required choice per caller: enrollment
+    // and platform pass allow-protected (their policy is not altered).
+    const { createAgentTokenForExistingAgent, ProtectedAgentTokenRefused } = await import(
+      "../services/context"
     );
+    expect(
+      typeof (await createAgentTokenForExistingAgent(agentId, TENANT_ID, "1h", undefined, {
+        posture: "allow-protected",
+      })),
+    ).toBe("string");
+    await expect(
+      createAgentTokenForExistingAgent(agentId, TENANT_ID, "1h", undefined, {
+        posture: "refuse-protected",
+      }),
+    ).rejects.toBeInstanceOf(ProtectedAgentTokenRefused);
     await getDb().delete(agents).where(eq(agents.id, agentId));
   });
 

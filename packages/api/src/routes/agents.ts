@@ -1732,9 +1732,9 @@ agentRoutes.post("/:agentId/token", async (c) => {
     const token = await createAgentTokenForExistingAgent(agentId, tenantId, expiresIn, scopes, {
       authorization: tokenEvent("agent.token.create.authorized"),
       completion: tokenEvent("agent.token.create"),
-      // This endpoint forbids protected agents: enforce it on the locked row,
+      // This endpoint forbids protected agents: enforced on the locked row,
       // not only in the unlocked precheck above (#966).
-      refuseProtected: true,
+      posture: "refuse-protected",
     });
     if (!token) {
       return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
