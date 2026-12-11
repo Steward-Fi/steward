@@ -6,6 +6,7 @@ import {
   agentKeyQuorums,
   agentSigners,
   agents,
+  auditEvents,
   closeDb,
   getDb,
   intents,
@@ -603,6 +604,73 @@ describe("generic intents API", () => {
       body: "{}",
     });
     expect(executeCanceled.status).toBe(409);
+  });
+
+  it("refuses an authorized policy intent on a protected agent at execution under the row lock (#966)", async () => {
+    const protectedAgentId = `intents-protected-${Date.now()}`;
+    await getDb().insert(agents).values({
+      id: protectedAgentId,
+      tenantId: TENANT_ID,
+      name: "Protected intent target",
+      walletAddress: "0x00000000000000000000000000000000000000aa",
+    });
+    const created = await adminApp.request("/intents", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        intentType: "policy_update",
+        agentId: protectedAgentId,
+        payload: {
+          policies: [
+            { id: "protected-intent-rule", type: "spending-limit", enabled: true, config: {} },
+          ],
+        },
+      }),
+    });
+    expect(created.status).toBe(201);
+    const intentId = ((await created.json()) as { data: { id: string } }).data.id;
+    expect(
+      (
+        await otherAdminApp.request(`/intents/${intentId}/authorize`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(200);
+    // Protection lands after authorization; the executor's locked-row check refuses.
+    await getDb()
+      .update(agents)
+      .set({
+        isProtected: true,
+        protectedConfig: {
+          version: 1,
+          pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+          officerUserIds: [crypto.randomUUID()],
+          requiredApprovals: 1,
+          reviewDigestPolicy: "required",
+        },
+      })
+      .where(eq(agents.id, protectedAgentId));
+    const executed = await otherAdminApp.request(`/intents/${intentId}/execute`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(executed.status).not.toBe(200);
+    expect(
+      await getDb().select().from(policies).where(eq(policies.agentId, protectedAgentId)),
+    ).toEqual([]);
+    const [intent] = await getDb().select().from(intents).where(eq(intents.id, intentId));
+    expect(intent?.status).not.toBe("executed");
+    expect(
+      (
+        await getDb()
+          .select({ action: auditEvents.action })
+          .from(auditEvents)
+          .where(eq(auditEvents.resourceId, intentId))
+      ).map((row) => row.action),
+    ).not.toContain("intent.execution.checkpointed");
   });
 
   it("executes typed policy and quorum mutation intents", async () => {
