@@ -312,18 +312,11 @@ export function evaluateVerdictsFailClosed(
       reason: `duplicate steps: ${duplicateTargets.join(",")}`,
     };
   }
-  if (missingTargets.length > 0) {
-    return {
-      passed: false,
-      missingTargets,
-      duplicateTargets,
-      reason: `missing targets: ${missingTargets.join(",")}`,
-    };
-  }
+  const problems: string[] = [];
+  if (missingTargets.length > 0) problems.push(`missing targets: ${missingTargets.join(",")}`);
   for (const name of expectedTargets) {
     const step = byName.get(name);
-    if (!step)
-      return { passed: false, missingTargets, duplicateTargets, reason: `missing ${name}` };
+    if (!step) continue; // already counted in missingTargets
     if (step.status === "pass" || step.status === "cached") continue;
     if (
       step.status === "skipped_tool_missing" &&
@@ -331,9 +324,14 @@ export function evaluateVerdictsFailClosed(
     ) {
       continue;
     }
-    return { passed: false, missingTargets, duplicateTargets, reason: `${name}: ${step.status}` };
+    problems.push(`${name}: ${step.status}`);
   }
-  return { passed: true, missingTargets, duplicateTargets, reason: null };
+  return {
+    passed: problems.length === 0,
+    missingTargets,
+    duplicateTargets,
+    reason: problems.join("; ") || null,
+  };
 }
 
 export interface RunGateOptions {
@@ -395,13 +393,23 @@ export function runGate(options: RunGateOptions): GateReceipt {
       stepHashes,
     );
     stepHashes[spec.name] = inputHash;
-    const upstreamFailed = spec.dependsOn.some((d) => {
-      const s = steps.find((x) => x.name === d);
-      return (
-        !s || (s.status !== "pass" && s.status !== "cached" && s.status !== "skipped_tool_missing")
-      );
-    });
-    if (upstreamFailed) break; // remaining targets are reported as missing (fail closed)
+    const toolDirs = spec.toolSearchDirs ?? [];
+    if (spec.requiredTool && !resolveTool(spec.requiredTool, toolDirs)) {
+      const required = spec.strictRequired ?? true;
+      const msg = `required tool '${spec.requiredTool}' not found`;
+      if (strictTools && required) {
+        steps.push(
+          receiptFor(spec, inputHash, {
+            status: "infra_fail",
+            exitCode: 127,
+            stderrTail: `${msg} (--strict-tools)`,
+          }),
+        );
+        break;
+      }
+      steps.push(receiptFor(spec, inputHash, { status: "skipped_tool_missing", stderrTail: msg }));
+      continue;
+    }
 
     const cacheFile = join(cacheDir, `${spec.name}-${inputHash}.json`);
     const cacheable = spec.cacheable ?? true;
@@ -424,24 +432,6 @@ export function runGate(options: RunGateOptions): GateReceipt {
 
     const stepStart = Date.now();
     const cmd = [...spec.command];
-    const toolDirs = spec.toolSearchDirs ?? [];
-    if (spec.requiredTool && !resolveTool(spec.requiredTool, toolDirs)) {
-      const required = spec.strictRequired ?? true;
-      const msg = `required tool '${spec.requiredTool}' not found`;
-      if (strictTools && required) {
-        steps.push(
-          receiptFor(spec, inputHash, {
-            status: "infra_fail",
-            exitCode: 127,
-            stderrTail: `${msg} (--strict-tools)`,
-          }),
-        );
-        break;
-      }
-      steps.push(receiptFor(spec, inputHash, { status: "skipped_tool_missing", stderrTail: msg }));
-      continue;
-    }
-
     const timeoutMs = spec.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
     const res = Bun.spawnSync(cmd, {
       cwd: spec.cwd ? join(root, spec.cwd) : root,
@@ -511,7 +501,10 @@ export function runGate(options: RunGateOptions): GateReceipt {
         stderrTail: tail(stderrText),
       }),
     );
-    break;
+    // Vacuity supplies diagnostics, not artifacts: quint-check includes it in
+    // the plan and digest but can run on the same sources even if it finds drift.
+    // All other failures (including infrastructure failures above) stop the plan.
+    if (spec.name !== "formal-vacuity") break;
   }
 
   const verdict = evaluateVerdictsFailClosed(
