@@ -94,13 +94,13 @@ import {
 } from "@stwd/shared";
 import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import {
-  agentIncarnationOf,
   applyUserWalletDefaults,
   buildUserWalletDefaultPolicies,
   generateMnemonic,
   getUserWallet,
   isNonExportableUserWallet,
   isValidMnemonic,
+  linkedTransactionsLockKey,
   normalizeUserWalletIndex,
   provisionRecoverableUserWallet,
   provisionUserWallet,
@@ -4602,6 +4602,19 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
           and(eq(agents.id, activeLifecycle.sourceAgentId), eq(agents.tenantId, sourceTenantId)),
         )
         .for("update");
+      // Retiring the source agent cascades to its linked transactions (class
+      // 8): lock them in id order now, before any lifecycle or freeze child.
+      noteRowLock(
+        tx,
+        LockClass.linkedTransaction,
+        linkedTransactionsLockKey(activeLifecycle.sourceAgentId),
+      );
+      await tx
+        .select({ id: transactions.id })
+        .from(transactions)
+        .where(eq(transactions.agentId, activeLifecycle.sourceAgentId))
+        .orderBy(transactions.id)
+        .for("update");
     };
     const advance = async (
       updates: Partial<typeof pregeneratedWalletClaimLifecycles.$inferInsert>,
@@ -6463,11 +6476,11 @@ user.post("/me/wallet/import/submit", async (c) => {
       privateKey,
       importSession.chain,
       {
-        // Existing: bound to the incarnation read above. Absent: the import
-        // was authorized as a creation and refuses if a row has appeared.
-        expectedGeneration: existingWallet
-          ? { kind: "existing", incarnation: agentIncarnationOf(existingWallet) }
-          : { kind: "absent" },
+        // Existing: authorized on the current row under the vault's retained
+        // lock; the wallet id is derived from the session user, so the row
+        // only has to exist and be unprotected. Absent: the import was
+        // authorized as a creation and refuses if a row has appeared.
+        expectedGeneration: existingWallet ? { kind: "existing" } : { kind: "absent" },
         withinUnit: async (tx, outcome) => {
           await applyUserWalletDefaults(userId, tenantId, importSession.walletIndex, tx);
           await appendRequiredAuditOnTransaction(

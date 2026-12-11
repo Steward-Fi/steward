@@ -741,54 +741,30 @@ async function acquireCustodySigningConnectionSlot(): Promise<() => void> {
  */
 type VaultDb = ReturnType<typeof getDb>;
 
-/**
- * Identity of one agent incarnation, read from the row. The agents table has
- * no generation column, so the incarnation is the creation instant together
- * with the custody identity written at creation (the wallet address derived
- * from the key material) and the platform binding. A deleted and recreated
- * agent draws fresh key material, so it cannot present the same tuple even
- * when both rows were created within one millisecond.
- */
-export interface AgentIncarnation {
-  createdAt: Date;
-  walletAddress: string;
-  platformId: string | null;
-}
-
-export function agentIncarnationOf(row: {
-  createdAt: Date;
-  walletAddress: string;
-  platformId?: string | null;
-}): AgentIncarnation {
-  return {
-    createdAt: row.createdAt,
-    walletAddress: row.walletAddress,
-    platformId: row.platformId ?? null,
-  };
-}
-
-function sameAgentIncarnation(
-  locked: { createdAt: Date; walletAddress: string; platformId: string | null },
-  expected: AgentIncarnation,
-): boolean {
-  return (
-    locked.createdAt.getTime() === expected.createdAt.getTime() &&
-    locked.walletAddress.toLowerCase() === expected.walletAddress.toLowerCase() &&
-    (locked.platformId ?? null) === (expected.platformId ?? null)
-  );
-}
+/** The current agent row, read FOR UPDATE inside the custody unit. */
+export type LockedCustodyAgent = typeof agents.$inferSelect;
 
 /**
- * What the caller authorized, verified on the row locked FOR UPDATE and held
- * to the end of the unit:
- *  - `existing`: the locked row must be exactly this incarnation; a missing
- *    or replaced row is a conflict, never a create.
- *  - `absent`: the caller authorized a creation; if a row has appeared the
+ * What the caller authorized. The agents table has no incarnation id, so an
+ * existing-only write does NOT try to recognize "the row I read earlier" by
+ * comparing fields: any such tuple can be reproduced by a replacement (the
+ * same supplied key material and the same creation millisecond). Instead the
+ * decision is made on the CURRENT row, under the lock that is then retained
+ * without interruption until the unit commits:
+ *  - `existing`: the row must exist now. `authorize` runs against the locked
+ *    row before any write and throws to refuse; everything the caller needs
+ *    to be true of the agent it is writing to is checked there, so a row
+ *    replaced since the caller's earlier read is either authorized in its
+ *    own right or refused. A missing row is a conflict, never a create.
+ *  - `absent`: the caller authorized a creation; if a row exists now the
  *    write is refused instead of overwriting it.
  * Omitting the expectation is the unrestricted upsert of internal callers.
  */
 export type ExpectedAgentGeneration =
-  | { kind: "existing"; incarnation: AgentIncarnation }
+  | {
+      kind: "existing";
+      authorize?: (current: LockedCustodyAgent) => void | Promise<void>;
+    }
   | { kind: "absent" };
 
 /** Transaction handle of a vault custody unit (a drizzle transaction). */
@@ -863,19 +839,37 @@ async function lockTenantAgentForCustody(
       .for("update");
     if (row.target) locked = current;
   }
+  // The additional agents are rows this outer transaction will retire; their
+  // deletion cascades to their linked transactions (class 8), so those are
+  // locked here, in id order, before any child row of this unit.
+  for (const row of rowSet) {
+    if (row.target) continue;
+    noteRowLock(tx, LockClass.linkedTransaction, linkedTransactionsLockKey(row.agentId));
+    await tx
+      .select({ id: transactions.id })
+      .from(transactions)
+      .where(eq(transactions.agentId, row.agentId))
+      .orderBy(transactions.id)
+      .for("update");
+  }
   if (locked?.isProtected) {
     throw new Error("Protected agent custody cannot be changed");
   }
   if (expectedGeneration?.kind === "absent" && locked) {
     throw new Error("Agent changed concurrently; retry the operation");
   }
-  if (
-    expectedGeneration?.kind === "existing" &&
-    (!locked || !sameAgentIncarnation(locked, expectedGeneration.incarnation))
-  ) {
-    throw new Error("Agent changed concurrently; retry the operation");
+  if (expectedGeneration?.kind === "existing") {
+    if (!locked) throw new Error("Agent changed concurrently; retry the operation");
+    // Authorization against the current row, under the row lock this
+    // transaction keeps until it commits.
+    await expectedGeneration.authorize?.(locked);
   }
   return locked;
+}
+
+/** Checker key for "the linked transactions of this agent are locked". */
+export function linkedTransactionsLockKey(agentId: string): string {
+  return `linked-transactions:${agentId}`;
 }
 
 /** One vault custody unit. When it is a savepoint of a request transaction
@@ -1768,18 +1762,28 @@ export class Vault {
           { chainFamily: "evm", venue: null },
           { chainFamily: "solana", venue: null },
         ],
-        { kind: "existing", incarnation: agentIncarnationOf(existingAgent) },
+        {
+          kind: "existing",
+          // Authorize the restore on the row as it is NOW: recoverable type,
+          // the EVM identity this mnemonic derives, and the platform binding
+          // the caller asserted. Nothing is compared with the earlier read.
+          authorize: (current) => {
+            if ((current.walletType ?? "agent") !== expectedType) {
+              throw new Error(
+                "Existing wallet is not mnemonic-recoverable; refusing unsafe restore",
+              );
+            }
+            // EVM addresses are case-insensitive hex; this is the EVM identity.
+            if (current.walletAddress.toLowerCase() !== material.evmAddress.toLowerCase()) {
+              throw new Error("Mnemonic does not match the existing wallet identity");
+            }
+            if (options.platformId !== undefined && current.platformId !== options.platformId) {
+              throw new Error("Agent changed concurrently; retry the restore");
+            }
+          },
+        },
       );
       if (!lockedAgent) throw new Error("Agent changed concurrently; retry the restore");
-      if (
-        (lockedAgent.walletType ?? "agent") !== walletType ||
-        lockedAgent.walletAddress.toLowerCase() !== material.evmAddress.toLowerCase() ||
-        lockedAgent.platformId !== existingAgent.platformId ||
-        lockedAgent.ownerUserId !== existingAgent.ownerUserId ||
-        lockedAgent.createdAt.getTime() !== existingAgent.createdAt.getTime()
-      ) {
-        throw new Error("Agent changed concurrently; retry the restore");
-      }
       noteRowLock(tx, LockClass.childRows);
       const lockedWallets = await tx
         .select({

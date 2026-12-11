@@ -367,9 +367,7 @@ describe("Vault.importKey custody hardening", () => {
     const hCustody = helper.indexOf("lockCustodyTuples(");
     const hRow = helper.indexOf('.for("update")');
     const hProtected = helper.indexOf("locked?.isProtected");
-    const hGeneration = helper.indexOf(
-      "sameAgentIncarnation(locked, expectedGeneration.incarnation)",
-    );
+    const hGeneration = helper.indexOf("expectedGeneration.authorize?.(locked)");
     expect(hParent).toBeGreaterThan(0);
     expect(hAuthority).toBeGreaterThan(hParent);
     expect(hCustody).toBeGreaterThan(hAuthority);

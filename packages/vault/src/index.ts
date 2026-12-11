@@ -423,8 +423,6 @@ export type {
   VaultConfig,
 } from "./vault";
 export {
-  type AgentIncarnation,
-  agentIncarnationOf,
   BackendBindingMismatchError,
   type CustodyUnitOptions,
   type CustodyUnitOutcome,
@@ -432,6 +430,8 @@ export {
   custodyTransitionLockKey,
   type ExpectedAgentGeneration,
   externalCustodyIdentityDigest,
+  type LockedCustodyAgent,
+  linkedTransactionsLockKey,
   SolanaRecoveryOwnershipLostError,
   SUPPORTED_EVM_CHAIN_IDS,
   Vault,

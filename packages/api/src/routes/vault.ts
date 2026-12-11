@@ -38,7 +38,6 @@ import {
   toCaip2,
 } from "@stwd/shared";
 import {
-  agentIncarnationOf,
   assertMoneroAddress,
   assertPinnedAdminForChain,
   assertSolanaPriorityFeeWithinCap,
@@ -13301,7 +13300,10 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
     // completion audit share the vault's ordered unit, and the import is
     // existing-only for the generation this request authorized (#966).
     const result = await vault.importKey(tenantId, agentId, privateKey, session.chain, {
-      expectedGeneration: { kind: "existing", incarnation: agentIncarnationOf(agent) },
+      // Existing-only: the vault requires the row under its retained lock
+      // and refuses a protected one; this route authorizes nothing else
+      // about the agent, so no field of the earlier read is compared.
+      expectedGeneration: { kind: "existing" },
       withinUnit: (tx, outcome) =>
         appendRequiredAuditOnTransaction(tx, {
           tenantId,
@@ -13422,7 +13424,10 @@ vaultRoutes.post("/:agentId/import", async (c) => {
     // completion audit share the vault's ordered unit, and the import is
     // existing-only for the generation this request authorized (#966).
     const result = await vault.importKey(tenantId, agentId, body.privateKey, body.chain, {
-      expectedGeneration: { kind: "existing", incarnation: agentIncarnationOf(agent) },
+      // Existing-only: the vault requires the row under its retained lock
+      // and refuses a protected one; this route authorizes nothing else
+      // about the agent, so no field of the earlier read is compared.
+      expectedGeneration: { kind: "existing" },
       withinUnit: (tx, outcome) =>
         appendRequiredAuditOnTransaction(tx, {
           tenantId,
