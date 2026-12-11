@@ -56,7 +56,7 @@ let outboxWatermark = 0;
  * reads committed rows, so a rolled-back enclosing transaction emits nothing.
  * The mock therefore writes to a test outbox on the SAME transaction, and a
  * webhook counts as emitted only once its row is committed. `dispatchWebhook`
- * is immediate, so its rows commit at once.
+ * is immediate and is recorded separately (see `immediateDispatches`).
  */
 async function recordOutbox(
   executor: { execute: (query: ReturnType<typeof sql>) => Promise<unknown> },
@@ -72,6 +72,7 @@ async function recordOutbox(
 }
 
 function resetEmittedWebhooks(): Promise<void> {
+  immediateDispatches = [];
   return getDb()
     .execute(sql`select coalesce(max(seq), 0)::int as seq from test_intent_webhook_outbox`)
     .then((result) => {
@@ -108,9 +109,24 @@ async function emittedWebhooks(): Promise<WebhookCall[]> {
   }));
 }
 
+/** Immediate (non-transactional) dispatches, recorded synchronously in memory
+ * so a request rollback cannot hide one. A success event must never take
+ * this path: it is emitted only through the committed outbox. */
+let immediateDispatches: string[] = [];
+const SUCCESS_EVENT_TYPES = new Set([
+  "wallet_action.transfer.succeeded",
+  "wallet_action.send_calls.succeeded",
+  "intent.executed",
+]);
+function immediateSuccessDispatches(): string[] {
+  return immediateDispatches.filter((type) => SUCCESS_EVENT_TYPES.has(type));
+}
+
 const dispatchWebhookMock = mock(
-  (tenantId: string, _agentId: string, type: string, payload: Record<string, unknown>) =>
-    recordOutbox(getDb() as never, tenantId, type, payload),
+  (_tenantId: string, _agentId: string, type: string, _payload: Record<string, unknown>) => {
+    immediateDispatches.push(type);
+    return Promise.resolve();
+  },
 );
 const enqueueWebhookMock = mock(
   async (
@@ -326,6 +342,7 @@ describe("intent finalization webhook hardening", () => {
         },
       });
       expect(await emittedWebhooks()).toHaveLength(0);
+      expect(immediateSuccessDispatches()).toEqual([]);
       const completionAudits = await getDb()
         .select()
         .from(auditEvents)
@@ -349,6 +366,7 @@ describe("intent finalization webhook hardening", () => {
       true,
       true,
     ]);
+    expect(immediateSuccessDispatches()).toEqual([]);
   });
 
   for (const kind of ["transfer", "send_calls"] as const) {
@@ -366,11 +384,13 @@ describe("intent finalization webhook hardening", () => {
       expect(await Promise.all((await emittedWebhooks()).map((call) => call.auditVisible))).toEqual(
         [true, true],
       );
+      expect(immediateSuccessDispatches()).toEqual([]);
 
       await resetEmittedWebhooks();
       const replay = await executeIntent(id);
       expect(replay.status).toBe(409);
       expect(await emittedWebhooks()).toHaveLength(0);
+      expect(immediateSuccessDispatches()).toEqual([]);
     });
   }
 
@@ -384,6 +404,7 @@ describe("intent finalization webhook hardening", () => {
       "wallet_action.transfer.succeeded",
       "intent.executed",
     ]);
+    expect(immediateSuccessDispatches()).toEqual([]);
     const completionAudits = await getDb()
       .select()
       .from(auditEvents)
