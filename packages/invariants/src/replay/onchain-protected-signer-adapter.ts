@@ -29,6 +29,7 @@ import {
 export const SIGNER_MUTANTS = [
   "signer_count_duplicate_person",
   "signer_ignore_digest",
+  "signer_trust_vote_length",
   "signer_allow_proposer",
   "signer_double_claim",
   "signer_remint_permit",
@@ -42,7 +43,8 @@ const userId = (n: number) => `officer-${n}`;
 const addr = (n: number) => `0x${n.toString(16).padStart(40, "0")}`;
 const time = new Date(0);
 function readVotes(v: ItfValue | undefined) {
-  return [...asSet(v, "votes")].map((item) => {
+  if (!Array.isArray(v)) throw new Error("Expected vote list");
+  return v.map((item) => {
     const rec = asRecord(item, "vote");
     return { user: asInt(rec.user, "user"), digest: asInt(rec.digest, "digest") };
   });
@@ -106,11 +108,15 @@ class ClaimAttempt {
   }
 
   vote(op: string, actor: number, supplied: number): string {
-    if (
-      this.tx !== "pending" ||
-      ((this.queue !== "pending" || this.consumed) &&
-        !(this.mutant === "signer_double_claim" && this.consumed))
-    )
+    const user = userId(Math.floor(actor / 2));
+    // Simulate a distinct final voter using a stale pending CAS predicate.
+    // An already recorded voter does not constitute a second CAS contender.
+    const staleCAS =
+      this.mutant === "signer_double_claim" &&
+      this.consumed &&
+      op === "vote" &&
+      !this.votes.some((v) => v.userId === user);
+    if (this.tx !== "pending" || (!staleCAS && (this.queue !== "pending" || this.consumed)))
       return "closed";
     if (!this.config) return "PROTECTED_CONFIG_INVALID";
     if (op === "foreignTenant") return "unlinked";
@@ -122,7 +128,6 @@ class ClaimAttempt {
     }
     if (this.review(op === "changedPayload" ? 2 : 1) !== this.digest)
       return "locked_digest_mismatch";
-    const user = userId(Math.floor(actor / 2));
     const proposer = this.mutant === "signer_allow_proposer" ? null : this.maker;
     // Model the identity bug at the real evaluator seam: an existing credential
     // of this same human is treated as a separately configured officer.
@@ -142,10 +147,13 @@ class ClaimAttempt {
       now: time,
     });
     if (!result.ok) return result.code;
+    const binding = countBindingOfficerApprovals(config, result.approvals, this.digest, proposer);
+    if (binding >= config.requiredApprovals !== result.satisfied)
+      throw new Error("inconsistent production vote result");
     const quorum =
-      countBindingOfficerApprovals(config, result.approvals, this.digest, proposer) >=
-      config.requiredApprovals;
-    if (quorum !== result.satisfied) throw new Error("inconsistent production vote result");
+      this.mutant === "signer_trust_vote_length"
+        ? result.approvals.length >= config.requiredApprovals
+        : result.satisfied;
     if (op === "abortVote") return "rollback";
     if (quorum && !this.separated) return "no_top_level_commit";
     this.votes = result.approvals;
@@ -160,6 +168,12 @@ class ClaimAttempt {
 
   effect(op: string, actor: number): string {
     switch (op) {
+      case "crash":
+        if (this.permit === actor) this.permit = -1;
+        if (this.prepared === actor) this.prepared = -1;
+        return "worker_gone";
+      case "rollbackRequest":
+        return "request_rolled_back";
       case "recoverById":
       case "directTx":
       case "typedData":
@@ -216,17 +230,15 @@ function compare(trace: ItfTrace, state: ItfState, sut: ClaimAttempt) {
       );
   };
   const row = asRecord(state.vars.row, "row");
-  eq("verdict", asStr(state.vars.verdict, "verdict"), sut.verdict);
   eq("queue", asStr(row.queue, "queue"), sut.queue);
   eq("tx", asStr(row.tx, "tx"), sut.tx);
   eq("consumed", asBool(row.consumed, "consumed"), sut.consumed);
-  for (const field of ["permit", "prepared", "claims", "uses", "calls"] as const)
+  for (const field of ["claims", "permit", "prepared", "uses", "calls"] as const)
     eq(field, asInt(state.vars[field], field), sut[field]);
-  const model = readVotes(row.votes)
-    .map((v) => `${userId(v.user)}:${sut.review(v.digest)}`)
-    .sort();
-  const actual = sut.votes.map((v) => `${v.userId}:${v.reviewDigest}`).sort();
+  const model = readVotes(row.votes).map((v) => `${userId(v.user)}:${sut.review(v.digest)}`);
+  const actual = sut.votes.map((v) => `${v.userId}:${v.reviewDigest}`);
   eq("votes", JSON.stringify(model), JSON.stringify(actual));
+  eq("verdict", asStr(state.vars.verdict, "verdict"), sut.verdict);
 }
 
 export function replaySigner(traces: readonly ItfTrace[], mutant: SignerMutant) {

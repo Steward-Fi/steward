@@ -1,6 +1,6 @@
-# Open model drift at 9dddb4f3
+# Open model drift
 
-The following models still have their old freshness headers intentionally. Passing
+The following models intentionally remain flagged. Passing
 Quint simulations or replaying the existing adapters does not resolve these differences.
 
 - **Protected signing (slice 3 target):** The model now checks configured
@@ -267,3 +267,15 @@ remodel item, listed below.
   and `releaseSpend`) on PGlite instead of only `checkOrderAllowed`. Add
   mutants for an unknown outcome that releases spend, a missing post-submit
   revoke re-check, and a fence that ignores expiry.
+
+## Slice 3 model-first baseline at 68a05dbe
+
+The standalone checker in this checkout reports seven file-level findings at
+`68a05dbe`, including the shallow-history entries above. The remodel still
+reports seven: two auth, three signer, two trading. Within signer coverage,
+`local-evm-broadcast.ts` leaves and `vault/src/vault.ts` enters. The pure
+signer source has not changed since its introduction at `68e6ae4f`.
+The route, governed vault and raw vault still flag drift. The reference replay
+is not evidence of PG visibility, restricted-role permissions, lock ordering,
+atomic nonce/audit writes, raw key snapshotting, or provider behavior. Replace
+it and run the design's named PG integration schedules before certifying parity.

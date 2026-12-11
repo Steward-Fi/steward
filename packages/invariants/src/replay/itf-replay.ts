@@ -9,7 +9,6 @@
  * - `policy_approval_lifecycle.qnt`  -> `@stwd/policy-engine` (`PolicyEngine`)
  * - `trading_session_policy.qnt`     -> `@stwd/trade-sessions` (`checkOrderAllowed`)
  * - `credential_proxy_capability.qnt` -> `@stwd/proxy` + `@stwd/plugin-capabilities` (in-memory PGLite)
- *
  * - `onchain_protected_signer.qnt` -> real pure signer rules + slice 3 claim reference
  *
  * State and verdict parity is asserted after EVERY transition.
@@ -310,6 +309,8 @@ export async function replayCorpus(
         "below_threshold",
         "claimed",
         "committed_without_ack",
+        "worker_gone",
+        "request_rolled_back",
         "failed",
         "signed",
         "dispatched",
