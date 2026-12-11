@@ -94,6 +94,7 @@ import {
 } from "@stwd/shared";
 import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import {
+  AgentChangedError,
   applyUserWalletDefaults,
   buildUserWalletDefaultPolicies,
   generateMnemonic,
@@ -105,6 +106,7 @@ import {
   provisionRecoverableUserWallet,
   provisionUserWallet,
   restoreRecoverableUserWallet,
+  sameAgentRowVersion,
   Vault,
 } from "@stwd/vault";
 import bs58 from "bs58";
@@ -6443,6 +6445,9 @@ user.post("/me/wallet/import/submit", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: msg }, 400);
   }
 
+  // Row version first (#966): the existing-or-absent decision below and the
+  // locked authorization in the vault unit are bound to it.
+  const existingWalletVersion = await vault.getAgentRowVersion(tenantId, importSession.agentId);
   const existingWallet = await getUserWallet(vault, userId, tenantId, importSession.walletIndex);
 
   try {
@@ -6476,11 +6481,13 @@ user.post("/me/wallet/import/submit", async (c) => {
       privateKey,
       importSession.chain,
       {
-        // Existing: authorized on the current row under the vault's retained
-        // lock; the wallet id is derived from the session user, so the row
-        // only has to exist and be unprotected. Absent: the import was
-        // authorized as a creation and refuses if a row has appeared.
-        expectedGeneration: existingWallet ? { kind: "existing" } : { kind: "absent" },
+        // Existing: the row locked by the vault must be the exact row version
+        // read above; a replaced or modified wallet is a conflict. Absent:
+        // the import was authorized as a creation and refuses if a row has
+        // appeared.
+        expectedGeneration: existingWallet
+          ? { kind: "existing", authorize: sameAgentRowVersion(existingWalletVersion) }
+          : { kind: "absent" },
         withinUnit: async (tx, outcome) => {
           await applyUserWalletDefaults(userId, tenantId, importSession.walletIndex, tx);
           await appendRequiredAuditOnTransaction(
@@ -6544,6 +6551,12 @@ user.post("/me/wallet/import/submit", async (c) => {
       },
     });
   } catch (e) {
+    if (e instanceof AgentChangedError) {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Wallet changed concurrently; restart the import" },
+        409,
+      );
+    }
     console.error(
       `[UserWallet] encrypted import failed for user "${userId}"`,
       redactedThrownDiagnostics(e),

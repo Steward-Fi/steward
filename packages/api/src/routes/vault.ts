@@ -38,6 +38,7 @@ import {
   toCaip2,
 } from "@stwd/shared";
 import {
+  AgentChangedError,
   assertMoneroAddress,
   assertPinnedAdminForChain,
   assertSolanaPriorityFeeWithinCap,
@@ -75,6 +76,7 @@ import {
   resolveSolanaLookupTables,
   SolanaBroadcastNotSubmittedError,
   SolanaRecoveryOwnershipLostError,
+  sameAgentRowVersion,
   type UnpackedUserOperationFields,
 } from "@stwd/vault";
 import { and, desc, eq, inArray, type SQL, sql } from "drizzle-orm";
@@ -288,6 +290,9 @@ type EncryptedImportSession = {
   agentId: string;
   chain: "evm" | "solana";
   createdBy: string | null;
+  /** Row version of the agent this session was issued for (#966). The
+   * submit is refused unless the row locked then is that exact version. */
+  agentVersion: string | null;
   privateKey: string;
   publicKey: string;
   createdAt: number;
@@ -392,6 +397,8 @@ function parseStoredEncryptedImportSession(raw: string | null): EncryptedImportS
       agentId: parsed.agentId,
       chain: parsed.chain,
       createdBy: typeof parsed.createdBy === "string" ? parsed.createdBy : null,
+      // A session stored without a version cannot be bound: fail closed.
+      agentVersion: isNonEmptyString(parsed.agentVersion) ? parsed.agentVersion : null,
       privateKey: parsed.privateKey,
       publicKey: parsed.publicKey,
       createdAt,
@@ -407,6 +414,7 @@ async function createEncryptedImportSession(input: {
   agentId: string;
   chain: "evm" | "solana";
   createdBy: string | null;
+  agentVersion: string;
 }): Promise<EncryptedImportSession> {
   const { publicKey, privateKey } = generateKeyPairSync("x25519");
   const now = Date.now();
@@ -416,6 +424,7 @@ async function createEncryptedImportSession(input: {
     agentId: input.agentId,
     chain: input.chain,
     createdBy: input.createdBy,
+    agentVersion: input.agentVersion,
     publicKey: exportKeyDerBase64Url(publicKey, "spki"),
     privateKey: exportKeyDerBase64Url(privateKey, "pkcs8"),
     createdAt: now,
@@ -13184,8 +13193,12 @@ vaultRoutes.post("/:agentId/import/init", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "chain must be 'evm' or 'solana'" }, 400);
   }
 
+  // The row version is read BEFORE the existence and posture checks, so the
+  // session is bound to a version no later than the one those checks saw; a
+  // replacement after this read is refused at submit, under the lock (#966).
+  const agentVersion = await vault.getAgentRowVersion(tenantId, agentId);
   const agent = await ensureAgentForTenant(tenantId, agentId);
-  if (!agent) {
+  if (!agent || !agentVersion) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
   const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Key import");
@@ -13196,6 +13209,7 @@ vaultRoutes.post("/:agentId/import/init", async (c) => {
     agentId,
     chain,
     createdBy: c.get("userId") ?? null,
+    agentVersion,
   });
   await writeVaultAudit(c, {
     tenantId,
@@ -13300,10 +13314,14 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
     // completion audit share the vault's ordered unit, and the import is
     // existing-only for the generation this request authorized (#966).
     const result = await vault.importKey(tenantId, agentId, privateKey, session.chain, {
-      // Existing-only: the vault requires the row under its retained lock
-      // and refuses a protected one; this route authorizes nothing else
-      // about the agent, so no field of the earlier read is compared.
-      expectedGeneration: { kind: "existing" },
+      // Existing-only (#966): the authoritative check runs on the row the
+      // vault locks and keeps locked through the write. It must be the exact
+      // row version the import session was issued for at init; a missing,
+      // replaced or modified agent is a conflict, never a write.
+      expectedGeneration: {
+        kind: "existing",
+        authorize: sameAgentRowVersion(session.agentVersion),
+      },
       withinUnit: (tx, outcome) =>
         appendRequiredAuditOnTransaction(tx, {
           tenantId,
@@ -13324,6 +13342,12 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
       data: { agentId, walletAddress: result.walletAddress, chain: session.chain },
     });
   } catch (e: unknown) {
+    if (e instanceof AgentChangedError) {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Agent changed concurrently; restart the import" },
+        409,
+      );
+    }
     const requestId = c.get("requestId") || "unknown";
     console.error(
       `[${requestId}] Encrypted key import failed for agent ${agentId}`,
@@ -13383,8 +13407,11 @@ vaultRoutes.post("/:agentId/import", async (c) => {
       400,
     );
   }
+  // Read the row version first: every later check of this request, and the
+  // locked authorization in the vault unit, is bound to it (#966).
+  const agentVersion = await vault.getAgentRowVersion(tenantId, agentId);
   const agent = await ensureAgentForTenant(tenantId, agentId);
-  if (!agent) {
+  if (!agent || !agentVersion) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
 
@@ -13424,10 +13451,11 @@ vaultRoutes.post("/:agentId/import", async (c) => {
     // completion audit share the vault's ordered unit, and the import is
     // existing-only for the generation this request authorized (#966).
     const result = await vault.importKey(tenantId, agentId, body.privateKey, body.chain, {
-      // Existing-only: the vault requires the row under its retained lock
-      // and refuses a protected one; this route authorizes nothing else
-      // about the agent, so no field of the earlier read is compared.
-      expectedGeneration: { kind: "existing" },
+      // Existing-only (#966): the authoritative check runs on the row the
+      // vault locks and keeps locked through the write. It must be the exact
+      // row version this request read first; a missing, replaced or modified
+      // agent is a conflict, never a write.
+      expectedGeneration: { kind: "existing", authorize: sameAgentRowVersion(agentVersion) },
       withinUnit: (tx, outcome) =>
         appendRequiredAuditOnTransaction(tx, {
           tenantId,
@@ -13448,6 +13476,12 @@ vaultRoutes.post("/:agentId/import", async (c) => {
       data: { agentId, walletAddress: result.walletAddress, chain: body.chain },
     });
   } catch (e: unknown) {
+    if (e instanceof AgentChangedError) {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Agent changed concurrently; restart the import" },
+        409,
+      );
+    }
     const requestId = c.get("requestId") || "unknown";
     console.error(
       `[${requestId}] Key import failed for agent ${agentId}`,

@@ -430,6 +430,76 @@ describe("user wallet recovery setup", () => {
     expect(JSON.stringify(dispatchWebhookMock.mock.calls)).not.toContain(importedPrivateKey);
   }, 30_000);
 
+  it("existing user wallet import refuses an identical replacement that lands before the lock (#966)", async () => {
+    const authToken = await token();
+    const headers = { Authorization: `Bearer ${authToken}`, "content-type": "application/json" };
+    const walletIndex = 4;
+    const agentId = `${USER_AGENT_ID}-${walletIndex}`;
+    const start = async (privateKey: string) => {
+      const initResponse = await userRoutes.request("/me/wallet/import/init", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ chain: "evm", walletIndex }),
+      });
+      expect(initResponse.status).toBe(200);
+      const init = (await initResponse.json()) as {
+        data: {
+          publicKey: string;
+          aad: Parameters<typeof encryptedUserWalletImportPayload>[0];
+        };
+      };
+      return () =>
+        userRoutes.request("/me/wallet/import/submit", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(
+            encryptedUserWalletImportPayload({
+              ...init.data.aad,
+              publicKey: init.data.publicKey,
+              privateKey,
+            }),
+          ),
+        });
+    };
+    // First import creates the wallet (expected-absent path).
+    const firstKey = generatePrivateKey();
+    expect((await (await start(firstKey))()).status).toBe(200);
+    const chainKeys = () =>
+      getDb().select().from(encryptedChainKeys).where(eq(encryptedChainKeys.agentId, agentId));
+
+    // Second import targets the EXISTING wallet. Delete and recreate it with
+    // identical exposed fields after the route's reads, before the lock.
+    const submit = await start(generatePrivateKey());
+    const { Vault } = await import("@stwd/vault");
+    const original = Vault.prototype.importKey;
+    let replaced = 0;
+    Vault.prototype.importKey = async function (...args) {
+      if (args[1] === agentId) {
+        replaced += 1;
+        const [row] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+        await getDb().delete(agents).where(eq(agents.id, agentId));
+        await getDb().insert(agents).values(row);
+        expect((await getDb().select().from(agents).where(eq(agents.id, agentId)))[0]).toEqual(row);
+      }
+      return original.apply(this, args);
+    };
+    let response: Response;
+    try {
+      response = await submit();
+    } finally {
+      Vault.prototype.importKey = original;
+    }
+    expect(replaced).toBe(1);
+    expect(response.status).toBe(409);
+    expect(((await response.json()) as { error?: string }).error).toBe(
+      "Wallet changed concurrently; restart the import",
+    );
+    // The replacement received no key material (the delete cascaded the old).
+    expect(await chainKeys()).toEqual([]);
+    const [after] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+    expect(after?.walletAddress).toBe(privateKeyToAccount(firstKey).address);
+  });
+
   it("rejects plaintext privateKey fields on encrypted user wallet import submit", async () => {
     const response = await userRoutes.request("/me/wallet/import/submit", {
       method: "POST",

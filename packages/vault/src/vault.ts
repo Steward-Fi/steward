@@ -745,17 +745,34 @@ type VaultDb = ReturnType<typeof getDb>;
 export type LockedCustodyAgent = typeof agents.$inferSelect;
 
 /**
- * What the caller authorized. The agents table has no incarnation id, so an
- * existing-only write does NOT try to recognize "the row I read earlier" by
- * comparing fields: any such tuple can be reproduced by a replacement (the
- * same supplied key material and the same creation millisecond). Instead the
- * decision is made on the CURRENT row, under the lock that is then retained
- * without interruption until the unit commits:
- *  - `existing`: the row must exist now. `authorize` runs against the locked
- *    row before any write and throws to refuse; everything the caller needs
- *    to be true of the agent it is writing to is checked there, so a row
- *    replaced since the caller's earlier read is either authorized in its
- *    own right or refused. A missing row is a conflict, never a create.
+ * Version of one agent row as PostgreSQL stores it: the id of the transaction
+ * that wrote this row version (the `xmin` system column). It needs no schema
+ * change and cannot be reproduced by a replacement: a deleted and recreated
+ * row, even with identical columns and the same creation millisecond, is
+ * written by a later transaction. Any UPDATE of the row also changes it, so
+ * it identifies "the exact row version I read", which is stricter than an
+ * incarnation and fails closed.
+ */
+export type AgentRowVersion = string;
+
+/** Thrown when an existing-only write finds its target missing, replaced or
+ * modified since the caller's authoritative read. Routes map it to 409. */
+export class AgentChangedError extends Error {
+  constructor(message = "Agent changed concurrently; retry the operation") {
+    super(message);
+    this.name = "AgentChangedError";
+  }
+}
+
+/**
+ * What the caller authorized, decided on the CURRENT row under the row lock
+ * that is then retained without interruption until the unit commits:
+ *  - `existing`: the row must exist now, and `authorize` is MANDATORY. It
+ *    receives the locked row and its row version and throws to refuse. A
+ *    caller that read the target earlier (to answer 404, to issue an import
+ *    session) binds that read with `sameAgentRowVersion(version)`, so a row
+ *    that was deleted and recreated, or modified, since that read is a
+ *    conflict and never a write. A missing row is a conflict, never a create.
  *  - `absent`: the caller authorized a creation; if a row exists now the
  *    write is refused instead of overwriting it.
  * Omitting the expectation is the unrestricted upsert of internal callers.
@@ -763,9 +780,32 @@ export type LockedCustodyAgent = typeof agents.$inferSelect;
 export type ExpectedAgentGeneration =
   | {
       kind: "existing";
-      authorize?: (current: LockedCustodyAgent) => void | Promise<void>;
+      authorize: (current: LockedCustodyAgent, version: AgentRowVersion) => void | Promise<void>;
     }
   | { kind: "absent" };
+
+/** Locked-row authorization for a caller that read the target earlier: the
+ * row locked now must be the exact row version that read observed. */
+export function sameAgentRowVersion(
+  observed: AgentRowVersion | null | undefined,
+): (current: LockedCustodyAgent, version: AgentRowVersion) => void {
+  return (_current, version) => {
+    if (!observed || version !== observed) throw new AgentChangedError();
+  };
+}
+
+/** Read the current row version of a tenant agent, or null when absent. */
+async function readAgentRowVersion(
+  db: Pick<VaultDb, "select">,
+  tenantId: string,
+  agentId: string,
+): Promise<AgentRowVersion | null> {
+  const [row] = await db
+    .select({ version: sql<string>`${agents}.xmin::text` })
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
+  return row?.version ?? null;
+}
 
 /** Transaction handle of a vault custody unit (a drizzle transaction). */
 export type CustodyUnitTx = Parameters<Parameters<VaultDb["transaction"]>[0]>[0];
@@ -856,13 +896,16 @@ async function lockTenantAgentForCustody(
     throw new Error("Protected agent custody cannot be changed");
   }
   if (expectedGeneration?.kind === "absent" && locked) {
-    throw new Error("Agent changed concurrently; retry the operation");
+    throw new AgentChangedError();
   }
   if (expectedGeneration?.kind === "existing") {
-    if (!locked) throw new Error("Agent changed concurrently; retry the operation");
-    // Authorization against the current row, under the row lock this
-    // transaction keeps until it commits.
-    await expectedGeneration.authorize?.(locked);
+    if (!locked) throw new AgentChangedError();
+    // Authorization against the current row and its version, under the row
+    // lock this transaction keeps until it commits. FOR UPDATE does not
+    // change the row version, and no other transaction can while it is held.
+    const version = await readAgentRowVersion(tx, tenantId, agentId);
+    if (!version) throw new AgentChangedError();
+    await expectedGeneration.authorize(locked, version);
   }
   return locked;
 }
@@ -1681,6 +1724,9 @@ export class Vault {
       .from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
 
+    // Read after the row: a replacement between the two reads yields a
+    // version whose row is then re-authorized in full under the lock.
+    const existingVersion = await readAgentRowVersion(db, tenantId, agentId);
     if (!existingAgent) {
       const created = await this.createAgentFromMnemonic(
         tenantId,
@@ -1767,7 +1813,10 @@ export class Vault {
           // Authorize the restore on the row as it is NOW: recoverable type,
           // the EVM identity this mnemonic derives, and the platform binding
           // the caller asserted. Nothing is compared with the earlier read.
-          authorize: (current) => {
+          authorize: (current, version) => {
+            // The checks before this unit ran against `existingAgent`: bind
+            // them to the exact row version that read observed.
+            sameAgentRowVersion(existingVersion)(current, version);
             if ((current.walletType ?? "agent") !== expectedType) {
               throw new Error(
                 "Existing wallet is not mnemonic-recoverable; refusing unsafe restore",
@@ -1911,6 +1960,15 @@ export class Vault {
    * Get an agent's public identity, including `walletAddresses` for agents
    * created with multi-wallet support.
    */
+  /**
+   * Row version of a tenant agent for an existing-only write (#966). Read it
+   * as the caller's authoritative target read and pass
+   * `sameAgentRowVersion(version)` as the unit's `authorize`.
+   */
+  async getAgentRowVersion(tenantId: string, agentId: string): Promise<AgentRowVersion | null> {
+    return readAgentRowVersion(getDb(), tenantId, agentId);
+  }
+
   async getAgent(tenantId: string, agentId: string): Promise<AgentIdentity | undefined> {
     const db = getDb();
     const [agent] = await db

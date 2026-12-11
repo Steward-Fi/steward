@@ -423,6 +423,8 @@ export type {
   VaultConfig,
 } from "./vault";
 export {
+  AgentChangedError,
+  type AgentRowVersion,
   BackendBindingMismatchError,
   type CustodyUnitOptions,
   type CustodyUnitOutcome,
@@ -434,6 +436,7 @@ export {
   linkedTransactionsLockKey,
   SolanaRecoveryOwnershipLostError,
   SUPPORTED_EVM_CHAIN_IDS,
+  sameAgentRowVersion,
   Vault,
   Vault as VaultClient,
 } from "./vault";

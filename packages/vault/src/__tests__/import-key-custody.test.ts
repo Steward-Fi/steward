@@ -30,7 +30,7 @@ import type {
   ExternalKeyHandleImportRequest,
   ExternalKeyHandleRegistration,
 } from "../external-key-custody";
-import { Vault } from "../vault";
+import { AgentChangedError, sameAgentRowVersion, Vault } from "../vault";
 
 setDefaultTimeout(30000);
 
@@ -397,9 +397,30 @@ describe("Vault.importKey custody hardening", () => {
     // is written.
     await expect(
       vault.importKey(TENANT_ID, "identical-replacement-missing", generatePrivateKey(), "evm", {
-        expectedGeneration: { kind: "existing" },
+        expectedGeneration: { kind: "existing", authorize: () => {} },
       }),
     ).rejects.toThrow("Agent changed concurrently");
+
+    // Row version binding: the version read from the ORIGINAL row never
+    // matches the identical-looking replacement, with no field compared.
+    const versionNow = await vault.getAgentRowVersion(TENANT_ID, agentId);
+    expect(versionNow).toBeTruthy();
+    const [snapshot] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+    await getDb().delete(agents).where(eq(agents.id, agentId));
+    await getDb().insert(agents).values(snapshot);
+    expect((await getDb().select().from(agents).where(eq(agents.id, agentId)))[0]).toEqual(
+      snapshot,
+    );
+    expect(await vault.getAgentRowVersion(TENANT_ID, agentId)).not.toBe(versionNow);
+    await expect(
+      vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
+        expectedGeneration: { kind: "existing", authorize: sameAgentRowVersion(versionNow) },
+      }),
+    ).rejects.toBeInstanceOf(AgentChangedError);
+    await getDb()
+      .update(agents)
+      .set({ ownerUserId: replacementOwner })
+      .where(eq(agents.id, agentId));
     const accepted = await vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
       expectedGeneration: {
         kind: "existing",
@@ -442,7 +463,7 @@ describe("Vault.importKey custody hardening", () => {
     const hCustody = helper.indexOf("lockCustodyTuples(");
     const hRow = helper.indexOf('.for("update")');
     const hProtected = helper.indexOf("locked?.isProtected");
-    const hGeneration = helper.indexOf("expectedGeneration.authorize?.(locked)");
+    const hGeneration = helper.indexOf("expectedGeneration.authorize(locked, version)");
     expect(hParent).toBeGreaterThan(0);
     expect(hAuthority).toBeGreaterThan(hParent);
     expect(hCustody).toBeGreaterThan(hAuthority);
