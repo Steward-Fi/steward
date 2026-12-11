@@ -98,7 +98,7 @@ Limits: the checker sees annotated acquisitions only. It does not see raw SQL ou
 
 ### Existing-row authorization: locked-first
 
-The agents table has no generation column and none was added. No value readable before the lock identifies an incarnation, so single-request existing-only writes do not bind to anything read before the lock. `lockTenantAgentForCustody` takes the ordered locks, reads the target row FOR UPDATE, and decides on that row, which stays locked until the unit commits:
+Single-request existing-only writes deliberately bind nothing read before the lock, including `agents.generation` (migration `0131`, used only by the two-request encrypted import below): by accepted decision the row they lock is the authority. `lockTenantAgentForCustody` takes the ordered locks, reads the target row FOR UPDATE, and decides on that row, which stays locked until the unit commits:
 
 - missing: `AgentChangedError`. The row is never created by an existing-only write.
 - protected: `ProtectedAgentCustodyError`, mapped by the import routes to 403 `PROTECTED_AGENT_IMMUTABLE`.
@@ -126,6 +126,9 @@ Decision: for single-request existing-only writes the row locked by the unit is 
 - submit passes it as `sessionGeneration`; `lockTenantAgentForCustody` compares it with the row it holds FOR UPDATE and raises `AgentChangedError` on any difference. The route returns 409 `AGENT_GENERATION_CONFLICT`.
 - A session without a generation (issued before `0131`) is refused the same way.
 - Consequence to know about: any write to the agent row between init and submit, even an unrelated one, makes submit return 409 and the import must be restarted. That is the requested behavior (every writer bumps).
+
+- Precedence on submit: a valid session's generation comparison on the locked row comes before posture. An agent protected after init (protecting is a write, so the generation advanced) returns 409 `AGENT_GENERATION_CONFLICT`, whether the protection landed before submit started or inside it before the lock. The route's unlocked protected check no longer pre-empts a valid session; it still answers 403 when there is no valid session. Single-request callers supply no generation and keep the protected 403.
+- Known low limit: the generation is carried as a JavaScript number (session field and comparison). Values above 2^53 - 1 lose precision; the sequence starts at 1 and advances once per agent write, so this is not reachable in practice. Carrying it as a decimal string end to end was left out as a non-trivial change to the column mapping.
 
 The earlier interim binding on the PostgreSQL row version (`xmin`) is removed entirely; nothing reads `xmin`.
 
