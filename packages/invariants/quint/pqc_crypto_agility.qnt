@@ -1,5 +1,5 @@
 // covered_files: packages/shared/src/pqc/suites.ts, packages/shared/src/pqc/envelope.ts, packages/shared/src/pqc/signatures.ts, packages/vault/src/pqc-keystore.ts
-// last_checked_sha: 592d4d05
+// last_checked_sha: 387a8d86
 module pqc_crypto_agility {
   // One recipient record, initially category 3. Only rewrap may replace it.
   var level: int

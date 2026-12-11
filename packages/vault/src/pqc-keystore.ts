@@ -99,9 +99,42 @@ function ownValue(obj: Record<string, unknown>, key: string): unknown {
 }
 
 /**
- * Validates and copies a caller's `KeystoreContext` into a fresh private plain
- * object using own properties only. Prevents prototype pollution and avoids
- * TOCTOU mutation across asynchronous steps such as `rewrapRecord`.
+ * Rejects strings containing unpaired UTF-16 surrogates so UTF-8 encoding
+ * (`TextEncoder`) is strictly injective and cannot map distinct identifiers
+ * to identical AAD or backup-signature bytes.
+ */
+function isWellFormedUtf16(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= s.length) return false;
+      const next = s.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return false;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function requireContextString(value: unknown, allowEmpty: boolean): string {
+  if (
+    typeof value !== "string" ||
+    (!allowEmpty && value.length === 0) ||
+    value.length > MAX_CONTEXT_FIELD_CHARS ||
+    !isWellFormedUtf16(value)
+  ) {
+    rejectRecord();
+  }
+  return value;
+}
+
+/**
+ * Validates and copies a caller's `KeystoreContext` into a fresh null-prototype
+ * object with every context field explicitly defined as an own property.
+ * Prevents prototype-chain reads, unpaired-surrogate AAD collisions, and TOCTOU
+ * mutation across asynchronous steps such as `rewrapRecord`.
  */
 export function snapshotContext(c: KeystoreContext | undefined): KeystoreContext {
   if (!c || typeof c !== "object" || Array.isArray(c)) rejectRecord();
@@ -110,51 +143,40 @@ export function snapshotContext(c: KeystoreContext | undefined): KeystoreContext
     if (!CONTEXT_KEYS.has(key)) rejectRecord();
   }
 
-  const tenantId = ownValue(raw, "tenantId");
-  const agentId = ownValue(raw, "agentId");
-  if (
-    typeof tenantId !== "string" ||
-    tenantId.length === 0 ||
-    tenantId.length > MAX_CONTEXT_FIELD_CHARS ||
-    typeof agentId !== "string" ||
-    agentId.length === 0 ||
-    agentId.length > MAX_CONTEXT_FIELD_CHARS
-  ) {
-    rejectRecord();
-  }
+  const tenantId = requireContextString(ownValue(raw, "tenantId"), false);
+  const agentId = requireContextString(ownValue(raw, "agentId"), false);
 
-  const snap: KeystoreContext = { tenantId, agentId };
+  const snap = Object.create(null) as KeystoreContext;
+  snap.tenantId = tenantId;
+  snap.agentId = agentId;
+  snap.chainFamily = undefined;
+  snap.name = undefined;
+  snap.venue = undefined;
+  snap.version = undefined;
 
   const chainFamily = ownValue(raw, "chainFamily");
   if (chainFamily !== undefined) {
-    if (typeof chainFamily !== "string" || chainFamily.length > MAX_CONTEXT_FIELD_CHARS) {
-      rejectRecord();
-    }
-    snap.chainFamily = chainFamily;
+    snap.chainFamily = requireContextString(chainFamily, true);
   }
 
   const name = ownValue(raw, "name");
   if (name !== undefined) {
-    if (typeof name !== "string" || name.length > MAX_CONTEXT_FIELD_CHARS) {
-      rejectRecord();
-    }
-    snap.name = name;
+    snap.name = requireContextString(name, true);
   }
 
   const venue = ownValue(raw, "venue");
   if (venue !== undefined) {
-    if (venue !== null && (typeof venue !== "string" || venue.length > MAX_CONTEXT_FIELD_CHARS)) {
-      rejectRecord();
-    }
-    snap.venue = venue;
+    snap.venue = venue === null ? null : requireContextString(venue, true);
   }
 
   const version = ownValue(raw, "version");
   if (version !== undefined) {
-    const validNum = typeof version === "number" && Number.isSafeInteger(version);
-    const validStr = typeof version === "string" && version.length <= MAX_CONTEXT_FIELD_CHARS;
-    if (!validNum && !validStr) rejectRecord();
-    snap.version = version;
+    if (typeof version === "number") {
+      if (!Number.isSafeInteger(version)) rejectRecord();
+      snap.version = version;
+    } else {
+      snap.version = requireContextString(version, true);
+    }
   }
 
   return snap;

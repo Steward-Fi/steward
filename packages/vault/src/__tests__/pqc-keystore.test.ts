@@ -351,4 +351,67 @@ describe("signed PQ backup manifests", () => {
       }),
     ).toEqual(plain);
   });
+
+  test("rejects ill-formed UTF-16 surrogates in context and ignores Object.prototype pollution", async () => {
+    const keys = generateHybridKemKeypair(KEM768);
+    const writer = generatePqSigningKeypair(DEFAULT_BACKUP_SIGNATURE_SUITE);
+    const backend = new HybridPqKeystoreBackend({
+      suite: KEM768,
+      ...keys,
+      writerMacKey: randomBytes(32),
+    });
+
+    for (const bad of ["\ud800", "\udc00", "a\ud800b", "\udc00\ud800"]) {
+      expect(() => backend.encrypt("k", { tenantId: bad, agentId: "a" })).toThrow();
+      expect(() => backend.encrypt("k", { tenantId: "t", agentId: bad })).toThrow();
+      expect(() =>
+        backend.encrypt("k", { tenantId: "t", agentId: "a", chainFamily: bad }),
+      ).toThrow();
+      expect(() => backend.encrypt("k", { tenantId: "t", agentId: "a", name: bad })).toThrow();
+      expect(() => backend.encrypt("k", { tenantId: "t", agentId: "a", venue: bad })).toThrow();
+      expect(() => backend.encrypt("k", { tenantId: "t", agentId: "a", version: bad })).toThrow();
+      expect(() =>
+        sealPqBackupBundle(
+          KEM768,
+          keys.publicKey,
+          Uint8Array.of(1),
+          { tenantId: bad, agentId: "a" },
+          writer,
+        ),
+      ).toThrow();
+    }
+
+    // Valid surrogate pairs remain accepted and distinct from U+FFFD.
+    const emojiRec = backend.encrypt("k-emoji", { tenantId: "t-\ud83d\udd12", agentId: "a" });
+    expect(await backend.decrypt(emojiRec, { tenantId: "t-\ud83d\udd12", agentId: "a" })).toBe(
+      "k-emoji",
+    );
+    await expect(
+      backend.decrypt(emojiRec, { tenantId: "t-\ufffd", agentId: "a" }),
+    ).rejects.toThrow();
+
+    // Polluting Object.prototype on absent optional fields cannot affect AAD or backup verify.
+    const cleanCtx: KeystoreContext = { tenantId: "proto-t", agentId: "proto-a" };
+    const cleanRec = backend.encrypt("proto-secret", cleanCtx);
+    const cleanBackup = sealPqBackupBundle(
+      KEM768,
+      keys.publicKey,
+      Uint8Array.of(4, 2),
+      cleanCtx,
+      writer,
+    );
+    Object.defineProperty(Object.prototype, "venue", {
+      value: "polluted-venue",
+      configurable: true,
+      writable: true,
+    });
+    try {
+      expect(await backend.decrypt(cleanRec, cleanCtx)).toBe("proto-secret");
+      expect(openPqBackupBundle(cleanBackup, keys.secretKey, writer.publicKey, cleanCtx)).toEqual(
+        Uint8Array.of(4, 2),
+      );
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).venue;
+    }
+  });
 });

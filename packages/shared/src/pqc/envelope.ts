@@ -115,6 +115,21 @@ export function sealHybridEnvelope(
     x.secretKey.fill(0);
   }
 }
+/** Reads each envelope field once as an own property into a null-prototype snapshot. */
+function snapshotEnvelope(env: HybridEnvelope): HybridEnvelope {
+  if (!env || typeof env !== "object" || Array.isArray(env)) throw new Error("Envelope rejected");
+  const raw = env as unknown as Record<string, unknown>;
+  const own = (k: string): unknown => (Object.hasOwn(raw, k) ? raw[k] : undefined);
+  const snap = Object.create(null) as Record<string, unknown>;
+  snap.version = own("version");
+  snap.suite = own("suite");
+  snap.keyId = own("keyId");
+  snap.ephemeral = own("ephemeral");
+  snap.encapsulation = own("encapsulation");
+  snap.nonce = own("nonce");
+  snap.ciphertext = own("ciphertext");
+  return snap as unknown as HybridEnvelope;
+}
 export function openHybridEnvelope(
   env: HybridEnvelope,
   sk: Uint8Array,
@@ -125,7 +140,8 @@ export function openHybridEnvelope(
   let ps: Uint8Array | undefined;
   let aes: Uint8Array | undefined;
   try {
-    const { version, suite, keyId, ephemeral, encapsulation, nonce, ciphertext } = env;
+    const { version, suite, keyId, ephemeral, encapsulation, nonce, ciphertext } =
+      snapshotEnvelope(env);
     const k = kem(suite, policy);
     if (version !== 1) throw new Error();
     bounded(sk, 32 + Number(k.lengths.secretKey));
@@ -159,8 +175,9 @@ export function rewrapHybridEnvelope(
   policy?: CryptoAgilityPolicy,
 ) {
   requireSuite(target, "kem", policy);
-  if (env.suite === KEM1024 && target !== KEM1024) throw new Error("Suite downgrade rejected");
-  const data = openHybridEnvelope(env, sk, aad, policy);
+  const snap = snapshotEnvelope(env);
+  if (snap.suite === KEM1024 && target !== KEM1024) throw new Error("Suite downgrade rejected");
+  const data = openHybridEnvelope(snap, sk, aad, policy);
   try {
     return sealHybridEnvelope(target, pk, data, aad, policy);
   } finally {

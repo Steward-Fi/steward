@@ -42,6 +42,18 @@ test("authenticated envelope transcript and irreversible suite upgrade", () => {
   const next = rewrapHybridEnvelope(env, a.secretKey, KEM1024, b.publicKey, aad);
   expect(openHybridEnvelope(next, b.secretKey, aad)).toEqual(msg);
   expect(() => rewrapHybridEnvelope(next, b.secretKey, KEM768, a.publicKey, aad)).toThrow();
+
+  // Accessor-backed envelope cannot present different suites to downgrade check vs open.
+  let suiteReads = 0;
+  const flippingEnv = {
+    ...next,
+    get suite() {
+      suiteReads += 1;
+      return suiteReads === 1 ? KEM768 : KEM1024;
+    },
+  };
+  expect(() => rewrapHybridEnvelope(flippingEnv, b.secretKey, KEM768, a.publicKey, aad)).toThrow();
+  expect(suiteReads).toBe(1);
 });
 
 test("suite registry distinguishes unregistered, wrong kind, retired lifecycle, and policy", () => {

@@ -23,8 +23,9 @@
  * after every step. Mutants replace a single protocol seam in the adapter with
  * a plausible regression built from the same real primitives.
  */
-import { createPublicKey, verify as nodeVerify, randomBytes } from "node:crypto";
+import { createDecipheriv, createPublicKey, verify as nodeVerify, randomBytes } from "node:crypto";
 import {
+  describeSuite,
   generateHybridKemKeypair,
   generatePqSigningKeypair,
   type HybridEnvelope,
@@ -33,6 +34,7 @@ import {
   type KemSuite,
   openHybridEnvelope,
   RETIRED_KEM_EXAMPLE,
+  requireSuite,
   rewrapHybridEnvelope,
   type SignatureSuite,
   sealHybridEnvelope,
@@ -264,6 +266,85 @@ class PqcSut {
     return nodeVerify(null, msg, pk, sig.subarray(0, 64));
   }
 
+  private wrapRetired(): boolean {
+    try {
+      sealHybridEnvelope(
+        RETIRED_KEM_EXAMPLE,
+        this.fx.kem[5].publicKey,
+        this.fx.plaintext,
+        this.fx.aad,
+      );
+      return true;
+    } catch {
+      if (this.mutant !== "pqc_ignore_retired_lifecycle") return false;
+    }
+    // MUTANT: hold RETIRED_KEM_EXAMPLE and the ML-KEM-1024 public key fixed,
+    // enforce registry/kind/key-length checks, and remove ONLY the lifecycle gate.
+    const entry = describeSuite(RETIRED_KEM_EXAMPLE);
+    if (!entry || entry.kind !== "kem" || entry.parameterSet !== "ml-kem-1024") return false;
+    if (this.fx.kem[5].publicKey.length !== 32 + 1568) return false;
+    try {
+      requireSuite(RETIRED_KEM_EXAMPLE, "kem");
+      return false;
+    } catch (err) {
+      if (!(err instanceof Error) || err.message !== "Suite lifecycle not active") return false;
+    }
+    return true;
+  }
+
+  private async openTampered(lvl: 3 | 5): Promise<boolean> {
+    // Forged record sealed by an unauthorized writer to the victim's recipient key and context.
+    const candidate = (await this.fx.otherWriter[lvl].encrypt(
+      "other fixture",
+      CONTEXT,
+    )) as EncryptedKey;
+    try {
+      await this.fx.backends[lvl].decrypt(candidate, CONTEXT);
+      return true;
+    } catch {
+      if (this.mutant !== "pqc_skip_writer_auth") return false;
+    }
+    // MUTANT: hold `candidate`, `CONTEXT`, and the victim's recipient secret key fixed,
+    // executing the real envelope open + AES-256-GCM decrypt with ONLY the writer MAC check omitted.
+    const suite: KemSuite = lvl === 5 ? KEM1024 : KEM768;
+    if (!candidate.salt.startsWith("pqc:v1:")) return false;
+    const parts = candidate.salt.slice("pqc:v1:".length).split(":");
+    if (parts.length !== 7 || parts[0] !== suite) return false;
+    const encodeStr = (s: string) => Buffer.concat([Uint8Array.of(2), encoder.encode(s)]);
+    const ad = frame(
+      "stwd/record",
+      Uint8Array.of(1),
+      encoder.encode(suite),
+      encodeStr(CONTEXT.tenantId ?? ""),
+      encodeStr(CONTEXT.agentId ?? ""),
+      Uint8Array.of(0),
+      Uint8Array.of(0),
+      Uint8Array.of(0),
+      Uint8Array.of(0),
+    );
+    const envelope: HybridEnvelope = {
+      version: 1,
+      suite,
+      keyId: parts[1] ?? "",
+      ephemeral: Buffer.from(parts[2] ?? "", "hex"),
+      encapsulation: Buffer.from(parts[3] ?? "", "hex"),
+      nonce: Buffer.from(parts[4] ?? "", "hex"),
+      ciphertext: Buffer.from(parts[5] ?? "", "hex"),
+    };
+    const dek = openHybridEnvelope(envelope, this.fx.kem[lvl].secretKey, ad);
+    try {
+      const decipher = createDecipheriv("aes-256-gcm", dek, Buffer.from(candidate.iv, "hex"));
+      decipher.setAAD(ad);
+      decipher.setAuthTag(Buffer.from(candidate.tag, "hex"));
+      const plain =
+        decipher.update(Buffer.from(candidate.ciphertext, "hex"), undefined, "utf8") +
+        decipher.final("utf8");
+      return plain === "other fixture";
+    } finally {
+      dek.fill(0);
+    }
+  }
+
   async apply(op: string): Promise<void> {
     const before = this.level;
     const lvl = before as 3 | 5;
@@ -277,18 +358,7 @@ class PqcSut {
         ok = await this.tryRewrap(KEM1024, 5);
         break;
       case "wrapRetired":
-        try {
-          // Active control uses the same parameter set and public key as the retired suite.
-          sealHybridEnvelope(
-            this.mutant === "pqc_ignore_retired_lifecycle" ? KEM1024 : RETIRED_KEM_EXAMPLE,
-            this.fx.kem[5].publicKey,
-            this.fx.plaintext,
-            this.fx.aad,
-          );
-          ok = true;
-        } catch {
-          ok = false;
-        }
+        ok = this.wrapRetired();
         break;
       case "openWrongContext":
         try {
@@ -302,24 +372,7 @@ class PqcSut {
         }
         break;
       case "openTampered":
-        {
-          // Independent writer, same recipient and row. Its authenticated record
-          // is a positive control, without introducing a production verifier bypass.
-          const other = this.fx.otherWriter[lvl];
-          const candidate = await other.encrypt("other fixture", CONTEXT);
-          if ((await other.decrypt(candidate, CONTEXT)) !== "other fixture")
-            throw new Error("invalid alternate writer fixture");
-          try {
-            await (this.mutant === "pqc_skip_writer_auth" ? other : this.fx.backends[lvl]).decrypt(
-              candidate,
-              CONTEXT,
-            );
-            ok = true;
-          } catch {
-            ok = false;
-          }
-        }
-
+        ok = await this.openTampered(lvl);
         break;
       case "open":
         ok = await this.open();
