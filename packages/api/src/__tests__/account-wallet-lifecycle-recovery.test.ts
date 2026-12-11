@@ -9,7 +9,7 @@ import {
   tenants,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import {
   accountWalletLifecycleUsesPglite,
   lockAccountMutation,
@@ -112,28 +112,36 @@ describe("configured account wallet durable recovery", () => {
     ).toHaveLength(1);
   });
 
-  it("never retires a protected wallet agent and fails on the lost authority fence (#966)", async () => {
-    const lifecycleId = crypto.randomUUID();
-    const walletAgentId = `protected-wallet-${Date.now()}`;
-    await getDb()
-      .insert(digitalAssetAccountWalletLifecycles)
-      .values({
-        id: lifecycleId,
-        tenantId: TENANT_ID,
-        accountId: "protected-account",
+  it("classifies a protected wallet agent for attention and still recovers the next candidate (#966)", async () => {
+    const protectedLifecycle = crypto.randomUUID();
+    const protectedAgent = `protected-wallet-${Date.now()}`;
+    const ordinaryLifecycle = crypto.randomUUID();
+    const ordinaryAgent = `ordinary-wallet-${Date.now()}`;
+    const vault = getConfiguredVault();
+    for (const [lifecycleId, walletAgentId, age] of [
+      [protectedLifecycle, protectedAgent, 120_000],
+      [ordinaryLifecycle, ordinaryAgent, 60_000],
+    ] as const) {
+      await getDb()
+        .insert(digitalAssetAccountWalletLifecycles)
+        .values({
+          id: lifecycleId,
+          tenantId: TENANT_ID,
+          accountId: `account-${walletAgentId}`,
+          walletAgentId,
+          chainFamily: "evm",
+          state: "staging",
+          ownerToken: crypto.randomUUID(),
+          leaseExpiresAt: new Date(Date.now() - age),
+        });
+      await vault.createAgent(
+        TENANT_ID,
         walletAgentId,
-        chainFamily: "evm",
-        state: "staging",
-        ownerToken: crypto.randomUUID(),
-        leaseExpiresAt: new Date(Date.now() - 60_000),
-      });
-    await getConfiguredVault().createAgent(
-      TENANT_ID,
-      walletAgentId,
-      "Protected wallet",
-      `account-provision:${lifecycleId}`,
-      "evm",
-    );
+        walletAgentId,
+        `account-provision:${lifecycleId}`,
+        "evm",
+      );
+    }
     await getDb()
       .update(agents)
       .set({
@@ -146,27 +154,36 @@ describe("configured account wallet durable recovery", () => {
           reviewDigestPolicy: "required",
         },
       })
-      .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.id, walletAgentId)));
+      .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.id, protectedAgent)));
 
-    await expect(recoverStaleAccountWalletLifecyclesForTenant(TENANT_ID)).rejects.toThrow(
-      "Configured wallet retirement lost its authority fence",
-    );
+    const result = await recoverStaleAccountWalletLifecyclesForTenant(TENANT_ID);
+    expect(result).toMatchObject({ attention: 1, retired: 1 });
+    const surviving = await getDb()
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.id, protectedAgent)));
+    expect(surviving).toHaveLength(1);
     expect(
       await getDb()
         .select({ id: agents.id })
         .from(agents)
-        .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.id, walletAgentId))),
-    ).toHaveLength(1);
-    const [lifecycle] = await getDb()
-      .select({ state: digitalAssetAccountWalletLifecycles.state })
+        .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.id, ordinaryAgent))),
+    ).toHaveLength(0);
+    const states = await getDb()
+      .select({
+        id: digitalAssetAccountWalletLifecycles.id,
+        state: digitalAssetAccountWalletLifecycles.state,
+        leaseExpiresAt: digitalAssetAccountWalletLifecycles.leaseExpiresAt,
+      })
       .from(digitalAssetAccountWalletLifecycles)
-      .where(eq(digitalAssetAccountWalletLifecycles.id, lifecycleId));
-    expect(lifecycle?.state).toBe("staging");
-    // Leave later sweeps in this file unaffected by the retained fixture.
-    await getDb()
-      .update(digitalAssetAccountWalletLifecycles)
-      .set({ state: "retired", retiredAt: new Date() })
-      .where(eq(digitalAssetAccountWalletLifecycles.id, lifecycleId));
+      .where(
+        inArray(digitalAssetAccountWalletLifecycles.id, [protectedLifecycle, ordinaryLifecycle]),
+      );
+    const byId = new Map(states.map((row) => [row.id, row]));
+    expect(byId.get(ordinaryLifecycle)?.state).toBe("retired");
+    expect(byId.get(protectedLifecycle)?.state).toBe("recoverable");
+    // Backoff: the protected lifecycle is not immediately reclaimable.
+    expect(byId.get(protectedLifecycle)!.leaseExpiresAt.getTime()).toBeGreaterThan(Date.now());
   });
 
   it("persists a failed inline retirement for the autonomous recovery consumer", async () => {

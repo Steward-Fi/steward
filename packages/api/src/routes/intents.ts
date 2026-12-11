@@ -9,6 +9,7 @@ import {
   lockAgentAuthorities,
   lockTenantDeletionFence,
   noteRowLock,
+  tenants,
   toPersistedPolicyRule,
   users,
   userTenants,
@@ -19,7 +20,7 @@ import { ExternalBroadcastOutcomeUnknownError } from "@stwd/vault";
 import { and, desc, eq, inArray, type SQL, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 import { enforceRateLimit, recordVaultSpend } from "../middleware/redis-enforcement";
-import { type ActorType, withTenantAuditedTransaction, writeAuditEvent } from "../services/audit";
+import { type ActorType, writeAuditEvent } from "../services/audit";
 import {
   type ApiResponse,
   type AppVariables,
@@ -1707,14 +1708,27 @@ async function lockIntentAgentAuthority(row: typeof intents.$inferSelect): Promi
   const agentId = intentAgentId(row);
   await db.transaction(async (txRaw) => {
     const tx = txRaw as unknown as typeof db;
+    // Child inserts (quorums, policies) take an implicit tenant FK key share;
+    // take it first so it precedes the agent locks, as tenant deletion does.
+    noteRowLock(tx, LockClass.tenantParent);
+    const [parent] = await tx
+      .select({ id: tenants.id })
+      .from(tenants)
+      .where(eq(tenants.id, row.tenantId))
+      .for("key share");
+    if (!parent) throw new IntentExecutionError("Tenant not found", 404);
     await lockAgentAuthorities(tx, row.tenantId, [agentId]);
     noteRowLock(tx, LockClass.agentRow);
     const [locked] = await tx
-      .select({ id: agents.id })
+      .select({ id: agents.id, isProtected: agents.isProtected })
       .from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.tenantId, row.tenantId)))
       .for("update");
     if (!locked) throw new IntentExecutionError("Agent not found", 404);
+    // Protected posture is immutable; enforce it on the row actually locked.
+    if (locked.isProtected) {
+      throw new IntentExecutionError("Protected agents cannot be changed by intents", 403);
+    }
   });
 }
 
@@ -1892,7 +1906,7 @@ async function executeReservedIntent(
       result: storedResult,
       resultDigest: await hashStableJson(storedResult),
     };
-    const checkpointed = await withTenantAuditedTransaction(
+    const checkpointed = await withOrderedAuditedTransaction(
       current.tenantId,
       async (txRaw, appendRequiredAudit) => {
         const tx = txRaw as typeof db;
@@ -1957,7 +1971,7 @@ async function markReservedIntentFailed(
   failureReason: string,
 ): Promise<typeof intents.$inferSelect | null> {
   return withIndependentIntentDatabase(c, claimed.tenantId, claimed.id, () =>
-    withTenantAuditedTransaction(claimed.tenantId, async (txRaw, appendRequiredAudit) => {
+    withOrderedAuditedTransaction(claimed.tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
       const failedAt = new Date();
       await tx
@@ -2020,7 +2034,7 @@ async function markReservedIntentOutcomeUnknown(
   outcomeHash: string | null,
 ): Promise<typeof intents.$inferSelect | null> {
   return withIndependentIntentDatabase(c, claimed.tenantId, claimed.id, () =>
-    withTenantAuditedTransaction(claimed.tenantId, async (txRaw, appendRequiredAudit) => {
+    withOrderedAuditedTransaction(claimed.tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
       const outcomeReason = "Execution crossed its durable reservation without a provable outcome";
       const outcomeDigest = await hashStableJson({
@@ -2579,7 +2593,7 @@ async function updateIntentStatus(
     >;
     let row: typeof intents.$inferSelect | null;
     try {
-      row = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+      row = await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
         const tx = txRaw as typeof db;
         const now = new Date();
         await tx

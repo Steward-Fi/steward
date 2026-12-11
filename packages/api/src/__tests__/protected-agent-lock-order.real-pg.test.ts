@@ -5,6 +5,7 @@ import {
   createPostgresClient,
   LockClass,
   lockAgentAuthorities,
+  lockCustodyTuples,
   lockTenantDeletionFence,
   noteRowLock,
 } from "@stwd/db";
