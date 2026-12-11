@@ -622,7 +622,12 @@ describe("generic intents API", () => {
         agentId: protectedAgentId,
         payload: {
           policies: [
-            { id: "protected-intent-rule", type: "spending-limit", enabled: true, config: {} },
+            {
+              id: "protected-intent-rule",
+              type: "spending-limit",
+              enabled: true,
+              config: { maxPerTx: "1000000000000000000" },
+            },
           ],
         },
       }),
@@ -657,12 +662,13 @@ describe("generic intents API", () => {
       headers: { "content-type": "application/json" },
       body: "{}",
     });
-    expect(executed.status).not.toBe(200);
+    // The payload is valid, so only the locked-row posture check can refuse.
+    expect(executed.status).toBe(403);
     expect(
       await getDb().select().from(policies).where(eq(policies.agentId, protectedAgentId)),
     ).toEqual([]);
     const [intent] = await getDb().select().from(intents).where(eq(intents.id, intentId));
-    expect(intent?.status).not.toBe("executed");
+    expect(intent?.status).toBe("failed");
     expect(
       (
         await getDb()

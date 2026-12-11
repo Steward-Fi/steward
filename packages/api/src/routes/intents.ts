@@ -9,11 +9,13 @@ import {
   lockAgentAuthorities,
   lockTenantDeletionFence,
   noteRowLock,
+  runInRequestLockOrderScope,
   tenants,
   toPersistedPolicyRule,
   users,
   userTenants,
   withOrderedAuditedTransaction,
+  withOrderedMutation,
 } from "@stwd/db";
 import { type PolicyRule, redactedThrownDiagnostics } from "@stwd/shared";
 import { ExternalBroadcastOutcomeUnknownError } from "@stwd/vault";
@@ -52,6 +54,10 @@ import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { dispatchWebhook, enqueueWebhookDurablyWithinTx } from "../services/webhook-dispatch";
 
 export const intentRoutes = new Hono<{ Variables: AppVariables }>();
+// Lock-order checker under request scope (#966): outside production every
+// request on this router is one transaction for the order assertion, so an
+// audit append followed by an earlier-class lock throws in mounted tests.
+intentRoutes.use("*", (_c, next) => runInRequestLockOrderScope(next));
 
 const INTENT_STATUSES = new Set([
   "pending",
@@ -1730,6 +1736,31 @@ async function lockIntentAgentAuthority(row: typeof intents.$inferSelect): Promi
       throw new IntentExecutionError("Protected agents cannot be changed by intents", 403);
     }
   });
+  // Recheck the live policy/quorum baseline now that the authority key and
+  // the agent row are held, immediately before the mutation (#966). An admin
+  // write committed between the reservation and this lock changes the
+  // baseline: the intent fails with the documented 409 and the admin state is
+  // retained. No writer can change the baseline after this point, because
+  // every direct and template writer takes the same authority key first.
+  await assertIntentAuthorizationBaselineCurrent(row);
+  await intentAfterAuthorityLockForTests?.();
+}
+
+let intentAfterAuthorityLockForTests: (() => Promise<void>) | null = null;
+let intentReservationAfterFenceForTests: (() => Promise<void>) | null = null;
+
+/** Test-only barrier after the REAL executor has taken its ordered authority
+ * locks and rechecked the baseline, before the mutation and the checkpoint.
+ * The real-Postgres suite uses it to queue a production admin write behind
+ * the executor's backend. */
+export function __setIntentAfterAuthorityLockForTests(hook: (() => Promise<void>) | null): void {
+  intentAfterAuthorityLockForTests = hook;
+}
+
+/** Test-only barrier inside the REAL reservation unit, while it holds the
+ * tenant deletion fence and the agent key share and before the intent CAS. */
+export function __setIntentReservationAfterFenceForTests(hook: (() => Promise<void>) | null): void {
+  intentReservationAfterFenceForTests = hook;
 }
 
 async function executeTypedIntent(
@@ -1810,6 +1841,8 @@ async function reserveIntentExecution(
             .for("key share");
           if (!executionAgent) return null;
         }
+        await intentReservationAfterFenceForTests?.();
+        noteRowLock(tx, LockClass.childRows);
         await tx
           .update(intents)
           .set({
@@ -2027,62 +2060,52 @@ async function markReservedIntentFailed(
   );
 }
 
+/** Thrown inside the outcome-unknown unit when the intent CAS loses, so the
+ * evidence row written before it rolls back with the same boundary. */
+class IntentOutcomeCasLost extends Error {}
+
 async function markReservedIntentOutcomeUnknown(
   c: Context<{ Variables: AppVariables }>,
   claimed: typeof intents.$inferSelect,
   recovery: IntentExecutionRecoveryEnvelope,
   outcomeHash: string | null,
 ): Promise<typeof intents.$inferSelect | null> {
-  return withIndependentIntentDatabase(c, claimed.tenantId, claimed.id, () =>
-    withOrderedAuditedTransaction(claimed.tenantId, async (txRaw, appendRequiredAudit) => {
-      const tx = txRaw as typeof db;
-      const outcomeReason = "Execution crossed its durable reservation without a provable outcome";
-      const outcomeDigest = await hashStableJson({
-        domain: "steward.intent-execution-outcome.v1",
-        reservationId: recovery.reservationId,
-        executionDigest: recovery.executionDigest,
-        outcomeReason,
-        outcomeHash,
-      });
-      const unknown: IntentExecutionRecoveryEnvelope = {
-        ...recovery,
-        state: "outcome_unknown",
-        outcomeReason,
-        outcomeHash,
-        outcomeDigest,
-      };
-      const unknownAt = new Date();
-      await tx
-        .update(intents)
-        .set({ executionResult: unknown, updatedAt: unknownAt })
-        .where(
-          and(
-            eq(intents.id, claimed.id),
-            eq(intents.tenantId, claimed.tenantId),
-            eq(intents.status, "executing"),
-            intentExecutionRecoveryCas(recovery, "reserved"),
-          ),
-        );
-      const [updated] = await tx
-        .select()
-        .from(intents)
-        .where(
-          and(
-            eq(intents.id, claimed.id),
-            eq(intents.tenantId, claimed.tenantId),
-            eq(intents.status, "executing"),
-            eq(intents.updatedAt, unknownAt),
-            intentExecutionRecoveryCas(unknown, "outcome_unknown"),
-          ),
-        );
-      if (!updated) return null;
-
-      if (
-        (claimed.intentType === "transfer" || claimed.intentType === "wallet_action") &&
-        claimed.payload.action !== "send_calls"
-      ) {
-        const request = normalizeTransferIntentPayload(claimed);
-        if (request.broadcast !== false) {
+  const outcomeReason = "Execution crossed its durable reservation without a provable outcome";
+  const outcomeDigest = await hashStableJson({
+    domain: "steward.intent-execution-outcome.v1",
+    reservationId: recovery.reservationId,
+    executionDigest: recovery.executionDigest,
+    outcomeReason,
+    outcomeHash,
+  });
+  const unknown: IntentExecutionRecoveryEnvelope = {
+    ...recovery,
+    state: "outcome_unknown",
+    outcomeReason,
+    outcomeHash,
+    outcomeDigest,
+  };
+  const evidenceRequest =
+    (claimed.intentType === "transfer" || claimed.intentType === "wallet_action") &&
+    claimed.payload.action !== "send_calls"
+      ? normalizeTransferIntentPayload(claimed)
+      : null;
+  const writesEvidence = evidenceRequest !== null && evidenceRequest.broadcast !== false;
+  const run = () =>
+    withOrderedMutation(
+      claimed.tenantId,
+      // Canonical order (#966): the agent key share the evidence FK needs
+      // (7), then the linked transaction evidence (8), then the intent CAS
+      // (9), then the audit chain (10). One unit: a lost CAS throws, so the
+      // evidence row never commits without its intent transition.
+      writesEvidence && evidenceRequest
+        ? { agentRows: { ids: [evidenceRequest.agentId], mode: "key share" } }
+        : {},
+      async (txOrdered) => {
+        const tx = txOrdered as unknown as typeof db;
+        if (writesEvidence && evidenceRequest) {
+          const request = evidenceRequest;
+          noteRowLock(tx, LockClass.linkedTransaction);
           await tx
             .insert(transactions)
             .values({
@@ -2117,7 +2140,8 @@ async function markReservedIntentOutcomeUnknown(
               actionPayload: transactions.actionPayload,
             })
             .from(transactions)
-            .where(eq(transactions.id, claimed.id));
+            .where(eq(transactions.id, claimed.id))
+            .for("update");
           const actionPayload = evidence?.actionPayload as Record<string, unknown> | null;
           if (
             !evidence ||
@@ -2131,9 +2155,35 @@ async function markReservedIntentOutcomeUnknown(
             throw new Error("Intent outcome-unknown evidence conflict");
           }
         }
-      }
-
-      await appendRequiredAudit({
+        noteRowLock(tx, LockClass.childRows);
+        const unknownAt = new Date();
+        await tx
+          .update(intents)
+          .set({ executionResult: unknown, updatedAt: unknownAt })
+          .where(
+            and(
+              eq(intents.id, claimed.id),
+              eq(intents.tenantId, claimed.tenantId),
+              eq(intents.status, "executing"),
+              intentExecutionRecoveryCas(recovery, "reserved"),
+            ),
+          );
+        const [updated] = await tx
+          .select()
+          .from(intents)
+          .where(
+            and(
+              eq(intents.id, claimed.id),
+              eq(intents.tenantId, claimed.tenantId),
+              eq(intents.status, "executing"),
+              eq(intents.updatedAt, unknownAt),
+              intentExecutionRecoveryCas(unknown, "outcome_unknown"),
+            ),
+          );
+        if (!updated) throw new IntentOutcomeCasLost();
+        return updated;
+      },
+      () => ({
         tenantId: claimed.tenantId,
         actorType: auditActorType(c),
         actorId: actorId(c),
@@ -2152,10 +2202,16 @@ async function markReservedIntentOutcomeUnknown(
         ipAddress: c.req.header("x-forwarded-for") ?? null,
         userAgent: c.req.header("user-agent") ?? null,
         requestId: c.get("requestId") ?? null,
-      });
-      return updated;
-    }),
-  );
+      }),
+    );
+  return withIndependentIntentDatabase(c, claimed.tenantId, claimed.id, async () => {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof IntentOutcomeCasLost) return null;
+      throw error;
+    }
+  });
 }
 
 intentRoutes.get("/", async (c) => {
