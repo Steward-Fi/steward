@@ -19,6 +19,8 @@ module onchain_protected_signer {
   var cfg: { officers: Set[int], threshold: int, chain: int, admin: int, separated: bool }
   // Worker id, or -1. Only the worker observing commit owns the capability.
   var permit: int
+  // Tracks the live worker awaiting completion, not reusable signing authority.
+  var inFlight: int
   var prepared: int
   var claims: int
   var uses: int
@@ -45,7 +47,7 @@ module onchain_protected_signer {
       votes: if (legacy) [ballot(2, 1), ballot(3, 1)]
         else if (stale and m == 3) [ballot(3, 1), ballot(3, 1), ballot(0, 2)]
         else if (stale) [ballot(3, 2)] else [], consumed: false },
-    permit' = -1, prepared' = -1, claims' = 0, uses' = 0, calls' = 0, priorCalls' = 0, priorPrepared' = -1,
+    permit' = -1, prepared' = -1, inFlight' = -1, claims' = 0, uses' = 0, calls' = 0, priorCalls' = 0, priorPrepared' = -1,
     sealedVotes' = [], unknownCalls' = -1, event' = cmd("init", -1, 0),
   }
   action start(m: int, chain: int, admin: int, separated: bool, legacy: bool): bool =
@@ -89,7 +91,7 @@ module onchain_protected_signer {
       claims' = if (won) claims + 1 else claims,
       permit' = if (result == "claimed") actor else permit,
       sealedVotes' = if (won) votes else sealedVotes,
-      cfg' = cfg, prepared' = prepared, calls' = calls, uses' = uses,
+      cfg' = cfg, prepared' = prepared, inFlight' = inFlight, calls' = calls, uses' = uses,
       unknownCalls' = unknownCalls, event' = cmd(op, actor, digest),
     }
   }
@@ -102,7 +104,8 @@ module onchain_protected_signer {
     val send = ready and op == "dispatch"
     val refuse = ready and (op == "refuse" or op == "changedBinding")
     val crash = op == "crash"
-    val unknown = live and op == "unknown"
+    val unknown = live and op == "unknown" and (prepared == -1 or prepared == actor)
+      and (permit == -1 or permit == actor) and (inFlight == -1 or inFlight == actor)
     val success = live and calls == 1 and op == "success"
     val expire = not(row.consumed) and row.tx == "pending" and op == "expire"
     all {
@@ -117,8 +120,10 @@ module onchain_protected_signer {
         else if (success) { ...row, tx: "signed" }
         else if (refuse) { ...row, tx: "failed" }
         else if (expire) { ...row, tx: "expired" } else row,
-      permit' = if (take or unknown or (crash and permit == actor)) -1 else permit,
-      prepared' = if (take) actor else if (send or refuse or unknown or (crash and prepared == actor)) -1 else prepared,
+      // An owner can surrender its own handle; reconciliation cannot revoke another worker.
+      permit' = if (take or ((unknown or crash) and permit == actor)) -1 else permit,
+      inFlight' = if (send) actor else if (success or ((unknown or crash) and inFlight == actor)) -1 else inFlight,
+      prepared' = if (take) actor else if (send or refuse or ((unknown or crash) and prepared == actor)) -1 else prepared,
       uses' = if (take) uses + 1 else uses,
       calls' = if (send) calls + 1 else calls,
       unknownCalls' = if (unknown) calls else unknownCalls,
@@ -144,9 +149,13 @@ module onchain_protected_signer {
   val noDirectSigning = calls > priorCalls implies (event.op == "dispatch" and
     priorPrepared == event.actor and priorPrepared >= 0 and row.consumed and cfg.separated)
   val unknownTerminal = unknownCalls >= 0 implies (row.tx == "outcome_unknown" and
-    calls == unknownCalls and permit == -1 and prepared == -1)
+    calls == unknownCalls and permit == -1 and prepared == -1 and inFlight == -1)
   val durableBoundary = not(cfg.separated) implies (claims == 0 and calls == 0)
-  val inv = soleWinner and spentQuorum and authorizedDispatch and noDirectSigning and unknownTerminal and durableBoundary
+  val expiryExcludesClaim = row.tx == "expired" implies not(row.consumed)
+  val refusalBeforeDispatch = row.tx == "failed" implies calls == 0
+  val signedAfterDispatch = row.tx == "signed" implies calls == 1
+  val inv = expiryExcludesClaim and refusalBeforeDispatch and signedAfterDispatch and
+    soleWinner and spentQuorum and authorizedDispatch and noDirectSigning and unknownTerminal and durableBoundary
 
   action fresh = start(2, 1, 11, true, false)
   action first = vote("vote", 2, 1)
@@ -156,6 +165,14 @@ module onchain_protected_signer {
     .then(effect("take", 4)).then(effect("dispatch", 4)).then(effect("success", 4)).expect(row.tx == "signed" and calls == 1 and inv)
   run refusalReachableTest = fresh.then(first).then(decide).then(effect("take", 4)).then(effect("refuse", 4))
     .expect(row.tx == "failed" and calls == 0 and inv)
+  run liveWorkerTakeoverRejectTest = fresh.then(first).then(decide)
+    .then(effect("unknown", 6)).expect(verdict == "completion_denied" and permit == 4 and inv)
+    .then(effect("take", 4)).then(effect("unknown", 6))
+    .expect(verdict == "completion_denied" and prepared == 4 and inv)
+    .then(effect("dispatch", 4)).then(effect("unknown", 6))
+    .expect(verdict == "completion_denied" and inFlight == 4 and row.tx == "pending" and inv)
+    .then(effect("crash", 4)).then(effect("unknown", 6))
+    .expect(row.tx == "outcome_unknown" and calls == 1 and inv)
   run timeoutReachableTest = fresh.then(first).then(decide).then(effect("take", 4)).then(effect("dispatch", 4))
     .then(effect("unknown", 4)).then(effect("take", 4)).then(effect("dispatch", 4)).then(effect("success", 4))
     .expect(row.tx == "outcome_unknown" and calls == 1 and inv)

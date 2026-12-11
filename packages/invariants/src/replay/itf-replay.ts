@@ -35,7 +35,9 @@ import {
 } from "./itf";
 import {
   replaySigner,
+  SIGNER_CORE_MUTANTS,
   SIGNER_MUTANTS,
+  SIGNER_REFERENCE_MUTANTS,
   type SignerMutant,
 } from "./onchain-protected-signer-adapter";
 import { POLICY_MUTANTS, type PolicyMutant, replayPolicyApproval } from "./policy-approval-adapter";
@@ -79,6 +81,8 @@ export interface ReplayOptions {
   readonly policyTraces?: number;
   readonly tradingTraces?: number;
   readonly credentialProxyTraces?: number;
+  /** Random traces, in addition to all deterministic signer witnesses. */
+  readonly signerTraces?: number;
   readonly maxSteps?: number;
 }
 
@@ -166,7 +170,12 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
     ],
     signer: [
       ...generateTestWitnessTraces("onchain_protected_signer.qnt"),
-      ...generateMbtTraces({ spec: "onchain_protected_signer.qnt", seed, traces: 40, maxSteps }),
+      ...generateMbtTraces({
+        spec: "onchain_protected_signer.qnt",
+        seed,
+        traces: opts.signerTraces ?? 40,
+        maxSteps,
+      }),
     ],
     policy: generateMbtTraces({
       spec: "policy_approval_lifecycle.qnt",
@@ -313,6 +322,9 @@ export async function replayCorpus(
         "request_rolled_back",
         "failed",
         "signed",
+        "taken",
+        "permit_denied",
+        "completion_denied",
         "dispatched",
         "outcome_unknown",
         "direct_denied",
@@ -378,6 +390,12 @@ async function main(): Promise<number> {
   const corpus = generateCorpus({ seed });
   const mutants = selectedMutants(process.env.REPLAY_MUTANT);
 
+  console.log(
+    `[itf-replay] signer mutants perturbing production rule usage: ${SIGNER_CORE_MUTANTS.join(", ")}`,
+  );
+  console.log(
+    `[itf-replay] signer mutants perturbing TODO(slice3) reference only: ${SIGNER_REFERENCE_MUTANTS.join(", ")}`,
+  );
   if (mutants === null) {
     const summaries = await replayCorpus(corpus, "none", seed);
     for (const s of summaries) {

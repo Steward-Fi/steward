@@ -272,10 +272,21 @@ remodel item, listed below.
 
 The standalone checker in this checkout reports seven file-level findings at
 `68a05dbe`, including the shallow-history entries above. The remodel still
-reports seven: two auth, three signer, two trading. Within signer coverage,
+reports the same count, not the same findings: two auth, three signer, two trading. Within signer coverage,
 `local-evm-broadcast.ts` leaves and `vault/src/vault.ts` enters. The pure
 signer source has not changed since its introduction at `68e6ae4f`.
-The route, governed vault and raw vault still flag drift. The reference replay
+This pin skips changes in the route, governed vault and raw vault between
+`0c85efa0` and `68e6ae4f` that were never reviewed against this model. Those
+coordinator paths remain flagged only because of later commits `497320a6`
+and `e3b2e417`. Keep the pin for its pure-core meaning; a quiet checker would
+not certify coordinator parity. The reference replay
 is not evidence of PG visibility, restricted-role permissions, lock ordering,
 atomic nonce/audit writes, raw key snapshotting, or provider behavior. Replace
 it and run the design's named PG integration schedules before certifying parity.
+
+Signer mutants perturbing usage of production rules (adapter inputs or outputs):
+`signer_count_duplicate_person`, `signer_ignore_digest`, `signer_trust_vote_length`,
+`signer_allow_proposer`. Mutants perturbing **only** the `TODO(slice3)` reference:
+`signer_double_claim`, `signer_remint_permit`, `signer_retry_unknown`,
+`signer_expire_consumed`, `signer_direct_without_permit`. The `foreignTenant`
+input is an abstract failed join, not a tenant isolation test.

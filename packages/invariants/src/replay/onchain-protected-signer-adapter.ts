@@ -26,17 +26,20 @@ import {
   ReplayDivergence,
 } from "./itf";
 
-export const SIGNER_MUTANTS = [
+export const SIGNER_CORE_MUTANTS = [
   "signer_count_duplicate_person",
   "signer_ignore_digest",
   "signer_trust_vote_length",
   "signer_allow_proposer",
+] as const;
+export const SIGNER_REFERENCE_MUTANTS = [
   "signer_double_claim",
   "signer_remint_permit",
   "signer_retry_unknown",
   "signer_expire_consumed",
   "signer_direct_without_permit",
 ] as const;
+export const SIGNER_MUTANTS = [...SIGNER_CORE_MUTANTS, ...SIGNER_REFERENCE_MUTANTS] as const;
 export type SignerMutant = "none" | (typeof SIGNER_MUTANTS)[number];
 
 const userId = (n: number) => `officer-${n}`;
@@ -65,6 +68,7 @@ class ClaimAttempt {
   tx = "pending";
   consumed = false;
   permit = -1;
+  inFlight = -1;
   prepared = -1;
   claims = 0;
   uses = 0;
@@ -119,6 +123,7 @@ class ClaimAttempt {
     if (this.tx !== "pending" || (!staleCAS && (this.queue !== "pending" || this.consumed)))
       return "closed";
     if (!this.config) return "PROTECTED_CONFIG_INVALID";
+    // Reference only: a failed tenant join. No tenant state or production RLS check here.
     if (op === "foreignTenant") return "unlinked";
     try {
       assertPinnedAdminForChain(this.config, this.chain, this.destination);
@@ -169,6 +174,7 @@ class ClaimAttempt {
   effect(op: string, actor: number): string {
     switch (op) {
       case "crash":
+        if (this.inFlight === actor) this.inFlight = -1;
         if (this.permit === actor) this.permit = -1;
         if (this.prepared === actor) this.prepared = -1;
         return "worker_gone";
@@ -205,16 +211,26 @@ class ClaimAttempt {
           return "failed";
         }
         this.calls++;
+        this.inFlight = actor;
         return "dispatched";
       case "success":
         if (this.tx !== "pending" || this.calls !== 1) return "completion_denied";
         this.tx = "signed";
+        this.inFlight = -1;
         return "signed";
       case "unknown":
-        if (this.tx !== "pending" || !this.consumed) return "completion_denied";
+        if (
+          this.tx !== "pending" ||
+          !this.consumed ||
+          [this.permit, this.prepared, this.inFlight].some(
+            (owner) => owner !== -1 && owner !== actor,
+          )
+        )
+          return "completion_denied";
         this.tx = "outcome_unknown";
-        this.permit = -1;
-        this.prepared = -1;
+        if (this.permit === actor) this.permit = -1;
+        if (this.prepared === actor) this.prepared = -1;
+        if (this.inFlight === actor) this.inFlight = -1;
         return this.tx;
       default:
         throw new Error(`Unknown signer event ${op}`);
@@ -233,7 +249,7 @@ function compare(trace: ItfTrace, state: ItfState, sut: ClaimAttempt) {
   eq("queue", asStr(row.queue, "queue"), sut.queue);
   eq("tx", asStr(row.tx, "tx"), sut.tx);
   eq("consumed", asBool(row.consumed, "consumed"), sut.consumed);
-  for (const field of ["claims", "permit", "prepared", "uses", "calls"] as const)
+  for (const field of ["claims", "permit", "prepared", "inFlight", "uses", "calls"] as const)
     eq(field, asInt(state.vars[field], field), sut[field]);
   const model = readVotes(row.votes).map((v) => `${userId(v.user)}:${sut.review(v.digest)}`);
   const actual = sut.votes.map((v) => `${v.userId}:${v.reviewDigest}`);
