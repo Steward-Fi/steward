@@ -579,6 +579,22 @@ describe("Protected Signer API lifecycle", () => {
       headers: authedHeaders(officer3Token),
       body: JSON.stringify({ reviewDigest: queuedReviewDigest }),
     });
+    if (!USING_REAL_POSTGRES) {
+      expect(vote2Res.status).toBe(503);
+      expect(await vote2Res.json()).toMatchObject({
+        ok: false,
+        code: "PROTECTED_COMMIT_BOUNDARY_UNAVAILABLE",
+      });
+      const [row] = await getDb()
+        .select()
+        .from(approvalQueue)
+        .where(eq(approvalQueue.txId, queuedTxId));
+      expect(row?.status).toBe("pending");
+      expect(row?.consumedAt).toBeNull();
+      expect(row?.officerApprovals.map((vote) => vote.userId)).toEqual([OFFICER_2_ID]);
+      expect(governedSignCalls).toBe(0);
+      return;
+    }
     expect(vote2Res.status).toBe(200);
     const vote2 = (await vote2Res.json()) as {
       ok: boolean;
@@ -596,5 +612,21 @@ describe("Protected Signer API lifecycle", () => {
     });
     expect(replayRes.status).toBe(409);
     expect(governedSignCalls).toBe(1);
+  });
+  it("requires fresh submission for an approved but unconsumed protected proposal", async () => {
+    const db = getDb();
+    await db
+      .update(approvalQueue)
+      .set({ status: "approved", consumedAt: null })
+      .where(eq(approvalQueue.txId, queuedTxId));
+    const before = governedSignCalls;
+    const res = await app.request(`/vault/${protectedAgentId}/approve/${queuedTxId}`, {
+      method: "POST",
+      headers: authedHeaders(officer3Token),
+      body: JSON.stringify({ reviewDigest: queuedReviewDigest }),
+    });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "PROTECTED_FRESH_SUBMISSION_REQUIRED" });
+    expect(governedSignCalls).toBe(before);
   });
 });

@@ -20,6 +20,7 @@ import {
   agents,
   appendRequiredAuditOnTransaction,
   executionAuthorizationNonces,
+  hasPGLiteOverride,
   runInRequestLockOrderScope,
   tenantConfigs as tenantConfigsTable,
   users,
@@ -5053,6 +5054,7 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
       transaction: transactions,
       approval: {
         status: approvalQueue.status,
+        consumedAt: approvalQueue.consumedAt,
         requestedByType: approvalQueue.requestedByType,
         requestedById: approvalQueue.requestedById,
         resolvedByType: approvalQueue.resolvedByType,
@@ -5074,6 +5076,27 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
   const transactionRow = transaction.transaction;
   const approverPrincipal = approvalPrincipal(c, agentId);
   if (protectedPosture.isProtected) {
+    if (pendingApproval.status === "approved" && pendingApproval.consumedAt === null) {
+      return c.json<ApiResponse & { code: string }>(
+        {
+          ok: false,
+          code: "PROTECTED_FRESH_SUBMISSION_REQUIRED",
+          error: "Historical approval cannot authorize protected signing. Submit a fresh proposal.",
+        },
+        409,
+      );
+    }
+    if (
+      transactionRow.chainId === 101 ||
+      transactionRow.chainId === 102 ||
+      (transactionRow.actionType !== null && transactionRow.actionType !== "transaction") ||
+      transactionRow.actionPayload?.type !== "transaction"
+    ) {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Protected approvals require a primary EVM transaction" },
+        403,
+      );
+    }
     if (protectedPosture.configInvalid || !protectedPosture.protectedConfig) {
       return c.json<ApiResponse & { code: string }>(
         {
@@ -5428,6 +5451,24 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
               },
             },
             200,
+          );
+        }
+        // A savepoint inside the request is not a durable release of signing
+        // authority. Unknown transports must not inherit the default PG path.
+        const driver = process.env.DATABASE_DRIVER?.trim().toLowerCase();
+        if (
+          hasPGLiteOverride() ||
+          process.env.STEWARD_DB_MODE === "pglite" ||
+          process.env.STEWARD_PGLITE_MEMORY === "true" ||
+          (driver !== undefined && driver !== "postgres-js" && driver !== "neon-websocket")
+        ) {
+          return c.json<ApiResponse & { code: string }>(
+            {
+              ok: false,
+              code: "PROTECTED_COMMIT_BOUNDARY_UNAVAILABLE",
+              error: "Protected execution requires an independent tenant transaction",
+            },
+            503,
           );
         }
         protectedFinalApprovals = step.approvals;
