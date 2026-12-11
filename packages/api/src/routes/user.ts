@@ -50,6 +50,7 @@ import {
   agentSigners,
   agents,
   agentWallets,
+  appendRequiredAuditOnTransaction,
   auditEvents,
   authenticators,
   getDb,
@@ -124,6 +125,7 @@ import {
   readTenantGasSponsorshipConfig,
 } from "../services/gas-sponsorship";
 import { plaintextKeyExportResponseGateError } from "../services/key-export-plaintext-gate";
+import { commitPreflightAudit, runCommittedAuditedUnit } from "../services/ordered-audit";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { lockPlatformUserAccount, lockUserSession } from "../services/session-lock";
 import { createSignerCredentialHash, verifySignerCredential } from "../services/signer-credentials";
@@ -4395,10 +4397,14 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
   const claimedPlatformId = `${CLAIMED_PREGENERATED_CLAIM_PREFIX}${claimTokenHash}`;
 
   let lifecycle: PregeneratedClaimLifecycle | undefined;
+  let solanaImportedThisAttempt = false;
 
   try {
-    lifecycle = await withTenantAuditedTransaction(
+    // The reservation and its audit commit before the vault's ordered custody
+    // locks, so the request never holds the chain across them (#966).
+    lifecycle = await runCommittedAuditedUnit(
       personalTenant,
+      { authType: c.get("authType"), userId },
       async (txRaw, appendRequiredAudit) => {
         const tx = txRaw as typeof db;
         const [current] = await tx
@@ -4546,10 +4552,13 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
     }
     let activeLifecycle = lifecycle;
 
+    // Lifecycle rows are canonical class 9: advance them inside each import's
+    // ordered custody unit, after its authority/custody/agent locks (#966).
     const advance = async (
       updates: Partial<typeof pregeneratedWalletClaimLifecycles.$inferInsert>,
+      executor: Pick<typeof db, "update"> = db,
     ) => {
-      const [advanced] = await db
+      const [advanced] = await executor
         .update(pregeneratedWalletClaimLifecycles)
         .set({
           ...updates,
@@ -4577,14 +4586,26 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
       });
       if (!keys.evm?.privateKey) throw new Error("Pregenerated wallet is missing an EVM key");
       if (!activeLifecycle.solanaImported) {
+        // The Solana key commits now; its lifecycle flag is recorded by the
+        // EVM unit below, or by the recoverable update if EVM import fails,
+        // so no lifecycle row lock is held across the next custody locks.
         if (keys.solana?.privateKey) {
-          await vault.importKey(personalTenant, targetAgentId, keys.solana.privateKey, "solana");
+          await vault.importKey(personalTenant, targetAgentId, keys.solana.privateKey, "solana", {
+            alsoLockFamilies: activeLifecycle.evmImported ? [] : ["evm"],
+          });
         }
-        await advance({ solanaImported: true });
+        solanaImportedThisAttempt = true;
       }
       if (!activeLifecycle.evmImported) {
-        await vault.importKey(personalTenant, targetAgentId, keys.evm.privateKey, "evm");
-        await advance({ evmImported: true });
+        await vault.importKey(personalTenant, targetAgentId, keys.evm.privateKey, "evm", {
+          withinUnit: (tx) =>
+            advance(
+              { evmImported: true, ...(solanaImportedThisAttempt ? { solanaImported: true } : {}) },
+              tx as unknown as typeof db,
+            ),
+        });
+      } else if (solanaImportedThisAttempt) {
+        await advance({ solanaImported: true });
       }
 
       activeLifecycle = await withTenantAuditedTransaction(personalTenant, async (txRaw) => {
@@ -4767,6 +4788,7 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
           state: "recoverable",
           ownerToken: null,
           leaseExpiresAt: new Date(),
+          ...(solanaImportedThisAttempt ? { solanaImported: true } : {}),
           lastError: sanitizeErrorMessage(e).slice(0, 512),
           updatedAt: new Date(),
         })
@@ -4996,19 +5018,24 @@ user.post("/me/wallet/recovery/restore", async (c) => {
   const tenantId = await ensurePersonalTenant(userId, displayName);
 
   try {
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.recovery_restore.authorized",
-      resourceType: "wallet",
-      resourceId:
-        walletIndex.value === 0
-          ? `user-wallet-${userId}`
-          : `user-wallet-${userId}-${walletIndex.value}`,
-      metadata: { method: "bip39", walletIndex: walletIndex.value },
-    });
+    await commitPreflightAudit(
+      userAuditEvent(c, {
+        tenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "user.wallet.recovery_restore.authorized",
+        resourceType: "wallet",
+        resourceId:
+          walletIndex.value === 0
+            ? `user-wallet-${userId}`
+            : `user-wallet-${userId}-${walletIndex.value}`,
+        metadata: { method: "bip39", walletIndex: walletIndex.value },
+      }),
+      { authType: c.get("authType"), userId },
+    );
 
+    // Keys, defaults and the completion audit commit or roll back together
+    // inside the vault's ordered custody unit (#966).
     const wallet = await restoreRecoverableUserWallet(
       vault,
       userId,
@@ -5016,21 +5043,20 @@ user.post("/me/wallet/recovery/restore", async (c) => {
       mnemonic,
       tenantId,
       walletIndex.value,
+      (tx, restoredAgentId) =>
+        appendRequiredAuditOnTransaction(
+          tx,
+          userAuditEvent(c, {
+            tenantId,
+            actorType: "user",
+            actorId: userId,
+            action: "user.wallet.recovered",
+            resourceType: "wallet",
+            resourceId: restoredAgentId,
+            metadata: { method: "bip39", walletIndex: walletIndex.value },
+          }),
+        ),
     );
-
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.recovered",
-      resourceType: "wallet",
-      resourceId: wallet.agentId,
-      metadata: {
-        method: "bip39",
-        restoredExisting: wallet.restoredExisting,
-        walletIndex: wallet.walletIndex,
-      },
-    });
     dispatchWebhook(tenantId, wallet.agentId, "wallet.recovered", {
       userId,
       walletId: wallet.agentId,
@@ -6319,46 +6345,61 @@ user.post("/me/wallet/import/submit", async (c) => {
   const existingWallet = await getUserWallet(vault, userId, tenantId, importSession.walletIndex);
 
   try {
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.private_key_import.authorized",
-      resourceType: "wallet",
-      resourceId: importSession.agentId,
-      metadata: {
-        chain: importSession.chain,
-        walletIndex: importSession.walletIndex,
-        appClientId: importSession.appId,
-        importSessionId: importSession.id,
-        replacingExisting: Boolean(existingWallet),
+    await commitPreflightAudit(
+      userAuditEvent(c, {
+        tenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "user.wallet.private_key_import.authorized",
+        resourceType: "wallet",
+        resourceId: importSession.agentId,
+        metadata: {
+          chain: importSession.chain,
+          walletIndex: importSession.walletIndex,
+          appClientId: importSession.appId,
+          importSessionId: importSession.id,
+          replacingExisting: Boolean(existingWallet),
+        },
+      }),
+      {
+        authType: c.get("authType"),
+        userId,
       },
-    });
+    );
 
+    // Existing wallets are imported existing-only for the generation read
+    // above; key, defaults and completion audit share one ordered unit (#966).
     const imported = await vault.importKey(
       tenantId,
       importSession.agentId,
       privateKey,
       importSession.chain,
-    );
-    await applyUserWalletDefaults(userId, tenantId, importSession.walletIndex);
-
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.private_key_import",
-      resourceType: "wallet",
-      resourceId: importSession.agentId,
-      metadata: {
-        chain: importSession.chain,
-        walletIndex: importSession.walletIndex,
-        appClientId: importSession.appId,
-        importSessionId: importSession.id,
-        replacingExisting: Boolean(existingWallet),
-        walletAddress: imported.walletAddress,
+      {
+        expectedGeneration: existingWallet ? { createdAt: existingWallet.createdAt } : undefined,
+        withinUnit: async (tx) => {
+          await applyUserWalletDefaults(userId, tenantId, importSession.walletIndex, tx);
+          await appendRequiredAuditOnTransaction(
+            tx,
+            userAuditEvent(c, {
+              tenantId,
+              actorType: "user",
+              actorId: userId,
+              action: "user.wallet.private_key_import",
+              resourceType: "wallet",
+              resourceId: importSession.agentId,
+              metadata: {
+                chain: importSession.chain,
+                walletIndex: importSession.walletIndex,
+                appClientId: importSession.appId,
+                importSessionId: importSession.id,
+                replacingExisting: Boolean(existingWallet),
+              },
+            }),
+          );
+        },
       },
-    });
+    );
+
     if (!existingWallet) {
       dispatchWebhook(tenantId, importSession.agentId, "user.wallet_created", {
         userId,

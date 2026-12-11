@@ -424,7 +424,10 @@ export type {
 } from "./vault";
 export {
   BackendBindingMismatchError,
+  type CustodyUnitOptions,
+  type CustodyUnitTx,
   custodyTransitionLockKey,
+  type ExpectedAgentGeneration,
   externalCustodyIdentityDigest,
   SolanaRecoveryOwnershipLostError,
   SUPPORTED_EVM_CHAIN_IDS,

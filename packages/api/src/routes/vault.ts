@@ -18,6 +18,7 @@ import {
 } from "node:crypto";
 import {
   agents,
+  appendRequiredAuditOnTransaction,
   executionAuthorizationNonces,
   tenantConfigs as tenantConfigsTable,
   users,
@@ -142,6 +143,7 @@ import {
   resolveGasSponsorshipRequest,
 } from "../services/gas-sponsorship";
 import { plaintextKeyExportResponseGateError } from "../services/key-export-plaintext-gate";
+import { commitPreflightAudit } from "../services/ordered-audit";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { verifySignerCredential } from "../services/signer-credentials";
 import {
@@ -13274,25 +13276,41 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
   }
 
   try {
-    await writeVaultAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: c.get("userId") ?? c.get("authType") ?? null,
-      action: "vault.key.import_encrypted.authorized",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { chain: session.chain, importSessionId: session.id },
+    await commitPreflightAudit(
+      {
+        tenantId,
+        actorType: "user",
+        actorId: c.get("userId") ?? c.get("authType") ?? null,
+        action: "vault.key.import_encrypted.authorized",
+        resourceType: "agent",
+        resourceId: agentId,
+        metadata: { chain: session.chain, importSessionId: session.id },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      },
+      { authType: c.get("authType"), userId: c.get("userId") },
+    );
+    // Attempt evidence commits independently; the key mutation and its
+    // completion audit share the vault's ordered unit, and the import is
+    // existing-only for the generation this request authorized (#966).
+    const result = await vault.importKey(tenantId, agentId, privateKey, session.chain, {
+      expectedGeneration: { createdAt: agent.createdAt },
+      withinUnit: (tx) =>
+        appendRequiredAuditOnTransaction(tx, {
+          tenantId,
+          actorType: "user",
+          actorId: c.get("userId") ?? c.get("authType") ?? null,
+          action: "vault.key.import_encrypted",
+          resourceType: "agent",
+          resourceId: agentId,
+          metadata: { chain: session.chain },
+          ipAddress: c.req.header("x-forwarded-for") ?? null,
+          userAgent: c.req.header("user-agent") ?? null,
+          requestId: c.get("requestId") ?? null,
+        }),
     });
-    const result = await vault.importKey(tenantId, agentId, privateKey, session.chain);
-    await writeVaultAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: c.get("userId") ?? c.get("authType") ?? null,
-      action: "vault.key.import_encrypted",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { chain: session.chain, walletAddress: result.walletAddress },
-    });
+
     return c.json<ApiResponse<{ agentId: string; walletAddress: string; chain: string }>>({
       ok: true,
       data: { agentId, walletAddress: result.walletAddress, chain: session.chain },
@@ -13379,25 +13397,41 @@ vaultRoutes.post("/:agentId/import", async (c) => {
   }
 
   try {
-    await writeVaultAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: c.get("userId") ?? c.get("authType") ?? null,
-      action: "vault.key.import.authorized",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { chain: body.chain },
+    await commitPreflightAudit(
+      {
+        tenantId,
+        actorType: "user",
+        actorId: c.get("userId") ?? c.get("authType") ?? null,
+        action: "vault.key.import.authorized",
+        resourceType: "agent",
+        resourceId: agentId,
+        metadata: { chain: body.chain },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      },
+      { authType: c.get("authType"), userId: c.get("userId") },
+    );
+    // Attempt evidence commits independently; the key mutation and its
+    // completion audit share the vault's ordered unit, and the import is
+    // existing-only for the generation this request authorized (#966).
+    const result = await vault.importKey(tenantId, agentId, body.privateKey, body.chain, {
+      expectedGeneration: { createdAt: agent.createdAt },
+      withinUnit: (tx) =>
+        appendRequiredAuditOnTransaction(tx, {
+          tenantId,
+          actorType: "user",
+          actorId: c.get("userId") ?? c.get("authType") ?? null,
+          action: "vault.key.import",
+          resourceType: "agent",
+          resourceId: agentId,
+          metadata: { chain: body.chain },
+          ipAddress: c.req.header("x-forwarded-for") ?? null,
+          userAgent: c.req.header("user-agent") ?? null,
+          requestId: c.get("requestId") ?? null,
+        }),
     });
-    const result = await vault.importKey(tenantId, agentId, body.privateKey, body.chain);
-    await writeVaultAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: c.get("userId") ?? c.get("authType") ?? null,
-      action: "vault.key.import",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { chain: body.chain, walletAddress: result.walletAddress },
-    });
+
     return c.json<ApiResponse<{ agentId: string; walletAddress: string; chain: string }>>({
       ok: true,
       data: { agentId, walletAddress: result.walletAddress, chain: body.chain },

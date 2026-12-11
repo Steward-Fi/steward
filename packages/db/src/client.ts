@@ -535,6 +535,13 @@ interface RequestDatabaseContext {
 const requestDatabaseStorage = new AsyncLocalStorage<RequestDatabaseContext>();
 const tenantTransactionDatabaseStorage = new AsyncLocalStorage<RequestDatabaseContext>();
 
+/** Identity of the current tenant PostgreSQL transaction, if any. Savepoints
+ * opened inside it share this scope. */
+export function currentTenantTransactionScope(): object | undefined {
+  const context = tenantTransactionDatabaseStorage.getStore();
+  return context?.active ? context : undefined;
+}
+
 export function hasTenantTransactionDatabase(expected?: {
   tenantId: string;
   userId?: string;

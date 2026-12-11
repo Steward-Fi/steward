@@ -200,6 +200,50 @@ describe("Protected Signer API lifecycle", () => {
     expect(invalidJson.code).toBe("PROTECTED_CONFIG_INVALID");
   });
 
+  it("rolls back agent, keys, posture and policies when the completion audit fails (#966)", async () => {
+    const db = getDb();
+    const suffix = crypto.randomUUID();
+    const id = `audit-fail-${suffix}`;
+    const trigger = sql.identifier(`fail_completion_${suffix.replaceAll("-", "")}`);
+    // Fail only the completion audit row; the committed authorization audit
+    // and every other insert still succeed.
+    await db.execute(
+      sql`CREATE FUNCTION ${trigger}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''injected completion audit failure''; END'`,
+    );
+    try {
+      await db.execute(sql`CREATE TRIGGER ${trigger} BEFORE INSERT ON audit_events
+        FOR EACH ROW WHEN (NEW.action = 'agent.protected.create' AND NEW.resource_id = ${sql.raw(`'${id}'`)}) EXECUTE FUNCTION ${trigger}()`);
+      const res = await app.request("/agents/protected", {
+        method: "POST",
+        headers: authedHeaders(officer1Token),
+        body: JSON.stringify({
+          id,
+          name: "Audit failure",
+          pinnedAdminByChain: { "8453": PINNED_ADMIN_BASE },
+          officerUserIds: [OFFICER_1_ID, OFFICER_2_ID],
+          requiredApprovals: 2,
+        }),
+      });
+      expect(res.status).toBe(400);
+      expect(await db.select({ id: agents.id }).from(agents).where(eq(agents.id, id))).toHaveLength(
+        0,
+      );
+      for (const table of [encryptedKeys, encryptedChainKeys, agentWallets, policies] as const) {
+        expect(
+          await db.select({ agentId: table.agentId }).from(table).where(eq(table.agentId, id)),
+        ).toHaveLength(0);
+      }
+      const events = await db
+        .select({ action: auditEvents.action })
+        .from(auditEvents)
+        .where(and(eq(auditEvents.tenantId, TEST_TENANT), eq(auditEvents.resourceId, id)));
+      expect(events).toEqual([{ action: "agent.protected.create.authorized" }]);
+    } finally {
+      await db.execute(sql`DROP TRIGGER IF EXISTS ${trigger} ON audit_events`);
+      await db.execute(sql`DROP FUNCTION ${trigger}()`);
+    }
+  });
+
   it("fails creation and removes the pending agent and keys when no row gains protection", async () => {
     const db = getDb();
     const id = `skipped-${unique}`;

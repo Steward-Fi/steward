@@ -272,9 +272,10 @@ async function deletePlatformCreatedAgent(agentId: string, tenantId: string): Pr
       .for("update");
     if (!locked) return;
     if (locked.isProtected) throw new Error("Protected agents cannot be deleted");
+    noteRowLock(tx, LockClass.linkedTransaction);
+    await tx.delete(transactions).where(eq(transactions.agentId, agentId));
     noteRowLock(tx, LockClass.childRows);
     await tx.delete(approvalQueue).where(eq(approvalQueue.agentId, agentId));
-    await tx.delete(transactions).where(eq(transactions.agentId, agentId));
     await tx.delete(policies).where(eq(policies.agentId, agentId));
     await tx.delete(encryptedChainKeys).where(eq(encryptedChainKeys.agentId, agentId));
     await tx.delete(encryptedKeys).where(eq(encryptedKeys.agentId, agentId));

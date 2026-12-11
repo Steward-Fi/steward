@@ -15,6 +15,7 @@ export {
   type AuditTxLike,
   appendAuditEvent,
   appendAuditEventWithinTx,
+  appendRequiredAuditOnTransaction,
   redactWebhookSecrets,
   withDeletionAuditedTransaction,
   withTenantAuditedTransaction,
@@ -60,8 +61,10 @@ export {
   lockTenantDeletionFence,
   noteLockAcquisition,
   noteRowLock,
+  rowLockKey,
   sortCustodyTuples,
   withOrderedAuditedTransaction,
+  withoutLockTracking,
 } from "./lock-order";
 export { runMigrations } from "./migrate";
 export {

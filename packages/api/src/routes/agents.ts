@@ -12,6 +12,7 @@ import {
 } from "@stwd/auth";
 import {
   agentPolicies,
+  appendRequiredAuditOnTransaction,
   LockClass,
   lockAgentAuthorities,
   lockTenantDeletionFence,
@@ -65,6 +66,7 @@ import {
   publicGasSponsorshipState,
   readTenantGasSponsorshipConfig,
 } from "../services/gas-sponsorship";
+import { commitPreflightAudit } from "../services/ordered-audit";
 import { getPolicyRulesValidationError } from "../services/policy-validation";
 import { applyProtectedAgentPosture } from "../services/protected-agent-creation";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
@@ -405,9 +407,10 @@ async function deleteAgentRows(agentId: string, tenantId: string): Promise<void>
       .for("update");
     if (!locked) return;
     if (locked.isProtected) throw new Error("Protected agents cannot be deleted");
+    noteRowLock(tx, LockClass.linkedTransaction);
+    await tx.delete(transactions).where(eq(transactions.agentId, agentId));
     noteRowLock(tx, LockClass.childRows);
     await tx.delete(approvalQueue).where(eq(approvalQueue.agentId, agentId));
-    await tx.delete(transactions).where(eq(transactions.agentId, agentId));
     await tx.delete(policies).where(eq(policies.agentId, agentId));
     await tx.delete(encryptedChainKeys).where(eq(encryptedChainKeys.agentId, agentId));
     await tx.delete(encryptedKeys).where(eq(encryptedKeys.agentId, agentId));
@@ -1173,29 +1176,30 @@ agentRoutes.post("/protected", async (c) => {
     const agentId = typeof body.id === "string" ? body.id : generateAgentId();
     const platformId = typeof body.platformId === "string" ? body.platformId : undefined;
 
-    // Attempt evidence commits before any resource lock is taken; it is not
-    // held across the ordered creation unit below.
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.protected.create.authorized",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: {
-        name: body.name,
-        pinnedChains: Object.keys(validated.config.pinnedAdminByChain),
-        requiredApprovals: validated.config.requiredApprovals,
-        officerCount: validated.config.officerUserIds.length,
-      },
-    });
+    // Attempt evidence commits before any resource lock; on PostgreSQL its
+    // chain lock is released at that independent commit (#966).
+    await commitPreflightAudit(
+      agentAuditEvent(c, {
+        tenantId,
+        action: "agent.protected.create.authorized",
+        resourceType: "agent",
+        resourceId: agentId,
+        metadata: {
+          name: body.name,
+          pinnedChains: Object.keys(validated.config.pinnedAdminByChain),
+          requiredApprovals: validated.config.requiredApprovals,
+          officerCount: validated.config.officerUserIds.length,
+        },
+      }),
+      { authType: c.get("authType"), userId: c.get("userId") },
+    );
 
-    const identity = await vault.createAgent(tenantId, agentId, body.name, platformId);
-
-    try {
-      // One ordered unit (#966): tenant parent, agent authority and row, the
-      // baseline policies, then the completion audit on this handle. A failed audit
-      // rolls the posture back, so the cleanup below never meets a protected row.
-      await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
-        const tx = txRaw as typeof db;
+    // One rollback boundary: the vault's ordered creation unit (tenant parent,
+    // authority, agent row, keys) also applies posture, baseline policies and
+    // the completion audit, which takes the chain lock last on that handle.
+    const identity = await vault.createAgent(tenantId, agentId, body.name, platformId, undefined, {
+      withinUnit: async (txRaw) => {
+        const tx = txRaw as unknown as typeof db;
         await applyProtectedAgentPosture(
           txRaw as Parameters<typeof applyProtectedAgentPosture>[0],
           tenantId,
@@ -1222,7 +1226,8 @@ agentRoutes.post("/protected", async (c) => {
             config: { threshold: "0" },
           },
         ]);
-        await appendRequiredAudit(
+        await appendRequiredAuditOnTransaction(
+          tx,
           agentAuditEvent(c, {
             tenantId,
             action: "agent.protected.create",
@@ -1236,11 +1241,8 @@ agentRoutes.post("/protected", async (c) => {
             },
           }),
         );
-      });
-    } catch (error) {
-      await deleteAgentRows(agentId, tenantId);
-      throw error;
-    }
+      },
+    });
 
     return c.json<
       ApiResponse<AgentIdentity & { isProtected: true; protectedConfig: ProtectedSignerConfig }>

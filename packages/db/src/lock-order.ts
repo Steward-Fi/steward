@@ -1,40 +1,19 @@
 import { type SQL, sql } from "drizzle-orm";
 import { type AppendRequiredAudit, withDeletionAuditedTransaction } from "./audit-chain";
 import { hasPGLiteOverride } from "./client";
+import { LockClass, noteLockAcquisition } from "./lock-order-tracker";
 
-/**
- * Canonical lock order for operations that contend on one tenant agent
- * (docs/design/protected-agent-quorum-claim.md section 2). A transaction may
- * skip classes but must never acquire a class lower than one it already holds.
- * Several rows of one class are acquired in ascending key order.
- */
-export const LockClass = {
-  lifecycle: 1,
-  deletionFence: 2,
-  tenantParent: 3,
-  membership: 4,
-  agentAuthority: 5,
-  custody: 6,
-  agentRow: 7,
-  linkedTransaction: 8,
-  childRows: 9,
-  auditChain: 10,
-} as const;
-export type LockClass = (typeof LockClass)[keyof typeof LockClass];
-
-export class LockOrderViolation extends Error {
-  constructor(acquiring: LockClass, held: LockClass) {
-    super(`lock order violation: class ${acquiring} requested after class ${held}`);
-    this.name = "LockOrderViolation";
-  }
-}
+export {
+  LockClass,
+  LockOrderViolation,
+  noteLockAcquisition,
+  withoutLockTracking,
+} from "./lock-order-tracker";
 
 /** Any drizzle transaction or database handle. */
 export interface LockTx {
   execute(query: SQL): PromiseLike<unknown>;
 }
-
-const highestHeld = new WeakMap<object, LockClass>();
 
 function usesAdvisoryLocks(): boolean {
   return (
@@ -42,20 +21,6 @@ function usesAdvisoryLocks(): boolean {
     process.env.STEWARD_DB_MODE !== "pglite" &&
     process.env.STEWARD_PGLITE_MEMORY !== "true"
   );
-}
-
-/** Record that `tx` is about to acquire `cls`. Outside production a later
- * class followed by an earlier one throws, so a reordered caller fails its
- * mounted tests instead of deadlocking under load. */
-export function noteLockAcquisition(tx: object, cls: LockClass): void {
-  const held = highestHeld.get(tx) ?? 0;
-  if (cls < held) {
-    if (process.env.NODE_ENV !== "production") {
-      throw new LockOrderViolation(cls, held as LockClass);
-    }
-    return;
-  }
-  highestHeld.set(tx, cls);
 }
 
 /** Shared key for every writer of one agent's authority, including creation
@@ -94,7 +59,7 @@ export function sortCustodyTuples<T extends CustodyTuple>(tuples: readonly T[]):
 }
 
 export async function lockTenantDeletionFence(tx: LockTx, tenantId: string): Promise<void> {
-  noteLockAcquisition(tx, LockClass.deletionFence);
+  noteLockAcquisition(tx, LockClass.deletionFence, `fence:${tenantId}`);
   await tx.execute(sql`SELECT public.steward_lock_tenant_deletion(${tenantId})`);
 }
 
@@ -104,9 +69,12 @@ export async function lockAgentAuthorities(
   tenantId: string,
   agentIds: readonly string[],
 ): Promise<void> {
-  noteLockAcquisition(tx, LockClass.agentAuthority);
+  const sorted = [...new Set(agentIds)].sort();
+  for (const agentId of sorted) {
+    noteLockAcquisition(tx, LockClass.agentAuthority, `authority:${tenantId}:${agentId}`);
+  }
   if (!usesAdvisoryLocks()) return;
-  for (const agentId of [...new Set(agentIds)].sort()) {
+  for (const agentId of sorted) {
     await tx.execute(
       sql`SELECT pg_advisory_xact_lock(hashtextextended(${agentAuthorityLockKey(tenantId, agentId)}, 0))`,
     );
@@ -119,9 +87,16 @@ export async function lockCustodyTuples(
   agentId: string,
   tuples: readonly CustodyTuple[],
 ): Promise<void> {
-  noteLockAcquisition(tx, LockClass.custody);
+  const sorted = sortCustodyTuples(tuples);
+  for (const tuple of sorted) {
+    noteLockAcquisition(
+      tx,
+      LockClass.custody,
+      `custody:${custodyLockKey(tenantId, agentId, tuple.chainFamily, tuple.venue)}`,
+    );
+  }
   if (!usesAdvisoryLocks()) return;
-  for (const tuple of sortCustodyTuples(tuples)) {
+  for (const tuple of sorted) {
     await tx.execute(
       sql`SELECT pg_advisory_xact_lock(hashtextextended(${custodyLockKey(tenantId, agentId, tuple.chainFamily, tuple.venue)}, 0))`,
     );
@@ -130,9 +105,15 @@ export async function lockCustodyTuples(
 
 /** Declare a row lock the caller takes itself (agent row, child rows), so the
  * order assertion also covers implicit UPDATE and FK locks. */
-export function noteRowLock(tx: object, cls: LockClass): void {
-  noteLockAcquisition(tx, cls);
+export function noteRowLock(tx: object, cls: LockClass, key?: string): void {
+  noteLockAcquisition(tx, cls, key);
 }
+
+/** Row-lock keys shared by every caller so re-acquisition is recognized. */
+export const rowLockKey = {
+  tenantParent: (tenantId: string) => `tenant:${tenantId}`,
+  agent: (tenantId: string, agentId: string) => `agent:${tenantId}:${agentId}`,
+};
 
 /**
  * Tenant-audited unit that defers the audit-chain lock to the first append, on
@@ -143,10 +124,6 @@ export function withOrderedAuditedTransaction<T>(
   tenantId: string,
   fn: (tx: unknown, appendRequiredAudit: AppendRequiredAudit) => Promise<T>,
 ): Promise<T> {
-  return withDeletionAuditedTransaction(tenantId, (tx, append) =>
-    fn(tx, async (event) => {
-      noteLockAcquisition(tx as object, LockClass.auditChain);
-      await append(event);
-    }),
-  );
+  // The audit chain notes class 10 on this transaction when it is taken.
+  return withDeletionAuditedTransaction(tenantId, fn);
 }

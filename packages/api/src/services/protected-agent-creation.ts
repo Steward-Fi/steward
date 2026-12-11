@@ -5,6 +5,7 @@ import {
   LockClass,
   lockAgentAuthorities,
   noteRowLock,
+  rowLockKey,
   tenants,
 } from "@stwd/db";
 import { and, eq } from "drizzle-orm";
@@ -18,7 +19,7 @@ export async function applyProtectedAgentPosture(
   agentId: string,
   config: AgentProtectedConfig,
 ): Promise<void> {
-  noteRowLock(tx, LockClass.tenantParent);
+  noteRowLock(tx, LockClass.tenantParent, rowLockKey.tenantParent(tenantId));
   const [parent] = await tx
     .select({ id: tenants.id })
     .from(tenants)
@@ -26,7 +27,7 @@ export async function applyProtectedAgentPosture(
     .for("key share");
   if (!parent) throw new Error("Protected agent tenant no longer exists");
   await lockAgentAuthorities(tx, tenantId, [agentId]);
-  noteRowLock(tx, LockClass.agentRow);
+  noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(tenantId, agentId));
 
   const updated = await tx
     .update(agents)
