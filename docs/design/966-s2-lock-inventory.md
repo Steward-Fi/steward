@@ -77,7 +77,7 @@ Limits: the checker sees annotated acquisitions only. It does not see raw SQL ou
 | Manual authorize, reject, cancel, fail, expire (request transaction) | 9 guarded intent UPDATE, then 10 attempt and completion evidence with the eager wrapper; the request takes no lock after them |
 | Intent outcome-unknown (independent unit) | `withOrderedMutation`: 7 agent KEY SHARE, 8 evidence transaction, 9 intent CAS, 10; a lost CAS throws, so evidence and CAS share one rollback boundary |
 | Agent deletion (`services/agent-deletion.ts`) | `withOrderedMutation`: 2 fence, unlocked executing-intent refusal, 5, 7 with posture, 8 linked transactions; mutate: 9 proxy, provider, intent, lease and capability children, then deletes; 10 authorization, then the non-transactional token revocation (`afterAuthorizationAudit`, no database locks), then completion. Both route callers run this on the request transaction; a refusal keeps its authorization evidence |
-| Agent token mint (`services/context.ts` `createAgentTokenForExistingAgent`; tenant route, platform route, enrollment) | `withOrderedMutation`: 5, 7 FOR UPDATE; the tenant endpoint's protected-agent refusal is applied to the locked row (403, attempt evidence kept, nothing signed); the token is signed under the locks; 10 queued authorization, then completion. A failed append withholds the token. Enrollment still writes its own stage audits with the eager wrapper before and after the unit and passes no evidence into it |
+| Agent token mint (`services/context.ts` `createAgentTokenForExistingAgent`; tenant route, platform route, enrollment) | `withOrderedMutation`: 5, 7 FOR UPDATE; each caller passes a required posture policy; the tenant endpoint's `refuse-protected` is applied to the locked row (403, attempt evidence kept, nothing signed), platform and enrollment pass `allow-protected`; the token is signed under the locks; 10 queued authorization, then completion. A failed append withholds the token. Enrollment still writes its own stage audits with the eager wrapper before and after the unit and passes no evidence into it |
 | Platform single and batch agent create (`routes/platform.ts`) | preflight committed separately; one committed vault unit per agent: 3, 5, 6 sorted, 7 insert, keys, per-item policies, 10 completion. The compensating delete helper is removed |
 | Ordinary tenant deletion | 1 each member's account advisory in ascending user id order, then the tenant owner-lifecycle advisory (the keys the membership-delete trigger takes during the cascade); 2, 3 FOR UPDATE, 4 membership FOR UPDATE in user id order with the set revalidated against the held account advisories (409 `membership changed` otherwise), 7 agents `ORDER BY id`, 8 linked transactions in id order, 9 capability plugin rows, child deletes and the parent cascade, 10 both audits. The member set that names the advisories is read without a lock, so a member added concurrently is refused, not ordered |
 | Platform member removal and role change | authorization audit committed separately; 1 account advisory, session advisory, owner-lifecycle advisory; 4 membership row FOR UPDATE; 9 refresh tokens; 10 completion. Member removal also takes the same three advisories in an earlier read-only preflight transaction on the request |
@@ -90,22 +90,48 @@ Limits: the checker sees annotated acquisitions only. It does not see raw SQL ou
 | Claim reservation (independent deferred unit, bound to the personal tenant) | 3 target tenant KEY SHARE, 5 target authority, 7 source agent UPDATE then target agent INSERT, 9 lifecycle and freeze rows, 10 authorization. Resume: 3, 5, 9 lifecycle lease, no append. OPEN: see S2b-1 for the cross-tenant source read |
 | Claim imports | vault unit: 3, 5, 6 sorted (both families), 7 target and source in ascending id order, 8 linked transactions of the source, keys, 9 lifecycle advance |
 | Claim adoption and retirement | 7 source agent, 8 its linked transactions, 9 lifecycle, policies and freeze, 7 source DELETE under the held row lock, 10 completion |
-| Key import (HTTP) | preflight committed separately; vault unit: 3, 5, 6, 7 required to exist, unprotected and the exact row version the request (or its import session) read, keys, 10 completion with `walletAddress` |
-| User wallet key import | as above; an existing wallet must be the row version the request read, an absent one is expected-absent and refuses if a row appeared; defaults inside the unit |
+| Key import (HTTP) | preflight committed separately; vault unit: 3, 5, 6, 7 locked-first: required to exist (404) and unprotected (403) on the locked row, keys, 10 completion with `walletAddress`. The two-request encrypted import additionally compares the interim row version stored at init (409), pending the decision below |
+| User wallet key import | one observation decides existing or absent; existing must still exist under the lock (409 otherwise), absent refuses if a row appeared (409); defaults inside the unit |
 | Recovery setup (create) | preflight committed separately; vault unit: 3, 5, 6 sorted, 7 insert, keys, defaults, 10 completion |
-| Mnemonic restore | preflight committed separately; vault unit: 3, 5, 6 sorted, 7 with posture, the preflight's row version, then authorization of type, EVM identity and platform binding against the locked row, keys, defaults, 10 completion with `restoredExisting` |
+| Mnemonic restore | preflight committed separately; vault unit: 3, 5, 6 sorted, 7 with posture, then authorization of type, EVM identity and platform binding against the locked row (the locked read is authoritative), keys, defaults, 10 completion with `restoredExisting` |
 | External handle import | 3, 5, 6, 7 with posture before key material |
 
-### Existing-row identity (row version, no migration)
+### Existing-row authorization: locked-first
 
-The agents table has no generation column and none was added. No tuple of column values identifies an incarnation: a replacement created from the same key material in the same millisecond reproduces all of them. Existing-only writes are therefore bound to the PostgreSQL row version, the `xmin` system column (the id of the transaction that wrote the row version), read as text. A deleted and recreated row is written by a later transaction, so its version differs even when every column is identical. Any UPDATE of the row changes it too, so the binding is "the exact row version I read": stricter than an incarnation, and it fails closed with a retryable conflict.
+The agents table has no generation column and none was added. No value readable before the lock identifies an incarnation, so single-request existing-only writes do not bind to anything read before the lock. `lockTenantAgentForCustody` takes the ordered locks, reads the target row FOR UPDATE, and decides on that row, which stays locked until the unit commits:
 
-- `Vault.getAgentRowVersion` is the caller's first authoritative read. `lockTenantAgentForCustody` locks the row FOR UPDATE, requires it to exist, refuses a protected row, reads the version of the locked row, and calls the caller's `authorize(current, version)` before any write; the lock is retained until the unit commits. `authorize` is a required property of `{ kind: "existing" }`, so an existing-only caller cannot omit it.
-- `POST /vault/:agentId/import` and the user wallet import read the version first in the request and pass `sameAgentRowVersion(version)`. `POST /vault/:agentId/import/init` stores the version in the import session, and `/import/submit` requires the locked row to be that version; a session stored without one is refused.
-- Mnemonic restore binds its preflight checks to the version and also re-authorizes type, EVM identity and platform binding on the locked row. EVM addresses compare case-insensitively; Solana addresses exactly.
-- A missing, replaced or modified target raises `AgentChangedError`, which the routes return as 409.
+- missing: `AgentChangedError`. The row is never created by an existing-only write.
+- protected: `ProtectedAgentCustodyError`, mapped by the import routes to 403 `PROTECTED_AGENT_IMMUTABLE`.
+- otherwise the caller's `authorize(current, ...)` runs on the locked row. It is a required property of `{ kind: "existing" }`.
 
-Limits: `xmin` is a 32-bit transaction id and is rewritten to a frozen value by vacuum freeze, and it wraps after about four billion transactions. A freeze between a read and its write can only cause a false 409. A false match would need the row to be replaced by a transaction whose id equals the observed one after a full wraparound within the life of one request or one import session (minutes), which is not reachable. The agent token mint does not use the version: it applies its posture rule to the locked row (`refuseProtected`) and binds nothing to an earlier read.
+Callers:
+
+- `POST /vault/:agentId/import` passes `lockedRowIsAuthoritative()`. The target is named by the route's tenant and agent id and there is no earlier incarnation to preserve. Missing under the lock is 404, protected is 403. Its unlocked reads are early refusals only.
+- User wallet import makes ONE observation (`getUserWallet`). Observed: `existing` with `lockedRowIsAuthoritative()`, so a wallet that is gone under the lock is 409 and is never recreated. Not observed: `absent`, so a wallet that has appeared is 409 and is never overwritten.
+- Mnemonic restore reads the row once to choose create or restore. The restore branch authorizes recoverable type, the EVM identity the mnemonic derives and the caller's platform binding on the locked row; the create branch is expected-absent. It reads no row version. EVM addresses compare case-insensitively; Solana addresses exactly.
+
+Stated consequence: in a single request, an unprotected agent recreated under the same id before the lock is the current target and is written to if it passes the same authorization. That is the locked-first contract; it does not pin an incarnation.
+
+### Two-request encrypted import binding: PENDING SOL DECISION
+
+`POST /vault/:agentId/import/init` issues a session and `POST /vault/:agentId/import/submit` consumes it later. Submit must refuse an agent that was replaced after init, and locked-first cannot express that because the thing to preserve was observed in an earlier request. The binding currently in place is the PostgreSQL row version (`xmin` as text) stored in the session and compared on the locked row (`sameAgentRowVersion`). The reviewer rejected it as a sole incarnation binding and it is kept only as an interim, best-effort check:
+
+- `xmin` is a 32-bit transaction id. A frozen row keeps its raw value, so a replacement written in a later epoch can show the same number without any wraparound during the session.
+- Several versions written by one transaction share it.
+- It also changes on any UPDATE of the row, so it refuses legitimate submits after an unrelated modification.
+- Its behaviour on the restricted role under RLS has not been run on PostgreSQL.
+
+Options, none implemented:
+
+| Option | What it is | Cost | Exact guarantee |
+|---|---|---|---|
+| (a) Migration `0131`: generation column | A `generation` column on `agents` with a non-reusable value assigned at INSERT (a sequence or `gen_random_uuid()` default), never updated. The session stores it; submit compares it on the locked row | One migration plus journal entry, schema and manifest review (a new column on an RLS table, no new policy), backfill of existing rows, and the vault insert paths must not supply it. Lifts the no-migration rule for this slice | Submit writes only to the row that existed at init. A delete and recreate always differs. Unrelated UPDATEs do not cause refusals. This is the only option that is an incarnation id |
+| (b) Bind to an existing unique immutable column | Use a column already on `agents` | None, if one existed | Not available. `agents` has `id`, `tenant_id`, `name`, `wallet_address`, `platform_id`, `erc8004_token_id`, `owner_user_id`, `wallet_type`, `is_protected`, `protected_config`, `created_at`, `updated_at`. The only unique keys are `id` and `(tenant_id, id)`, which a recreate reuses. `created_at` is caller-supplied at millisecond precision and `wallet_address` is reproducible from the same key material |
+| (c) Refuse submit when the agent changed after init, non-xid signal | Store the init time in the session (already there as `createdAt`) and refuse at submit when the locked row has `created_at` or `updated_at` later than it; optionally also compare a digest of the row's columns | No migration. Depends on every writer maintaining `updated_at` (several UPDATE paths set it by hand, some raw SQL paths do not) and on application and database clocks agreeing | Refuses a recreate or modification whose timestamps are later than init. It does NOT refuse a recreate that supplies an earlier `created_at` and `updated_at` (importKey and createAgent take them from the application clock), nor a writer that skips `updated_at`. Weaker than (a); comparable to the tuple the reviewer already rejected, plus a time bound |
+
+Recommendation for the decision: (a). (b) does not exist and (c) cannot be made exact without a database-assigned value, which is (a).
+
+The agent token mint binds nothing to an earlier read: it applies the caller's required posture policy (`refuse-protected` or `allow-protected`) to the locked row.
 
 ### Known gaps (inside slice 2)
 
