@@ -1376,6 +1376,16 @@ describe("agent deletion upstream credential boundary", () => {
     await createAgent(ordinary);
     expect((await platformDelete(ordinary)).status).toBe(200);
     expect(await getDb().select().from(agents).where(eq(agents.id, ordinary))).toEqual([]);
+
+    // The suite shares TENANT_ID. A protected agent left behind makes every
+    // later tenant deletion refuse with the protected-agent 403, which takes
+    // precedence over lease and provider conflicts, so the later tenant
+    // deletion cases would observe this fixture instead of their own state.
+    await getDb()
+      .update(agents)
+      .set({ isProtected: false, protectedConfig: null })
+      .where(eq(agents.id, agentId));
+    await getDb().delete(agents).where(eq(agents.id, agentId));
   });
 
   it("retains resolved intent-only provider evidence after agent deletion", async () => {
