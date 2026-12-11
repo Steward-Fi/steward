@@ -36,6 +36,25 @@ process.env.STEWARD_AUDIT_HMAC_KEY ??= crypto.randomUUID().replaceAll("-", "").r
 // password here and build the service-test vault from the same value.
 process.env.STEWARD_MASTER_PASSWORD ??= `lock-order-${crypto.randomUUID()}`;
 const masterPassword = process.env.STEWARD_MASTER_PASSWORD;
+// CI runs this file from the repository root, so the packages/api test
+// preload (which supplies these for the PGlite suites) does NOT run. Every
+// secret the mounted routes read is generated here, per run, and registered
+// for redaction below. The insecure dev-secret fallback is never enabled.
+//  - JWT signing: the mint schedules sign a real agent token
+//    (packages/auth/src/jwt.ts refuses an absent secret).
+//  - Signer credential pepper and execution-authorization secret: read by the
+//    agents and intents route modules this suite mounts.
+const ephemeralSecret = () => `${crypto.randomUUID()}${crypto.randomUUID()}`.replaceAll("-", "");
+process.env.STEWARD_JWT_SECRET ??= ephemeralSecret();
+process.env.STEWARD_SIGNER_CREDENTIAL_PEPPER ??= ephemeralSecret();
+process.env.STEWARD_EXECUTION_AUTH_SECRET ??= `v2-lock-order-1:${ephemeralSecret()}`;
+delete process.env.STEWARD_ALLOW_DEV_SECRETS;
+const mountedSecrets = [
+  process.env.STEWARD_JWT_SECRET,
+  process.env.STEWARD_SIGNER_CREDENTIAL_PEPPER,
+  process.env.STEWARD_EXECUTION_AUTH_SECRET,
+  process.env.STEWARD_AUDIT_HMAC_KEY,
+].filter((value): value is string => typeof value === "string" && value.length > 0);
 const vault = new Vault({ masterPassword });
 
 // Integration's service login is the migration administrator. Never run the
@@ -82,7 +101,7 @@ function knownSecrets(): string[] {
   const roleUrls = [roles.app, roles.platform, roles.migration].map(login);
   return fixtureSecrets(
     [source, isolatedUrl, ...roleUrls],
-    [...Object.values(passwords), masterPassword],
+    [...Object.values(passwords), masterPassword, ...mountedSecrets],
   );
 }
 
