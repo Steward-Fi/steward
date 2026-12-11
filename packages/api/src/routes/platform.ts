@@ -2253,6 +2253,20 @@ platform.delete("/tenants/:id", async (c) => {
             capabilitiesRemoved: prepared.capabilities_removed,
             invocationEvidenceRetained: prepared.invocation_evidence_retained,
           };
+          // The execute call takes the same lifecycle, fence and tenant
+          // locks as the preflight and runs the cascade (#966). Both audit
+          // appends follow it, so the platform chain is the last lock of this
+          // transaction; a failed append rolls the deletion back with it.
+          const [deleted] = rowsFromExecute<PersonalDeleteResult>(
+            await tx.execute(sql`
+              SELECT * FROM steward_bootstrap.platform_personal_tenant_delete(
+                ${tenantId}, true
+              )
+            `),
+          );
+          if (deleted?.status !== "deleted") {
+            throw new Error("Personal tenant lifecycle changed while deletion lock was held");
+          }
           await appendRequiredAudit({
             tenantId: PLATFORM_AUDIT_TENANT_ID,
             actorType: "platform",
@@ -2287,16 +2301,6 @@ platform.delete("/tenants/:id", async (c) => {
             },
             ...auditCtx(c),
           });
-          const [deleted] = rowsFromExecute<PersonalDeleteResult>(
-            await tx.execute(sql`
-              SELECT * FROM steward_bootstrap.platform_personal_tenant_delete(
-                ${tenantId}, true
-              )
-            `),
-          );
-          if (deleted?.status !== "deleted") {
-            throw new Error("Personal tenant lifecycle changed while deletion lock was held");
-          }
           return {
             status: "deleted" as const,
             agentIds: prepared.agent_ids,
@@ -2359,7 +2363,8 @@ platform.delete("/tenants/:id", async (c) => {
       const tx = txRaw as typeof db;
       // This fence is shared with lease/provider/capability writers. A prior
       // writer is visible to preflight; a late writer waits and then fails.
-      await tx.execute(sql`SELECT public.steward_lock_tenant_deletion(${tenantId})`);
+      await lockTenantDeletionFence(tx, tenantId);
+      noteRowLock(tx, LockClass.tenantParent);
       const [existing] = await tx
         .select({ id: tenants.id })
         .from(tenants)
@@ -2367,6 +2372,16 @@ platform.delete("/tenants/:id", async (c) => {
         .for("update");
       if (!existing) return { status: "missing" as const };
 
+      // Membership (class 4) is locked before the agents (class 7) and the
+      // cascade that deletes it, in user id order (#966).
+      noteRowLock(tx, LockClass.membership);
+      const tenantMembers = await tx
+        .select({ userId: userTenants.userId })
+        .from(userTenants)
+        .where(eq(userTenants.tenantId, tenantId))
+        .orderBy(userTenants.userId)
+        .for("update");
+      noteRowLock(tx, LockClass.agentRow);
       const tenantAgents = await tx
         .select({ id: agents.id, isProtected: agents.isProtected })
         .from(agents)
@@ -2377,10 +2392,6 @@ platform.delete("/tenants/:id", async (c) => {
       if (tenantAgents.some((agent) => agent.isProtected)) {
         return { status: "blocked_by_protected_agent" as const };
       }
-      const tenantMembers = await tx
-        .select({ userId: userTenants.userId })
-        .from(userTenants)
-        .where(eq(userTenants.tenantId, tenantId));
       const [
         [unresolvedExecution],
         [unresolvedLease],
@@ -2439,6 +2450,24 @@ platform.delete("/tenants/:id", async (c) => {
       // parent cascade (agents, linked transactions, approvals, intents and
       // other children) is taken first; the audit chain is appended last.
       // Audit rows carry no foreign key to tenants, so they survive the delete.
+      // Linked transactions (class 8) are locked in id order before any
+      // child row is deleted, so the cascade never reaches them after a
+      // refresh-token, secret or proxy child.
+      noteRowLock(tx, LockClass.linkedTransaction);
+      if (tenantAgents.length > 0) {
+        await tx
+          .select({ id: transactions.id })
+          .from(transactions)
+          .where(
+            inArray(
+              transactions.agentId,
+              tenantAgents.map((agent) => agent.id),
+            ),
+          )
+          .orderBy(transactions.id)
+          .for("update");
+      }
+      noteRowLock(tx, LockClass.childRows);
       await tx.delete(refreshTokens).where(eq(refreshTokens.tenantId, tenantId));
       await tx.delete(secretRoutes).where(eq(secretRoutes.tenantId, tenantId));
       await tx.delete(secrets).where(eq(secrets.tenantId, tenantId));
