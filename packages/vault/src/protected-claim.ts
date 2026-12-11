@@ -213,6 +213,13 @@ async function tryWorkerFence(db: Pick<OrderedTx, "select">, userId: string, att
 }
 export async function coordinateProtectedVote(input: Input, deps: Dependencies) {
   const { tenantId, agentId, txId, userId } = input;
+  const driver = process.env.DATABASE_DRIVER?.trim().toLowerCase();
+  if (driver !== undefined && !["postgres-js", "neon-websocket"].includes(driver))
+    throw new ClaimRefusal(
+      "PROTECTED_COMMIT_BOUNDARY_UNAVAILABLE",
+      503,
+      "Protected execution driver unsupported",
+    );
   const outer = currentTenantTransactionScope();
   const separated = independentClaimSupported();
   if (!hasTenantTransactionDatabase({ tenantId, userId })) throw conflict();
@@ -228,6 +235,7 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
         return withOrderedAuditedTransaction(tenantId, (tx, audit) => op(tx as OrderedTx, audit));
       }),
     );
+  let unacknowledged: ClaimBinding | undefined;
   const result = await unit(async (tx, audit) => {
     if (separated) {
       if (
@@ -476,7 +484,21 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
         policyRevisionHash: evaluation.policyRevisionHash,
       },
     });
+    unacknowledged = binding;
     return { kind: "claimed" as const, evaluation, authorization, binding };
+  }).catch(async (error) => {
+    // The callback returned but COMMIT may not have been acknowledged. An
+    // independent read may settle that attempt; it can NEVER mint a permit.
+    const claim = unacknowledged;
+    if (claim) {
+      const status = await unit(async (tx, audit) =>
+        (await matchesConsumedClaim(tx, claim))
+          ? finalizeConsumedClaim(tx, audit, claim, "outcome_unknown")
+          : null,
+      );
+      if (status === "outcome_unknown") return { kind: "unknown" as const };
+    }
+    throw error;
   });
   if (result.kind !== "claimed") return result;
   const permit = Object.freeze(new DispatchPermit());
@@ -528,7 +550,7 @@ export async function matchesConsumedClaim(
 export type ClaimOutcome = "prepared" | "signed" | "broadcast" | "failed" | "outcome_unknown";
 /** Terminal results are never overwritten. A prepared hash is evidence for
  * reconciliation, not publication or a second authorization. */
-export async function finalizeConsumedClaim(
+async function finalizeConsumedClaim(
   tx: OrderedTx,
   audit: AppendRequiredAudit,
   claim: Readonly<ClaimBinding>,

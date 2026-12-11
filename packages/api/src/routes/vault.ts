@@ -5161,7 +5161,10 @@ async function protectedVoteResponse(
       });
     } catch (error) {
       const refused = error instanceof ProtectedPreDispatchRefusal;
-      const status = await recordProtectedOutcome(binding, refused ? "failed" : "outcome_unknown");
+      const status = await recordProtectedOutcome(
+        binding,
+        refused ? "failed" : "outcome_unknown",
+      ).catch(() => null);
       if (refused && status === "failed")
         return c.json<ApiResponse>({ ok: false, error: "Protected signer refused dispatch" }, 409);
       return unknown();

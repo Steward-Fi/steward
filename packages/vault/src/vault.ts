@@ -2319,13 +2319,22 @@ export class Vault {
         if (claim) throw new ProtectedPreDispatchRefusal();
         throw error;
       }
-      return this.signTransactionWithResolvedCustody(
-        request,
-        options,
-        claim ? getDb() : db,
-        captured,
-        claim,
-      );
+      let dispatchStarted = false;
+      try {
+        return await this.signTransactionWithResolvedCustody(
+          request,
+          options,
+          claim ? getDb() : db,
+          captured,
+          claim,
+          () => {
+            dispatchStarted = true;
+          },
+        );
+      } catch (error) {
+        if (claim && !dispatchStarted) throw new ProtectedPreDispatchRefusal();
+        throw error;
+      }
     };
     if (!isSolana && venue && request.walletAddress && usesCustodyAdvisoryLock())
       return withCustodySigningLock(
@@ -2340,7 +2349,8 @@ export class Vault {
     options: SignTransactionOptions,
     db: VaultDb,
     snapshot: Awaited<ReturnType<Vault["readAgentSigningSnapshot"]>>,
-    claim?: Readonly<ClaimBinding>,
+    claim: Readonly<ClaimBinding> | undefined,
+    startDispatch: () => void,
   ): Promise<string> {
     const chainId = request.chainId || this.config.chainId || 8453;
     const isSolana = chainId === 101 || chainId === 102;
@@ -2360,6 +2370,15 @@ export class Vault {
       });
       if (status !== (next === "prepared" ? "pending" : next))
         throw new Error("Protected result no longer pending");
+    };
+    const dbUnit = <T>(op: (unitDb: VaultDb) => Promise<T>) =>
+      claim ? withClaimSnapshot(claim, (tx) => op(tx as unknown as VaultDb)) : op(db);
+    const allocate = async (args: Parameters<typeof allocateEvmNonce>[0]) => {
+      if (!claim) return allocateEvmNonce(args);
+      const pending = await args.getPendingNonce(args.walletAddress);
+      return dbUnit((unitDb) =>
+        allocateEvmNonce({ ...args, db: unitDb, getPendingNonce: async () => pending }),
+      );
     };
     let secretKey: string;
     if (chainKey) {
@@ -2441,6 +2460,7 @@ export class Vault {
         let signed;
         let preparedBroadcastHash: string | undefined;
         try {
+          startDispatch();
           signed = await this.externalKeyCustodyProvider.signTransaction({
             tenantId: request.tenantId,
             agentId: request.agentId,
@@ -2689,7 +2709,7 @@ export class Vault {
         // caller-supplied `request.nonce` is the caller's responsibility.
         const allocatedNonce =
           request.nonce === undefined
-            ? await allocateEvmNonce({
+            ? await allocate({
                 tenantId: request.tenantId,
                 walletAddress: account.address,
                 chainId,
@@ -2716,6 +2736,7 @@ export class Vault {
               gas: request.gasLimit ? BigInt(request.gasLimit) : undefined,
               nonce,
             });
+            startDispatch();
             return client.signTransaction(prepared);
           },
           checkpoint: (transactionHash) =>
@@ -2742,7 +2763,7 @@ export class Vault {
             }
           },
           releaseBeforeBroadcast: async () => {
-            if (allocatedNonce === undefined) return;
+            if (allocatedNonce === undefined || claim) return;
             await markEvmNonceDropped({
               tenantId: request.tenantId,
               walletAddress: account.address,
@@ -2755,13 +2776,15 @@ export class Vault {
             if (allocatedNonce !== undefined) {
               // Best-effort: allocator bookkeeping cannot invalidate an
               // accepted, deterministically identified transaction.
-              await confirmEvmNonce({
-                tenantId: request.tenantId,
-                walletAddress: account.address,
-                chainId,
-                nonce: allocatedNonce,
-                db,
-              }).catch(() => {});
+              await dbUnit((unitDb) =>
+                confirmEvmNonce({
+                  tenantId: request.tenantId,
+                  walletAddress: account.address,
+                  chainId,
+                  nonce: allocatedNonce,
+                  db: unitDb,
+                }),
+              ).catch(() => {});
             }
             await record(
               request,
@@ -2786,7 +2809,7 @@ export class Vault {
         });
         const nonce =
           request.nonce ??
-          (await allocateEvmNonce({
+          (await allocate({
             tenantId: request.tenantId,
             walletAddress: account.address,
             chainId,
@@ -2806,6 +2829,7 @@ export class Vault {
           chainId,
         };
 
+        startDispatch();
         hash = await account.signTransaction(txRequest);
       }
     }
