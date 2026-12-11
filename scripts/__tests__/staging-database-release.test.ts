@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -6,6 +6,13 @@ import { join, resolve } from "node:path";
 const repoRoot = resolve(import.meta.dir, "../..");
 const script = join(repoRoot, "scripts/staging-database-release.sh");
 const temporaryDirectories: string[] = [];
+
+// SIGKILL bound for each synchronous bash spawn. Bun's per-test timer cannot
+// fire while Bun.spawnSync blocks the event loop, and the script polls in a
+// loop, so the child must be killed and the failure surfaced explicitly. Some
+// tests run the script twice, so the per-test budget covers two bounded runs.
+const SPAWN_TIMEOUT_MS = 10_000;
+setDefaultTimeout(30_000);
 
 afterEach(async () => {
   await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true })));
@@ -118,8 +125,11 @@ exec "$REAL_NODE" "$@"
   return {
     log,
     env: {
-      ...process.env,
-      PATH: `${directory}:${process.env.PATH}`,
+      // Explicit, minimal env: never inherit BASH_ENV/ENV startup hooks or
+      // ambient runner state. git, bun, psql, curl, node, and sleep are fakes
+      // in this directory; jq, sed, dirname, and cat come from the system.
+      PATH: `${directory}:/usr/bin:/bin`,
+      TMPDIR: tmpdir(),
       REAL_NODE: process.execPath,
       FAKE_CALL_LOG: log,
       FAKE_CURL_COUNT: curlCount,
@@ -146,7 +156,18 @@ exec "$REAL_NODE" "$@"
 }
 
 function run(env: Record<string, string | undefined>) {
-  return Bun.spawnSync(["bash", script], { cwd: repoRoot, env });
+  const { BASH_ENV: _bashEnv, ENV: _env, ...isolated } = env;
+  const result = Bun.spawnSync(["/bin/bash", script], {
+    cwd: repoRoot,
+    env: isolated,
+    stdin: "ignore",
+    timeout: SPAWN_TIMEOUT_MS,
+    killSignal: "SIGKILL",
+  });
+  // A timeout kill must fail loudly, never masquerade as a script failure.
+  expect(result.exitedDueToTimeout ?? false).toBe(false);
+  expect(result.signalCode ?? null).toBeNull();
+  return result;
 }
 
 describe("automatic staging database release", () => {
