@@ -14,6 +14,13 @@
  * - Each step has a hard wall-clock `timeoutMs`; on expiry the process is
  *   killed with SIGKILL and the step is `infra_fail`.
  * - `--strict-tools`: a missing required tool is `infra_fail`, not a skip.
+ * - Required-tool resolution happens before the cache lookup, so a cached pass
+ *   can never mask a missing tool; under `--strict-tools` that step is
+ *   `infra_fail` with exit 127.
+ * - An ordinary `fail` stops the plan unless the step sets `continueOnFailure`
+ *   (today only `formal-vacuity`). Such a step records its failure, later steps
+ *   still run and report real results, and the aggregate verdict stays FAIL.
+ *   `infra_fail` (missing tool, timeout, signal) always stops the plan.
  * - `--require-clean`: a dirty worktree fails the gate even if every step passed.
  * - `expectExitCode` lets a step assert a specific non-zero exit (used by
  *   `itf-mutant`, which must observe the replay FAILING under injected mutants).
@@ -43,6 +50,11 @@ export interface GateStepSpec {
   readonly expectExitCode?: number;
   /** Set false for steps whose inputs cannot be digested cheaply (always re-run). */
   readonly cacheable?: boolean;
+  /**
+   * When true, an ordinary `fail` is recorded but later steps still run (the
+   * verdict stays FAIL). Never applies to `infra_fail`. Default false.
+   */
+  readonly continueOnFailure?: boolean;
 }
 
 export interface GateStepReceipt {
@@ -197,6 +209,9 @@ export function defaultGateSpecs(root: string): readonly GateStepSpec[] {
       inputGlobs: ["scripts/check-formal-vacuity.ts", ...INVARIANTS_INPUTS],
       command: ["bun", "scripts/check-formal-vacuity.ts"],
       timeoutMs: 30_000,
+      // Vacuity supplies diagnostics, not artifacts: quint-check includes it in
+      // the plan and digest but can run on the same sources even if it finds drift.
+      continueOnFailure: true,
     },
     {
       name: "quint-check",
@@ -501,10 +516,10 @@ export function runGate(options: RunGateOptions): GateReceipt {
         stderrTail: tail(stderrText),
       }),
     );
-    // Vacuity supplies diagnostics, not artifacts: quint-check includes it in
-    // the plan and digest but can run on the same sources even if it finds drift.
-    // All other failures (including infrastructure failures above) stop the plan.
-    if (spec.name !== "formal-vacuity") break;
+    // Only steps that opt in via `continueOnFailure` (diagnostic-only steps such
+    // as formal-vacuity) let the plan continue past an ordinary failure. All
+    // other failures, and every infrastructure failure above, stop the plan.
+    if (spec.continueOnFailure !== true) break;
   }
 
   const verdict = evaluateVerdictsFailClosed(

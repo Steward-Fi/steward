@@ -96,7 +96,7 @@ describe("gate.ts fail-closed semantics", () => {
       const tool = "test-only-gate-tool";
       const options = { timeoutMs: 1000, env: { NODE_ENV: "test" } };
       const specs = [
-        step("formal-vacuity", ["false"], options),
+        step("formal-vacuity", ["false"], { ...options, continueOnFailure: true }),
         step("quint-check", ["true"], {
           ...options,
           dependsOn: ["formal-vacuity"],
@@ -147,6 +147,42 @@ describe("gate.ts fail-closed semantics", () => {
       const r = runGate({ root: REPO, specs, runsDir });
       expect(r.status).toBe("fail");
       expect(r.missingTargets).toEqual(["b"]);
+    }));
+
+  it("stops the plan on an ordinary failure unless the spec sets continueOnFailure", () =>
+    withTmp((runsDir) => {
+      const options = { timeoutMs: 1000, env: { NODE_ENV: "test" } };
+      // Names alone grant nothing: even a step called formal-vacuity stops the
+      // plan when continueOnFailure is unset.
+      for (const failing of ["quint-check", "formal-vacuity"]) {
+        const specs = [
+          step("hygiene", ["true"], options),
+          step(failing, ["false"], options),
+          step("itf-replay", ["true"], { ...options, dependsOn: [failing] }),
+          step("trace-checker", ["true"], { ...options, dependsOn: ["itf-replay"] }),
+        ];
+        const r = runGate({ root: REPO, specs, runsDir, strictTools: true, noCache: true });
+        expect(r.status).toBe("fail");
+        expect(r.steps.map((s) => [s.name, s.status])).toEqual([
+          ["hygiene", "pass"],
+          [failing, "fail"],
+        ]);
+        expect(r.missingTargets).toEqual(["itf-replay", "trace-checker"]);
+        expect(r.failureReason).toContain(`${failing}: fail`);
+      }
+    }));
+
+  it("stops on infra_fail even when the spec sets continueOnFailure", () =>
+    withTmp((runsDir) => {
+      const specs = [
+        step("formal-vacuity", ["sleep", "5"], { timeoutMs: 300, continueOnFailure: true }),
+        step("quint-check", ["true"], { dependsOn: ["formal-vacuity"], timeoutMs: 1000 }),
+      ];
+      const r = runGate({ root: REPO, specs, runsDir, strictTools: true, noCache: true });
+      expect(r.status).toBe("fail");
+      expect(r.steps.map((s) => [s.name, s.status])).toEqual([["formal-vacuity", "infra_fail"]]);
+      expect(r.steps[0]?.timedOut).toBe(true);
+      expect(r.missingTargets).toEqual(["quint-check"]);
     }));
 
   it("honours expectExitCode (mutant runs must fail)", () =>
