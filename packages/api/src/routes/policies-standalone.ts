@@ -14,7 +14,7 @@ import {
 } from "@stwd/db";
 import { invalidateCache } from "@stwd/redis";
 import { redactedThrownDiagnostics } from "@stwd/shared";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { rejectIfProtectedAgent } from "../middleware/protected-agent";
 import { isRedisAvailable } from "../middleware/redis";
@@ -892,12 +892,17 @@ policiesStandaloneRoutes.post("/:id/assign", async (c) => {
       noteRowLock(tx, LockClass.agentRow);
       const missingAgentIds: string[] = [];
       const protectedAgentIds: string[] = [];
+      // One locking statement in primary-key order (#966): PostgreSQL takes
+      // the row locks as it returns rows, so ORDER BY id is the lock order.
+      const lockedAgents = await tx
+        .select({ id: agents.id, isProtected: agents.isProtected })
+        .from(agents)
+        .where(and(eq(agents.tenantId, tenantId), inArray(agents.id, sortedAgentIds)))
+        .orderBy(asc(agents.id))
+        .for("update");
+      const lockedById = new Map(lockedAgents.map((row) => [row.id, row]));
       for (const agentId of sortedAgentIds) {
-        const [lockedAgent] = await tx
-          .select({ id: agents.id, isProtected: agents.isProtected })
-          .from(agents)
-          .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
-          .for("update");
+        const lockedAgent = lockedById.get(agentId);
         if (!lockedAgent) missingAgentIds.push(agentId);
         else if (lockedAgent.isProtected) protectedAgentIds.push(agentId);
       }
