@@ -14,6 +14,7 @@ import {
   agentPolicies,
   LockClass,
   lockAgentAuthorities,
+  lockTenantDeletionFence,
   noteRowLock,
   toPersistedPolicyRule,
   withOrderedAuditedTransaction,
@@ -392,6 +393,19 @@ function normalizePregeneratedClaimExpiry(value: unknown): Date | string {
 
 async function deleteAgentRows(agentId: string, tenantId: string): Promise<void> {
   await db.transaction(async (tx) => {
+    // Canonical order (#966): fence, agent authority, agent row, then the
+    // child rows. A protected agent is immutable and never rolled back here.
+    await lockTenantDeletionFence(tx, tenantId);
+    await lockAgentAuthorities(tx, tenantId, [agentId]);
+    noteRowLock(tx, LockClass.agentRow);
+    const [locked] = await tx
+      .select({ id: agents.id, isProtected: agents.isProtected })
+      .from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+      .for("update");
+    if (!locked) return;
+    if (locked.isProtected) throw new Error("Protected agents cannot be deleted");
+    noteRowLock(tx, LockClass.childRows);
     await tx.delete(approvalQueue).where(eq(approvalQueue.agentId, agentId));
     await tx.delete(transactions).where(eq(transactions.agentId, agentId));
     await tx.delete(policies).where(eq(policies.agentId, agentId));
@@ -1159,6 +1173,8 @@ agentRoutes.post("/protected", async (c) => {
     const agentId = typeof body.id === "string" ? body.id : generateAgentId();
     const platformId = typeof body.platformId === "string" ? body.platformId : undefined;
 
+    // Attempt evidence commits before any resource lock is taken; it is not
+    // held across the ordered creation unit below.
     await writeAgentAudit(c, {
       tenantId,
       action: "agent.protected.create.authorized",
@@ -1175,8 +1191,17 @@ agentRoutes.post("/protected", async (c) => {
     const identity = await vault.createAgent(tenantId, agentId, body.name, platformId);
 
     try {
-      await db.transaction(async (tx) => {
-        await applyProtectedAgentPosture(tx, tenantId, agentId, validated.config);
+      // One ordered unit (#966): tenant parent, agent authority and row, the
+      // baseline policies, then the completion audit on this handle. A failed audit
+      // rolls the posture back, so the cleanup below never meets a protected row.
+      await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+        const tx = txRaw as typeof db;
+        await applyProtectedAgentPosture(
+          txRaw as Parameters<typeof applyProtectedAgentPosture>[0],
+          tenantId,
+          agentId,
+          validated.config,
+        );
 
         const pinnedChains = Object.keys(validated.config.pinnedAdminByChain).map(
           (chainId) => `eip155:${chainId}`,
@@ -1197,19 +1222,20 @@ agentRoutes.post("/protected", async (c) => {
             config: { threshold: "0" },
           },
         ]);
-      });
-
-      await writeAgentAudit(c, {
-        tenantId,
-        action: "agent.protected.create",
-        resourceType: "agent",
-        resourceId: agentId,
-        metadata: {
-          name: body.name,
-          pinnedChains: Object.keys(validated.config.pinnedAdminByChain),
-          requiredApprovals: validated.config.requiredApprovals,
-          officerCount: validated.config.officerUserIds.length,
-        },
+        await appendRequiredAudit(
+          agentAuditEvent(c, {
+            tenantId,
+            action: "agent.protected.create",
+            resourceType: "agent",
+            resourceId: agentId,
+            metadata: {
+              name: body.name,
+              pinnedChains: Object.keys(validated.config.pinnedAdminByChain),
+              requiredApprovals: validated.config.requiredApprovals,
+              officerCount: validated.config.officerUserIds.length,
+            },
+          }),
+        );
       });
     } catch (error) {
       await deleteAgentRows(agentId, tenantId);
@@ -2201,6 +2227,16 @@ agentRoutes.delete("/:agentId", async (c) => {
       return c.json<ApiResponse>(
         { ok: false, error: "Agent has unresolved execution evidence; reconcile it first" },
         409,
+      );
+    }
+    if (deletion === "protected") {
+      return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+        {
+          ok: false,
+          code: "PROTECTED_AGENT_IMMUTABLE",
+          error: "Protected agents cannot be deleted",
+        },
+        403,
       );
     }
     if (deletion === "missing") {

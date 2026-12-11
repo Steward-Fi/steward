@@ -181,6 +181,8 @@ async function reconcileLifecycle(input: {
             eq(agents.tenantId, input.tenantId),
             eq(agents.id, current.walletAgentId),
             eq(agents.platformId, `account-provision:${current.id}`),
+            // Protected posture is immutable: never retire it (#966).
+            eq(agents.isProtected, false),
           ),
         )
         .returning({ id: agents.id });

@@ -1,4 +1,12 @@
-import { type AgentProtectedConfig, agents, type getDb, tenants } from "@stwd/db";
+import {
+  type AgentProtectedConfig,
+  agents,
+  type getDb,
+  LockClass,
+  lockAgentAuthorities,
+  noteRowLock,
+  tenants,
+} from "@stwd/db";
 import { and, eq } from "drizzle-orm";
 
 type Tx = Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0];
@@ -10,12 +18,15 @@ export async function applyProtectedAgentPosture(
   agentId: string,
   config: AgentProtectedConfig,
 ): Promise<void> {
+  noteRowLock(tx, LockClass.tenantParent);
   const [parent] = await tx
     .select({ id: tenants.id })
     .from(tenants)
     .where(eq(tenants.id, tenantId))
     .for("key share");
   if (!parent) throw new Error("Protected agent tenant no longer exists");
+  await lockAgentAuthorities(tx, tenantId, [agentId]);
+  noteRowLock(tx, LockClass.agentRow);
 
   const updated = await tx
     .update(agents)

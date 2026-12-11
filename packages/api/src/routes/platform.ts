@@ -35,6 +35,10 @@ import {
   getDb,
   intents,
   isPersistedPolicyType,
+  LockClass,
+  lockAgentAuthorities,
+  lockTenantDeletionFence,
+  noteRowLock,
   policies,
   providerActionBindings,
   proxyAuditLog,
@@ -256,6 +260,19 @@ function parseDurationSeconds(value: string): number | null {
 async function deletePlatformCreatedAgent(agentId: string, tenantId: string): Promise<void> {
   const db = getDb();
   await db.transaction(async (tx) => {
+    // Canonical order (#966): fence, agent authority, agent row, then the
+    // child rows. A protected agent is immutable and never rolled back here.
+    await lockTenantDeletionFence(tx, tenantId);
+    await lockAgentAuthorities(tx, tenantId, [agentId]);
+    noteRowLock(tx, LockClass.agentRow);
+    const [locked] = await tx
+      .select({ id: agents.id, isProtected: agents.isProtected })
+      .from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+      .for("update");
+    if (!locked) return;
+    if (locked.isProtected) throw new Error("Protected agents cannot be deleted");
+    noteRowLock(tx, LockClass.childRows);
     await tx.delete(approvalQueue).where(eq(approvalQueue.agentId, agentId));
     await tx.delete(transactions).where(eq(transactions.agentId, agentId));
     await tx.delete(policies).where(eq(policies.agentId, agentId));
@@ -2976,6 +2993,16 @@ platform.delete("/tenants/:id/agents/:agentId", async (c) => {
     return c.json<ApiResponse>(
       { ok: false, error: "Agent has unresolved execution evidence; reconcile it first" },
       409,
+    );
+  }
+  if (deletion === "protected") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      {
+        ok: false,
+        code: "PROTECTED_AGENT_IMMUTABLE",
+        error: "Protected agents cannot be deleted",
+      },
+      403,
     );
   }
   if (deletion === "missing") {

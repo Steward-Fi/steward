@@ -9,7 +9,12 @@ import {
   getDatabaseDriver,
   getDb,
   hasPGLiteOverride,
+  LockClass,
+  lockAgentAuthorities,
+  lockCustodyTuples,
+  noteRowLock,
   policies,
+  tenants,
   toAgentIdentity,
   transactions,
 } from "@stwd/db";
@@ -1253,6 +1258,18 @@ export class Vault {
 
     // ── Persist all rows atomically - roll back everything on any failure ─
     await db.transaction(async (tx) => {
+      // Absent agent (#966): take the tenant parent key share the insert's
+      // FK needs, then the shared authority key, before creating the row, so
+      // creation serializes with import, restore and deletion of this id.
+      noteRowLock(tx, LockClass.tenantParent);
+      const [parent] = await tx
+        .select({ id: tenants.id })
+        .from(tenants)
+        .where(eq(tenants.id, tenantId))
+        .for("key share");
+      if (!parent) throw new Error("Tenant not found");
+      await lockAgentAuthorities(tx, tenantId, [agentId]);
+      noteRowLock(tx, LockClass.agentRow);
       // ── Persist agent row (walletAddress = EVM for backward compat) ────
       await tx.insert(agents).values({
         id: agentId,
@@ -1378,6 +1395,18 @@ export class Vault {
     const createdAt = new Date();
 
     await db.transaction(async (tx) => {
+      // Absent agent (#966): take the tenant parent key share the insert's
+      // FK needs, then the shared authority key, before creating the row, so
+      // creation serializes with import, restore and deletion of this id.
+      noteRowLock(tx, LockClass.tenantParent);
+      const [parent] = await tx
+        .select({ id: tenants.id })
+        .from(tenants)
+        .where(eq(tenants.id, tenantId))
+        .for("key share");
+      if (!parent) throw new Error("Tenant not found");
+      await lockAgentAuthorities(tx, tenantId, [agentId]);
+      noteRowLock(tx, LockClass.agentRow);
       await tx.insert(agents).values({
         id: agentId,
         tenantId,
@@ -1571,15 +1600,47 @@ export class Vault {
       // custody-transition fence as importKey/importExternalKeyHandle in a
       // deterministic order, then repeat the guard under the locks so a
       // concurrent handle import cannot commit between the check and writes.
-      if (usesCustodyAdvisoryLock()) {
-        for (const family of ["evm", "solana"] as const) {
-          await tx.execute(
-            sql`select pg_advisory_xact_lock(hashtextextended(${custodyTransitionLockKey(tenantId, agentId, family, null)}, 0))`,
-          );
-        }
+      // Canonical order (#966): agent authority, sorted custody tuples, then
+      // the tenant agent row. Revalidate the preflight identity under the row
+      // lock; a replaced, protected or retyped generation is refused.
+      await lockAgentAuthorities(tx, tenantId, [agentId]);
+      await lockCustodyTuples(tx, tenantId, agentId, [
+        { chainFamily: "evm", venue: null },
+        { chainFamily: "solana", venue: null },
+      ]);
+      noteRowLock(tx, LockClass.agentRow);
+      const [lockedAgent] = await tx
+        .select({
+          isProtected: agents.isProtected,
+          walletType: agents.walletType,
+          walletAddress: agents.walletAddress,
+          platformId: agents.platformId,
+          ownerUserId: agents.ownerUserId,
+          createdAt: agents.createdAt,
+        })
+        .from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+        .for("update");
+      if (!lockedAgent) throw new Error("Agent changed concurrently; retry the restore");
+      if (lockedAgent.isProtected) {
+        throw new Error("Cannot restore mnemonic keys over a protected agent");
       }
+      if (
+        (lockedAgent.walletType ?? "agent") !== walletType ||
+        lockedAgent.walletAddress.toLowerCase() !== material.evmAddress.toLowerCase() ||
+        lockedAgent.platformId !== existingAgent.platformId ||
+        lockedAgent.ownerUserId !== existingAgent.ownerUserId ||
+        lockedAgent.createdAt.getTime() !== existingAgent.createdAt.getTime()
+      ) {
+        throw new Error("Agent changed concurrently; retry the restore");
+      }
+      noteRowLock(tx, LockClass.childRows);
       const lockedWallets = await tx
-        .select({ metadata: agentWallets.metadata })
+        .select({
+          chainFamily: agentWallets.chainFamily,
+          address: agentWallets.address,
+          metadata: agentWallets.metadata,
+        })
         .from(agentWallets)
         .where(
           and(
@@ -1590,6 +1651,15 @@ export class Vault {
         );
       if (lockedWallets.some((wallet) => isExternalKeyWalletMetadata(wallet.metadata))) {
         throw new Error("Cannot restore local mnemonic keys over an external-custody wallet");
+      }
+      for (const wallet of lockedWallets) {
+        const expected =
+          wallet.chainFamily === "evm" ? material.evmAddress : material.solanaAddress;
+        const matches =
+          wallet.chainFamily === "evm"
+            ? wallet.address.toLowerCase() === expected.toLowerCase()
+            : wallet.address === expected;
+        if (!matches) throw new Error("Mnemonic does not match the existing wallet identity");
       }
 
       await tx
@@ -2666,10 +2736,22 @@ export class Vault {
       // custody transitions per scope and run the guard INSIDE the lock so
       // the interleave fails closed. Skipped on single-connection PGlite,
       // where transactions already serialize.
-      if (usesCustodyAdvisoryLock()) {
-        await tx.execute(
-          sql`select pg_advisory_xact_lock(hashtextextended(${custodyTransitionLockKey(tenantId, agentId, chainType, null)}, 0))`,
-        );
+      // Canonical order (#966): agent authority, custody tuple, then the
+      // tenant agent row. The locked row, not the earlier read, selects the
+      // update or create branch and carries the immutable protected posture.
+      await lockAgentAuthorities(tx, tenantId, [agentId]);
+      await lockCustodyTuples(tx, tenantId, agentId, [{ chainFamily: chainType, venue: null }]);
+      noteRowLock(tx, LockClass.agentRow);
+      const [lockedAgent] = await tx
+        .select({ id: agents.id, isProtected: agents.isProtected })
+        .from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+        .for("update");
+      if (lockedAgent?.isProtected) {
+        throw new Error("Cannot import a key over a protected agent");
+      }
+      if (Boolean(lockedAgent) !== Boolean(existingAgent)) {
+        throw new Error("Agent changed concurrently; retry the key import");
       }
 
       // SEC-024: refuse to silently convert an external-custody wallet back to
@@ -2692,7 +2774,7 @@ export class Vault {
         );
       }
 
-      if (existingAgent) {
+      if (lockedAgent) {
         // Update wallet address and replace encrypted key
         await tx
           .update(agents)

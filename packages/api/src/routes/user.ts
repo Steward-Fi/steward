@@ -4675,6 +4675,8 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
               eq(agents.id, activeLifecycle.sourceAgentId),
               eq(agents.tenantId, sourceTenantId),
               eq(agents.platformId, claimedPlatformId),
+              // Protected posture is immutable: never retire it (#966).
+              eq(agents.isProtected, false),
             ),
           )
           .returning({ id: agents.id });

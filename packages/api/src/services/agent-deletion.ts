@@ -6,6 +6,10 @@ import {
   encryptedKeys,
   getDb,
   intents,
+  LockClass,
+  lockAgentAuthorities,
+  lockTenantDeletionFence,
+  noteRowLock,
   pendingProxyRequests,
   policies,
   providerActionBindings,
@@ -25,6 +29,7 @@ const TERMINAL_LEASE_STATUSES = new Set(["revoked", "expired", "failed"]);
 export type AgentDeletionResult =
   | "deleted"
   | "missing"
+  | "protected"
   | "blocked_by_upstream_lease"
   | "blocked_by_executing_proxy"
   | "blocked_by_unresolved_execution";
@@ -84,7 +89,7 @@ export async function deleteAgentAuthority(
     // takes a parent-agent key-share lock. Deletion must use the same order:
     // taking the agent row first can deadlock with a writer that already owns
     // the advisory lock and is waiting to validate the agent parent.
-    await tx.execute(sql`SELECT public.steward_lock_tenant_deletion(${tenantId})`);
+    await lockTenantDeletionFence(tx, tenantId);
     const [existingAgent] = await tx
       .select({ id: agents.id })
       .from(agents)
@@ -109,12 +114,19 @@ export async function deleteAgentAuthority(
       .limit(1);
     if (activeIntentExecution) return refuse("blocked_by_unresolved_execution");
 
+    // Canonical order (#966): fence, agent authority, agent row, children,
+    // then the deferred audit chain on this same handle.
+    await lockAgentAuthorities(tx, tenantId, [agentId]);
+    noteRowLock(tx, LockClass.agentRow);
     const [lockedAgent] = await tx
-      .select({ id: agents.id })
+      .select({ id: agents.id, isProtected: agents.isProtected })
       .from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
       .for("update");
     if (!lockedAgent) return refuse("missing");
+    // Protected posture is immutable; read it under the row lock so a
+    // concurrent protection cannot slip past an unlocked route precheck.
+    if (lockedAgent.isProtected) return refuse("protected");
 
     const [executingProxyRequest] = await tx
       .select({ id: pendingProxyRequests.id })

@@ -355,13 +355,23 @@ describe("Vault.importKey custody hardening", () => {
       source.indexOf("async importExternalKeyHandle("),
     );
     const ikTx = importKeyBody.indexOf("await db.transaction(");
-    const ikLock = importKeyBody.indexOf("pg_advisory_xact_lock");
+    // Canonical order (#966): authority, custody tuple, locked agent row, then
+    // the custody guard and the branch selected from the locked row.
+    const ikAuthority = importKeyBody.indexOf("lockAgentAuthorities(tx, tenantId, [agentId])");
+    const ikLock = importKeyBody.indexOf(
+      "lockCustodyTuples(tx, tenantId, agentId, [{ chainFamily: chainType, venue: null }])",
+    );
+    const ikRow = importKeyBody.indexOf('.for("update")', ikLock);
+    const ikProtected = importKeyBody.indexOf("lockedAgent?.isProtected", ikRow);
     const ikGuard = importKeyBody.indexOf("isExternalKeyWalletMetadata(externalWallet.metadata)");
+    const ikBranch = importKeyBody.indexOf("if (lockedAgent) {");
     expect(ikTx).toBeGreaterThanOrEqual(0);
-    expect(ikLock).toBeGreaterThan(ikTx);
-    expect(ikGuard).toBeGreaterThan(ikLock);
-    expect(importKeyBody).toContain("custodyTransitionLockKey(tenantId, agentId, chainType, null)");
-    expect(importKeyBody).toContain("hashtextextended");
+    expect(ikAuthority).toBeGreaterThan(ikTx);
+    expect(ikLock).toBeGreaterThan(ikAuthority);
+    expect(ikRow).toBeGreaterThan(ikLock);
+    expect(ikProtected).toBeGreaterThan(ikRow);
+    expect(ikGuard).toBeGreaterThan(ikProtected);
+    expect(ikBranch).toBeGreaterThan(ikGuard);
 
     const importExternalBody = source.slice(
       source.indexOf("async importExternalKeyHandle("),
