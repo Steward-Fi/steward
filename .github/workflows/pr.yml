@@ -659,6 +659,11 @@ jobs:
         env:
           DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"
 
+      - name: Delegation chain race proof (real Postgres)
+        run: bun test ./packages/api/src/__tests__/delegation-chains-race.real-pg.test.ts
+        env:
+          DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"
+
       - name: X disable and recovery lineage concurrency (real Postgres)
         run: >-
           bun test ./packages/api/src/__tests__/provider-x-connect.test.ts
