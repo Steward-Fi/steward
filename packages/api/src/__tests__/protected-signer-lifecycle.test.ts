@@ -668,4 +668,44 @@ describe("Protected Signer API lifecycle", () => {
     expect(await res.json()).toMatchObject({ code: "PROTECTED_FRESH_SUBMISSION_REQUIRED" });
     expect(governedSignCalls).toBe(before);
   });
+  it("refuses cleanup and resubmission of an unresolved consumed proposal", async () => {
+    const db = getDb();
+    await db
+      .update(approvalQueue)
+      .set({ status: "approved", consumedAt: new Date(), consumedBy: "steward-protected-signer" })
+      .where(eq(approvalQueue.txId, queuedTxId));
+    await db
+      .update(transactions)
+      .set({ status: "outcome_unknown" })
+      .where(eq(transactions.id, queuedTxId));
+    const before = governedSignCalls;
+    const repeat = await app.request(`/vault/${protectedAgentId}/approve/${queuedTxId}`, {
+      method: "POST",
+      headers: authedHeaders(officer2Token),
+      body: JSON.stringify({ reviewDigest: queuedReviewDigest }),
+    });
+    expect(repeat.status).toBe(409);
+    expect(await repeat.json()).toMatchObject({ code: "outcome_unknown" });
+    const [row] = await db.select().from(transactions).where(eq(transactions.id, queuedTxId));
+    const retry = await app.request(`/vault/${protectedAgentId}/sign`, {
+      method: "POST",
+      headers: authedHeaders(officer1Token, { "Idempotency-Key": crypto.randomUUID() }),
+      body: JSON.stringify({
+        to: row!.toAddress,
+        value: row!.value,
+        data: row!.data,
+        chainId: row!.chainId,
+        broadcast: false,
+        nonce: 0,
+      }),
+    });
+    expect(retry.status).toBe(409);
+    expect(await retry.json()).toMatchObject({ code: "PROTECTED_RECONCILIATION_REQUIRED" });
+    const rejection = await app.request(`/vault/${protectedAgentId}/reject/${queuedTxId}`, {
+      method: "POST",
+      headers: authedHeaders(officer2Token),
+    });
+    expect(rejection.status).toBe(409);
+    expect(governedSignCalls).toBe(before);
+  });
 });

@@ -379,6 +379,49 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
       return { kind: "unknown" as const };
     }
     const now = new Date();
+    if (
+      proposal.status === "pending" &&
+      queue.status === "pending" &&
+      queue.consumedAt === null &&
+      queue.expiresAt &&
+      queue.expiresAt <= now
+    ) {
+      const [expired] = await tx
+        .update(approvalQueue)
+        .set({ status: "expired" })
+        .where(
+          and(
+            scope,
+            eq(approvalQueue.id, queue.id),
+            eq(approvalQueue.status, "pending"),
+            isNull(approvalQueue.consumedAt),
+          ),
+        )
+        .returning({ id: approvalQueue.id });
+      if (!expired) throw conflict();
+      const [closed] = await tx
+        .update(transactions)
+        .set({ status: "rejected" })
+        .where(
+          and(
+            eq(transactions.id, txId),
+            eq(transactions.agentId, agentId),
+            eq(transactions.status, "pending"),
+          ),
+        )
+        .returning({ id: transactions.id });
+      if (!closed) throw conflict();
+      await audit({
+        tenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "vault.protected.expired",
+        resourceType: "transaction",
+        resourceId: txId,
+        metadata: { agentId, queueId: queue.id },
+      });
+      return { kind: "expired" as const };
+    }
     const { config, step, reviewDigest } = evaluateProtectedVote(
       input,
       proposal,

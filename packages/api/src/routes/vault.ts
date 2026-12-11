@@ -155,6 +155,7 @@ import { plaintextKeyExportResponseGateError } from "../services/key-export-plai
 import { commitPreflightAudit } from "../services/ordered-audit";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { verifySignerCredential } from "../services/signer-credentials";
+import { lockUnclaimedProposal } from "../services/unclaimed-proposal";
 import {
   completeNonSolanaAccountingEffects,
   stageNonSolanaAccountingEffects,
@@ -2737,6 +2738,39 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
   }
 
   return withAgentSpendLock(agentId, async () => {
+    if (protectedReviewDigest) {
+      const [unresolved] = await db
+        .select({ id: transactions.id })
+        .from(transactions)
+        .innerJoin(
+          approvalQueue,
+          and(
+            eq(approvalQueue.txId, transactions.id),
+            eq(approvalQueue.agentId, transactions.agentId),
+          ),
+        )
+        .where(
+          and(
+            eq(transactions.agentId, agentId),
+            inArray(transactions.status, ["pending", "outcome_unknown"]),
+            eq(approvalQueue.approvalKind, "transaction"),
+            eq(approvalQueue.reviewDigest, protectedReviewDigest),
+            eq(approvalQueue.status, "approved"),
+            sql`${approvalQueue.consumedAt} is not null`,
+          ),
+        )
+        .limit(1);
+      if (unresolved)
+        return c.json(
+          {
+            ok: false,
+            code: "PROTECTED_RECONCILIATION_REQUIRED",
+            error: "Reconcile the spent protected proposal before submitting the same call",
+            data: { txId: unresolved.id },
+          },
+          409,
+        );
+    }
     const idempotencyKey = c.req.header("Idempotency-Key");
     if (isEvmSignRequest && idempotencyKey && executionPayloadDigest) {
       const [priorAuthorization] = await db
@@ -3055,6 +3089,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
       : null;
     const executionTxId = solanaNativeBinding?.txId ?? crypto.randomUUID();
     const nonSolanaEffectsOccurredAt = new Date();
+    let stagedDirectExecution = false;
     let solanaNativeExecutionToken: string | null = null;
     try {
       const txId = executionTxId;
@@ -3189,6 +3224,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
                     },
                   ),
                 });
+                stagedDirectExecution = true;
               } catch (error) {
                 await writeVaultAudit(c, {
                   tenantId,
@@ -3463,17 +3499,20 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
         ) {
           return solanaLostOwnershipResponse(c, executionTxId, agentId, "sign");
         }
-      } else {
-        await db
-          .update(transactions)
-          .set({ status: "failed" })
-          .where(
-            and(
-              eq(transactions.id, executionTxId),
-              eq(transactions.agentId, agentId),
-              inArray(transactions.status, ["pending", "approved"]),
-            ),
-          );
+      } else if (stagedDirectExecution) {
+        await db.transaction(async (tx) => {
+          if (await lockUnclaimedProposal(tx, tenantId, agentId, executionTxId, true))
+            await tx
+              .update(transactions)
+              .set({ status: "failed" })
+              .where(
+                and(
+                  eq(transactions.id, executionTxId),
+                  eq(transactions.agentId, agentId),
+                  eq(transactions.status, "approved"),
+                ),
+              );
+        });
       }
       const requestId = c.get("requestId") || "unknown";
       console.error(
@@ -5139,6 +5178,11 @@ async function protectedVoteResponse(
         },
       },
     );
+    if (decision.kind === "expired")
+      return c.json(
+        { ok: false, code: "PROTECTED_PROPOSAL_EXPIRED", error: "Protected proposal expired" },
+        409,
+      );
     if (decision.kind === "unknown") return unknown();
     if (decision.kind === "pending") return c.json<ApiResponse>({ ok: true, data: decision.data });
     const { evaluation, authorization, binding, permit } = decision;
@@ -6546,17 +6590,24 @@ vaultRoutes.post("/:agentId/reject/:txId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
 
-  await writeVaultAudit(c, {
-    tenantId,
-    actorType: "user",
-    actorId,
-    action: "vault.reject.authorized",
-    resourceType: "transaction",
-    resourceId: txId,
-    metadata: { agentId },
-  });
+  await commitPreflightAudit(
+    {
+      tenantId,
+      actorType: "user",
+      actorId,
+      action: "vault.reject.authorized",
+      resourceType: "transaction",
+      resourceId: txId,
+      metadata: { agentId },
+      ipAddress: c.req.header("x-forwarded-for") ?? null,
+      userAgent: c.req.header("user-agent") ?? null,
+      requestId: c.get("requestId") ?? null,
+    },
+    { authType: c.get("authType"), userId: c.get("userId") },
+  );
 
   const [rejectedTransaction] = await db.transaction(async (tx) => {
+    if (!(await lockUnclaimedProposal(tx, tenantId, agentId, txId, true))) return [];
     const rejectResult = await tx
       .update(approvalQueue)
       .set({
