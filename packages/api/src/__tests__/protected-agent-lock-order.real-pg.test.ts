@@ -967,7 +967,13 @@ describe("protected agent canonical lock order (#966 slice 2)", () => {
           },
         }),
       );
-      await expect(restoring).rejects.toThrow("Agent changed concurrently");
+      // Either refusal is a bounded, state-preserving outcome. The concurrent
+      // import commits a new wallet address, so the locked-row identity check
+      // in restore usually reports the mnemonic mismatch before any
+      // concurrent-change guard does.
+      await expect(restoring).rejects.toThrow(
+        /Mnemonic does not match the existing wallet identity|Agent changed concurrently/,
+      );
     } finally {
       await restoring?.catch(() => {});
     }
