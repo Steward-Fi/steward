@@ -30,3 +30,32 @@ export function redactPgOutput(text: string, knownSecrets: readonly string[] = [
       .replace(/((?:pg)?password\s*[:=]\s*)(?!["'[])\S+/gi, "$1[redacted]")
   );
 }
+
+/**
+ * Every secret a real-PostgreSQL fixture handles: the admin URLs, the bare
+ * password carried inside each URL (psql receives it decoded as PGPASSWORD),
+ * and every generated role password.
+ */
+export function fixtureSecrets(
+  urls: readonly (string | URL | undefined)[],
+  passwords: readonly string[],
+): string[] {
+  const secrets: string[] = [];
+  for (const entry of urls) {
+    if (!entry) continue;
+    const href = typeof entry === "string" ? entry : entry.href;
+    secrets.push(href);
+    try {
+      const password = new URL(href).password;
+      if (password) secrets.push(password);
+    } catch {
+      // Not a parseable URL; the full string is still redacted.
+    }
+  }
+  return [...secrets, ...passwords];
+}
+
+/** Redact the complete stream first, then keep only its last `lines` lines. */
+export function redactedTail(text: string, knownSecrets: readonly string[], lines = 25): string {
+  return redactPgOutput(text, knownSecrets).split("\n").slice(-lines).join("\n");
+}

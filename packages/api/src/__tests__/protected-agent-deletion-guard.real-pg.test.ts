@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type AgentProtectedConfig, createDb, createPostgresClient } from "@stwd/db";
 import { sql } from "drizzle-orm";
 import { applyProtectedAgentPosture } from "../services/protected-agent-creation";
-import { redactPgOutput } from "./pg-output-redaction";
+import { fixtureSecrets, redactedTail } from "./pg-output-redaction";
 
 const source = process.env.DATABASE_URL;
 if (
@@ -50,7 +50,7 @@ type Tx = Parameters<Parameters<typeof app.begin>[1]>[0];
 // Every connection string and generated password this fixture knows about.
 function knownSecrets(): string[] {
   const roleUrls = [roles.app, roles.platform, roles.migration].map(login);
-  return [source ?? "", isolatedUrl.href, ...roleUrls, ...Object.values(passwords)];
+  return fixtureSecrets([source, isolatedUrl, ...roleUrls], Object.values(passwords));
 }
 
 async function command(label: string, args: string[], env: Record<string, string>) {
@@ -66,8 +66,7 @@ async function command(label: string, args: string[], env: Record<string, string
     new Response(child.stderr).text(),
   ]);
   if (code !== 0) {
-    const tail = (text: string) =>
-      redactPgOutput(text.split("\n").slice(-25).join("\n"), knownSecrets());
+    const tail = (text: string) => redactedTail(text, knownSecrets());
     throw new Error(
       `${label} failed with exit code ${code}\n--- stderr tail ---\n${tail(stderr)}\n--- stdout tail ---\n${tail(stdout)}`,
     );

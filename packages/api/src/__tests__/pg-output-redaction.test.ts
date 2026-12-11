@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { redactPgOutput } from "./pg-output-redaction";
+import { fixtureSecrets, redactedTail, redactPgOutput } from "./pg-output-redaction";
 
 const SECRET_MARKERS = ["s3cr", "demo", "x9!", "p%40ss", "p@ss", "hunter"];
 function expectClean(output: string) {
@@ -34,5 +34,25 @@ describe("real-PG fixture output redaction", () => {
     );
     expectClean(out);
     expect(out).toContain('"user": "app"');
+  });
+
+  test("fixture secrets include the bare admin password psql receives as PGPASSWORD", () => {
+    const admin = "postgres://admin:first%20second@localhost:5432/steward_x";
+    const secrets = fixtureSecrets([admin, new URL(admin)], ["rolepw"]);
+    const out = redactPgOutput("PGPASSWORD=first second psql: fatal; role pw rolepw", secrets);
+    expect(out).not.toContain("first");
+    expect(out).not.toContain("second");
+    expect(out).not.toContain("rolepw");
+  });
+
+  test("redacts the full stream before tailing so a secret cannot straddle the cutoff", () => {
+    const secret = "line-one-secret\nline-two-secret";
+    const filler = Array.from({ length: 30 }, (_, i) => `noise ${i}`).join("\n");
+    const text = `${filler}\nprefix ${secret} suffix`;
+    const out = redactedTail(text, [secret], 1);
+    expect(out).not.toContain("line-two-secret");
+    expect(out).toContain("suffix");
+    const naive = redactPgOutput(text.split("\n").slice(-1).join("\n"), [secret]);
+    expect(naive).toContain("line-two-secret");
   });
 });
