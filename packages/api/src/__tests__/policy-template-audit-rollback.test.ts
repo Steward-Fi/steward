@@ -1,14 +1,15 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import {
   __resetAuditHmacKeyCacheForTests,
   agents,
+  auditEvents,
   closeDb,
   getDb,
   policies,
   tenants,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { AppVariables } from "../services/context";
 
@@ -157,6 +158,57 @@ describe("policy template audit atomicity", () => {
     } finally {
       await allowCompletion();
     }
+  });
+
+  it("refuses assignment to a protected agent under the ordered row lock (#966)", async () => {
+    const protectedId = `${AGENT_ID}-protected`;
+    await getDb()
+      .insert(agents)
+      .values({
+        id: protectedId,
+        tenantId: TENANT_ID,
+        name: protectedId,
+        walletAddress: "0x2222222222222222222222222222222222222222",
+        isProtected: true,
+        protectedConfig: {
+          version: 1,
+          pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+          officerUserIds: ["22222222-2222-4222-8222-222222222222"],
+          requiredApprovals: 1,
+          reviewDigestPolicy: "required",
+        },
+      });
+    // A stale route precheck: protection is enforced on the locked rows.
+    const guardModule = await import("../middleware/protected-agent");
+    const precheck = spyOn(guardModule, "rejectIfProtectedAgent").mockResolvedValue(null);
+    const before = await getDb()
+      .select({ id: policies.id, agentId: policies.agentId })
+      .from(policies);
+    try {
+      const response = await app.request(`/policies/${TEMPLATE_ID}/assign`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ agentIds: [AGENT_ID, protectedId] }),
+      });
+      expect(response.status).toBe(403);
+      expect(((await response.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+    } finally {
+      precheck.mockRestore();
+    }
+    expect(
+      await getDb().select({ id: policies.id, agentId: policies.agentId }).from(policies),
+    ).toEqual(before);
+    expect(
+      await getDb()
+        .select({ id: auditEvents.id })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.tenantId, TENANT_ID),
+            eq(auditEvents.action, "policy.template.assign"),
+          ),
+        ),
+    ).toHaveLength(0);
   });
 
   it("assigns through the mounted route in persistent PGLite mode", async () => {
