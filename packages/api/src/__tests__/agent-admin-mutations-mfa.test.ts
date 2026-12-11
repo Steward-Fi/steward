@@ -424,44 +424,54 @@ describe("agent admin mutations require human session + MFA (SEC-209)", () => {
       // A pool has many connections, so an un-awaited write is not ordered
       // ahead of the unit. Hold the claim reservation's marker uncommitted on
       // its own connection: the route's unlocked read still sees the
-      // unclaimed row, its ordered unit blocks on the agent row lock, and the
-      // marker commits while the unit waits, so FOR UPDATE returns it.
+      // unclaimed row, its ordered unit blocks on that holder's row lock, and
+      // the marker commits while the unit waits, so FOR UPDATE returns it.
       const holder = postgres(process.env.DATABASE_URL as string, { max: 1 });
       const observer = postgres(process.env.DATABASE_URL as string, { max: 1 });
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let holderPid!: (pid: number) => void;
+      const holding = new Promise<number>((resolve) => {
+        holderPid = resolve;
+      });
+      const holderTx = holder.begin(async (tx) => {
+        const [row] = await tx<{ pid: number }[]>`select pg_backend_pid()::int as pid`;
+        await tx`update agents set platform_id = 'claimed:originalhash' where id = ${walletId}`;
+        holderPid(row?.pid as number);
+        await released;
+      });
+      landed = holderTx;
+      let pending: Promise<Response> | undefined;
       try {
-        let release!: () => void;
-        const released = new Promise<void>((resolve) => {
-          release = resolve;
-        });
-        let held!: () => void;
-        const holding = new Promise<void>((resolve) => {
-          held = resolve;
-        });
-        landed = holder.begin(async (tx) => {
-          await tx`update agents set platform_id = 'claimed:originalhash' where id = ${walletId}`;
-          held();
-          await released;
-        });
-        await holding;
-        const pending = rotate();
+        // A holder that fails to start rejects here instead of hanging.
+        const pid = await Promise.race([holding, holderTx.then(() => -1)]);
+        expect(pid).toBeGreaterThan(0);
+        pending = rotate();
+        // Require a backend that PostgreSQL reports as blocked by THIS
+        // holder, not any lock waiter in the database.
         let blocked = false;
         for (let attempt = 0; attempt < 400 && !blocked; attempt += 1) {
           const [row] = await observer<{ count: number }[]>`
             select count(*)::int as count from pg_stat_activity
-            where datname = current_database() and wait_event_type = 'Lock'
-              and wait_event in ('transactionid', 'tuple')
+            where datname = current_database()
+              and ${pid}::int = any(pg_blocking_pids(pid))
           `;
           blocked = (row?.count ?? 0) > 0;
           if (!blocked) await Bun.sleep(10);
         }
-        release();
-        await landed;
         expect(blocked).toBe(true);
-        raced = await pending;
       } finally {
+        // Release before shutting connections down, so a throw while
+        // observing cannot leave the holder (and the route) waiting forever.
+        release();
+        await holderTx.catch(() => undefined);
         await holder.end();
         await observer.end();
       }
+      await landed;
+      raced = await (pending as Promise<Response>);
     } else {
       // Embedded PGlite has one connection, so a write issued here is queued
       // ahead of the unit's first statement. The route generates its new
