@@ -104,12 +104,18 @@ describe("audit and policy route hardening", () => {
     const assignRoute = policiesSource.slice(
       policiesSource.indexOf('policiesStandaloneRoutes.post("/:id/assign"'),
     );
-    expect(assignRoute.indexOf('action: "policy.template.assign.authorized"')).toBeLessThan(
-      assignRoute.indexOf("withTenantAuditedTransaction("),
-    );
-    expect(assignRoute.indexOf("withTenantAuditedTransaction(")).toBeLessThan(
-      assignRoute.indexOf('action: "policy.template.assign"'),
-    );
+    // #966: assignment is one ordered mutation. The authorization event is
+    // queued inside it and appended after the policy writes, followed by the
+    // completion event; a failed append rolls the assignment back.
+    const orderedUnit = assignRoute.indexOf("withOrderedMutation(");
+    const authorized = assignRoute.indexOf('action: "policy.template.assign.authorized"');
+    const policyWrite = assignRoute.indexOf("tx.delete(policies)");
+    const completion = assignRoute.indexOf('action: "policy.template.assign"');
+    expect(orderedUnit).toBeGreaterThanOrEqual(0);
+    expect(authorized).toBeGreaterThan(orderedUnit);
+    expect(policyWrite).toBeGreaterThan(authorized);
+    expect(completion).toBeGreaterThan(policyWrite);
+    expect(assignRoute).not.toContain("withTenantAuditedTransaction(");
   });
 
   it("writes condition set final audit events only after mutations succeed", () => {
