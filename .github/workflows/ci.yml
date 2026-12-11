@@ -574,6 +574,9 @@ jobs:
       - name: Start API test server
         env:
           DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"
+          # This smoke server uses the unactivated owner fixture intentionally.
+          # The Compose E2E separately exercises split roles and RLS activation.
+          NODE_ENV: "test"
           PORT: "3299"
           SKIP_MIGRATIONS: "1"
           STEWARD_BIND_HOST: "127.0.0.1"
