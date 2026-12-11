@@ -44,3 +44,26 @@ R is the request transaction, I an independent tenant transaction.
 | Protected create `routes/agents.ts:1150-1207` | authorization audit committed on R (10), `vault.createAgent` insert (implicit tenant KEY SHARE 3), then `applyProtectedAgentPosture` 3 -> 7 | 3, 5, 7, 9, 10 | Audit held on R across 3/7 |
 | Key import `V:2620-2780` | unlocked `existingAgent` read `:2654`, then custody (6), wallet read, agent write chosen from the stale read | 5, 6, 7 FOR UPDATE with `isProtected`, then writes | Missing 5 and 7; stale branch; no protected refusal |
 | Mnemonic restore `V:1486-1690` | unlocked agent and wallet reads, custody evm then solana (6), agent UPDATE (7) by bare id | 5, 6 sorted, 7 FOR UPDATE with protection/type/identity | Missing 5 and locked 7 recheck; no protected refusal |
+
+## Final acquisition sequences (after review round 1)
+
+The checker (`packages/db/src/lock-order-tracker.ts`) tracks the tenant PostgreSQL transaction, so savepoints share state and any audit append, eager or deferred, counts as class 10 held until that transaction ends. In dev and test, a later class followed by an earlier one throws `LockOrderViolation`. Re-acquiring a lock already held under the same key is not checked.
+
+| Caller | Final sequence |
+|---|---|
+| Admin, signer, quorum, policy writers (`routes/agents.ts`, `routes/user.ts`) | 3 tenant KEY SHARE, 5 authority, 7 agent FOR UPDATE with `isProtected` (403 on protected), 9 child rows, 10 authorization + completion audit |
+| Template create/update/delete (`routes/policies-standalone.ts`) | preflight audit committed separately, 9 template row, 10 completion audit |
+| Template assign | 3, 5 sorted, 7 sorted with posture, 9 template + policies, 10 |
+| Intent reservation | 2, 7 KEY SHARE, 9 intent CAS, 10 |
+| Authority intents (execution) | 3, 5, 7 with posture (403), 9 child writes; checkpoint/failure/unknown/finalization CAS 9 then 10 (deferred) |
+| Agent deletion (`services/agent-deletion.ts`) | 2, 5, 7 with posture, 8 transactions, 9 approvals and children, 10 authorization + completion |
+| Ordinary tenant deletion | 2, 3 FOR UPDATE, 7 agents ORDER BY id, 9, 10 (deferred) |
+| Personal tenant deletion | bootstrap preflight (1, 2, 3) on the platform transaction, then 10 (deferred) |
+| Account wallet recovery | 2, 5, account advisory, 7 with posture (protected: attention + backoff), 9 lifecycle, 10 |
+| Claim | reservation unit committed separately; imports lock 3, 5, 6 sorted (both families), 7 target + source; lifecycle 9 inside the unit; retirement 7 source then 9 then 10 |
+| Protected create | preflight audit committed separately; vault unit 3, 5, 6, 7 insert, keys, posture, policies, 10 completion |
+| Key import (HTTP, user wallet) | preflight committed separately; vault unit 3, 5, 6, 7 with posture and expected generation, keys, defaults, 10 completion |
+| Mnemonic restore | preflight committed separately; vault unit 3, 5, 6 sorted, 7 with posture/generation/identity, keys, defaults, 10 completion |
+| External handle import, venue wallet, createWallet | 3, 5, 6, 7 with posture before key material |
+
+OpenAPI: the platform `DELETE /tenants/:id/agents/:agentId` route is not declared in the generated spec, so the new 403 `PROTECTED_AGENT_IMMUTABLE` refusal is documented here instead.

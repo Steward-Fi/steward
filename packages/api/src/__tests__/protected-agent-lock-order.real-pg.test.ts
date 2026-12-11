@@ -3,13 +3,18 @@ import {
   type AgentProtectedConfig,
   createDb,
   createPostgresClient,
+  getDb,
   LockClass,
   lockAgentAuthorities,
-  lockCustodyTuples,
   lockTenantDeletionFence,
   noteRowLock,
+  withIndependentDatabase,
+  withTenantTransactionDatabase,
 } from "@stwd/db";
+import { generateMnemonic, Vault } from "@stwd/vault";
 import { sql } from "drizzle-orm";
+import { generatePrivateKey } from "viem/accounts";
+import { deleteAgentAuthority } from "../services/agent-deletion";
 import { applyProtectedAgentPosture } from "../services/protected-agent-creation";
 
 const source = process.env.DATABASE_URL;
@@ -21,6 +26,9 @@ if (
 ) {
   throw new Error("Protected agent lock-order proof requires a real PostgreSQL DATABASE_URL");
 }
+
+process.env.STEWARD_AUDIT_HMAC_KEY ??= crypto.randomUUID().replaceAll("-", "").repeat(2);
+const vault = new Vault({ masterPassword: `lock-order-${crypto.randomUUID()}` });
 
 // Integration's service login is the migration administrator. Never run the
 // operations under test as that identity or change the shared service schema.
@@ -340,118 +348,174 @@ describe("protected agent canonical lock order (#966 slice 2)", () => {
     const [row] = await inspector`select count(*)::int as agents from agents where id=${tenant}`;
     expect(row?.agents).toBe(0);
   }, 20_000);
-  // Key import and mnemonic restore (design section 5): replay the vault's
-  // locked sequence on the restricted role. Authority key, sorted custody
-  // tuples, then the tenant agent row FOR UPDATE carrying the posture.
-  type Family = "evm" | "solana";
-  async function custodyWriter(
-    tx: OrderedTx,
-    tenant: string,
-    families: Family[],
-    whileHolding?: () => Promise<void>,
-  ) {
-    await tx.execute(sql`select set_config('steward.tenant_id',${tenant},true)`);
-    await lockAgentAuthorities(tx, tenant, [tenant]);
-    await lockCustodyTuples(
-      tx,
-      tenant,
-      tenant,
-      families.map((chainFamily) => ({ chainFamily, venue: null })),
-    );
-    noteRowLock(tx, LockClass.agentRow);
-    const rows = (await tx.execute(
-      sql`select is_protected from agents where tenant_id=${tenant} and id=${tenant} for update`,
-    )) as unknown as Array<{ is_protected: boolean }>;
-    await whileHolding?.();
-    if (rows.length !== 1) return "missing";
-    if (rows[0]?.is_protected) return "protected";
-    const external = (await tx.execute(
-      sql`select 1 from agent_wallets where agent_id=${tenant} and venue is null
-        and metadata->>'custody' = 'external'`,
-    )) as unknown as unknown[];
-    if (external.length > 0) return "external";
-    for (const family of families) {
-      await tx.execute(sql`insert into encrypted_chain_keys
-        (agent_id, chain_family, venue, ciphertext, iv, tag, salt)
-        values (${tenant}, ${family}, null, 'local', 'i', 't', 's')`);
-    }
-    return "written";
+  // Key import, mnemonic restore and deletion (design section 5) drive the
+  // PRODUCTION vault and deletion service on the restricted app role. Each
+  // call runs in its own tenant-bound transaction exactly as request
+  // middleware binds it, so getDb() inside the vault is that transaction.
+  type Bound = <T>(tenant: string, fn: () => Promise<T>) => Promise<T>;
+  function boundTo(database: typeof appDb): Bound {
+    return (tenant, fn) =>
+      withIndependentDatabase(() =>
+        database.transaction(async (tx) => {
+          await tx.execute(sql`select set_config('steward.tenant_id',${tenant},true)`);
+          return withTenantTransactionDatabase(tx as never, { tenantId: tenant }, fn);
+        }),
+      );
   }
-  async function protectAgent(tenant: string, whileHolding?: () => Promise<void>) {
-    await appDb2.transaction(async (tx) => {
-      await tx.execute(sql`select set_config('steward.tenant_id',${tenant},true)`);
-      await applyProtectedAgentPosture(tx, tenant, tenant, posture(tenant));
-      await whileHolding?.();
-    });
-  }
+  const onApp = boundTo(appDb);
+  const onApp2 = boundTo(appDb2);
   async function custodyState(tenant: string) {
-    const [row] = await inspector`select a.is_protected,
+    const [row] = await inspector`select a.is_protected, a.wallet_address,
       (select count(*)::int from encrypted_chain_keys k where k.agent_id=a.id) as keys
       from agents a where a.id=${tenant}`;
     return row;
   }
+  const protectOn = (bound: Bound, tenant: string, whileHolding?: () => Promise<void>) =>
+    bound(tenant, async () => {
+      await applyProtectedAgentPosture(getDb() as never, tenant, tenant, posture(tenant));
+      await whileHolding?.();
+    });
 
-  test("import first: protection waits on authority, then commits over a coherent generation", async () => {
+  test("import first: protection waits on the import's locks, then commits", async () => {
     const tenant = await fixture();
     await app.begin((tx) => insert(tx, tenant, false));
     let protecting: Promise<void> | undefined;
-    let outcome: unknown;
     try {
-      await appDb.transaction(async (tx) => {
-        outcome = await custodyWriter(tx, tenant, ["evm"], async () => {
-          protecting = protectAgent(tenant);
-          protecting.catch(() => {});
-          await blocked(app2Pid, appPid);
-        });
-      });
+      await onApp(tenant, () =>
+        vault.importKey(tenant, tenant, generatePrivateKey(), "evm", {
+          withinUnit: async () => {
+            protecting = protectOn(onApp2, tenant);
+            protecting.catch(() => {});
+            await blocked(app2Pid, appPid);
+          },
+        }),
+      );
       await protecting;
     } finally {
       await protecting?.catch(() => {});
     }
-    expect(outcome).toBe("written");
-    // The key belongs to the generation that existed before protection; no
-    // key was written after the posture became protected.
-    expect(await custodyState(tenant)).toEqual({ is_protected: true, keys: 1 });
+    // The key belongs to the generation that existed before protection; the
+    // protected posture was applied afterwards and no later key write exists.
+    expect(await custodyState(tenant)).toMatchObject({ is_protected: true, keys: 1 });
   }, 20_000);
 
-  test("protection first: import waits, re-reads under its lock and refuses", async () => {
+  test("protection first: production importKey waits, re-reads under lock and refuses", async () => {
     const tenant = await fixture();
     await app.begin((tx) => insert(tx, tenant, false));
     let importing: Promise<unknown> | undefined;
     try {
-      await protectAgent(tenant, async () => {
-        importing = appDb.transaction((tx) => custodyWriter(tx, tenant, ["evm"]));
+      await protectOn(onApp2, tenant, async () => {
+        importing = onApp(tenant, () =>
+          vault.importKey(tenant, tenant, generatePrivateKey(), "evm"),
+        );
         importing.catch(() => {});
         await blocked(appPid, app2Pid);
       });
-      expect(await importing).toBe("protected");
+      await expect(importing).rejects.toThrow("Protected agent custody cannot be changed");
     } finally {
       await importing?.catch(() => {});
     }
-    expect(await custodyState(tenant)).toEqual({ is_protected: true, keys: 0 });
+    expect(await custodyState(tenant)).toMatchObject({
+      is_protected: true,
+      wallet_address: "0x0000000000000000000000000000000000000001",
+      keys: 0,
+    });
   }, 20_000);
 
-  test("restore takes both sorted custody locks; a second-family writer serializes without deadlock", async () => {
+  test("restore with two sorted custody locks vs a concurrent import: bounded refusal", async () => {
     const tenant = await fixture();
-    await app.begin((tx) => insert(tx, tenant, false));
+    const mnemonic = generateMnemonic();
+    const created = await onApp(tenant, () =>
+      vault.createAgentFromMnemonic(tenant, tenant, "Recoverable", mnemonic),
+    );
     let restoring: Promise<unknown> | undefined;
     try {
-      // An external handle import holds the Solana tuple and registers an
-      // external wallet. Restore already holds EVM and waits on Solana.
-      await appDb2.transaction(async (tx) => {
-        await tx.execute(sql`select set_config('steward.tenant_id',${tenant},true)`);
-        await lockCustodyTuples(tx, tenant, tenant, [{ chainFamily: "solana", venue: null }]);
-        restoring = appDb.transaction((other) => custodyWriter(other, tenant, ["solana", "evm"]));
-        restoring.catch(() => {});
-        await blocked(appPid, app2Pid);
-        await tx.execute(sql`insert into agent_wallets (agent_id, chain_family, venue, address, metadata)
-          values (${tenant}, 'solana', null, 'ExternalSolanaAddress',
-            ${JSON.stringify({ custody: "external", externalKey: { providerId: "hsm" } })}::text::jsonb)`);
-      });
-      expect(await restoring).toBe("external");
+      // The import holds authority, the EVM tuple and the agent row; restore
+      // waits on the shared authority key and must not deadlock.
+      await onApp2(tenant, () =>
+        vault.importKey(tenant, tenant, generatePrivateKey(), "evm", {
+          withinUnit: async () => {
+            restoring = onApp(tenant, () =>
+              vault.restoreAgentFromMnemonic(tenant, tenant, "Recoverable", mnemonic),
+            );
+            restoring.catch(() => {});
+            await blocked(appPid, app2Pid);
+          },
+        }),
+      );
+      await expect(restoring).rejects.toThrow("Agent changed concurrently");
     } finally {
       await restoring?.catch(() => {});
     }
-    expect(await custodyState(tenant)).toEqual({ is_protected: false, keys: 0 });
+    const state = await custodyState(tenant);
+    expect(state?.is_protected).toBe(false);
+    expect(String(state?.wallet_address).toLowerCase()).not.toBe(
+      created.walletAddress.toLowerCase(),
+    );
+  }, 20_000);
+
+  test("protection first: production deleteAgentAuthority waits and refuses the protected agent", async () => {
+    const tenant = await fixture();
+    await app.begin((tx) => insert(tx, tenant, false));
+    let deleting: Promise<unknown> | undefined;
+    const completionAudit = {
+      tenantId: tenant,
+      actorType: "platform" as const,
+      action: "agent.delete",
+      resourceType: "agent",
+      resourceId: tenant,
+      metadata: {},
+    };
+    try {
+      await protectOn(onApp2, tenant, async () => {
+        deleting = onApp(tenant, () =>
+          deleteAgentAuthority({ tenantId: tenant, agentId: tenant, completionAudit }),
+        );
+        deleting.catch(() => {});
+        await blocked(appPid, app2Pid);
+      });
+      expect(await deleting).toBe("protected");
+    } finally {
+      await deleting?.catch(() => {});
+    }
+    expect(await custodyState(tenant)).toMatchObject({ is_protected: true });
+    const [audits] = await inspector`select count(*)::int as n from audit_events
+      where tenant_id=${tenant} and action='agent.delete'`;
+    expect(audits?.n).toBe(0);
+  }, 20_000);
+
+  test("deletion first: production protection waits and fails on the removed agent", async () => {
+    const tenant = await fixture();
+    await app.begin((tx) => insert(tx, tenant, false));
+    let protecting: Promise<void> | undefined;
+    try {
+      await onApp2(tenant, () =>
+        deleteAgentAuthority({
+          tenantId: tenant,
+          agentId: tenant,
+          completionAudit: {
+            tenantId: tenant,
+            actorType: "platform",
+            action: "agent.delete",
+            resourceType: "agent",
+            resourceId: tenant,
+            metadata: {},
+          },
+          beforeDelete: async () => {
+            protecting = protectOn(onApp, tenant);
+            protecting.catch(() => {});
+            await blocked(appPid, app2Pid);
+          },
+        }),
+      );
+      await expect(protecting).rejects.toThrow("Protected agent update did not affect one agent");
+    } finally {
+      await protecting?.catch(() => {});
+    }
+    const [row] = await inspector`select count(*)::int as agents from agents where id=${tenant}`;
+    expect(row?.agents).toBe(0);
+    const [audits] = await inspector`select count(*)::int as n from audit_events
+      where tenant_id=${tenant} and action='agent.delete'`;
+    expect(audits?.n).toBe(1);
   }, 20_000);
 });
