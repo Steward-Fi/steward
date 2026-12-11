@@ -2435,6 +2435,16 @@ platform.delete("/tenants/:id", async (c) => {
       const capabilityCleanup = await cleanupOptionalTenantCapabilities(tx, tenantId);
       if (!capabilityCleanup) return { status: "blocked_by_capability_integrity" as const };
 
+      // Canonical order (#966): every conflicting resource lock and the
+      // parent cascade (agents, linked transactions, approvals, intents and
+      // other children) is taken first; the audit chain is appended last.
+      // Audit rows carry no foreign key to tenants, so they survive the delete.
+      await tx.delete(refreshTokens).where(eq(refreshTokens.tenantId, tenantId));
+      await tx.delete(secretRoutes).where(eq(secretRoutes.tenantId, tenantId));
+      await tx.delete(secrets).where(eq(secrets.tenantId, tenantId));
+      await tx.delete(proxyAuditLog).where(eq(proxyAuditLog.tenantId, tenantId));
+      await tx.delete(tenants).where(eq(tenants.id, tenantId));
+
       await appendRequiredAudit({
         tenantId,
         actorType: "platform",
@@ -2467,12 +2477,6 @@ platform.delete("/tenants/:id", async (c) => {
         },
         ...auditCtx(c),
       });
-
-      await tx.delete(refreshTokens).where(eq(refreshTokens.tenantId, tenantId));
-      await tx.delete(secretRoutes).where(eq(secretRoutes.tenantId, tenantId));
-      await tx.delete(secrets).where(eq(secrets.tenantId, tenantId));
-      await tx.delete(proxyAuditLog).where(eq(proxyAuditLog.tenantId, tenantId));
-      await tx.delete(tenants).where(eq(tenants.id, tenantId));
       return {
         status: "deleted" as const,
         agentIds: tenantAgents.map((agent) => agent.id),
