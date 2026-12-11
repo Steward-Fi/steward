@@ -90,10 +90,10 @@ Limits: the checker sees annotated acquisitions only. It does not see raw SQL ou
 | Claim reservation (independent deferred unit, bound to the personal tenant) | 3 target tenant KEY SHARE, 5 target authority, 7 source agent UPDATE then target agent INSERT, 9 lifecycle and freeze rows, 10 authorization. Resume: 3, 5, 9 lifecycle lease, no append. OPEN: see S2b-1 for the cross-tenant source read |
 | Claim imports | vault unit: 3, 5, 6 sorted (both families), 7 target and source in ascending id order, 8 linked transactions of the source, keys, 9 lifecycle advance |
 | Claim adoption and retirement | 7 source agent, 8 its linked transactions, 9 lifecycle, policies and freeze, 7 source DELETE under the held row lock, 10 completion |
-| Key import (HTTP) | preflight committed separately; vault unit: 3, 5, 6, 7 locked-first: required to exist (404) and unprotected (403) on the locked row, keys, 10 completion with `walletAddress`. The two-request encrypted import additionally compares the interim row version stored at init (409), pending the decision below |
+| Key import (HTTP) | preflight committed separately; vault unit: 3, 5, 6, 7 locked-first: required to exist (404) and unprotected (403) on the locked row, keys, 10 completion with `walletAddress`. The two-request encrypted submit is disabled by default (409) pending a generation id; see below |
 | User wallet key import | one observation decides existing or absent; existing must still exist under the lock (409 otherwise), absent refuses if a row appeared (409); defaults inside the unit |
 | Recovery setup (create) | preflight committed separately; vault unit: 3, 5, 6 sorted, 7 insert, keys, defaults, 10 completion |
-| Mnemonic restore | preflight committed separately; vault unit: 3, 5, 6 sorted, 7 with posture, then authorization of type, EVM identity and platform binding against the locked row (the locked read is authoritative), keys, defaults, 10 completion with `restoredExisting` |
+| Mnemonic restore | preflight committed separately; vault unit: 3, 5, 6 sorted, 7 with posture, then authorization of type, EVM identity and platform binding against the locked row (the locked read is authoritative; the UPDATE writes only the derived address and, when supplied, the caller's platform binding, never a value from the pre-lock read), keys, defaults, 10 completion with `restoredExisting` |
 | External handle import | 3, 5, 6, 7 with posture before key material |
 
 ### Existing-row authorization: locked-first
@@ -112,14 +112,36 @@ Callers:
 
 Stated consequence: in a single request, an unprotected agent recreated under the same id before the lock is the current target and is written to if it passes the same authorization. That is the locked-first contract; it does not pin an incarnation.
 
-### Two-request encrypted import binding: PENDING SOL DECISION
+### Two-request encrypted import: submit DISABLED by default, pending generation id
 
-`POST /vault/:agentId/import/init` issues a session and `POST /vault/:agentId/import/submit` consumes it later. Submit must refuse an agent that was replaced after init, and locked-first cannot express that because the thing to preserve was observed in an earlier request. The binding currently in place is the PostgreSQL row version (`xmin` as text) stored in the session and compared on the locked row (`sameAgentRowVersion`). The reviewer rejected it as a sole incarnation binding and it is kept only as an interim, best-effort check:
+`POST /vault/:agentId/import/init` issues a session and `POST /vault/:agentId/import/submit` consumes it later. Submit must refuse an agent replaced after init, and that needs an incarnation id the schema does not have. Review ruled that the PostgreSQL row version (`xmin`) is not acceptable as that binding, so:
+
+- `/import/init` still works and still records the row version in the session.
+- `/import/submit` fails closed BEFORE any mutation: 409 `ENCRYPTED_IMPORT_PENDING_GENERATION`, "Encrypted import is temporarily disabled pending generation binding; use plaintext import". No session is consumed, no audit is written, no key is touched. Every outstanding session is refused the same way.
+- `STEWARD_ALLOW_INTERIM_ENCRYPTED_VAULT_IMPORT=true` re-enables submit outside production only; it is ignored when `NODE_ENV` is `production`. With it set, submit compares the session's row version on the locked row (`sessionRowVersion`), which is best-effort and not an incarnation check. The flow's existing tests run under this override.
+- Flows disabled: the tenant-admin encrypted agent key import (`POST /vault/:agentId/import/submit`, SDK `submitEncryptedAgentKeyImport`). Not affected: plaintext `POST /vault/:agentId/import`, and the user wallet encrypted import (`/user/me/wallet/import/init` and `/submit`), which uses a different session and binds nothing to a row version.
+
+The row version is read only for this flow: `lockTenantAgentForCustody` reads it solely when the caller sets `sessionRowVersion`, which only this route does. Why `xmin` was rejected:
 
 - `xmin` is a 32-bit transaction id. A frozen row keeps its raw value, so a replacement written in a later epoch can show the same number without any wraparound during the session.
 - Several versions written by one transaction share it.
 - It also changes on any UPDATE of the row, so it refuses legitimate submits after an unrelated modification.
 - Its behaviour on the restricted role under RLS has not been run on PostgreSQL.
+
+### Single-request replacement: current behavior and what `0131` changes
+
+Review also ruled that single-request existing-only writes must return 409 when their target was replaced, because each route observes the agent before the lock. That cannot be distinguished from the original without a generation id, so the current behavior is unchanged and documented by tests: an unprotected agent deleted and recreated under the same id before the lock is authorized on the locked row and written.
+
+Once a database-assigned generation exists, these switch from "write to the replacement" to 409 with no write:
+
+| Route | Observation to bind | Today on replacement | After `0131` |
+|---|---|---|---|
+| `POST /vault/:agentId/import` | the route's early `ensureAgentForTenant` read | 200, key written to the replacement | 409 |
+| `POST /user/me/wallet/import/submit`, existing-wallet branch | the single `getUserWallet` observation | 200, key written to the replacement | 409 |
+| `POST /user/me/wallet/recovery/restore` (mnemonic restore) | the pre-lock agent read that selects the restore branch | 200 when the replacement passes type, EVM identity and platform checks | 409 |
+| `POST /vault/:agentId/import/submit` | the generation stored in the session at init | 409 (disabled) | enabled again; 409 on replacement or on a session without a generation |
+
+Unchanged by `0131`: missing under the lock (404 or 409 as today), protected under the lock (403), expected-absent finding a row (409).
 
 Options, none implemented:
 
