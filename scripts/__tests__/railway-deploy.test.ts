@@ -96,8 +96,10 @@ function productionRun(
     'payload=""',
     'url=""',
     'ready_token_seen="false"',
+    'max_time="unset"',
     "while [[ $# -gt 0 ]]; do",
     '  case "$1" in',
+    '    --max-time) max_time="$2"; shift 2 ;;',
     '    -d) payload="$2"; shift 2 ;;',
     '    -H) [[ "$2" == "X-Steward-Probe-Token: $EXPECTED_READY_TOKEN" ]] && ready_token_seen="true"; shift 2 ;;',
     '    http*) url="$1"; shift ;;',
@@ -111,6 +113,7 @@ function productionRun(
     "  exit 0",
     "fi",
     'query=$(jq -r ".query // empty" <<<"$payload")',
+    'printf "gql --max-time %s %s\\n" "$max_time" "$query" >> "$FAKE_REQUEST_LOG"',
     'if [[ "$query" == *"serviceInstanceUpdate"* ]]; then',
     '  jq -e \'.variables.input.healthcheckPath == "/health" and .variables.input.overlapSeconds == 0\' <<<"$payload" >/dev/null',
     '  printf "%s\\n" "{\\"data\\":{\\"serviceInstanceUpdate\\":true}}"',
@@ -237,13 +240,52 @@ describe("immutable Railway image selection", () => {
 });
 
 describe("production Railway deployment acceptance", () => {
+  test("requires timeout before inspecting provenance, including on readiness dry runs", () => {
+    const binDir = mkdtempSync(join(tmpdir(), "steward-no-timeout-"));
+    try {
+      const calls = join(binDir, "calls");
+      writeFileSync(calls, "");
+      for (const tool of ["docker", "curl"]) {
+        writeFileSync(join(binDir, tool), '#!/bin/bash\necho "$0" >> "$CALLS"\nexit 1\n', {
+          mode: 0o755,
+        });
+      }
+      for (const flags of [[], ["--dry-run"]]) {
+        const result = runBash([SCRIPT, ...flags], {
+          PATH: binDir,
+          CALLS: calls,
+          RAILWAY_SERVICE_ID: "test-service",
+          RAILWAY_ENV_ID: "test-environment",
+          RAILWAY_TOKEN: "test-token",
+          RAILWAY_REQUIRE_READY: "true",
+          RAILWAY_READY_PROBE_TOKEN: "test-probe-token",
+          RAILWAY_HEALTH_URL: "https://example.test",
+          RAILWAY_EXPECTED_REVISION: productionRevision,
+          RAILWAY_IMAGE_DIGEST: productionDigest,
+        });
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("timeout (GNU coreutils) is required");
+        expect(readFileSync(calls, "utf8")).toBe("");
+      }
+    } finally {
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
   test("bootstraps a legacy current image through the control plane and binds final candidate readiness", () => {
     const result = productionRun();
     expect(result.status).toBe(0);
     expect(result.stdout).toContain(`Triggered exact deployment ${triggerDeploymentId}`);
     expect(result.stdout).toContain("Railway platform health and image identity gates");
     expect(result.stdout).toContain("Authenticated deep readiness passed");
-    expect(result.requests).toContain("serviceInstanceUpdate");
+    const gqlCalls = result.requests.split("\n").filter((line) => line.startsWith("gql "));
+    const mutations = gqlCalls.filter((line) => line.includes(" mutation("));
+    expect(mutations).toHaveLength(2);
+    expect(mutations[0]).toMatch(/^gql --max-time 90 mutation\(.*serviceInstanceUpdate\(/);
+    expect(mutations[1]).toMatch(/^gql --max-time 90 mutation\(.*serviceInstanceDeployV2\(/);
+    const queries = gqlCalls.filter((line) => !mutations.includes(line));
+    expect(queries.length).toBeGreaterThan(0);
+    for (const query of queries) expect(query).toMatch(/^gql --max-time 30 query\b/);
     expect(result.requests).toMatch(/"healthcheckPath":\s*"\/health"/);
     expect(result.requests).toMatch(/"overlapSeconds":\s*0/);
     expect(result.requests).toContain(`deployment(id: $id)`);
