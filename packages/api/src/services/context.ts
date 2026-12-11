@@ -154,6 +154,15 @@ export async function createAgentToken(
   );
 }
 
+/** Thrown by the mint unit when the caller forbids protected agents and the
+ * row it locked is protected. Nothing is signed; the attempt evidence is kept. */
+export class ProtectedAgentTokenRefused extends Error {
+  constructor() {
+    super("Agent token creation is forbidden for protected signer agents");
+    this.name = "ProtectedAgentTokenRefused";
+  }
+}
+
 /**
  * Mint inside the ordered agent-row unit (#966): the shared authority key (5)
  * and the agent row FOR UPDATE (7), the same locks deletion holds, are taken
@@ -161,25 +170,46 @@ export async function createAgentToken(
  * evidence take the tenant audit chain (10) LAST on the same handle. A failed
  * append rolls the unit back and the token is never returned. Returns null
  * when the agent does not exist (the queued authorization is still recorded).
+ *
+ * `refuseProtected` applies the caller's posture rule to the row actually
+ * locked: a caller whose endpoint forbids protected agents sets it, and a
+ * protected row (including one that became protected, or replaced an
+ * unprotected one, after the caller's unlocked precheck) throws
+ * `ProtectedAgentTokenRefused` before anything is signed. Callers whose
+ * policy does not forbid protected agents leave it unset.
  */
 export async function createAgentTokenForExistingAgent(
   agentId: string,
   tenantId: string,
   expiresIn?: string,
   scopes?: string[],
-  evidence: { authorization?: AuditEventInput; completion?: AuditEventInput } = {},
+  evidence: {
+    authorization?: AuditEventInput;
+    completion?: AuditEventInput;
+    refuseProtected?: boolean;
+  } = {},
 ): Promise<string | null> {
-  return withOrderedMutation<string | null>(
+  let refusedProtected = false;
+  const token = await withOrderedMutation<string | null>(
     tenantId,
     { authorities: [agentId], agentRows: { ids: [agentId], mode: "update" } },
     async (_tx, locks, queueAudit) => {
       if (evidence.authorization) await queueAudit(evidence.authorization);
-      if (!locks.agents.get(agentId)) return null;
+      const locked = locks.agents.get(agentId);
+      if (!locked) return null;
       await agentTokenMintUnderLockForTests?.();
+      // Posture is read from the row this unit locked. The refusal RETURNS,
+      // so the queued attempt evidence commits and no completion is written.
+      if (evidence.refuseProtected && locked.isProtected) {
+        refusedProtected = true;
+        return null;
+      }
       return createAgentToken(agentId, tenantId, expiresIn, scopes);
     },
-    (token) => (token && evidence.completion ? evidence.completion : null),
+    (minted) => (minted && evidence.completion ? evidence.completion : null),
   );
+  if (refusedProtected) throw new ProtectedAgentTokenRefused();
+  return token;
 }
 
 let agentTokenMintUnderLockForTests: (() => Promise<void>) | null = null;

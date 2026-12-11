@@ -304,6 +304,73 @@ describe("agent admin mutations require human session + MFA (SEC-209)", () => {
     await getDb().delete(agents).where(eq(agents.id, mintAgentId));
   });
 
+  it("refuses to mint for an agent that became protected after the route precheck: 403 on the locked row, no token (#966)", async () => {
+    const app = await makeApp("admin");
+    const agentId = `agent-admin-mint-protected-${Date.now()}`;
+    await getDb().insert(agents).values({
+      id: agentId,
+      tenantId: TENANT_ID,
+      name: "Protected after precheck",
+      walletAddress: "0x00000000000000000000000000000000000000c2",
+    });
+    // The unlocked precheck sees an unprotected agent; protection lands
+    // before the ordered unit locks the row.
+    const guardModule = await import("../middleware/protected-agent");
+    let prechecks = 0;
+    const precheck = spyOn(guardModule, "rejectIfProtectedAgent").mockImplementation(async () => {
+      prechecks += 1;
+      await getDb()
+        .update(agents)
+        .set({
+          isProtected: true,
+          protectedConfig: {
+            version: 1,
+            pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+            officerUserIds: [crypto.randomUUID()],
+            requiredApprovals: 1,
+            reviewDigestPolicy: "required",
+          },
+        })
+        .where(eq(agents.id, agentId));
+      return null;
+    });
+    let response: Response;
+    try {
+      response = await app.request(`/agents/${agentId}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ expiresIn: "1h" }),
+      });
+    } finally {
+      precheck.mockRestore();
+    }
+    // The unlocked precheck ran and passed; only the locked row can refuse.
+    expect(prechecks).toBe(1);
+    expect(response.status).toBe(403);
+    const text = await response.text();
+    expect(JSON.parse(text)).toEqual({
+      ok: false,
+      code: "PROTECTED_AGENT_IMMUTABLE",
+      error: "Agent token creation is forbidden for protected signer agents",
+    });
+    expect(text).not.toContain("eyJ");
+    // Attempt evidence only; no issuance evidence.
+    const actions = (
+      await getDb()
+        .select({ action: auditEvents.action })
+        .from(auditEvents)
+        .where(and(eq(auditEvents.tenantId, TENANT_ID), eq(auditEvents.resourceId, agentId)))
+    ).map((row) => row.action);
+    expect(actions).toEqual(["agent.token.create.authorized"]);
+    // The service default is unchanged for callers that do not forbid
+    // protected agents (enrollment policy is not altered).
+    const { createAgentTokenForExistingAgent } = await import("../services/context");
+    expect(typeof (await createAgentTokenForExistingAgent(agentId, TENANT_ID, "1h"))).toBe(
+      "string",
+    );
+    await getDb().delete(agents).where(eq(agents.id, agentId));
+  });
+
   it("rotate rechecks the claimed marker on the locked row: a reservation that lands after the unlocked read wins (#966)", async () => {
     const app = await makeApp("admin");
     const walletId = `pregenerated-rotate-${Date.now()}`;

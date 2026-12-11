@@ -25,7 +25,11 @@ import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import { type ProtectedSignerConfig, validateProtectedSignerConfig } from "@stwd/vault";
 import { and, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
-import { loadProtectedAgentPosture, rejectIfProtectedAgent } from "../middleware/protected-agent";
+import {
+  loadProtectedAgentPosture,
+  PROTECTED_AGENT_IMMUTABLE_CODE,
+  rejectIfProtectedAgent,
+} from "../middleware/protected-agent";
 import { isRedisAvailable } from "../middleware/redis";
 import { deleteAgentAuthority } from "../services/agent-deletion";
 import { type AuditEventInput, writeAuditEvent } from "../services/audit";
@@ -45,6 +49,7 @@ import {
   isNonEmptyString,
   isValidAgentId,
   type PolicyRule,
+  ProtectedAgentTokenRefused,
   parseAgentTokenScopes,
   policies,
   priceOracle,
@@ -1727,6 +1732,9 @@ agentRoutes.post("/:agentId/token", async (c) => {
     const token = await createAgentTokenForExistingAgent(agentId, tenantId, expiresIn, scopes, {
       authorization: tokenEvent("agent.token.create.authorized"),
       completion: tokenEvent("agent.token.create"),
+      // This endpoint forbids protected agents: enforce it on the locked row,
+      // not only in the unlocked precheck above (#966).
+      refuseProtected: true,
     });
     if (!token) {
       return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
@@ -1748,6 +1756,17 @@ agentRoutes.post("/:agentId/token", async (c) => {
       data: { token, agentId, tenantId, scope: "agent", scopes, expiresIn },
     });
   } catch (e: unknown) {
+    if (e instanceof ProtectedAgentTokenRefused) {
+      // Same response as the unlocked precheck (rejectIfProtectedAgent).
+      return c.json<ApiResponse & { code: typeof PROTECTED_AGENT_IMMUTABLE_CODE }>(
+        {
+          ok: false,
+          code: PROTECTED_AGENT_IMMUTABLE_CODE,
+          error: "Agent token creation is forbidden for protected signer agents",
+        },
+        403,
+      );
+    }
     const requestId = c.get("requestId") || "unknown";
     console.error(
       `[${requestId}] Failed to generate agent token for ${agentId}`,
