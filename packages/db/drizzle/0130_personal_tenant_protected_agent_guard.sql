@@ -86,10 +86,11 @@ BEGIN
   END IF;
 
   -- The lifecycle helper in 0123 holds the tenant parent FOR UPDATE, which
-  -- conflicts with the FK key-share needed by a protected agent insert.
-  -- Protected posture is set at insert and immutable: if the insert commits
-  -- first this check sees it; otherwise the insert waits and fails the FK
-  -- after deletion. No child row lock (or agents UPDATE privilege) is needed.
+  -- conflicts with both an agent insert's FK key-share and the explicit
+  -- parent FOR KEY SHARE taken before the protected-create posture update.
+  -- At READ COMMITTED this check sees protection if creation wins; if deletion
+  -- wins, the insert or the protecting transaction cannot obtain the parent.
+  -- No child row lock (or agents UPDATE privilege) is needed.
   IF EXISTS (
     SELECT 1 FROM public.agents a
     WHERE a.tenant_id = p_tenant_id AND a.is_protected

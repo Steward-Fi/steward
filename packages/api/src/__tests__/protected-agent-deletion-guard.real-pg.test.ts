@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createPostgresClient } from "@stwd/db";
+import { type AgentProtectedConfig, createDb, createPostgresClient } from "@stwd/db";
+import { sql } from "drizzle-orm";
+import { applyProtectedAgentPosture } from "../services/protected-agent-creation";
 
 const source = process.env.DATABASE_URL;
 if (
@@ -41,7 +43,7 @@ const options = {
 const control = createPostgresClient(source, options);
 const inspector = createPostgresClient(isolatedUrl.href, options);
 const platform = createPostgresClient(login(roles.platform), options);
-const app = createPostgresClient(login(roles.app), options);
+const { client: app, db: appDb } = createDb(login(roles.app), options);
 type Tx = Parameters<Parameters<typeof app.begin>[1]>[0];
 
 async function command(label: string, args: string[], env: Record<string, string>) {
@@ -65,17 +67,18 @@ async function fixture() {
   });
   return tenant;
 }
+function posture(tenant: string): AgentProtectedConfig {
+  return {
+    version: 1,
+    pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+    officerUserIds: [tenant.slice("personal-".length)],
+    requiredApprovals: 1,
+    reviewDigestPolicy: "required",
+  };
+}
 async function insert(tx: Tx, tenant: string, protectedAgent = true) {
   await tx`select set_config('steward.tenant_id',${tenant},true)`;
-  const config = protectedAgent
-    ? JSON.stringify({
-        version: 1,
-        pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
-        officerUserIds: [tenant.slice("personal-".length)],
-        requiredApprovals: 1,
-        reviewDigestPolicy: "required",
-      })
-    : null;
+  const config = protectedAgent ? JSON.stringify(posture(tenant)) : null;
   await tx`insert into agents (id,tenant_id,name,wallet_address,is_protected,protected_config)
     values (${tenant},${tenant},'Signer','0x0000000000000000000000000000000000000001',${protectedAgent},
       ${config}::text::jsonb)`;
@@ -104,6 +107,7 @@ async function blocked(waiter: number, holder: number) {
       where pid = any(${`{${waiter}}`}::int[]) and not granted
         and ${holder}::int = any(pg_blocking_pids(pid))) as blocked`;
     if (row?.blocked) return;
+    await Bun.sleep(15);
   } while (performance.now() < until);
   throw new Error("Did not observe the expected PostgreSQL lock edge");
 }
@@ -154,6 +158,7 @@ describe("protected agent deletion under the personal tenant parent lock", () =>
     await command("restricted 0130 migration", ["bun", "packages/db/src/migrate.ts"], {
       DATABASE_URL: login(roles.migration),
     });
+    // Activation requires both current_user and session_user to be the migrator.
     await operator("rls-activate", login(roles.migration));
     for (const [client, role] of [
       [app, roles.app],
@@ -219,6 +224,55 @@ describe("protected agent deletion under the personal tenant parent lock", () =>
     });
     expect(await state(tenant)).toEqual(retained);
   });
+
+  // The mounted route persists an ordinary agent first. Exercise its actual
+  // second-phase transaction code on the restricted app connection.
+  async function protect(tenant: string, whileHolding?: () => Promise<void>) {
+    await appDb.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('steward.tenant_id',${tenant},true)`);
+      await applyProtectedAgentPosture(tx, tenant, tenant, posture(tenant));
+      await whileHolding?.();
+    });
+  }
+
+  test("posture update first: delete waits for protection and refuses", async () => {
+    const tenant = await fixture();
+    await app.begin((tx) => insert(tx, tenant, false));
+    let deleting: Promise<unknown> | undefined;
+    try {
+      await protect(tenant, async () => {
+        deleting = platform.begin((other) => deletion(other, tenant, true));
+        deleting.catch(() => {});
+        await blocked(platformPid, appPid);
+      });
+      expect(await deleting).toBe("blocked_by_protected_agent");
+    } finally {
+      await deleting?.catch(() => {});
+    }
+    expect(await state(tenant)).toEqual(retained);
+    expect(
+      (await inspector`select is_protected from agents where id=${tenant}`)[0]?.is_protected,
+    ).toBe(true);
+  }, 20_000);
+
+  test("delete first: post-insert protection waits and fails on the missing parent", async () => {
+    const tenant = await fixture();
+    await app.begin((tx) => insert(tx, tenant, false));
+    let protecting: Promise<void> | undefined;
+    try {
+      await platform.begin(async (tx) => {
+        expect(await deletion(tx, tenant, false)).toBe("prepared");
+        protecting = protect(tenant);
+        protecting.catch(() => {});
+        await blocked(appPid, platformPid);
+        expect(await deletion(tx, tenant, true)).toBe("deleted");
+      });
+      await expect(protecting).rejects.toThrow("Protected agent tenant no longer exists");
+    } finally {
+      await protecting?.catch(() => {});
+    }
+    expect(await state(tenant)).toEqual(removed);
+  }, 20_000);
 
   test("delete first: protected insert waits for the parent and fails the FK", async () => {
     const tenant = await fixture();
