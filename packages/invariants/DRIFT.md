@@ -31,6 +31,20 @@ binding, not a required HTTP field. Replay calls the real policy engine, but
 simulates approval orchestration. It does not exercise route authentication,
 MFA, custody identity, database locking, or the protected-officer protocol.
 
+Re-verified at 2e57ddda (#966 slice 2): `git diff 42c535d0..2e57ddda -- packages/api/src/routes/vault.ts`
+touches only imports, the router-level lock-order checker scope
+(`vault.ts:165-168`, a no-op when `NODE_ENV=production`), the encrypted
+import session's agent generation (`vault.ts:288-432`) and the three import
+routes (`vault.ts:13186-13508`). The modeled surfaces are unchanged: the
+per-agent spend lock (`withAgentSpendLock`, `vault.ts:2371`), policy
+evaluation of the current set inside it (`vault.ts:2881`), the stored
+request digest binding (`vault.ts:3992`, `vault.ts:10617`) and the single-use
+`approved` status CAS on the approval and transaction rows (`vault.ts:6310`,
+`vault.ts:11124`). The policy-engine
+covered files have no diff in that range. `last_checked_sha` moves from
+42c535d0 to 2e57ddda. `onchain_protected_signer` is not bumped: its remodel is
+slice 3, and it stays listed as known drift.
+
 ## Interpreting the checker in a shallow checkout
 
 The seven remaining file-level warnings here are not seven source changes.
