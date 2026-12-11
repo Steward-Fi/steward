@@ -46,15 +46,31 @@ const platform = createPostgresClient(login(roles.platform), options);
 const { client: app, db: appDb } = createDb(login(roles.app), options);
 type Tx = Parameters<Parameters<typeof app.begin>[1]>[0];
 
+// Connection strings and passwords never reach the failure output.
+function redact(text: string): string {
+  return text
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/g, "postgres://[redacted]")
+    .replace(/password[=:]\s*\S+/gi, "password=[redacted]");
+}
+
 async function command(label: string, args: string[], env: Record<string, string>) {
   const child = Bun.spawn(args, {
     cwd: new URL("../../../../", import.meta.url).pathname,
     env: { ...process.env, ...env },
-    stdout: "ignore",
-    stderr: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
   });
-  const code = await child.exited;
-  if (code !== 0) throw new Error(`${label} failed with exit code ${code}`);
+  const [code, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  if (code !== 0) {
+    const tail = (text: string) => redact(text.split("\n").slice(-25).join("\n"));
+    throw new Error(
+      `${label} failed with exit code ${code}\n--- stderr tail ---\n${tail(stderr)}\n--- stdout tail ---\n${tail(stdout)}`,
+    );
+  }
 }
 
 async function fixture() {
@@ -119,17 +135,23 @@ describe("protected agent deletion under the personal tenant parent lock", () =>
   beforeAll(async () => {
     await control.unsafe(`create database ${database}`);
     createdDatabase = true;
-    // Exercise the upgrade topology: 0129 already deployed and role-split,
-    // then replace the invoker function as its actual migration owner.
-    await command(
-      "migration through 0129",
-      [
-        "bun",
-        "-e",
-        'import { runMigrations } from "./packages/db/src/migrate"; await runMigrations({throughTag: "0129_delegation_chains"});',
-      ],
-      { DATABASE_URL: isolatedUrl.href },
-    );
+    // Mirror the canonical docker-compose activation chain
+    // (docs/runbooks/institutional-self-hosting.md 3.2, docker-compose.yml):
+    // admin through 0112, bootstrap, prepare-0113, migrator through 0113,
+    // upgrade-pre, migrator through 0129 (the already-deployed release), then
+    // 0130 as the restricted migrator, bootstrap-final, upgrade-final, activate.
+    const migrate = (label: string, url: string, throughTag?: string) =>
+      command(
+        label,
+        throughTag
+          ? [
+              "bun",
+              "-e",
+              `import { runMigrations } from "./packages/db/src/migrate"; await runMigrations({throughTag: ${JSON.stringify(throughTag)}});`,
+            ]
+          : ["bun", "packages/db/src/migrate.ts"],
+        { DATABASE_URL: url },
+      );
     const operator = (file: string, connectionString: string) => {
       const url = new URL(connectionString);
       const password = decodeURIComponent(url.password);
@@ -151,13 +173,32 @@ describe("protected agent deletion under the personal tenant parent lock", () =>
         { PGPASSWORD: password },
       );
     };
+    await migrate(
+      "admin migration through 0112",
+      isolatedUrl.href,
+      "0112_rls_activation_release_gates",
+    );
     await operator("rls-bootstrap", isolatedUrl.href);
     for (const role of [roles.app, roles.platform, roles.migration]) {
       await control.unsafe(`alter role ${role} password '${passwords[role]}'`);
     }
-    await command("restricted 0130 migration", ["bun", "packages/db/src/migrate.ts"], {
-      DATABASE_URL: login(roles.migration),
-    });
+    await operator("rls-prepare-personal-lifecycle", isolatedUrl.href);
+    await migrate(
+      "restricted migration through 0113",
+      login(roles.migration),
+      "0113_personal_tenant_account_lifecycle",
+    );
+    await operator("rls-upgrade-personal-lifecycle", isolatedUrl.href);
+    await migrate(
+      "restricted migration through 0129",
+      login(roles.migration),
+      "0129_delegation_chains",
+    );
+    await operator("rls-bootstrap", isolatedUrl.href);
+    await operator("rls-upgrade-personal-lifecycle", isolatedUrl.href);
+    await migrate("restricted 0130 migration", login(roles.migration));
+    await operator("rls-bootstrap", isolatedUrl.href);
+    await operator("rls-upgrade-personal-lifecycle", isolatedUrl.href);
     // Activation requires both current_user and session_user to be the migrator.
     await operator("rls-activate", login(roles.migration));
     for (const [client, role] of [
