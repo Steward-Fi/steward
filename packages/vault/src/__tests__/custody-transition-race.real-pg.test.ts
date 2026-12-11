@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import {
+  agentAuthorityLockKey,
   agentWallets,
   and,
   closeDb,
@@ -102,7 +103,12 @@ async function holdCustodyLock(lockedAgentId: string): Promise<{
   done: Promise<void>;
 }> {
   if (!blocker) throw new Error("real PostgreSQL blocker is unavailable");
-  const lockKey = JSON.stringify(["vault-custody-v1", tenantId, lockedAgentId, "evm", null]);
+  // Custody writers take the agent authority key before the custody tuple
+  // (canonical order, #966). Holding the authority key queues both contenders
+  // on the same advisory key in arrival order, so the waiter count observes
+  // the first and the second operation; holding only the custody tuple lets
+  // the second contender queue on the authority key the first one owns.
+  const lockKey = agentAuthorityLockKey(tenantId, lockedAgentId);
   let releaseBlocker!: () => void;
   const release = new Promise<void>((resolve) => {
     releaseBlocker = resolve;
