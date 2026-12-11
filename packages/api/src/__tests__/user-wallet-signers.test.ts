@@ -124,6 +124,63 @@ describe("user wallet additional signers API", () => {
     return { id: body.data.id, credentialSecret: body.data.credentialSecret as string };
   }
 
+  it("refuses signer creation on a protected wallet under the row lock without writes (#966)", async () => {
+    const scope = and(eq(agents.tenantId, PERSONAL_TENANT_ID), eq(agents.id, WALLET_AGENT_ID));
+    await getDb()
+      .update(agents)
+      .set({
+        isProtected: true,
+        protectedConfig: {
+          version: 1,
+          pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+          officerUserIds: [USER_ID],
+          requiredApprovals: 1,
+          reviewDigestPolicy: "required",
+        },
+      })
+      .where(scope);
+    const signersBefore = await getDb()
+      .select({ id: agentSigners.id })
+      .from(agentSigners)
+      .where(eq(agentSigners.agentId, WALLET_AGENT_ID));
+    try {
+      const response = await userRoutes.request("/me/wallet/signers", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${await token({ mfa: true })}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          walletIndex: 2,
+          subjectId: `protected-${crypto.randomUUID()}`,
+          permissions: ["sign_message"],
+        }),
+      });
+      expect(response.status).toBe(403);
+      expect(((await response.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+      expect(
+        await getDb()
+          .select({ id: agentSigners.id })
+          .from(agentSigners)
+          .where(eq(agentSigners.agentId, WALLET_AGENT_ID)),
+      ).toEqual(signersBefore);
+      expect(
+        await getDb()
+          .select({ id: auditEvents.id })
+          .from(auditEvents)
+          .where(
+            and(
+              eq(auditEvents.tenantId, PERSONAL_TENANT_ID),
+              eq(auditEvents.action, "user.wallet.signer.create"),
+              sql`${auditEvents.metadata}->>'agentId' = ${WALLET_AGENT_ID}`,
+            ),
+          ),
+      ).toHaveLength(0);
+    } finally {
+      await getDb().update(agents).set({ isProtected: false, protectedConfig: null }).where(scope);
+    }
+  });
+
   it("requires recent MFA to create user-wallet signer credentials", async () => {
     const response = await userRoutes.request("/me/wallet/signers", {
       method: "POST",
