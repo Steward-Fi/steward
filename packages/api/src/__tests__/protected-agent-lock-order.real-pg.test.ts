@@ -25,6 +25,10 @@ if (
   throw new Error("Protected agent lock-order proof requires a real PostgreSQL DATABASE_URL");
 }
 
+// The production barrier seams refuse installation unless NODE_ENV is exactly
+// "test". Bun's runner sets that when it is unset; keep it explicit so the
+// suite fails closed (the barriers throw) under any other runtime value.
+process.env.NODE_ENV ??= "test";
 process.env.STEWARD_AUDIT_HMAC_KEY ??= crypto.randomUUID().replaceAll("-", "").repeat(2);
 // The MOUNTED routes resolve their vault from the environment
 // (services/context.ts, services/vault-factory.ts), not from a test instance.
@@ -662,6 +666,98 @@ describe("protected agent canonical lock order (#966 slice 2)", () => {
     expect(actions).toContain("agent.delete");
     expect(actions).not.toContain("intent.execute.authorized");
     expect(actions).not.toContain("intent.execution.checkpointed");
+  }, 40_000);
+
+  test("mint first: the real deletion blocks on the mint's agent lock, then deletes after the token evidence", async () => {
+    const { __setAgentTokenMintUnderLockForTests } = await import("../services/context");
+    const tenant = await ordinaryFixture();
+    const admin = await mountedApp(adminUser);
+    const onPool = boundTo(requestDb);
+    // Pause the REAL mint inside its ordered unit: it holds the authority key
+    // and the agent row FOR UPDATE and has not appended its evidence yet.
+    const mintBarrier = barrier();
+    __setAgentTokenMintUnderLockForTests(mintBarrier.hook);
+    let mintResponse: Response;
+    let deletion: unknown;
+    try {
+      const minting = settled(
+        admin.request(`/agents/${tenant}/token`, json(tenant, { expiresIn: "1h" })),
+      );
+      const mintPid = await mintBarrier.reached;
+      // Queue the REAL deletion unit: it takes the fence, then waits for the
+      // authority key the mint holds. With the old order (mint appends, then
+      // locks the agent; deletion holds the agent, then appends) this pair
+      // could deadlock instead of queueing.
+      const deleting = settled(
+        onPool(tenant, () =>
+          deleteAgentAuthority({
+            tenantId: tenant,
+            agentId: tenant,
+            completionAudit: deletionAudit(tenant),
+          }),
+        ),
+      );
+      await waiterBlockedBy(mintPid);
+      mintBarrier.release();
+      [mintResponse, deletion] = await Promise.all([minting, deleting]);
+    } finally {
+      mintBarrier.release();
+      __setAgentTokenMintUnderLockForTests(null);
+    }
+    expect(mintResponse.status).toBe(200);
+    expect(typeof ((await mintResponse.json()) as { data?: { token?: unknown } }).data?.token).toBe(
+      "string",
+    );
+    expect(deletion).toBe("deleted");
+    const [agentCount] = await inspector`select count(*)::int as n from agents where id=${tenant}`;
+    expect(agentCount?.n).toBe(0);
+    // The mint's evidence precedes the deletion's on the tenant chain.
+    const actions = (await auditActions(tenant)).filter(
+      (action) => action.startsWith("agent.token.create") || action === "agent.delete",
+    );
+    expect(actions).toEqual([
+      "agent.token.create.authorized",
+      "agent.token.create",
+      "agent.delete",
+    ]);
+  }, 40_000);
+
+  test("deletion first: the real mint blocks on the deletion's locks, then finds no agent", async () => {
+    const tenant = await ordinaryFixture();
+    const admin = await mountedApp(adminUser);
+    const onPool = boundTo(requestDb);
+    const deletionBarrier = barrier();
+    let mintResponse: Response;
+    let deletion: unknown;
+    try {
+      const deleting = settled(
+        onPool(tenant, () =>
+          deleteAgentAuthority({
+            tenantId: tenant,
+            agentId: tenant,
+            completionAudit: deletionAudit(tenant),
+            beforeDelete: deletionBarrier.hook,
+          }),
+        ),
+      );
+      const deletionPid = await deletionBarrier.reached;
+      const minting = settled(
+        admin.request(`/agents/${tenant}/token`, json(tenant, { expiresIn: "1h" })),
+      );
+      await waiterBlockedBy(deletionPid);
+      deletionBarrier.release();
+      [deletion, mintResponse] = await Promise.all([deleting, minting]);
+    } finally {
+      deletionBarrier.release();
+    }
+    expect(deletion).toBe("deleted");
+    // The route's unlocked existence read ran before the deletion committed;
+    // the ordered unit then finds no row under its lock and mints nothing.
+    expect(mintResponse.status).toBe(404);
+    expect(((await mintResponse.json()) as { error?: string }).error).toBe("Agent not found");
+    const actions = await auditActions(tenant);
+    expect(actions).toContain("agent.delete");
+    expect(actions).not.toContain("agent.token.create");
   }, 40_000);
 
   // Key import, mnemonic restore and deletion (design section 5) drive the
