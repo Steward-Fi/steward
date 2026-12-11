@@ -20,6 +20,7 @@ import {
   agents,
   appendRequiredAuditOnTransaction,
   executionAuthorizationNonces,
+  runInRequestLockOrderScope,
   tenantConfigs as tenantConfigsTable,
   users,
   userTenants,
@@ -37,6 +38,7 @@ import {
   toCaip2,
 } from "@stwd/shared";
 import {
+  agentIncarnationOf,
   assertMoneroAddress,
   assertPinnedAdminForChain,
   assertSolanaPriorityFeeWithinCap,
@@ -158,6 +160,10 @@ import {
 } from "./auth";
 
 export const vaultRoutes = new Hono<{ Variables: AppVariables }>();
+// Lock-order checker under request scope (#966): outside production every
+// request on this router is one transaction for the order assertion, so an
+// audit append followed by an earlier-class lock throws in mounted tests.
+vaultRoutes.use("*", (_c, next) => runInRequestLockOrderScope(next));
 
 vaultRoutes.use("*", async (c, next) => {
   setNoStoreHeaders(c);
@@ -13295,8 +13301,8 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
     // completion audit share the vault's ordered unit, and the import is
     // existing-only for the generation this request authorized (#966).
     const result = await vault.importKey(tenantId, agentId, privateKey, session.chain, {
-      expectedGeneration: { createdAt: agent.createdAt },
-      withinUnit: (tx) =>
+      expectedGeneration: { kind: "existing", incarnation: agentIncarnationOf(agent) },
+      withinUnit: (tx, outcome) =>
         appendRequiredAuditOnTransaction(tx, {
           tenantId,
           actorType: "user",
@@ -13304,7 +13310,7 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
           action: "vault.key.import_encrypted",
           resourceType: "agent",
           resourceId: agentId,
-          metadata: { chain: session.chain },
+          metadata: { chain: session.chain, walletAddress: outcome.walletAddress },
           ipAddress: c.req.header("x-forwarded-for") ?? null,
           userAgent: c.req.header("user-agent") ?? null,
           requestId: c.get("requestId") ?? null,
@@ -13416,8 +13422,8 @@ vaultRoutes.post("/:agentId/import", async (c) => {
     // completion audit share the vault's ordered unit, and the import is
     // existing-only for the generation this request authorized (#966).
     const result = await vault.importKey(tenantId, agentId, body.privateKey, body.chain, {
-      expectedGeneration: { createdAt: agent.createdAt },
-      withinUnit: (tx) =>
+      expectedGeneration: { kind: "existing", incarnation: agentIncarnationOf(agent) },
+      withinUnit: (tx, outcome) =>
         appendRequiredAuditOnTransaction(tx, {
           tenantId,
           actorType: "user",
@@ -13425,7 +13431,7 @@ vaultRoutes.post("/:agentId/import", async (c) => {
           action: "vault.key.import",
           resourceType: "agent",
           resourceId: agentId,
-          metadata: { chain: body.chain },
+          metadata: { chain: body.chain, walletAddress: outcome.walletAddress },
           ipAddress: c.req.header("x-forwarded-for") ?? null,
           userAgent: c.req.header("user-agent") ?? null,
           requestId: c.get("requestId") ?? null,

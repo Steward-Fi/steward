@@ -404,6 +404,27 @@ describe("Protected Signer API lifecycle", () => {
         .from(policies)
         .where(eq(policies.agentId, protectedAgentId)),
     ).toEqual(beforePolicies);
+    // Rule audits use the server-generated RULE id as resourceId and carry
+    // the agent in metadata, so select by that pair rather than by agent id.
+    // The refused attempt keeps its authorization evidence (which proves the
+    // query matches rule audits at all) and has no completion event.
+    const ruleAudits = (
+      await db
+        .select({
+          action: auditEvents.action,
+          resourceType: auditEvents.resourceType,
+          resourceId: auditEvents.resourceId,
+          metadata: auditEvents.metadata,
+        })
+        .from(auditEvents)
+        .where(
+          and(eq(auditEvents.tenantId, TEST_TENANT), eq(auditEvents.resourceType, "policy_rule")),
+        )
+    ).filter((row) => (row.metadata as { agentId?: string } | null)?.agentId === protectedAgentId);
+    expect(ruleAudits.map((row) => row.action)).toEqual(["agent.policy_rule.create.authorized"]);
+    const attemptedRuleId = ruleAudits[0]?.resourceId;
+    expect(attemptedRuleId).toBeTruthy();
+    expect(attemptedRuleId).not.toBe(protectedAgentId);
     expect(
       await db
         .select({ id: auditEvents.id })
@@ -411,7 +432,7 @@ describe("Protected Signer API lifecycle", () => {
         .where(
           and(
             eq(auditEvents.tenantId, TEST_TENANT),
-            eq(auditEvents.resourceId, protectedAgentId),
+            eq(auditEvents.resourceId, attemptedRuleId as string),
             eq(auditEvents.action, "agent.policy_rule.create"),
           ),
         ),

@@ -6,22 +6,21 @@
 
 import {
   LockClass,
-  lockAgentAuthorities,
   noteRowLock,
-  tenants,
+  runInRequestLockOrderScope,
   toPersistedPolicyRule,
   withOrderedAuditedTransaction,
+  withOrderedMutation,
 } from "@stwd/db";
 import { invalidateCache } from "@stwd/redis";
 import { redactedThrownDiagnostics } from "@stwd/shared";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { rejectIfProtectedAgent } from "../middleware/protected-agent";
 import { isRedisAvailable } from "../middleware/redis";
 import {
   type ApiResponse,
   type AppVariables,
-  agents,
   db,
   ensureAgentForTenant,
   getConditionSetReferenceValidationError,
@@ -418,6 +417,10 @@ function normalizeSimulationRequest(body: SimulateBody): SimRequest | null {
 // ─── Routes ───────────────────────────────────────────────────────────────────
 
 export const policiesStandaloneRoutes = new Hono<{ Variables: AppVariables }>();
+// Lock-order checker under request scope (#966): outside production every
+// request on this router is one transaction for the order assertion, so an
+// audit append followed by an earlier-class lock throws in mounted tests.
+policiesStandaloneRoutes.use("*", (_c, next) => runInRequestLockOrderScope(next));
 
 function requireTenantAdminSession(c: Parameters<typeof requireTenantLevel>[0]): boolean {
   const role = c.get("tenantRole");
@@ -873,36 +876,27 @@ policiesStandaloneRoutes.post("/:id/assign", async (c) => {
   const previousPolicies = await snapshotAgentPolicies(uniqueAgentIds);
   const actor = policyAuditActor(c, tenantId);
 
-  const mutation = await withOrderedAuditedTransaction(
+  const sortedAgentIds = [...uniqueAgentIds].sort();
+  const mutation = await withOrderedMutation(
     tenantId,
-    async (txRaw, appendRequiredAudit) => {
-      const tx = txRaw as typeof db;
-      // Canonical order (#966): agent authority keys and agent rows in
-      // ascending id order, then the template and policy child rows, then the
-      // authorization audit on this same handle.
-      const sortedAgentIds = [...uniqueAgentIds].sort();
-      noteRowLock(tx, LockClass.tenantParent);
-      const [parent] = await tx
-        .select({ id: tenants.id })
-        .from(tenants)
-        .where(eq(tenants.id, tenantId))
-        .for("key share");
-      if (!parent) return { kind: "missing-agents" as const, agentIds: sortedAgentIds.slice(0, 1) };
-      await lockAgentAuthorities(tx, tenantId, sortedAgentIds);
-      noteRowLock(tx, LockClass.agentRow);
+    // Canonical order (#966): tenant parent, agent authority keys and agent
+    // rows in ascending id order; then the template and policy child rows
+    // inside the mutation; the queued authorization and the completion audit
+    // take the chain last on this same handle.
+    {
+      tenantParent: "key share",
+      authorities: sortedAgentIds,
+      agentRows: { ids: sortedAgentIds, mode: "update" },
+    },
+    async (txOrdered, locks, appendRequiredAudit) => {
+      const tx = txOrdered as unknown as typeof db;
+      if (!locks.tenantPresent) {
+        return { kind: "missing-agents" as const, agentIds: sortedAgentIds.slice(0, 1) };
+      }
       const missingAgentIds: string[] = [];
       const protectedAgentIds: string[] = [];
-      // One locking statement in primary-key order (#966): PostgreSQL takes
-      // the row locks as it returns rows, so ORDER BY id is the lock order.
-      const lockedAgents = await tx
-        .select({ id: agents.id, isProtected: agents.isProtected })
-        .from(agents)
-        .where(and(eq(agents.tenantId, tenantId), inArray(agents.id, sortedAgentIds)))
-        .orderBy(asc(agents.id))
-        .for("update");
-      const lockedById = new Map(lockedAgents.map((row) => [row.id, row]));
       for (const agentId of sortedAgentIds) {
-        const lockedAgent = lockedById.get(agentId);
+        const lockedAgent = locks.agents.get(agentId);
         if (!lockedAgent) missingAgentIds.push(agentId);
         else if (lockedAgent.isProtected) protectedAgentIds.push(agentId);
       }

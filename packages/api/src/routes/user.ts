@@ -47,6 +47,7 @@ import {
 } from "@stwd/auth";
 import {
   accounts,
+  acquireOrderedLocks,
   agentSigners,
   agents,
   agentWallets,
@@ -55,12 +56,14 @@ import {
   authenticators,
   getDb,
   LockClass,
-  lockAgentAuthorities,
   noteRowLock,
+  type OrderedLockPlan,
+  type OrderedLocks,
   policies,
   pregeneratedWalletClaimLifecycles,
   refreshTokens,
   rowLockKey,
+  runInRequestLockOrderScope,
   tenantAppClients,
   tenantConfigs,
   tenantInvitations,
@@ -74,6 +77,7 @@ import {
   userWalletAppConsents,
   vaultSigningFreezes,
   withOrderedAuditedTransaction,
+  withOrderedMutation,
 } from "@stwd/db";
 import { shouldUsePGLite } from "@stwd/db/pglite";
 import { PolicyEngine } from "@stwd/policy-engine";
@@ -90,6 +94,7 @@ import {
 } from "@stwd/shared";
 import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import {
+  agentIncarnationOf,
   applyUserWalletDefaults,
   buildUserWalletDefaultPolicies,
   generateMnemonic,
@@ -1060,28 +1065,24 @@ function userAuditEvent(
   };
 }
 
-/** Canonical authority acquisition (#966): tenant parent key share (child
- * inserts take it implicitly via their FK), the shared authority key, then
- * the agent row FOR UPDATE. Protected posture is checked on the locked row. */
-async function lockUserWalletSignerAuthority(
-  tx: ReturnType<typeof getDb>,
-  tenantId: string,
+/** Canonical authority plan (#966) for a user wallet's signer writers:
+ * tenant parent key share (child inserts take it implicitly via their FK),
+ * the shared authority key, then the agent row FOR UPDATE. */
+function userWalletSignerPlan(agentId: string): OrderedLockPlan {
+  return {
+    tenantParent: "key share",
+    authorities: [agentId],
+    agentRows: { ids: [agentId], mode: "update" },
+  };
+}
+
+/** Protected posture is read from the row the plan locked. */
+function userWalletSignerState(
+  locks: OrderedLocks,
   agentId: string,
-): Promise<"present" | "missing" | "protected"> {
-  noteRowLock(tx, LockClass.tenantParent, rowLockKey.tenantParent(tenantId));
-  const [parent] = await tx
-    .select({ id: tenants.id })
-    .from(tenants)
-    .where(eq(tenants.id, tenantId))
-    .for("key share");
-  if (!parent) return "missing";
-  await lockAgentAuthorities(tx, tenantId, [agentId]);
-  noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(tenantId, agentId));
-  const [agent] = await tx
-    .select({ id: agents.id, isProtected: agents.isProtected })
-    .from(agents)
-    .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
-    .for("update");
+): "present" | "missing" | "protected" {
+  if (!locks.tenantPresent) return "missing";
+  const agent = locks.agents.get(agentId);
   if (!agent) return "missing";
   return agent.isProtected ? "protected" : "present";
 }
@@ -1952,6 +1953,10 @@ export function isUserTenantTransitionRequest(method: string, path: string): boo
 // ─── Route group ──────────────────────────────────────────────────────────────
 
 const user = new Hono<{ Variables: UserVariables }>();
+// Lock-order checker under request scope (#966): outside production every
+// request on this router is one transaction for the order assertion, so an
+// audit append followed by an earlier-class lock throws in mounted tests.
+user.use("*", (_c, next) => runInRequestLockOrderScope(next));
 const allowPrivateKeyExport = (): boolean =>
   runtimeCustodyValue("STEWARD_ALLOW_KEY_EXPORT") !== "false" &&
   runtimeCustodyValue("STEWARD_ALLOW_PRIVATE_KEY_EXPORT") === "true";
@@ -4419,11 +4424,25 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
       { authType: c.get("authType"), userId },
       async (txRaw, appendRequiredAudit) => {
         const tx = txRaw as typeof db;
+        // Deferred, ordered unit (#966): the target tenant parent the agent
+        // insert's FK needs (3) and the target authority key (5) come first,
+        // then the source and target agent rows (7), then the lifecycle and
+        // freeze child rows (9). The audit chain (10) is taken by the append
+        // at the end, so no resource lock is requested while it is held.
+        const reservationLocks = await acquireOrderedLocks(
+          txRaw as Parameters<typeof acquireOrderedLocks>[0],
+          personalTenant,
+          { tenantParent: "key share", authorities: [targetAgentId] },
+        );
+        if (!reservationLocks.tenantPresent) {
+          throw new PregeneratedClaimConflict("Invalid or already claimed wallet token", 404);
+        }
         const [current] = await tx
           .select()
           .from(pregeneratedWalletClaimLifecycles)
           .where(eq(pregeneratedWalletClaimLifecycles.claimTokenHash, claimTokenHash));
         if (current) {
+          noteRowLock(tx, LockClass.childRows);
           assertPregeneratedClaimBinding(current, binding);
           if (current.state === "completed") return current;
           if (
@@ -4479,6 +4498,8 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
           });
         }
 
+        // Class 7: the source row (UPDATE row lock), then the target insert.
+        noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(sourceTenantId, claimable.id));
         const [claimed] = await tx
           .update(agents)
           .set({ platformId: claimedPlatformId, updatedAt: new Date() })
@@ -4496,6 +4517,16 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
         }
 
         const lifecycleId = crypto.randomUUID();
+        noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(personalTenant, targetAgentId));
+        await tx.insert(agents).values({
+          id: targetAgentId,
+          tenantId: personalTenant,
+          name: `${displayName}'s Wallet`,
+          walletAddress: claimable.walletAddress,
+          platformId: `claiming:${lifecycleId}`,
+          walletType: "claim_pending",
+        });
+        noteRowLock(tx, LockClass.childRows);
         const [reserved] = await tx
           .insert(pregeneratedWalletClaimLifecycles)
           .values({
@@ -4514,14 +4545,6 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
           })
           .returning();
         if (!reserved) throw new Error("Failed to reserve wallet claim lifecycle");
-        await tx.insert(agents).values({
-          id: targetAgentId,
-          tenantId: personalTenant,
-          name: `${displayName}'s Wallet`,
-          walletAddress: claimable.walletAddress,
-          platformId: `claiming:${lifecycleId}`,
-          walletType: "claim_pending",
-        });
         await tx.insert(vaultSigningFreezes).values({
           tenantId: personalTenant,
           scopeType: "agent",
@@ -5086,7 +5109,7 @@ user.post("/me/wallet/recovery/restore", async (c) => {
       mnemonic,
       tenantId,
       walletIndex.value,
-      (tx, restoredAgentId) =>
+      (tx, restoredAgentId, outcome) =>
         appendRequiredAuditOnTransaction(
           tx,
           userAuditEvent(c, {
@@ -5096,7 +5119,11 @@ user.post("/me/wallet/recovery/restore", async (c) => {
             action: "user.wallet.recovered",
             resourceType: "wallet",
             resourceId: restoredAgentId,
-            metadata: { method: "bip39", walletIndex: walletIndex.value },
+            metadata: {
+              method: "bip39",
+              walletIndex: walletIndex.value,
+              restoredExisting: outcome.restoredExisting === true,
+            },
           }),
         ),
     );
@@ -5345,12 +5372,13 @@ user.post("/me/wallet/signers", async (c) => {
   const credentialSecret = createUserWalletSignerSecret();
   try {
     const credentialHash = await createSignerCredentialHash(credentialSecret);
-    const mutation = await withOrderedAuditedTransaction(
+    const mutation = await withOrderedMutation(
       tenantId,
-      async (txRaw, appendRequiredAudit) => {
-        const tx = txRaw as ReturnType<typeof getDb>;
-        // Resource locks precede the authorization audit (#966 canonical order).
-        const walletPresentLock = await lockUserWalletSignerAuthority(tx, tenantId, wallet.id);
+      userWalletSignerPlan(wallet.id),
+      async (txOrdered, locks, appendRequiredAudit) => {
+        const tx = txOrdered as unknown as ReturnType<typeof getDb>;
+        // Authorization evidence is queued; the chain is taken after the writes (#966).
+        const walletPresentLock = userWalletSignerState(locks, wallet.id);
         const walletPresent = walletPresentLock === "present";
         await appendRequiredAudit(
           userAuditEvent(c, {
@@ -5531,12 +5559,13 @@ user.delete("/me/wallet/signers/:signerId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Signer not found" }, 404);
   }
 
-  const mutation = await withOrderedAuditedTransaction(
+  const mutation = await withOrderedMutation(
     tenantId,
-    async (txRaw, appendRequiredAudit) => {
-      const tx = txRaw as ReturnType<typeof getDb>;
-      // Resource locks precede the authorization audit (#966 canonical order).
-      const walletPresentLock = await lockUserWalletSignerAuthority(tx, tenantId, wallet.id);
+    userWalletSignerPlan(wallet.id),
+    async (txOrdered, locks, appendRequiredAudit) => {
+      const tx = txOrdered as unknown as ReturnType<typeof getDb>;
+      // Authorization evidence is queued; the chain is taken after the writes (#966).
+      const walletPresentLock = userWalletSignerState(locks, wallet.id);
       const walletPresent = walletPresentLock === "present";
       await appendRequiredAudit(
         userAuditEvent(c, {
@@ -6434,8 +6463,12 @@ user.post("/me/wallet/import/submit", async (c) => {
       privateKey,
       importSession.chain,
       {
-        expectedGeneration: existingWallet ? { createdAt: existingWallet.createdAt } : undefined,
-        withinUnit: async (tx) => {
+        // Existing: bound to the incarnation read above. Absent: the import
+        // was authorized as a creation and refuses if a row has appeared.
+        expectedGeneration: existingWallet
+          ? { kind: "existing", incarnation: agentIncarnationOf(existingWallet) }
+          : { kind: "absent" },
+        withinUnit: async (tx, outcome) => {
           await applyUserWalletDefaults(userId, tenantId, importSession.walletIndex, tx);
           await appendRequiredAuditOnTransaction(
             tx,
@@ -6452,6 +6485,7 @@ user.post("/me/wallet/import/submit", async (c) => {
                 appClientId: importSession.appId,
                 importSessionId: importSession.id,
                 replacingExisting: Boolean(existingWallet),
+                walletAddress: outcome.walletAddress,
               },
             }),
           );
