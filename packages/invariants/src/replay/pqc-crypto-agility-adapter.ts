@@ -25,8 +25,9 @@
  */
 import { createPublicKey, verify as nodeVerify, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   generateHybridKemKeypair,
@@ -139,6 +140,7 @@ async function loadMutatedModule<T>(
   label: string,
 ): Promise<T> {
   const expectedPath = resolve(targetFile);
+  const externalSpecifiers = new Map<string, string>();
   let matched = false;
   const built = await Bun.build({
     entrypoints: [resolve(entrypoint)],
@@ -148,6 +150,16 @@ async function loadMutatedModule<T>(
       {
         name: `mutant-${label}`,
         setup(build) {
+          build.onResolve({ filter: /^[^./\\]/ }, (args) => {
+            if (!args.importer) return undefined;
+            if (isBuiltin(args.path)) {
+              return { path: args.path, external: true };
+            }
+            if (/^[A-Za-z]:[\\/]/.test(args.path)) return undefined;
+            const resolved = Bun.resolveSync(args.path, dirname(args.importer));
+            externalSpecifiers.set(args.path, pathToFileURL(resolved).href);
+            return { path: args.path, external: true };
+          });
           build.onLoad({ filter: /\.ts$/ }, (args) => {
             if (resolve(args.path) !== expectedPath) return undefined;
             const source = readFileSync(args.path, "utf8");
@@ -170,7 +182,14 @@ async function loadMutatedModule<T>(
       `[${label}] failed to build mutated test module: ${logs || "target not loaded"}`,
     );
   }
-  const code = await built.outputs[0].text();
+  const rawCode = await built.outputs[0].text();
+  const code = rawCode.replace(
+    /(from\s+)(["'])([^"']+)\2/g,
+    (full, prefix: string, _q: string, spec: string) => {
+      const mapped = externalSpecifiers.get(spec);
+      return mapped ? `${prefix}${JSON.stringify(mapped)}` : full;
+    },
+  );
   const dir = mkdtempSync(join(tmpdir(), "stwd-pqc-mutant-"));
   const outFile = join(dir, `${label}.mjs`);
   try {
@@ -218,6 +237,7 @@ async function buildFixtures(mutant: PqcMutant): Promise<Fixtures> {
 
   let mutatedSealHybridEnvelope: typeof sealHybridEnvelope | undefined;
   if (mutant === "pqc_ignore_retired_lifecycle") {
+    // Targets the lifecycle guard in packages/shared/src/pqc/suites.ts (requireSuite).
     const mod = await loadMutatedModule<MutatedSealModule>(
       SHARED_ENVELOPE_PATH,
       SHARED_SUITES_PATH,
@@ -230,6 +250,7 @@ async function buildFixtures(mutant: PqcMutant): Promise<Fixtures> {
 
   let mutatedNoWriterAuthBackends: Readonly<Record<3 | 5, KeystoreBackend>> | undefined;
   if (mutant === "pqc_skip_writer_auth") {
+    // Targets the constant-time writer MAC check in packages/vault/src/pqc-keystore.ts (decrypt).
     const mod = await loadMutatedModule<MutatedKeystoreModule>(
       VAULT_PQC_KEYSTORE_PATH,
       VAULT_PQC_KEYSTORE_PATH,
