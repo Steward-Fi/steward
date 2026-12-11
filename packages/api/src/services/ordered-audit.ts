@@ -5,6 +5,8 @@ import { withIndependentAuthenticatedTenantDatabase } from "./context";
 export interface CommittedUnitPrincipal {
   authType?: string;
   userId?: string;
+  /** RLS authority subject when the principal is not a user (platform). */
+  subject?: string;
 }
 
 function embedded(): boolean {
@@ -39,7 +41,7 @@ export function runCommittedAuditedUnit<T>(
   return withIndependentAuthenticatedTenantDatabase(
     tenantId,
     principal.authType ?? "session",
-    principal.userId ?? tenantId,
+    principal.subject ?? principal.userId ?? tenantId,
     unit,
     principal.userId,
   );
@@ -56,7 +58,7 @@ export function commitPreflightAudit(
   return withIndependentAuthenticatedTenantDatabase(
     event.tenantId,
     principal.authType ?? "session",
-    principal.userId ?? event.tenantId,
+    principal.subject ?? principal.userId ?? event.tenantId,
     unit,
     principal.userId,
   );
@@ -81,7 +83,7 @@ export function runCommittedUnit<T>(
   return withIndependentAuthenticatedTenantDatabase(
     tenantId,
     principal.authType ?? "session",
-    principal.userId ?? tenantId,
+    principal.subject ?? principal.userId ?? tenantId,
     unit,
     principal.userId,
   );

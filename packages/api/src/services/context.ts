@@ -16,6 +16,7 @@ import {
   verifyToken,
 } from "@stwd/auth";
 import {
+  type AuditEventInput,
   agents,
   conditionSetItems,
   conditionSets,
@@ -33,6 +34,7 @@ import {
   transactions,
   users,
   withIndependentDatabase,
+  withOrderedMutation,
   withTenantRlsTransaction,
   withTenantTransactionDatabase,
 } from "@stwd/db";
@@ -152,22 +154,43 @@ export async function createAgentToken(
   );
 }
 
-/** Mint while holding the same agent-row lock used by deletion. */
+/**
+ * Mint inside the ordered agent-row unit (#966): the shared authority key (5)
+ * and the agent row FOR UPDATE (7), the same locks deletion holds, are taken
+ * first; the token is signed under them; the authorization and completion
+ * evidence take the tenant audit chain (10) LAST on the same handle. A failed
+ * append rolls the unit back and the token is never returned. Returns null
+ * when the agent does not exist (the queued authorization is still recorded).
+ */
 export async function createAgentTokenForExistingAgent(
   agentId: string,
   tenantId: string,
   expiresIn?: string,
   scopes?: string[],
+  evidence: { authorization?: AuditEventInput; completion?: AuditEventInput } = {},
 ): Promise<string | null> {
-  return getDb().transaction(async (tx) => {
-    const [agent] = await tx
-      .select({ id: agents.id })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
-      .for("update");
-    if (!agent) return null;
-    return createAgentToken(agentId, tenantId, expiresIn, scopes);
-  });
+  return withOrderedMutation<string | null>(
+    tenantId,
+    { authorities: [agentId], agentRows: { ids: [agentId], mode: "update" } },
+    async (_tx, locks, queueAudit) => {
+      if (evidence.authorization) await queueAudit(evidence.authorization);
+      if (!locks.agents.get(agentId)) return null;
+      await agentTokenMintUnderLockForTests?.();
+      return createAgentToken(agentId, tenantId, expiresIn, scopes);
+    },
+    (token) => (token && evidence.completion ? evidence.completion : null),
+  );
+}
+
+let agentTokenMintUnderLockForTests: (() => Promise<void>) | null = null;
+
+/** Test-only barrier while the REAL mint holds the agent row lock. Refused
+ * outside an explicit test runtime. */
+export function __setAgentTokenMintUnderLockForTests(hook: (() => Promise<void>) | null): void {
+  if (hook !== null && process.env.NODE_ENV !== "test") {
+    throw new Error("Test barriers can only be installed when NODE_ENV is test");
+  }
+  agentTokenMintUnderLockForTests = hook;
 }
 
 export async function verifySessionToken(token: string) {

@@ -1393,12 +1393,38 @@ agentRoutes.post("/pregenerated", async (c) => {
       });
     }
   } catch (error) {
-    return c.json<ApiResponse>(
+    const failure = `Failed to create pregenerated wallets: ${sanitizeErrorMessage(error)}`;
+    if (wallets.length === 0) {
+      return c.json<ApiResponse>({ ok: false, error: failure }, 500);
+    }
+    // Recoverable partial success. Each wallet is its own committed unit, so
+    // the earlier wallets exist and their one-time claim tokens exist only in
+    // this response. Return them with 207 instead of discarding them behind a
+    // generic 500: the caller keeps the tokens and retries the remainder. The
+    // failed item rolled back with its own unit and left nothing behind.
+    setNoStoreHeaders(c);
+    return c.json<
+      ApiResponse<{
+        wallets: Array<{ agent: AgentIdentity; claimToken: string; claimExpiresAt: string }>;
+        partial: true;
+        requested: number;
+        created: number;
+        warning: string;
+      }>
+    >(
       {
         ok: false,
-        error: `Failed to create pregenerated wallets: ${sanitizeErrorMessage(error)}`,
+        error: failure,
+        data: {
+          wallets,
+          partial: true,
+          requested: count,
+          created: wallets.length,
+          warning:
+            "Partial batch: the listed wallets were created and their claim tokens are shown once here. Steward stores only SHA-256 hashes and cannot recover lost claim tokens. Retry only the remaining count.",
+        },
       },
-      500,
+      207,
     );
   }
 
@@ -1547,10 +1573,10 @@ agentRoutes.post("/pregenerated/:agentId/claim-token/rotate", async (c) => {
   // Ordered unit (#966): authority key and agent row first, the UPDATE under
   // them, then the queued authorization and the completion audit last.
   const rotateMetadata = { claimExpiresAt: claimExpiresAt.toISOString() };
-  const updated = await withOrderedMutation(
+  const rotation = await withOrderedMutation(
     tenantId,
     { authorities: [agentId], agentRows: { ids: [agentId], mode: "update" } },
-    async (txOrdered, _locks, queueAudit) => {
+    async (txOrdered, locks, queueAudit) => {
       const tx = txOrdered as unknown as typeof db;
       await queueAudit(
         agentAuditEvent(c, {
@@ -1561,6 +1587,18 @@ agentRoutes.post("/pregenerated/:agentId/claim-token/rotate", async (c) => {
           metadata: rotateMetadata,
         }),
       );
+      // Recheck on the row this unit locked (#966): a claim reservation that
+      // committed after the unlocked read above has set the claimed marker,
+      // and rotating over it would reopen a wallet whose custody is moving.
+      const locked = locks.agents.get(agentId);
+      if (!locked || locked.walletType !== PREGENERATED_USER_WALLET_TYPE) {
+        return { kind: "missing" as const };
+      }
+      if (locked.platformId?.startsWith(CLAIMED_PREGENERATED_CLAIM_PREFIX)) {
+        return { kind: "claimed" as const };
+      }
+      // CAS on the marker read under the lock, so the write cannot land on
+      // any other claim state.
       const [row] = await tx
         .update(agents)
         .set({ platformId, updatedAt: new Date() })
@@ -1569,13 +1607,16 @@ agentRoutes.post("/pregenerated/:agentId/claim-token/rotate", async (c) => {
             eq(agents.id, agentId),
             eq(agents.tenantId, tenantId),
             eq(agents.walletType, PREGENERATED_USER_WALLET_TYPE),
+            locked.platformId === null
+              ? isNull(agents.platformId)
+              : eq(agents.platformId, locked.platformId),
           ),
         )
         .returning();
-      return row ?? null;
+      return row ? { kind: "rotated" as const, row } : { kind: "missing" as const };
     },
-    (row) =>
-      row
+    (outcome) =>
+      outcome.kind === "rotated"
         ? agentAuditEvent(c, {
             tenantId,
             action: "agent.pregenerated_user_wallet.claim_token.rotate",
@@ -1585,6 +1626,10 @@ agentRoutes.post("/pregenerated/:agentId/claim-token/rotate", async (c) => {
           })
         : null,
   );
+  if (rotation.kind === "claimed") {
+    return c.json<ApiResponse>({ ok: false, error: "Pregenerated wallet is already claimed" }, 409);
+  }
+  const updated = rotation.kind === "rotated" ? rotation.row : null;
   if (!updated) {
     return c.json<ApiResponse>({ ok: false, error: "Pregenerated wallet not found" }, 404);
   }
@@ -1669,24 +1714,23 @@ agentRoutes.post("/:agentId/token", async (c) => {
   if (mfaResponse) return mfaResponse;
 
   try {
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.token.create.authorized",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { scopes, expiresIn },
+    // Ordered agent-row unit (#966): authority key and agent row first, the
+    // token signed under them, authorization and completion evidence last.
+    const tokenEvent = (action: string) =>
+      agentAuditEvent(c, {
+        tenantId,
+        action,
+        resourceType: "agent",
+        resourceId: agentId,
+        metadata: { scopes, expiresIn },
+      });
+    const token = await createAgentTokenForExistingAgent(agentId, tenantId, expiresIn, scopes, {
+      authorization: tokenEvent("agent.token.create.authorized"),
+      completion: tokenEvent("agent.token.create"),
     });
-    const token = await createAgentTokenForExistingAgent(agentId, tenantId, expiresIn, scopes);
     if (!token) {
       return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
     }
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.token.create",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { scopes, expiresIn },
-    });
     c.header("Cache-Control", "no-store, max-age=0");
     c.header("Pragma", "no-cache");
     c.header("Expires", "0");
