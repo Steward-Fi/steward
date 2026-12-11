@@ -38,3 +38,44 @@ Three name shallow boundary `5d5f5349`: `auth/src/session.ts`,
 `trade-sessions/src/index.ts` and `vault/src/local-evm-broadcast.ts` have
 identical contents at the old and new review points. The remaining four
 warnings still span all three models listed above.
+
+## Re-verification at 20cc840e (2026-12-11)
+
+Each covered file was diffed `0c85efa0..20cc840e`. No header was bumped: all
+three models still carry the deep divergence above, so a bump would certify a
+model that does not match the code. Classification: (A) no change relevant to
+the model, (B) real divergence.
+
+| Model | Covered file | Class | Evidence at 20cc840e |
+| --- | --- | --- | --- |
+| auth_session_tenant_switch | `packages/api/src/routes/auth.ts` (eb277107, 949f55de, c82b87c4) | B | Cross-tenant refresh checks recent MFA with a 5 minute window (`auth.ts:1050`, `auth.ts:1355`) and the destination login policy (`auth.ts:1113`, `auth.ts:1365`), then strips tenant-scoped claims (`auth.ts:1066`, `auth.ts:1382`). In the model, `switchTenant` reuses the same `stepUp` bit for admission and keeps it after the switch (`auth_session_tenant_switch.qnt:86-94`). |
+| auth_session_tenant_switch | `packages/auth/src/session.ts` (5d5f5349) | A | `git diff 0c85efa0 20cc840e` is empty. Shallow-boundary artifact. |
+| onchain_protected_signer | `packages/vault/src/governed-vault.ts` (497320a6 and others) | B | New governed signing surfaces `wallet.sign_typed_data` and `wallet.sign_message` with their own payload digests (`governed-vault.ts:21`, `governed-vault.ts:220`, `governed-vault.ts:226`). The model has one transaction path and a single `directSign` denial (`onchain_protected_signer.qnt:177`). |
+| onchain_protected_signer | `packages/vault/src/local-evm-broadcast.ts` (5d5f5349) | A | Empty diff. Shallow-boundary artifact. |
+| onchain_protected_signer | `packages/api/src/routes/vault.ts` (68e6ae4f, 497320a6 and others) | B | Pinned per-chain admin and review-digest recomputation (`vault.ts:2606-2607`, `vault.ts:5067-5072`), plus the officer approvals that `countBindingOfficerApprovals` counts against the configured eligibility, digest and threshold (`vault.ts:5351`, `protected-signer.ts:311`). The model hard-codes two distinct non-proposer people (`onchain_protected_signer.qnt:38`, `onchain_protected_signer.qnt:95`) and does not model eligibility, digest binding or M. |
+| trading_session_policy | `packages/trade-sessions/src/index.ts` (5d5f5349) | A | Empty diff. Shallow-boundary artifact. `reserveSpend` (`index.ts:476`) and `withActiveSubmissionFence` (`index.ts:502`) match the "Trade settlement" note above. |
+| trading_session_policy | `packages/policy-engine/src/evaluators.ts` (e0525dab, 44da9910, 5d5f5349) | A for this diff (model still blocked) | The spending limit now prices Solana per-mint rolling day and week history (`evaluators.ts:775`, `evaluators.ts:811`), and there is an ERC-20 approval guard (`evaluators.ts:1365`). The model's single `DAILY_CAP` over `reserved` (`trading_session_policy.qnt:19`, `trading_session_policy.qnt:52`) abstracts USD pricing, so this alone is not a new model divergence. The model is still blocked by the settlement gap: `settle` releases every pending order after revoke (`trading_session_policy.qnt:72-88`), but `plugin-trading/src/routes/trade.ts:1663` audits a submission observed after revoke, and `trade.ts:2754-2766` keeps the spend reservation when the venue outcome is unknown. `trade.ts` is not in this model's `covered_files`, so the checker would accept a bump; the pin is held by review until the settlement remodel adds `trade.ts` to coverage. |
+
+Status: all three models are BLOCKED on the remodels listed under "Open model
+drift". Each `last_checked_sha` stays at `0c85efa0` until its remodel lands.
+
+### Formal gate baseline (`bun run scripts/gate.ts --strict-tools --no-cache`)
+
+At 20cc840e, the gate's only real failure is `formal-vacuity`, which reports the
+seven spec-drift findings above. The gate fails closed. Every step that depends
+on vacuity, plus `trace-checker` after the upstream break, is reported as
+`NOT RUN (missing)` and listed under `missing targets: quint-check,itf-replay,itf-mutant,trace-checker`.
+Those are skipped targets, not missing tools. No required tool is missing: `quint`
+0.33.1 resolves from `packages/invariants/node_modules/.bin`, and CI installs
+the Rust evaluator. Run standalone at 20cc840e:
+
+- `bun run --cwd packages/invariants check:quint`: pass for all five specs
+  (typecheck, `--invariant=inv` at 300 samples, and witness tests).
+- `itf-replay` with `REPLAY_MUTANT=0`: exit 0. Parity OK for
+  policy_approval_lifecycle (300 traces), trading_session_policy (600), and
+  credential_proxy_capability (40).
+- `itf-replay` with `REPLAY_MUTANT=1`: exit 1, as expected. 9/9 mutants killed.
+- `trace-checker selftest`: OK.
+
+The checker has no baseline or allowlist mechanism, and none was added. This
+drift is real, so the gate stays red until the remodels land.
