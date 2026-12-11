@@ -112,6 +112,63 @@ describe("configured account wallet durable recovery", () => {
     ).toHaveLength(1);
   });
 
+  it("never retires a protected wallet agent and fails on the lost authority fence (#966)", async () => {
+    const lifecycleId = crypto.randomUUID();
+    const walletAgentId = `protected-wallet-${Date.now()}`;
+    await getDb()
+      .insert(digitalAssetAccountWalletLifecycles)
+      .values({
+        id: lifecycleId,
+        tenantId: TENANT_ID,
+        accountId: "protected-account",
+        walletAgentId,
+        chainFamily: "evm",
+        state: "staging",
+        ownerToken: crypto.randomUUID(),
+        leaseExpiresAt: new Date(Date.now() - 60_000),
+      });
+    await getConfiguredVault().createAgent(
+      TENANT_ID,
+      walletAgentId,
+      "Protected wallet",
+      `account-provision:${lifecycleId}`,
+      "evm",
+    );
+    await getDb()
+      .update(agents)
+      .set({
+        isProtected: true,
+        protectedConfig: {
+          version: 1,
+          pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+          officerUserIds: [crypto.randomUUID()],
+          requiredApprovals: 1,
+          reviewDigestPolicy: "required",
+        },
+      })
+      .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.id, walletAgentId)));
+
+    await expect(recoverStaleAccountWalletLifecyclesForTenant(TENANT_ID)).rejects.toThrow(
+      "Configured wallet retirement lost its authority fence",
+    );
+    expect(
+      await getDb()
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.id, walletAgentId))),
+    ).toHaveLength(1);
+    const [lifecycle] = await getDb()
+      .select({ state: digitalAssetAccountWalletLifecycles.state })
+      .from(digitalAssetAccountWalletLifecycles)
+      .where(eq(digitalAssetAccountWalletLifecycles.id, lifecycleId));
+    expect(lifecycle?.state).toBe("staging");
+    // Leave later sweeps in this file unaffected by the retained fixture.
+    await getDb()
+      .update(digitalAssetAccountWalletLifecycles)
+      .set({ state: "retired", retiredAt: new Date() })
+      .where(eq(digitalAssetAccountWalletLifecycles.id, lifecycleId));
+  });
+
   it("persists a failed inline retirement for the autonomous recovery consumer", async () => {
     const lifecycleId = crypto.randomUUID();
     const ownerToken = crypto.randomUUID();

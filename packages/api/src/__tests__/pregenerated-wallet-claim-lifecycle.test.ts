@@ -183,6 +183,36 @@ describe("pregenerated wallet claim durable lifecycle", () => {
     process.env.STEWARD_AUDIT_HMAC_KEY = AUDIT_KEY;
     __resetAuditHmacKeyCacheForTests();
     Vault.prototype.importKey = originalImportKey;
+
+    // #966: a protected source is never retired; the existing lost-authority
+    // failure fires and the source row and lifecycle stay recoverable.
+    const sourceScope = and(eq(agents.tenantId, SOURCE_TENANT), eq(agents.id, SOURCE_AGENT));
+    await getDb()
+      .update(agents)
+      .set({
+        isProtected: true,
+        protectedConfig: {
+          version: 1,
+          pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+          officerUserIds: [USER_ID],
+          requiredApprovals: 1,
+          reviewDigestPolicy: "required",
+        },
+      })
+      .where(sourceScope);
+    expect((await claim()).status).toBe(500);
+    expect(await getDb().select({ id: agents.id }).from(agents).where(sourceScope)).toHaveLength(1);
+    const [protectedRecovery] = await getDb()
+      .select({ state: pregeneratedWalletClaimLifecycles.state })
+      .from(pregeneratedWalletClaimLifecycles)
+      .where(eq(pregeneratedWalletClaimLifecycles.claimTokenHash, CLAIM_HASH));
+    expect(protectedRecovery?.state).not.toBe("completed");
+    // Fixture-only reset so the remaining recovery assertions can complete.
+    await getDb()
+      .update(agents)
+      .set({ isProtected: false, protectedConfig: null })
+      .where(sourceScope);
+
     const completed = await claim();
     expect(completed.status).toBe(201);
     const [lifecycle] = await getDb()
