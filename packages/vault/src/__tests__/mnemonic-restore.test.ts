@@ -222,14 +222,86 @@ describe("Vault mnemonic restore", () => {
     }
     expect(await getDb().select().from(agents).where(eq(agents.id, agentId))).toHaveLength(0);
 
-    // The restore no longer reads a row version at all.
+    // The restore reads no row version: not in its own body, and not through
+    // the shared lock helper, which reads one only for the two-request
+    // session binding that restore never sets.
     const source = await Bun.file(new URL("../vault.ts", import.meta.url)).text();
     const restore = source.slice(
       source.indexOf("async restoreAgentFromMnemonic("),
       source.indexOf("async getAgentRowVersion("),
     );
     expect(restore).not.toContain("readAgentRowVersion");
-    expect(restore).not.toContain("sameAgentRowVersion");
+    expect(restore).not.toContain("sessionRowVersion");
+    expect(restore).not.toContain("xmin");
+    // Nothing written by restore comes from the pre-lock row.
+    const update = restore.slice(restore.indexOf(".update(agents)"));
+    expect(update.slice(0, update.indexOf(".where("))).not.toContain("existingAgent");
+    const helper = source.slice(
+      source.indexOf("async function lockTenantAgentForCustody("),
+      source.indexOf("export function linkedTransactionsLockKey("),
+    );
+    const helperRead = helper.indexOf("readAgentRowVersion(");
+    expect(helperRead).toBeGreaterThan(0);
+    expect(helper.indexOf("readAgentRowVersion(", helperRead + 1)).toBe(-1);
+    expect(
+      helper.lastIndexOf("expectedGeneration.sessionRowVersion !== undefined", helperRead),
+    ).toBeGreaterThan(0);
+  });
+
+  test("restore with platformId omitted keeps a binding committed after the pre-lock read (#966)", async () => {
+    const agentId = "recoverable-binding";
+    await vault.createAgentFromMnemonic(TENANT_ID, agentId, "Recoverable", TEST_MNEMONIC, {
+      walletType: "recoverable_user",
+      platformId: "user:stale-binding",
+    });
+    const [before] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+    const proto = Vault.prototype as unknown as {
+      deriveMnemonicWalletMaterial: (...args: unknown[]) => Promise<unknown>;
+    };
+    const originalDerive = proto.deriveMnemonicWalletMaterial;
+    let rebound = 0;
+    // Key derivation runs after restore's pre-lock read and before its lock:
+    // commit a newer platform binding, name and owner exactly there.
+    proto.deriveMnemonicWalletMaterial = async function (this: unknown, ...args: unknown[]) {
+      const material = await originalDerive.apply(this, args);
+      if (rebound === 0) {
+        rebound += 1;
+        await getDb()
+          .update(agents)
+          .set({
+            platformId: "user:newer-binding",
+            name: "Renamed concurrently",
+            ownerUserId: "00000000-0000-4000-8000-0000000000cd",
+          })
+          .where(eq(agents.id, agentId));
+      }
+      return material;
+    };
+    let restored: Awaited<ReturnType<Vault["restoreAgentFromMnemonic"]>>;
+    try {
+      // platformId omitted: the caller asserts no binding.
+      restored = await vault.restoreAgentFromMnemonic(
+        TENANT_ID,
+        agentId,
+        "Recoverable",
+        TEST_MNEMONIC,
+        { walletType: "recoverable_user" },
+      );
+    } finally {
+      proto.deriveMnemonicWalletMaterial = originalDerive;
+    }
+    expect(rebound).toBe(1);
+    expect(restored.restoredExisting).toBe(true);
+    const [after] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+    // The newer values survive; restore wrote only what it derived.
+    expect(after).toMatchObject({
+      platformId: "user:newer-binding",
+      name: "Renamed concurrently",
+      ownerUserId: "00000000-0000-4000-8000-0000000000cd",
+      walletType: "recoverable_user",
+      walletAddress: before.walletAddress,
+      createdAt: before.createdAt,
+    });
   });
 
   test("refuses an existing unrelated wallet instead of replacing it", async () => {

@@ -438,7 +438,6 @@ export {
   ProtectedAgentCustodyError,
   SolanaRecoveryOwnershipLostError,
   SUPPORTED_EVM_CHAIN_IDS,
-  sameAgentRowVersion,
   Vault,
   Vault as VaultClient,
 } from "./vault";

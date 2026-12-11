@@ -790,7 +790,13 @@ export class ProtectedAgentCustodyError extends Error {
 export type ExpectedAgentGeneration =
   | {
       kind: "existing";
-      authorize: (current: LockedCustodyAgent, version: AgentRowVersion) => void | Promise<void>;
+      authorize: (current: LockedCustodyAgent) => void | Promise<void>;
+      /** Two-request encrypted import ONLY: the row version the init request
+       * recorded in its session (null when the session carries none). When
+       * this property is present the unit reads the locked row's version and
+       * refuses unless it matches. No other caller sets it, and the version
+       * is not read at all when it is absent. */
+      sessionRowVersion?: AgentRowVersion | null;
     }
   | { kind: "absent" };
 
@@ -803,16 +809,6 @@ export type ExpectedAgentGeneration =
  */
 export function lockedRowIsAuthoritative(): (current: LockedCustodyAgent) => void {
   return () => {};
-}
-
-/** Two-request binding only (see `AgentRowVersion`): the row locked now must
- * show the row version the earlier request recorded. */
-export function sameAgentRowVersion(
-  observed: AgentRowVersion | null | undefined,
-): (current: LockedCustodyAgent, version: AgentRowVersion) => void {
-  return (_current, version) => {
-    if (!observed || version !== observed) throw new AgentChangedError();
-  };
 }
 
 /** Read the current row version of a tenant agent, or null when absent. */
@@ -922,11 +918,15 @@ async function lockTenantAgentForCustody(
   if (expectedGeneration?.kind === "existing") {
     if (!locked) throw new AgentChangedError();
     // Authorization against the current row, under the row lock this
-    // transaction keeps until it commits. The version is passed for the
-    // two-request import binding only.
-    const version = await readAgentRowVersion(tx, tenantId, agentId);
-    if (!version) throw new AgentChangedError();
-    await expectedGeneration.authorize(locked, version);
+    // transaction keeps until it commits.
+    if (expectedGeneration.sessionRowVersion !== undefined) {
+      // Two-request encrypted import only; single-request callers never
+      // reach this read.
+      const observed = expectedGeneration.sessionRowVersion;
+      const version = await readAgentRowVersion(tx, tenantId, agentId);
+      if (!observed || !version || version !== observed) throw new AgentChangedError();
+    }
+    await expectedGeneration.authorize(locked);
   }
   return locked;
 }
@@ -1882,9 +1882,13 @@ export class Vault {
 
       await tx
         .update(agents)
+        // Every written value comes from the request (the mnemonic-derived
+        // address, the caller's platform binding) and was authorized against
+        // the locked row above. Nothing is copied from the pre-lock read: an
+        // omitted platformId leaves the row's current binding untouched.
         .set({
           walletAddress: material.evmAddress,
-          platformId: options.platformId ?? existingAgent.platformId,
+          ...(options.platformId !== undefined ? { platformId: options.platformId } : {}),
           updatedAt: now,
         })
         .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
