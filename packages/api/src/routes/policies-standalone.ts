@@ -8,6 +8,7 @@ import {
   LockClass,
   lockAgentAuthorities,
   noteRowLock,
+  tenants,
   toPersistedPolicyRule,
   withOrderedAuditedTransaction,
 } from "@stwd/db";
@@ -17,7 +18,6 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { rejectIfProtectedAgent } from "../middleware/protected-agent";
 import { isRedisAvailable } from "../middleware/redis";
-import { withTenantAuditedTransaction, writeAuditEvent } from "../services/audit";
 import {
   type ApiResponse,
   type AppVariables,
@@ -38,6 +38,7 @@ import {
   requireTenantLevel,
   safeJsonParse,
 } from "../services/context";
+import { commitPreflightAudit } from "../services/ordered-audit";
 import { getPolicyRulesValidationError } from "../services/policy-validation";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
 
@@ -513,22 +514,26 @@ policiesStandaloneRoutes.post("/", async (c) => {
   try {
     const templateId = crypto.randomUUID();
     const actor = policyAuditActor(c, tenantId);
-    await writeAuditEvent({
-      tenantId,
-      ...actor,
-      action: "policy.template.create.authorized",
-      resourceType: "policy_template",
-      resourceId: templateId,
-      metadata: {
-        name: body.name,
-        ruleCount: body.rules.length,
-        isDefault: body.isDefault ?? false,
+    // Attempt evidence commits before the template row lock (#966).
+    await commitPreflightAudit(
+      {
+        tenantId,
+        ...actor,
+        action: "policy.template.create.authorized",
+        resourceType: "policy_template",
+        resourceId: templateId,
+        metadata: {
+          name: body.name,
+          ruleCount: body.rules.length,
+          isDefault: body.isDefault ?? false,
+        },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
       },
-      ipAddress: c.req.header("x-forwarded-for") ?? null,
-      userAgent: c.req.header("user-agent") ?? null,
-      requestId: c.get("requestId") ?? null,
-    });
-    const template = await withTenantAuditedTransaction(
+      { authType: c.get("authType"), userId: c.get("userId") },
+    );
+    const template = await withOrderedAuditedTransaction(
       tenantId,
       async (txRaw, appendRequiredAudit) => {
         const tx = txRaw as typeof db;
@@ -647,26 +652,31 @@ policiesStandaloneRoutes.put("/:id", async (c) => {
       return c.json<ApiResponse>({ ok: false, error: "Policy template not found" }, 404);
     }
     const actor = policyAuditActor(c, tenantId);
-    await writeAuditEvent({
-      tenantId,
-      ...actor,
-      action: "policy.template.update.authorized",
-      resourceType: "policy_template",
-      resourceId: before.id,
-      metadata: {
-        name: before.name,
-        ruleCount: body.rules?.length ?? before.rules.length,
-        isDefault: body.isDefault ?? before.isDefault,
-        fields: Object.keys(body),
+    // Attempt evidence commits before the template row lock (#966).
+    await commitPreflightAudit(
+      {
+        tenantId,
+        ...actor,
+        action: "policy.template.update.authorized",
+        resourceType: "policy_template",
+        resourceId: before.id,
+        metadata: {
+          name: before.name,
+          ruleCount: body.rules?.length ?? before.rules.length,
+          isDefault: body.isDefault ?? before.isDefault,
+          fields: Object.keys(body),
+        },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
       },
-      ipAddress: c.req.header("x-forwarded-for") ?? null,
-      userAgent: c.req.header("user-agent") ?? null,
-      requestId: c.get("requestId") ?? null,
-    });
-    const mutation = await withTenantAuditedTransaction(
+      { authType: c.get("authType"), userId: c.get("userId") },
+    );
+    const mutation = await withOrderedAuditedTransaction(
       tenantId,
       async (txRaw, appendRequiredAudit) => {
         const tx = txRaw as typeof db;
+        noteRowLock(tx, LockClass.childRows);
         const locked = await getTemplate(tenantId, id, tx, true);
         if (!locked) return { kind: "missing" as const };
         if (templateRevisionSnapshot(locked) !== templateRevisionSnapshot(before)) {
@@ -731,20 +741,25 @@ policiesStandaloneRoutes.delete("/:id", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Policy template not found" }, 404);
   }
   const actor = policyAuditActor(c, tenantId);
-  await writeAuditEvent({
-    tenantId,
-    ...actor,
-    action: "policy.template.delete.authorized",
-    resourceType: "policy_template",
-    resourceId: id,
-    ipAddress: c.req.header("x-forwarded-for") ?? null,
-    userAgent: c.req.header("user-agent") ?? null,
-    requestId: c.get("requestId") ?? null,
-  });
-  const mutation = await withTenantAuditedTransaction(
+  // Attempt evidence commits before the template row lock (#966).
+  await commitPreflightAudit(
+    {
+      tenantId,
+      ...actor,
+      action: "policy.template.delete.authorized",
+      resourceType: "policy_template",
+      resourceId: id,
+      ipAddress: c.req.header("x-forwarded-for") ?? null,
+      userAgent: c.req.header("user-agent") ?? null,
+      requestId: c.get("requestId") ?? null,
+    },
+    { authType: c.get("authType"), userId: c.get("userId") },
+  );
+  const mutation = await withOrderedAuditedTransaction(
     tenantId,
     async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
+      noteRowLock(tx, LockClass.childRows);
       const locked = await getTemplate(tenantId, id, tx, true);
       if (!locked) return { kind: "missing" as const };
       if (templateRevisionSnapshot(locked) !== templateRevisionSnapshot(existing)) {
@@ -866,16 +881,25 @@ policiesStandaloneRoutes.post("/:id/assign", async (c) => {
       // ascending id order, then the template and policy child rows, then the
       // authorization audit on this same handle.
       const sortedAgentIds = [...uniqueAgentIds].sort();
+      noteRowLock(tx, LockClass.tenantParent);
+      const [parent] = await tx
+        .select({ id: tenants.id })
+        .from(tenants)
+        .where(eq(tenants.id, tenantId))
+        .for("key share");
+      if (!parent) return { kind: "missing-agents" as const, agentIds: sortedAgentIds.slice(0, 1) };
       await lockAgentAuthorities(tx, tenantId, sortedAgentIds);
       noteRowLock(tx, LockClass.agentRow);
       const missingAgentIds: string[] = [];
+      const protectedAgentIds: string[] = [];
       for (const agentId of sortedAgentIds) {
         const [lockedAgent] = await tx
-          .select({ id: agents.id })
+          .select({ id: agents.id, isProtected: agents.isProtected })
           .from(agents)
           .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
           .for("update");
         if (!lockedAgent) missingAgentIds.push(agentId);
+        else if (lockedAgent.isProtected) protectedAgentIds.push(agentId);
       }
       noteRowLock(tx, LockClass.childRows);
       const lockedTemplate = await getTemplate(tenantId, id, tx, true);
@@ -893,6 +917,7 @@ policiesStandaloneRoutes.post("/:id/assign", async (c) => {
       if (missingAgentIds.length > 0) {
         return { kind: "missing-agents" as const, agentIds: missingAgentIds.slice(0, 1) };
       }
+      if (protectedAgentIds.length > 0) return { kind: "protected-agent" as const };
       if (!lockedTemplate) return { kind: "missing-template" as const };
       if (templateRevisionSnapshot(lockedTemplate) !== templateRevisionSnapshot(template)) {
         return { kind: "template-conflict" as const };
@@ -935,6 +960,12 @@ policiesStandaloneRoutes.post("/:id/assign", async (c) => {
       return { kind: "assigned" as const };
     },
   );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
+  }
   if (mutation.kind === "missing-template") {
     return c.json<ApiResponse>({ ok: false, error: "Policy template not found" }, 404);
   }

@@ -17,6 +17,8 @@ import {
   lockAgentAuthorities,
   lockTenantDeletionFence,
   noteRowLock,
+  rowLockKey,
+  tenants,
   toPersistedPolicyRule,
   withOrderedAuditedTransaction,
 } from "@stwd/db";
@@ -462,19 +464,30 @@ function policySetSnapshot(rows: PolicyRow[]): string {
   return authoritySnapshot([...rows].sort((left, right) => left.id.localeCompare(right.id)));
 }
 
+/** Canonical authority acquisition (#966): tenant parent key share (child
+ * inserts take it implicitly via their FK), the shared authority key, then
+ * the agent row FOR UPDATE. Protected posture is checked on the locked row. */
 async function lockAgentAuthority(
   tx: typeof db,
   tenantId: string,
   agentId: string,
-): Promise<boolean> {
+): Promise<"present" | "missing" | "protected"> {
+  noteRowLock(tx, LockClass.tenantParent, rowLockKey.tenantParent(tenantId));
+  const [parent] = await tx
+    .select({ id: tenants.id })
+    .from(tenants)
+    .where(eq(tenants.id, tenantId))
+    .for("key share");
+  if (!parent) return "missing";
   await lockAgentAuthorities(tx, tenantId, [agentId]);
-  noteRowLock(tx, LockClass.agentRow);
+  noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(tenantId, agentId));
   const [agent] = await tx
-    .select({ id: agents.id })
+    .select({ id: agents.id, isProtected: agents.isProtected })
     .from(agents)
     .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
     .for("update");
-  return Boolean(agent);
+  if (!agent) return "missing";
+  return agent.isProtected ? "protected" : "present";
 }
 
 /**
@@ -2006,7 +2019,9 @@ agentRoutes.put("/:agentId/policy", async (c) => {
       // Share the canonical authority lock with signer, quorum, rule-policy,
       // and user-wallet signer mutations. This also serializes initial policy
       // creation, where SELECT FOR UPDATE has no row to lock.
-      if (!(await lockAgentAuthority(tx, tenantId, agentId))) {
+      const authority = await lockAgentAuthority(tx, tenantId, agentId);
+      if (authority === "protected") return { kind: "protected-agent" as const };
+      if (authority === "missing") {
         return { kind: "missing-agent" as const };
       }
       const [existing] = await tx
@@ -2107,6 +2122,14 @@ agentRoutes.put("/:agentId/policy", async (c) => {
       return { kind: "updated" as const, after, diff };
     },
   );
+
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+
+      403,
+    );
+  }
 
   if (mutation.kind === "missing-agent") {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
@@ -2807,7 +2830,8 @@ agentRoutes.post("/:agentId/signers", async (c) => {
         const tx = txRaw as typeof db;
         // Resource locks precede the authorization audit, which takes the
         // tenant chain lock last on this same handle (#966 canonical order).
-        const agentPresent = await lockAgentAuthority(tx, tenantId, agentId);
+        const agentPresentLock = await lockAgentAuthority(tx, tenantId, agentId);
+        const agentPresent = agentPresentLock === "present";
         await appendRequiredAudit(
           agentAuditEvent(c, {
             tenantId,
@@ -2817,6 +2841,7 @@ agentRoutes.post("/:agentId/signers", async (c) => {
             metadata: { signerType, subjectType, subjectId, permissions, policyIds },
           }),
         );
+        if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
         if (!agentPresent) {
           return { kind: "missing-agent" as const };
         }
@@ -2866,6 +2891,12 @@ agentRoutes.post("/:agentId/signers", async (c) => {
         return { kind: "created" as const, row };
       },
     );
+    if (mutation.kind === "protected-agent") {
+      return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+        { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+        403,
+      );
+    }
     if (mutation.kind === "missing-agent") {
       return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
     }
@@ -3063,7 +3094,8 @@ agentRoutes.patch("/:agentId/signers/:signerId", async (c) => {
       const tx = txRaw as typeof db;
       // Resource locks precede the authorization audit, which takes the
       // tenant chain lock last on this same handle (#966 canonical order).
-      const agentPresent = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresentLock = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresent = agentPresentLock === "present";
       await appendRequiredAudit(
         agentAuditEvent(c, {
           tenantId,
@@ -3073,6 +3105,7 @@ agentRoutes.patch("/:agentId/signers/:signerId", async (c) => {
           metadata: { agentId, fields: Object.keys(updates) },
         }),
       );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
       if (!agentPresent) {
         return { kind: "missing-agent" as const };
       }
@@ -3128,6 +3161,12 @@ agentRoutes.patch("/:agentId/signers/:signerId", async (c) => {
       return { kind: "updated" as const, row };
     },
   );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
+  }
   if (mutation.kind === "missing-agent") {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
@@ -3180,7 +3219,8 @@ agentRoutes.delete("/:agentId/signers/:signerId", async (c) => {
       const tx = txRaw as typeof db;
       // Resource locks precede the authorization audit, which takes the
       // tenant chain lock last on this same handle (#966 canonical order).
-      const agentPresent = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresentLock = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresent = agentPresentLock === "present";
       await appendRequiredAudit(
         agentAuditEvent(c, {
           tenantId,
@@ -3190,6 +3230,7 @@ agentRoutes.delete("/:agentId/signers/:signerId", async (c) => {
           metadata: { agentId },
         }),
       );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
       if (!agentPresent) {
         return { kind: "missing-agent" as const };
       }
@@ -3225,6 +3266,12 @@ agentRoutes.delete("/:agentId/signers/:signerId", async (c) => {
       return { kind: "revoked" as const, row };
     },
   );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
+  }
   if (mutation.kind === "missing-agent") {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
@@ -3505,7 +3552,8 @@ agentRoutes.post("/:agentId/key-quorums", async (c) => {
       const tx = txRaw as typeof db;
       // Resource locks precede the authorization audit, which takes the
       // tenant chain lock last on this same handle (#966 canonical order).
-      const agentPresent = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresentLock = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresent = agentPresentLock === "present";
       await appendRequiredAudit(
         agentAuditEvent(c, {
           tenantId,
@@ -3515,6 +3563,7 @@ agentRoutes.post("/:agentId/key-quorums", async (c) => {
           metadata: { agentId, name, threshold, memberSignerIds, memberQuorumIds, permissions },
         }),
       );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
       if (!agentPresent) {
         return { kind: "missing-agent" as const };
       }
@@ -3554,6 +3603,12 @@ agentRoutes.post("/:agentId/key-quorums", async (c) => {
       return { kind: "created" as const, row };
     },
   );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
+  }
   if (mutation.kind === "missing-agent") {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
@@ -3672,7 +3727,8 @@ agentRoutes.patch("/:agentId/key-quorums/:quorumId", async (c) => {
       const tx = txRaw as typeof db;
       // Resource locks precede the authorization audit, which takes the
       // tenant chain lock last on this same handle (#966 canonical order).
-      const agentPresent = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresentLock = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresent = agentPresentLock === "present";
       await appendRequiredAudit(
         agentAuditEvent(c, {
           tenantId,
@@ -3682,6 +3738,7 @@ agentRoutes.patch("/:agentId/key-quorums/:quorumId", async (c) => {
           metadata: { agentId, fields: Object.keys(updates) },
         }),
       );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
       if (!agentPresent) {
         return { kind: "missing-agent" as const };
       }
@@ -3728,6 +3785,12 @@ agentRoutes.patch("/:agentId/key-quorums/:quorumId", async (c) => {
       return { kind: "updated" as const, row };
     },
   );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
+  }
   if (mutation.kind === "missing-agent") {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
@@ -3785,7 +3848,8 @@ agentRoutes.delete("/:agentId/key-quorums/:quorumId", async (c) => {
       const tx = txRaw as typeof db;
       // Resource locks precede the authorization audit, which takes the
       // tenant chain lock last on this same handle (#966 canonical order).
-      const agentPresent = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresentLock = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresent = agentPresentLock === "present";
       await appendRequiredAudit(
         agentAuditEvent(c, {
           tenantId,
@@ -3795,6 +3859,7 @@ agentRoutes.delete("/:agentId/key-quorums/:quorumId", async (c) => {
           metadata: { agentId },
         }),
       );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
       if (!agentPresent) {
         return { kind: "missing-agent" as const };
       }
@@ -3830,6 +3895,12 @@ agentRoutes.delete("/:agentId/key-quorums/:quorumId", async (c) => {
       return { kind: "revoked" as const, row };
     },
   );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
+  }
   if (mutation.kind === "missing-agent") {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
@@ -4110,7 +4181,8 @@ agentRoutes.put("/:agentId/policies", async (c) => {
       const tx = txRaw as typeof db;
       // Resource locks precede the authorization audit, which takes the
       // tenant chain lock last on this same handle (#966 canonical order).
-      const agentPresent = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresentLock = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresent = agentPresentLock === "present";
       await appendRequiredAudit(
         agentAuditEvent(c, {
           tenantId,
@@ -4123,6 +4195,7 @@ agentRoutes.put("/:agentId/policies", async (c) => {
           },
         }),
       );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
       if (!agentPresent) {
         return { kind: "missing-agent" as const };
       }
@@ -4163,6 +4236,12 @@ agentRoutes.put("/:agentId/policies", async (c) => {
       return { kind: "updated" as const, storedPolicies };
     },
   );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
+  }
   if (mutation.kind === "missing-agent") {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
@@ -4252,7 +4331,8 @@ agentRoutes.post("/:agentId/policies/rules", async (c) => {
       const tx = txRaw as typeof db;
       // Resource locks precede the authorization audit, which takes the
       // tenant chain lock last on this same handle (#966 canonical order).
-      const agentPresent = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresentLock = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresent = agentPresentLock === "present";
       await appendRequiredAudit(
         agentAuditEvent(c, {
           tenantId,
@@ -4262,6 +4342,7 @@ agentRoutes.post("/:agentId/policies/rules", async (c) => {
           metadata: { agentId, type: nextRule.type },
         }),
       );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
       if (!agentPresent) {
         return { kind: "missing-agent" as const };
       }
@@ -4297,6 +4378,12 @@ agentRoutes.post("/:agentId/policies/rules", async (c) => {
       return { kind: "created" as const };
     },
   );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
+  }
   if (mutation.kind === "missing-agent") {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
@@ -4387,7 +4474,8 @@ agentRoutes.patch("/:agentId/policies/rules/:ruleId", async (c) => {
       const tx = txRaw as typeof db;
       // Resource locks precede the authorization audit, which takes the
       // tenant chain lock last on this same handle (#966 canonical order).
-      const agentPresent = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresentLock = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresent = agentPresentLock === "present";
       await appendRequiredAudit(
         agentAuditEvent(c, {
           tenantId,
@@ -4397,6 +4485,7 @@ agentRoutes.patch("/:agentId/policies/rules/:ruleId", async (c) => {
           metadata: { agentId, type: nextRule.type },
         }),
       );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
       if (!agentPresent) {
         return { kind: "missing-agent" as const };
       }
@@ -4431,6 +4520,12 @@ agentRoutes.patch("/:agentId/policies/rules/:ruleId", async (c) => {
       return { kind: "updated" as const, updated };
     },
   );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
+  }
   if (mutation.kind === "missing-agent") {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
@@ -4476,7 +4571,8 @@ agentRoutes.delete("/:agentId/policies/rules/:ruleId", async (c) => {
       const tx = txRaw as typeof db;
       // Resource locks precede the authorization audit, which takes the
       // tenant chain lock last on this same handle (#966 canonical order).
-      const agentPresent = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresentLock = await lockAgentAuthority(tx, tenantId, agentId);
+      const agentPresent = agentPresentLock === "present";
       await appendRequiredAudit(
         agentAuditEvent(c, {
           tenantId,
@@ -4486,6 +4582,7 @@ agentRoutes.delete("/:agentId/policies/rules/:ruleId", async (c) => {
           metadata: { agentId },
         }),
       );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
       if (!agentPresent) {
         return { kind: "missing-agent" as const };
       }
@@ -4514,6 +4611,12 @@ agentRoutes.delete("/:agentId/policies/rules/:ruleId", async (c) => {
       return { kind: "deleted" as const, deleted };
     },
   );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
+  }
   if (mutation.kind === "missing-agent") {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }

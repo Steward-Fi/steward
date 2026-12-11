@@ -755,6 +755,9 @@ export interface CustodyUnitOptions {
   /** Further venue-less families this caller will write later in the same
    * outer transaction; their custody tuples are locked now, in sorted order. */
   alsoLockFamilies?: Array<"evm" | "solana">;
+  /** Other agent rows this outer transaction will change later; locked FOR
+   * UPDATE with the target row (class 7), before any child row. */
+  alsoLockAgents?: Array<{ tenantId: string; agentId: string }>;
   /** Runs after the key mutation on the same transaction, before commit, so
    * defaults and completion evidence share one rollback boundary. */
   withinUnit?: (tx: CustodyUnitTx) => Promise<void>;
@@ -2795,6 +2798,16 @@ export class Vault {
         })),
         unit.expectedGeneration,
       );
+      for (const other of [...(unit.alsoLockAgents ?? [])].sort((a, b) =>
+        a.agentId < b.agentId ? -1 : a.agentId > b.agentId ? 1 : 0,
+      )) {
+        noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(other.tenantId, other.agentId));
+        await tx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.id, other.agentId), eq(agents.tenantId, other.tenantId)))
+          .for("update");
+      }
 
       // SEC-024: refuse to silently convert an external-custody wallet back to
       // server custody — the reverse guard of importExternalKeyHandle. A local

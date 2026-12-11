@@ -2221,6 +2221,8 @@ platform.delete("/tenants/:id", async (c) => {
       capabilities_removed: number;
       invocation_evidence_retained: number;
     };
+    // Deferred chain (#966): the bootstrap preflight takes the lifecycle,
+    // fence and tenant locks before the first platform audit append.
     const personalResult = await withPlatformAuthorityDatabase((platformDb) =>
       withTenantAuditedTransactionOnDb(
         platformDb,
@@ -2301,6 +2303,8 @@ platform.delete("/tenants/:id", async (c) => {
             userIds: prepared.member_ids,
           };
         },
+        undefined,
+        true,
       ),
     );
 
@@ -2367,6 +2371,8 @@ platform.delete("/tenants/:id", async (c) => {
         .select({ id: agents.id, isProtected: agents.isProtected })
         .from(agents)
         .where(eq(agents.tenantId, tenantId))
+        // Several agents: ascending primary key order (#966).
+        .orderBy(agents.id)
         .for("update");
       if (tenantAgents.some((agent) => agent.isProtected)) {
         return { status: "blocked_by_protected_agent" as const };

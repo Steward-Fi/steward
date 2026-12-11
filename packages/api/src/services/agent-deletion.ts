@@ -223,8 +223,8 @@ export async function deleteAgentAuthority(
       return refuse("blocked_by_upstream_lease");
     }
 
-    await authorize();
-
+    // Authorization evidence is appended after every conflicting child write
+    // below, immediately before completion, so the chain lock is last (#966).
     if (leases.length > 0) {
       await tx.insert(upstreamCredentialLeaseEvents).values(
         leases.map((lease) => ({
@@ -312,8 +312,11 @@ export async function deleteAgentAuthority(
           inArray(pendingProxyRequests.status, ["pending", "approved"]),
         ),
       );
-    await tx.delete(approvalQueue).where(eq(approvalQueue.agentId, agentId));
+    // Canonical class 8 (linked transactions) before class 9 (approvals).
+    noteRowLock(tx, LockClass.linkedTransaction);
     await tx.delete(transactions).where(eq(transactions.agentId, agentId));
+    noteRowLock(tx, LockClass.childRows);
+    await tx.delete(approvalQueue).where(eq(approvalQueue.agentId, agentId));
     await tx.delete(policies).where(eq(policies.agentId, agentId));
     await tx.delete(encryptedChainKeys).where(eq(encryptedChainKeys.agentId, agentId));
     await tx.delete(encryptedKeys).where(eq(encryptedKeys.agentId, agentId));
@@ -323,6 +326,7 @@ export async function deleteAgentAuthority(
       .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
       .returning({ id: agents.id });
     if (removedAgents.length !== 1) throw new Error("Agent changed concurrently");
+    await authorize();
     await appendRequiredAudit(input.completionAudit);
     return "deleted";
   });

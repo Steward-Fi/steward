@@ -60,6 +60,7 @@ import {
   policies,
   pregeneratedWalletClaimLifecycles,
   refreshTokens,
+  rowLockKey,
   tenantAppClients,
   tenantConfigs,
   tenantInvitations,
@@ -1059,19 +1060,30 @@ function userAuditEvent(
   };
 }
 
+/** Canonical authority acquisition (#966): tenant parent key share (child
+ * inserts take it implicitly via their FK), the shared authority key, then
+ * the agent row FOR UPDATE. Protected posture is checked on the locked row. */
 async function lockUserWalletSignerAuthority(
   tx: ReturnType<typeof getDb>,
   tenantId: string,
   agentId: string,
-): Promise<boolean> {
+): Promise<"present" | "missing" | "protected"> {
+  noteRowLock(tx, LockClass.tenantParent, rowLockKey.tenantParent(tenantId));
+  const [parent] = await tx
+    .select({ id: tenants.id })
+    .from(tenants)
+    .where(eq(tenants.id, tenantId))
+    .for("key share");
+  if (!parent) return "missing";
   await lockAgentAuthorities(tx, tenantId, [agentId]);
-  noteRowLock(tx, LockClass.agentRow);
+  noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(tenantId, agentId));
   const [agent] = await tx
-    .select({ id: agents.id })
+    .select({ id: agents.id, isProtected: agents.isProtected })
     .from(agents)
     .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
     .for("update");
-  return Boolean(agent);
+  if (!agent) return "missing";
+  return agent.isProtected ? "protected" : "present";
 }
 
 async function writeInvalidUserWalletIndexAudit(
@@ -4554,6 +4566,20 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
 
     // Lifecycle rows are canonical class 9: advance them inside each import's
     // ordered custody unit, after its authority/custody/agent locks (#966).
+    const lockClaimSourceAgent = async (tx: typeof db) => {
+      noteRowLock(
+        tx,
+        LockClass.agentRow,
+        rowLockKey.agent(sourceTenantId, activeLifecycle.sourceAgentId),
+      );
+      await tx
+        .select({ id: agents.id })
+        .from(agents)
+        .where(
+          and(eq(agents.id, activeLifecycle.sourceAgentId), eq(agents.tenantId, sourceTenantId)),
+        )
+        .for("update");
+    };
     const advance = async (
       updates: Partial<typeof pregeneratedWalletClaimLifecycles.$inferInsert>,
       executor: Pick<typeof db, "update"> = db,
@@ -4592,12 +4618,14 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
         if (keys.solana?.privateKey) {
           await vault.importKey(personalTenant, targetAgentId, keys.solana.privateKey, "solana", {
             alsoLockFamilies: activeLifecycle.evmImported ? [] : ["evm"],
+            alsoLockAgents: [{ tenantId: sourceTenantId, agentId: activeLifecycle.sourceAgentId }],
           });
         }
         solanaImportedThisAttempt = true;
       }
       if (!activeLifecycle.evmImported) {
         await vault.importKey(personalTenant, targetAgentId, keys.evm.privateKey, "evm", {
+          alsoLockAgents: [{ tenantId: sourceTenantId, agentId: activeLifecycle.sourceAgentId }],
           withinUnit: (tx) =>
             advance(
               { evmImported: true, ...(solanaImportedThisAttempt ? { solanaImported: true } : {}) },
@@ -4608,8 +4636,12 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
         await advance({ solanaImported: true });
       }
 
-      activeLifecycle = await withTenantAuditedTransaction(personalTenant, async (txRaw) => {
+      activeLifecycle = await withOrderedAuditedTransaction(personalTenant, async (txRaw) => {
         const tx = txRaw as typeof db;
+        // The request keeps these row locks until it ends, so take the claim
+        // source agent (class 7) before lifecycle and freeze rows (class 9).
+        await lockClaimSourceAgent(tx);
+        noteRowLock(tx, LockClass.childRows);
         const [owned] = await tx
           .select()
           .from(pregeneratedWalletClaimLifecycles)
@@ -4673,10 +4705,14 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
       lifecycle = activeLifecycle;
     }
 
-    activeLifecycle = await withTenantAuditedTransaction(
+    // Deferred chain (#966): lock the claim source agent row first, then the
+    // lifecycle and freeze child rows, then append on this same handle.
+    activeLifecycle = await withOrderedAuditedTransaction(
       personalTenant,
       async (txRaw, appendRequiredAudit) => {
         const tx = txRaw as typeof db;
+        await lockClaimSourceAgent(tx);
+        noteRowLock(tx, LockClass.childRows);
         const [owned] = await tx
           .select()
           .from(pregeneratedWalletClaimLifecycles)
@@ -5307,7 +5343,8 @@ user.post("/me/wallet/signers", async (c) => {
       async (txRaw, appendRequiredAudit) => {
         const tx = txRaw as ReturnType<typeof getDb>;
         // Resource locks precede the authorization audit (#966 canonical order).
-        const walletPresent = await lockUserWalletSignerAuthority(tx, tenantId, wallet.id);
+        const walletPresentLock = await lockUserWalletSignerAuthority(tx, tenantId, wallet.id);
+        const walletPresent = walletPresentLock === "present";
         await appendRequiredAudit(
           userAuditEvent(c, {
             tenantId,
@@ -5319,6 +5356,7 @@ user.post("/me/wallet/signers", async (c) => {
             metadata: { subjectType, subjectId, permissions, walletIndex: walletIndex.value },
           }),
         );
+        if (walletPresentLock === "protected") return { kind: "protected-agent" as const };
         if (!walletPresent) {
           return { kind: "missing-wallet" as const };
         }
@@ -5378,6 +5416,12 @@ user.post("/me/wallet/signers", async (c) => {
         return { kind: "created" as const, row };
       },
     );
+    if (mutation.kind === "protected-agent") {
+      return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+        { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+        403,
+      );
+    }
     if (mutation.kind === "missing-wallet") {
       return c.json<ApiResponse>({ ok: false, error: "Wallet authority no longer exists" }, 404);
     }
@@ -5485,7 +5529,8 @@ user.delete("/me/wallet/signers/:signerId", async (c) => {
     async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as ReturnType<typeof getDb>;
       // Resource locks precede the authorization audit (#966 canonical order).
-      const walletPresent = await lockUserWalletSignerAuthority(tx, tenantId, wallet.id);
+      const walletPresentLock = await lockUserWalletSignerAuthority(tx, tenantId, wallet.id);
+      const walletPresent = walletPresentLock === "present";
       await appendRequiredAudit(
         userAuditEvent(c, {
           tenantId,
@@ -5497,6 +5542,7 @@ user.delete("/me/wallet/signers/:signerId", async (c) => {
           metadata: { agentId: wallet.id, walletIndex: walletIndex.value },
         }),
       );
+      if (walletPresentLock === "protected") return { kind: "protected-agent" as const };
       if (!walletPresent) {
         return { kind: "missing-wallet" as const };
       }
@@ -5534,6 +5580,12 @@ user.delete("/me/wallet/signers/:signerId", async (c) => {
       return { kind: "revoked" as const, row };
     },
   );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
+  }
   if (mutation.kind === "missing-wallet") {
     return c.json<ApiResponse>({ ok: false, error: "Wallet authority no longer exists" }, 404);
   }
