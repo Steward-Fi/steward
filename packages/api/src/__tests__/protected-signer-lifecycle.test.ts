@@ -330,6 +330,26 @@ describe("Protected Signer API lifecycle", () => {
     expect(fetched.data.isProtected).toBe(true);
   });
 
+  it("refuses non-transaction signing at the vault boundary for the protected row", async () => {
+    const raw = new Vault({ masterPassword: process.env.STEWARD_MASTER_PASSWORD! });
+    await expect(raw.signMessage(TEST_TENANT, protectedAgentId, "test")).rejects.toThrow(
+      "PROTECTED_AGENT_IMMUTABLE",
+    );
+    await expect(
+      raw.signRawHash(TEST_TENANT, protectedAgentId, `0x${"00".repeat(32)}`),
+    ).rejects.toThrow("PROTECTED_AGENT_IMMUTABLE");
+    await expect(
+      raw.signTypedData({
+        tenantId: TEST_TENANT,
+        agentId: protectedAgentId,
+        domain: {},
+        types: {},
+        primaryType: "Message",
+        value: {},
+      }),
+    ).rejects.toThrow("PROTECTED_AGENT_IMMUTABLE");
+  });
+
   it("blocks destructive and privilege-altering mutations with 403 PROTECTED_AGENT_IMMUTABLE", async () => {
     const deleteRes = await app.request(`/agents/${protectedAgentId}`, {
       method: "DELETE",

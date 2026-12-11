@@ -739,6 +739,17 @@ async function acquireCustodySigningConnectionSlot(): Promise<() => void> {
  * borrowing a connection from the shared pool, queued custody rotations cannot
  * exhaust the connections the signer needs to finish and release its lock.
  */
+function assertNotProtectedAgent(
+  agentRow: { isProtected?: boolean | null } | undefined,
+  operation: string,
+): void {
+  if (agentRow?.isProtected) {
+    throw new Error(
+      `${operation} is forbidden for protected signer agents (PROTECTED_AGENT_IMMUTABLE)`,
+    );
+  }
+}
+
 type VaultDb = ReturnType<typeof getDb>;
 
 /** The current agent row, read FOR UPDATE inside the custody unit. */
@@ -1321,6 +1332,72 @@ export class Vault {
         "This wallet uses external custody; this signing operation is not supported for external keys",
       );
     }
+  }
+
+  /** Authorize posture and copy the material under the same tenant agent row lock. */
+  private async readAgentSigningSnapshot(
+    db: VaultDb,
+    args: {
+      tenantId: string;
+      agentId: string;
+      chainFamily: (agentRow: { walletAddress: string }) => WalletChainFamily;
+      venue: string | null;
+      onAgent: (
+        agentRow: { id: string; walletAddress: string; isProtected: boolean; generation: number },
+        tx: VaultDb,
+      ) => Promise<void>;
+    },
+  ): Promise<{
+    agentRow: { id: string; walletAddress: string; isProtected: boolean; generation: number };
+    chainFamily: WalletChainFamily;
+    chainKey: typeof encryptedChainKeys.$inferSelect | undefined;
+    externalWallet: { address: string; metadata: ExternalKeyWalletMetadata } | undefined;
+    legacyKey: typeof encryptedKeys.$inferSelect | undefined;
+  }> {
+    return db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as VaultDb;
+      const [agentRow] = await tx
+        .select({
+          id: agents.id,
+          walletAddress: agents.walletAddress,
+          isProtected: agents.isProtected,
+          generation: agents.generation,
+        })
+        .from(agents)
+        .where(and(eq(agents.id, args.agentId), eq(agents.tenantId, args.tenantId)))
+        .for("share");
+      if (!agentRow) {
+        throw new Error(`Agent ${args.agentId} not found for tenant ${args.tenantId}`);
+      }
+      await args.onAgent(agentRow, tx);
+      const chainFamily = args.chainFamily(agentRow);
+      const [chainKey] = await tx
+        .select()
+        .from(encryptedChainKeys)
+        .where(
+          and(
+            eq(encryptedChainKeys.agentId, args.agentId),
+            eq(encryptedChainKeys.chainFamily, chainFamily),
+            args.venue
+              ? eq(encryptedChainKeys.venue, args.venue)
+              : isNull(encryptedChainKeys.venue),
+          ),
+        );
+      const externalWallet = chainKey
+        ? undefined
+        : await this.getExternalKeyWallet(
+            { agentId: args.agentId, chainFamily, venue: args.venue },
+            tx,
+          );
+      let legacyKey: typeof encryptedKeys.$inferSelect | undefined;
+      if (!chainKey && !externalWallet && !args.venue) {
+        [legacyKey] = await tx
+          .select()
+          .from(encryptedKeys)
+          .where(eq(encryptedKeys.agentId, args.agentId));
+      }
+      return { agentRow, chainFamily, chainKey, externalWallet, legacyKey };
+    });
   }
 
   private async recordSignedTransaction(
@@ -3286,40 +3363,27 @@ export class Vault {
   ): Promise<string> {
     const db = getDb();
 
-    // Verify agent exists for this tenant
-    const [agentRow] = await db
-      .select({ walletAddress: agents.walletAddress })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-
-    if (!agentRow) {
-      throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    }
-
-    const isSolana = detectChainType(agentRow.walletAddress) === "solana";
+    // Posture and signing material come from ONE locked agent generation, so
+    // a concurrent re-creation of this id as a protected signer can never have
+    // its key read after this call's unprotected posture check.
+    const snapshot = await this.readAgentSigningSnapshot(db, {
+      tenantId,
+      agentId,
+      chainFamily: (row) => (detectChainType(row.walletAddress) === "solana" ? "solana" : "evm"),
+      // Legacy lookup, NULL-venue only.
+      venue: null,
+      onAgent: async (row) => assertNotProtectedAgent(row, "Message signing"),
+    });
+    const isSolana = snapshot.chainFamily === "solana";
     const chainFamilyToUse = isSolana ? "solana" : "evm";
     await assertVaultSigningActive({ tenantId, agentId, chainFamily: chainFamilyToUse });
 
     // Resolve signing key: prefer encryptedChainKeys (multi-wallet), then
     // authorized external custody (v2), then fall back to legacy encryptedKeys.
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, chainFamilyToUse),
-          // Legacy lookup, NULL-venue only.
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
+    const chainKey = snapshot.chainKey;
 
     if (!chainKey) {
-      const externalWallet = await this.getExternalKeyWallet({
-        agentId,
-        chainFamily: chainFamilyToUse,
-        venue: null,
-      });
+      const externalWallet = snapshot.externalWallet;
       if (externalWallet) {
         if (
           externalWallet.metadata.externalKey.signingAvailability !== "provider-signing" ||
@@ -3386,10 +3450,7 @@ export class Vault {
       );
     } else {
       // Fallback: legacy encrypted_keys table
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) {
         throw new Error(`No signing key found for agent ${agentId}`);
       }
@@ -3424,32 +3485,23 @@ export class Vault {
       throw new Error("hash must be a 32-byte hex string");
     }
 
-    const db = getDb();
-    const [agentRow] = await db
-      .select({ walletAddress: agents.walletAddress })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-
-    if (!agentRow) {
-      throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    }
-    if (detectChainType(agentRow.walletAddress) !== "evm") {
-      throw new Error("Raw secp256k1 signing requires an EVM agent");
-    }
+    const snapshot = await this.readAgentSigningSnapshot(getDb(), {
+      tenantId,
+      agentId,
+      chainFamily: () => "evm",
+      venue: null,
+      onAgent: async (row) => {
+        assertNotProtectedAgent(row, "Raw hash signing");
+        if (detectChainType(row.walletAddress) !== "evm") {
+          throw new Error("Raw secp256k1 signing requires an EVM agent");
+        }
+      },
+    });
     await assertVaultSigningActive({ tenantId, agentId, chainFamily: "evm" });
     await this.assertLocalSigningScopeIsNotExternal(agentId, "evm");
 
     let secretKey: string;
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, "evm"),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
+    const chainKey = snapshot.chainKey;
 
     if (chainKey) {
       secretKey = await this.keyStore.decrypt(
@@ -3462,10 +3514,7 @@ export class Vault {
         { tenantId, agentId, chainFamily: "evm", venue: null },
       );
     } else {
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) {
         throw new Error(`No EVM signing key for agent ${agentId}`);
       }
@@ -3525,35 +3574,24 @@ export class Vault {
     }
     const payloadHex0x = `0x${normalized.toLowerCase()}` as `0x${string}`;
 
-    const db = getDb();
-    const [agentRow] = await db
-      .select({ id: agents.id })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-    if (!agentRow) {
-      throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    }
-
     // Curve selects which key family signs: secp256k1 → the agent's EVM key,
     // ed25519 → the agent's Solana key. An agent provisioned via createAgent
     // owns both, so we resolve the requested family directly rather than gating
-    // on the agent's "primary" wallet address. The tenant scoping above is the
+    // on the agent's "primary" wallet address. The tenant scoping below is the
     // authorization boundary (the encrypted-key tables are keyed by agentId).
     const chainFamily = curve === "secp256k1" ? "evm" : "solana";
+    const snapshot = await this.readAgentSigningSnapshot(getDb(), {
+      tenantId,
+      agentId,
+      chainFamily: () => chainFamily,
+      venue: null,
+      onAgent: async (row) => assertNotProtectedAgent(row, "Raw digest signing"),
+    });
     await assertVaultSigningActive({ tenantId, agentId, chainFamily });
     await this.assertLocalSigningScopeIsNotExternal(agentId, chainFamily);
 
     let secretKey: string;
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, chainFamily),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
+    const chainKey = snapshot.chainKey;
     if (chainKey) {
       secretKey = await this.keyStore.decrypt(
         {
@@ -3568,10 +3606,7 @@ export class Vault {
       // Legacy encrypted_keys holds the EVM key only — a safe fallback for
       // secp256k1. NEVER fall back here for ed25519: it would decrypt the EVM
       // key under a Solana chainFamily context and produce a bogus signer.
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) {
         throw new Error(`No evm signing key for agent ${agentId}`);
       }
@@ -3637,29 +3672,23 @@ export class Vault {
       throw new Error("nonce must be a non-negative integer");
     }
 
-    const db = getDb();
-    const [agentRow] = await db
-      .select({ walletAddress: agents.walletAddress })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-    if (!agentRow) throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    if (detectChainType(agentRow.walletAddress) !== "evm") {
-      throw new Error("signAuthorization requires an EVM agent");
-    }
+    const snapshot = await this.readAgentSigningSnapshot(getDb(), {
+      tenantId,
+      agentId,
+      chainFamily: () => "evm",
+      venue: null,
+      onAgent: async (row) => {
+        assertNotProtectedAgent(row, "EIP-7702 authorization signing");
+        if (detectChainType(row.walletAddress) !== "evm") {
+          throw new Error("signAuthorization requires an EVM agent");
+        }
+      },
+    });
     await assertVaultSigningActive({ tenantId, agentId, chainFamily: "evm" });
     await this.assertLocalSigningScopeIsNotExternal(agentId, "evm");
 
     let secretKey: string;
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, "evm"),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
+    const chainKey = snapshot.chainKey;
     if (chainKey) {
       secretKey = await this.keyStore.decrypt(
         {
@@ -3671,10 +3700,7 @@ export class Vault {
         { tenantId, agentId, chainFamily: "evm", venue: null },
       );
     } else {
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) throw new Error(`No EVM signing key for agent ${agentId}`);
       secretKey = await this.keyStore.decrypt(legacyKey as EncryptedKey, {
         tenantId,
@@ -3744,14 +3770,19 @@ export class Vault {
     const signWithCurrentKey = async (queryDb: Pick<typeof db, "select">): Promise<string> => {
       // Re-check tenant ownership after taking the custody lock. A request that
       // raced an agent/custody transition must use the post-lock state.
+      // FOR SHARE: the posture check and the key/wallet reads below run in
+      // the custody-lock transaction, so a concurrent re-creation of this id
+      // as a protected signer cannot commit between them.
       const [agentRow] = await queryDb
-        .select({ walletAddress: agents.walletAddress })
+        .select({ walletAddress: agents.walletAddress, isProtected: agents.isProtected })
         .from(agents)
-        .where(and(eq(agents.id, request.agentId), eq(agents.tenantId, request.tenantId)));
+        .where(and(eq(agents.id, request.agentId), eq(agents.tenantId, request.tenantId)))
+        .for("share");
 
       if (!agentRow) {
         throw new Error(`Agent ${request.agentId} not found for tenant ${request.tenantId}`);
       }
+      assertNotProtectedAgent(agentRow, "Typed data signing");
       if (detectChainType(agentRow.walletAddress) === "solana") {
         throw new Error("EIP-712 typed data signing is not supported for Solana wallets");
       }
@@ -3903,11 +3934,15 @@ export class Vault {
       });
     };
 
-    if (!usesCustodyAdvisoryLock()) return signWithCurrentKey(db);
+    // Always one transaction, so the FOR SHARE agent lock spans the posture
+    // check and every key/wallet read on both drivers; only the custody
+    // advisory lock is driver-conditional.
     return db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${custodyTransitionLockKey(request.tenantId, request.agentId, "evm", request.venue ?? null)}, 0))`,
-      );
+      if (usesCustodyAdvisoryLock()) {
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtextextended(${custodyTransitionLockKey(request.tenantId, request.agentId, "evm", request.venue ?? null)}, 0))`,
+        );
+      }
       return signWithCurrentKey(tx);
     });
   }
@@ -3928,20 +3963,18 @@ export class Vault {
     entryPoint: string;
     chainId: number;
   }> {
-    const db = getDb();
-
-    const [agentRow] = await db
-      .select({ walletAddress: agents.walletAddress })
-      .from(agents)
-      .where(and(eq(agents.id, request.agentId), eq(agents.tenantId, request.tenantId)));
-
-    if (!agentRow) {
-      throw new Error(`Agent ${request.agentId} not found for tenant ${request.tenantId}`);
-    }
-
-    if (detectChainType(agentRow.walletAddress) === "solana") {
-      throw new Error("ERC-4337 user operation signing is not supported for Solana wallets");
-    }
+    const snapshot = await this.readAgentSigningSnapshot(getDb(), {
+      tenantId: request.tenantId,
+      agentId: request.agentId,
+      chainFamily: () => "evm",
+      venue: null,
+      onAgent: async (row) => {
+        assertNotProtectedAgent(row, "User operation signing");
+        if (detectChainType(row.walletAddress) === "solana") {
+          throw new Error("ERC-4337 user operation signing is not supported for Solana wallets");
+        }
+      },
+    });
     await this.assertLocalSigningScopeIsNotExternal(request.agentId, "evm");
 
     await assertVaultSigningActive({
@@ -3951,16 +3984,7 @@ export class Vault {
       venue: null,
     });
 
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, request.agentId),
-          eq(encryptedChainKeys.chainFamily, "evm"),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
+    const chainKey = snapshot.chainKey;
 
     let secretKey: string;
     if (chainKey) {
@@ -3974,10 +3998,7 @@ export class Vault {
         { tenantId: request.tenantId, agentId: request.agentId, chainFamily: "evm", venue: null },
       );
     } else {
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, request.agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) {
         throw new Error(`No signing key found for agent ${request.agentId}`);
       }
@@ -4033,15 +4054,15 @@ export class Vault {
   }> {
     const db = getDb();
 
-    // Verify agent exists
-    const [agentRow] = await db
-      .select({ walletAddress: agents.walletAddress })
-      .from(agents)
-      .where(and(eq(agents.id, request.agentId), eq(agents.tenantId, request.tenantId)));
-
-    if (!agentRow) {
-      throw new Error(`Agent ${request.agentId} not found for tenant ${request.tenantId}`);
-    }
+    // Verify agent exists; posture and key material share one locked generation.
+    const snapshot = await this.readAgentSigningSnapshot(db, {
+      tenantId: request.tenantId,
+      agentId: request.agentId,
+      chainFamily: () => "solana",
+      venue: null,
+      onAgent: async (row) => assertNotProtectedAgent(row, "Solana direct signing"),
+    });
+    const agentRow = snapshot.agentRow;
     await this.assertLocalSigningScopeIsNotExternal(request.agentId, "solana");
 
     await assertVaultSigningActive({
@@ -4073,16 +4094,7 @@ export class Vault {
     // Resolve Solana key: prefer encryptedChainKeys (multi-wallet), fall back to
     // legacy encryptedKeys when the agent has a Solana walletAddress.
     let secretKey: string;
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, request.agentId),
-          eq(encryptedChainKeys.chainFamily, "solana"),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
+    const chainKey = snapshot.chainKey;
 
     if (chainKey) {
       secretKey = await this.keyStore.decrypt(
@@ -4106,10 +4118,7 @@ export class Vault {
           "Solana transaction signing requires a Solana wallet. This agent only has an EVM wallet.",
         );
       }
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, request.agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) {
         throw new Error(`No Solana signing key found for agent ${request.agentId}`);
       }
