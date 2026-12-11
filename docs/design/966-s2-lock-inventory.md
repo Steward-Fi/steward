@@ -87,7 +87,7 @@ Limits: the checker sees annotated acquisitions only. It does not see raw SQL ou
 | Ordinary create, batch create, pregenerated wallet create | preflight committed separately; one committed vault unit per agent: 3, 5, 6 sorted, 7 insert, keys, child writes, 10 completion |
 | Venue wallet create | preflight committed separately; committed vault unit: 3, 5, 6, 7 with posture, key and wallet rows, 10 completion |
 | Protected create | preflight committed separately; vault unit: 3, 5, 6, 7 insert, keys, posture, policies, 10 completion |
-| Claim reservation (independent deferred unit, bound to the personal tenant) | 3 target tenant KEY SHARE, 5 target authority, 7 source agent UPDATE then target agent INSERT, 9 lifecycle and freeze rows, 10 authorization. Resume: 3, 5, 9 lifecycle lease, no append. OPEN: see Known gaps for the cross-tenant source read |
+| Claim reservation (independent deferred unit, bound to the personal tenant) | 3 target tenant KEY SHARE, 5 target authority, 7 source agent UPDATE then target agent INSERT, 9 lifecycle and freeze rows, 10 authorization. Resume: 3, 5, 9 lifecycle lease, no append. OPEN: see S2b-1 for the cross-tenant source read |
 | Claim imports | vault unit: 3, 5, 6 sorted (both families), 7 target and source in ascending id order, 8 linked transactions of the source, keys, 9 lifecycle advance |
 | Claim adoption and retirement | 7 source agent, 8 its linked transactions, 9 lifecycle, policies and freeze, 7 source DELETE under the held row lock, 10 completion |
 | Key import (HTTP) | preflight committed separately; vault unit: 3, 5, 6, 7 required to exist with posture checked on the locked row, keys, 10 completion with `walletAddress` |
@@ -102,13 +102,29 @@ The agents table has no generation or version column, and no migration was added
 
 A consequence, stated plainly: if an agent is deleted and recreated under the same id between a caller's preflight and the unit, the write applies to the new row when that row passes the same authorization. That is the accepted retained-lock semantics, not incarnation pinning.
 
-### Known gaps
+### Known gaps (inside slice 2)
 
-- Cross-tenant pregenerated claim on the restricted role is NOT fixed. The claim route runs under the personal-tenant RLS binding and reads, updates, exports from, locks and finally deletes the source agent in `sourceTenantId`. The `agents`, key and wallet policies admit only the bound tenant, so on PostgreSQL with RLS active the source row is invisible and the claim returns 404. `develop` has the same binding and the same reads, so this predates the slice; PGlite has no RLS and hides it. Making it work needs either a source-tenant-bound transaction opened by the application on the strength of the claim token, or a definer wrapper. The first is an authorization-boundary decision and a two-transaction custody protocol; the second is forbidden in this slice. No change was made.
-- Tenant deletion names its members with an unlocked read. A member added in that window is detected by the revalidation and the deletion is refused with 409; it is not ordered. A member writer and the deletion are serialized by the account and owner-lifecycle advisories only for members that existed at the read.
-- Manual intent transitions and the member-removal preflight still use the eager audit wrapper on the request transaction. Their appends are the last lock the request takes, which the request-scope checker enforces, but they are not deferred units.
-- Enrollment (`routes/agent-enroll.ts`) appends its authorization stage audit with the eager wrapper and then mints. It runs without a tenant request transaction, so each append commits on its own and no chain lock is held across the mint; under a caller that did bind a request transaction it would be the old inversion.
+- Tenant deletion names its members with an unlocked read (`routes/platform.ts:2349`). A member added in that window is detected by the revalidation (`:2386`) and the deletion is refused with 409; it is not ordered. Member writers and the deletion are serialized by the account and owner-lifecycle advisories only for members that existed at the read.
+- Manual intent transitions (`routes/intents.ts`, `writeAttemptAudit`) and the member-removal preflight still use the eager audit wrapper on the request transaction. Their appends are the last lock the request takes, which the request-scope checker enforces, but they are not deferred units.
 - Writers outside this slice that append with the eager `writeAuditEvent` on a request and take no agent, custody or tenant-parent lock afterwards (signing freeze, key export, signing) are unchanged.
 - Real-PG schedules exist for intent vs admin, reservation vs deletion, mint vs deletion and the custody races. There is no real-PG schedule for member writer vs tenant deletion, for failed-provision retirement vs tenant deletion, or for rotate vs reservation; those are covered on PGlite under the request-scope checker only.
+
+## S2b: pre-existing defects deferred
+
+These predate slice 2 (`872ca57c` has the same code shape) and sit outside the changes slice 2 made. They do not block slice 2. Token mint, configured-account provisioning and the pregenerated batch were also pre-existing, but their fixes are already committed on this branch and are described in the sequences above, so they are not listed here.
+
+### S2b-1 Cross-tenant pregenerated claim is invisible under RLS (functional, not a lock inversion)
+
+- Where: `routes/user.ts:4422` (reservation unit bound to the personal tenant), source reads and writes at `:4476`, `:4509`, `:4602`, `:4769`, and the key export at `:4644`. On `872ca57c` the same reads run inside `withTenantAuditedTransaction(personalTenant, ...)` on a request that `userSessionAuth` binds to the session tenant (`routes/user.ts:1927` there), so the binding is identical. Slice 2 changed which transaction the reservation runs on, not which tenant it is bound to.
+- Conflict: the transaction carries `steward.tenant_id = personal-<user>`. The `agents` policy is `tenant_id = steward_rls.tenant_id()`, and the key and wallet tables derive from it. Every statement that names `tenant_id = sourceTenantId` therefore matches zero rows on the restricted role. The lifecycle table is the only one whose policy admits source OR target.
+- Repro on PostgreSQL with RLS active and the restricted app role: create tenant `A` with a pregenerated wallet and a claim token; authenticate a user whose personal tenant is `personal-<user>`; `POST /user/me/wallet/claim-pregenerated` with `tenantId: "A"`. Expected 201; actual 404 `Invalid or already claimed wallet token`, because the `claimable` select returns no row. PGlite has no RLS, which is why `pregenerated-wallet-claim-lifecycle.test.ts` passes with distinct tenants.
+- Why not fixed here: it needs either a source-tenant-bound transaction that the application opens on the strength of the claim token (an authorization-boundary decision, and a two-transaction custody protocol because one transaction cannot see both tenants' agents), or a definer wrapper (forbidden in this slice). Neither is privilege-neutral.
+
+### S2b-2 Enrollment appends before it mints
+
+- Where: `routes/agent-enroll.ts:218` (authorization stage audit, eager wrapper), `:234` (mint), `:250` (issuance stage audit).
+- Sequences: enrollment takes 10 (append), then 5 and 7 (the mint unit), then 10 again. Agent deletion takes 2, 5, 7, 8, 9, then 10.
+- Today the route is mounted without a tenant request transaction (`app.ts:338-339`), so each append commits on its own and no chain lock is held across the mint: the sequences do not overlap and there is no deadlock. It becomes the old mint inversion only if a request transaction is ever bound around it. Repro in that case: pause enrollment after `:218` on a request-bound transaction, start `DELETE /agents/:id` to the point it holds the agent row and requests the chain, release enrollment into the mint.
+- Fix when taken: pass the stage evidence into `createAgentTokenForExistingAgent` as `authorization` and `completion`, as the tenant and platform token routes now do.
 
 OpenAPI: the platform `DELETE /tenants/:id/agents/:agentId` route is not declared in the generated spec, so the new 403 `PROTECTED_AGENT_IMMUTABLE` refusal is documented here instead.
