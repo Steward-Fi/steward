@@ -4923,19 +4923,23 @@ user.post("/me/wallet/recovery/setup", async (c) => {
 
   try {
     const tenantId = await ensurePersonalTenant(userId, displayName);
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.recovery_setup.authorized",
-      resourceType: "wallet",
-      resourceId:
-        walletIndex.value === 0
-          ? `user-wallet-${userId}`
-          : `user-wallet-${userId}-${walletIndex.value}`,
-      metadata: { method: "bip39", strength: 256, walletIndex: walletIndex.value },
-    });
+    await commitPreflightAudit(
+      userAuditEvent(c, {
+        tenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "user.wallet.recovery_setup.authorized",
+        resourceType: "wallet",
+        resourceId:
+          walletIndex.value === 0
+            ? `user-wallet-${userId}`
+            : `user-wallet-${userId}-${walletIndex.value}`,
+        metadata: { method: "bip39", strength: 256, walletIndex: walletIndex.value },
+      }),
+      { authType: c.get("authType"), userId },
+    );
 
+    // Creation, defaults and the completion audit commit together (#966).
     const wallet = await provisionRecoverableUserWallet(
       vault,
       userId,
@@ -4943,17 +4947,20 @@ user.post("/me/wallet/recovery/setup", async (c) => {
       mnemonic,
       tenantId,
       walletIndex.value,
+      (tx, createdAgentId) =>
+        appendRequiredAuditOnTransaction(
+          tx,
+          userAuditEvent(c, {
+            tenantId,
+            actorType: "user",
+            actorId: userId,
+            action: "user.wallet.recovery_setup",
+            resourceType: "wallet",
+            resourceId: createdAgentId,
+            metadata: { method: "bip39", strength: 256, walletIndex: walletIndex.value },
+          }),
+        ),
     );
-
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.recovery_setup",
-      resourceType: "wallet",
-      resourceId: wallet.agentId,
-      metadata: { method: "bip39", strength: 256, walletIndex: wallet.walletIndex },
-    });
     dispatchWebhook(tenantId, wallet.agentId, "user.wallet_created", {
       userId,
       walletId: wallet.agentId,

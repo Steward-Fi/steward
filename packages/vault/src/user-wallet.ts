@@ -467,6 +467,7 @@ export async function provisionRecoverableUserWallet(
   mnemonic: string,
   tenantId?: string,
   walletIndex = 0,
+  withinUnit?: (tx: CustodyUnitTx, agentId: string) => Promise<void>,
 ): Promise<UserWalletResult> {
   if (!userId || userId.trim().length === 0) {
     throw new Error("userId is required");
@@ -489,9 +490,14 @@ export async function provisionRecoverableUserWallet(
       evmIndex: normalizedWalletIndex,
       solanaAccount: normalizedWalletIndex,
     },
+    {
+      // Defaults and completion evidence share the ordered creation unit (#966).
+      withinUnit: async (tx) => {
+        await applyUserWalletDefaults(userId, resolvedTenantId, normalizedWalletIndex, tx);
+        await withinUnit?.(tx, agentId);
+      },
+    },
   );
-
-  await applyUserWalletDefaults(userId, resolvedTenantId, normalizedWalletIndex);
 
   return {
     userId,
