@@ -1746,6 +1746,14 @@ async function lockIntentAgentAuthority(row: typeof intents.$inferSelect): Promi
   await intentAfterAuthorityLockForTests?.();
 }
 
+/** Barriers are process-global, so installing one is refused outside an
+ * explicit test runtime. Clearing (null) is always allowed. */
+function assertTestBarrierRuntime(hook: unknown): void {
+  if (hook !== null && process.env.NODE_ENV !== "test") {
+    throw new Error("Test barriers can only be installed when NODE_ENV is test");
+  }
+}
+
 let intentAfterAuthorityLockForTests: (() => Promise<void>) | null = null;
 let intentReservationAfterFenceForTests: (() => Promise<void>) | null = null;
 
@@ -1754,12 +1762,14 @@ let intentReservationAfterFenceForTests: (() => Promise<void>) | null = null;
  * The real-Postgres suite uses it to queue a production admin write behind
  * the executor's backend. */
 export function __setIntentAfterAuthorityLockForTests(hook: (() => Promise<void>) | null): void {
+  assertTestBarrierRuntime(hook);
   intentAfterAuthorityLockForTests = hook;
 }
 
 /** Test-only barrier inside the REAL reservation unit, while it holds the
  * tenant deletion fence and the agent key share and before the intent CAS. */
 export function __setIntentReservationAfterFenceForTests(hook: (() => Promise<void>) | null): void {
+  assertTestBarrierRuntime(hook);
   intentReservationAfterFenceForTests = hook;
 }
 
@@ -2689,6 +2699,16 @@ async function updateIntentStatus(
           );
         if (!finalized) return null;
 
+        // Webhook enqueue updates webhook config rows and inserts delivery
+        // rows (class 9); it precedes the final append on this same
+        // transaction so the audit chain is the last lock (#966).
+        await enqueueIntentSuccessWebhooksWithinTx(
+          tx,
+          tenantId,
+          finalized.agentId,
+          storedExecutionResult,
+          finalized,
+        );
         await appendRequiredAudit({
           tenantId,
           actorType: auditActorType(c),
@@ -2712,13 +2732,6 @@ async function updateIntentStatus(
           userAgent: c.req.header("user-agent") ?? null,
           requestId: c.get("requestId") ?? null,
         });
-        await enqueueIntentSuccessWebhooksWithinTx(
-          tx,
-          tenantId,
-          finalized.agentId,
-          storedExecutionResult,
-          finalized,
-        );
         return finalized;
       });
     } catch (error) {
@@ -2756,12 +2769,9 @@ async function updateIntentStatus(
     lifecycleStatus === "authorized"
       ? await payloadWithIntentAuthorizationBaseline(existing)
       : existing.payload;
-  await writeIntentAudit(c, `intent.${lifecycleStatus}.authorized`, existing.id, {
-    agentId: existing.agentId,
-    intentType: existing.intentType,
-    previousStatus: existing.status,
-    reason: reason ?? undefined,
-  });
+  // Guarded transition first, evidence after (#966): the intent row lock
+  // (class 9) precedes the audit chain, the same order as reservation.
+  noteRowLock(db, LockClass.childRows);
   const [row] = await db
     .update(intents)
     .set({
@@ -2794,6 +2804,14 @@ async function updateIntentStatus(
       ),
     )
     .returning();
+  // Attempt evidence is recorded whether or not the transition won.
+  const writeAttemptAudit = () =>
+    writeIntentAudit(c, `intent.${lifecycleStatus}.authorized`, existing.id, {
+      agentId: existing.agentId,
+      intentType: existing.intentType,
+      previousStatus: existing.status,
+      reason: reason ?? undefined,
+    });
   if (!row) {
     if (lifecycleStatus !== "expired") {
       const [expired] = await db
@@ -2814,6 +2832,7 @@ async function updateIntentStatus(
         )
         .returning();
       if (expired) {
+        await writeAttemptAudit();
         await writeIntentAudit(c, "intent.expired", expired.id, {
           agentId: expired.agentId,
           intentType: expired.intentType,
@@ -2825,9 +2844,11 @@ async function updateIntentStatus(
         );
       }
     }
+    await writeAttemptAudit();
     return c.json<ApiResponse>({ ok: false, error: "Intent lifecycle conflict" }, 409);
   }
 
+  await writeAttemptAudit();
   await writeIntentAudit(c, `intent.${lifecycleStatus}`, row.id, {
     agentId: row.agentId,
     intentType: row.intentType,
