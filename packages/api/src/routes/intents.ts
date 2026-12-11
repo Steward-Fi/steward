@@ -2702,6 +2702,7 @@ async function updateIntentStatus(
         // Webhook enqueue updates webhook config rows and inserts delivery
         // rows (class 9); it precedes the final append on this same
         // transaction so the audit chain is the last lock (#966).
+        noteRowLock(tx, LockClass.childRows);
         await enqueueIntentSuccessWebhooksWithinTx(
           tx,
           tenantId,
