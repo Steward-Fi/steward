@@ -371,6 +371,53 @@ describe("Protected Signer API lifecycle", () => {
     expect(((await quorumRes.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
   });
 
+  it("refuses an admin rule write on the locked protected row when the route precheck is stale (#966)", async () => {
+    const db = getDb();
+    // Simulate protection landing between the unlocked route precheck and the
+    // canonical lock: the precheck passes, the locked-row check must refuse.
+    const guardModule = await import("../middleware/protected-agent");
+    const precheck = spyOn(guardModule, "rejectIfProtectedAgent").mockResolvedValue(null);
+    const beforePolicies = await db
+      .select({ id: policies.id })
+      .from(policies)
+      .where(eq(policies.agentId, protectedAgentId));
+    const ruleId = `locked-refusal-${unique}`;
+    try {
+      const res = await app.request(`/agents/${protectedAgentId}/policies/rules`, {
+        method: "POST",
+        headers: authedHeaders(officer1Token),
+        body: JSON.stringify({
+          id: ruleId,
+          type: "allowed-chains",
+          enabled: true,
+          config: { chains: ["eip155:8453"] },
+        }),
+      });
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+    } finally {
+      precheck.mockRestore();
+    }
+    expect(
+      await db
+        .select({ id: policies.id })
+        .from(policies)
+        .where(eq(policies.agentId, protectedAgentId)),
+    ).toEqual(beforePolicies);
+    expect(
+      await db
+        .select({ id: auditEvents.id })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.tenantId, TEST_TENANT),
+            eq(auditEvents.resourceId, protectedAgentId),
+            eq(auditEvents.action, "agent.policy_rule.create"),
+          ),
+        ),
+    ).toHaveLength(0);
+  });
+
   it("rejects unpinned chains and mismatched admin targets on POST /vault/:agentId/sign", async () => {
     const unpinnedRes = await app.request(`/vault/${protectedAgentId}/sign`, {
       method: "POST",
