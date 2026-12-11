@@ -63,6 +63,7 @@ import {
   readTenantGasSponsorshipConfig,
 } from "../services/gas-sponsorship";
 import { getPolicyRulesValidationError } from "../services/policy-validation";
+import { applyProtectedAgentPosture } from "../services/protected-agent-creation";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { createSignerCredentialHash } from "../services/signer-credentials";
 import { redactWalletMetadataSecrets } from "../services/wallet-metadata";
@@ -1176,14 +1177,7 @@ agentRoutes.post("/protected", async (c) => {
 
     try {
       await db.transaction(async (tx) => {
-        await tx
-          .update(agents)
-          .set({
-            isProtected: true,
-            protectedConfig: validated.config,
-            updatedAt: new Date(),
-          })
-          .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
+        await applyProtectedAgentPosture(tx, tenantId, agentId, validated.config);
 
         const pinnedChains = Object.keys(validated.config.pinnedAdminByChain).map(
           (chainId) => `eip155:${chainId}`,

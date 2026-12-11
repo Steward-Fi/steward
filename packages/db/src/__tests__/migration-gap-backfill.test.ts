@@ -48,6 +48,7 @@ describe("merged migration gap backfill", () => {
       "0127_application_principals",
       "0128_safe_orchestrator",
       "0129_delegation_chains",
+      "0130_personal_tenant_protected_agent_guard",
     ]);
   });
 });

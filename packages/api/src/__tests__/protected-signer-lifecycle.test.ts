@@ -1,8 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { signAccessToken } from "@stwd/auth";
 import {
+  agents,
+  agentWallets,
   approvalQueue,
+  auditEvents,
+  encryptedChainKeys,
+  encryptedKeys,
   getDb,
+  policies,
   runMigrations,
   tenants,
   transactions,
@@ -10,7 +16,7 @@ import {
   userTenants,
 } from "@stwd/db";
 import { GovernedVault, Vault } from "@stwd/vault";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   cleanupAgentBehaviorTestDatabase,
   setupAgentBehaviorTestDatabase,
@@ -192,6 +198,50 @@ describe("Protected Signer API lifecycle", () => {
     const invalidJson = (await invalidRes.json()) as { ok: boolean; code?: string };
     expect(invalidJson.ok).toBe(false);
     expect(invalidJson.code).toBe("PROTECTED_CONFIG_INVALID");
+  });
+
+  it("fails creation and removes the pending agent and keys when no row gains protection", async () => {
+    const db = getDb();
+    const id = `skipped-${unique}`;
+    const trigger = sql.identifier(`skip_protection_${unique.replaceAll("-", "")}`);
+    // A row trigger returning NULL makes UPDATE ... RETURNING report zero rows
+    // without removing the ordinary agent or any of its key material.
+    await db.execute(
+      sql`CREATE FUNCTION ${trigger}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'`,
+    );
+    try {
+      await db.execute(sql`CREATE TRIGGER ${trigger} BEFORE UPDATE OF is_protected ON agents
+        FOR EACH ROW WHEN (NEW.is_protected AND OLD.id = ${sql.raw(`'${id}'`)}) EXECUTE FUNCTION ${trigger}()`);
+      const res = await app.request("/agents/protected", {
+        method: "POST",
+        headers: authedHeaders(officer1Token),
+        body: JSON.stringify({
+          id,
+          name: "Skipped protection",
+          pinnedAdminByChain: { "8453": PINNED_ADMIN_BASE },
+          officerUserIds: [OFFICER_1_ID, OFFICER_2_ID],
+          requiredApprovals: 2,
+        }),
+      });
+      expect(res.status).toBe(400);
+      expect((await res.json()) as { ok: boolean }).toMatchObject({ ok: false });
+      expect(await db.select({ id: agents.id }).from(agents).where(eq(agents.id, id))).toHaveLength(
+        0,
+      );
+      for (const table of [encryptedKeys, encryptedChainKeys, agentWallets, policies] as const) {
+        expect(
+          await db.select({ agentId: table.agentId }).from(table).where(eq(table.agentId, id)),
+        ).toHaveLength(0);
+      }
+      const events = await db
+        .select({ action: auditEvents.action })
+        .from(auditEvents)
+        .where(and(eq(auditEvents.tenantId, TEST_TENANT), eq(auditEvents.resourceId, id)));
+      expect(events).toEqual([{ action: "agent.protected.create.authorized" }]);
+    } finally {
+      await db.execute(sql`DROP TRIGGER IF EXISTS ${trigger} ON agents`);
+      await db.execute(sql`DROP FUNCTION ${trigger}()`);
+    }
   });
 
   it("creates a 2-of-3 protected signer via POST /agents/protected and exposes posture on GET", async () => {
