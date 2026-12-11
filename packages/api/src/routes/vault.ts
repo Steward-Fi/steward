@@ -78,7 +78,6 @@ import {
   resolveSolanaLookupTables,
   SolanaBroadcastNotSubmittedError,
   SolanaRecoveryOwnershipLostError,
-  sameAgentRowVersion,
   type UnpackedUserOperationFields,
 } from "@stwd/vault";
 import { and, desc, eq, inArray, type SQL, sql } from "drizzle-orm";
@@ -13124,6 +13123,24 @@ vaultRoutes.get("/:agentId/addresses", async (c) => {
 
 // ─── Key Import ───────────────────────────────────────────────────────────────
 
+const ENCRYPTED_IMPORT_PENDING_GENERATION_CODE = "ENCRYPTED_IMPORT_PENDING_GENERATION" as const;
+
+/**
+ * The two-request encrypted import (init issues a session, submit consumes
+ * it) must refuse an agent replaced between the two requests. The only
+ * binding available without a schema change is the PostgreSQL row version
+ * (xmin), which review rejected as an incarnation id. Until a
+ * database-assigned generation exists, submit is refused.
+ *
+ * The override exists so the flow's own tests keep running and so it can be
+ * exercised outside production. It is NEVER honored when NODE_ENV is
+ * production, whatever its value.
+ */
+function interimEncryptedVaultImportEnabled(): boolean {
+  if (process.env.NODE_ENV === "production") return false;
+  return process.env.STEWARD_ALLOW_INTERIM_ENCRYPTED_VAULT_IMPORT === "true";
+}
+
 function encryptedImportDisabledResponse(c: Context<{ Variables: AppVariables }>): Response | null {
   if (allowPrivateKeyImport() && allowVaultPrivateKeyImport()) return null;
   return c.json<ApiResponse>(
@@ -13253,6 +13270,21 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
   const accessError = await requireEncryptedImportAccess(c, tenantId, agentId);
   if (accessError) return accessError;
 
+  // Fail closed before ANY mutation (#966): no session is consumed, no audit
+  // is written, no key is touched. This also refuses every outstanding
+  // session, whatever it carries.
+  if (!interimEncryptedVaultImportEnabled()) {
+    return c.json<ApiResponse & { code: typeof ENCRYPTED_IMPORT_PENDING_GENERATION_CODE }>(
+      {
+        ok: false,
+        code: ENCRYPTED_IMPORT_PENDING_GENERATION_CODE,
+        error:
+          "Encrypted import is temporarily disabled pending generation binding; use plaintext import (POST /vault/:agentId/import)",
+      },
+      409,
+    );
+  }
+
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
@@ -13316,13 +13348,14 @@ vaultRoutes.post("/:agentId/import/submit", async (c) => {
     // completion audit share the vault's ordered unit, and the import is
     // existing-only for the generation this request authorized (#966).
     const result = await vault.importKey(tenantId, agentId, privateKey, session.chain, {
-      // Existing-only (#966): the authoritative check runs on the row the
-      // vault locks and keeps locked through the write. It must be the exact
-      // row version the import session was issued for at init; a missing,
-      // replaced or modified agent is a conflict, never a write.
+      // Reachable only with the non-production interim override (see
+      // interimEncryptedVaultImportEnabled). The session's row version is an
+      // xmin value, which is NOT an incarnation id; the comparison on the
+      // locked row is best-effort until a database-assigned generation exists.
       expectedGeneration: {
         kind: "existing",
-        authorize: sameAgentRowVersion(session.agentVersion),
+        authorize: lockedRowIsAuthoritative(),
+        sessionRowVersion: session.agentVersion,
       },
       withinUnit: (tx, outcome) =>
         appendRequiredAuditOnTransaction(tx, {
