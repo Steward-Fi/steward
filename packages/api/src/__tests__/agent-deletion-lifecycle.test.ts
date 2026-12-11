@@ -580,6 +580,85 @@ describe("agent deletion upstream credential boundary", () => {
     }
   });
 
+  it("deletes a plugin-populated tenant: linked transactions are locked before capability cleanup (#966)", async () => {
+    const tenantId = `plugin-populated-${crypto.randomUUID()}`;
+    const agentId = `plugin-populated-agent-${crypto.randomUUID()}`;
+    await getDb()
+      .insert(tenants)
+      .values({ id: tenantId, name: tenantId, apiKeyHash: `hash-${tenantId}` });
+    await getDb().insert(agents).values({
+      id: agentId,
+      tenantId,
+      name: agentId,
+      walletAddress: "0x1234567890123456789012345678901234567890",
+    });
+    await getDb()
+      .insert(transactions)
+      .values({
+        id: `tx-${agentId}`.slice(0, 64),
+        agentId,
+        status: "confirmed",
+        toAddress: "0x1234567890123456789012345678901234567890",
+        value: "0",
+        chainId: 8453,
+      });
+    const capabilityId = crypto.randomUUID();
+    const routeId = crypto.randomUUID();
+    await getDb()
+      .insert(capabilities)
+      .values({
+        id: capabilityId,
+        tenantId,
+        name: `capability-${capabilityId}`,
+        secretId: crypto.randomUUID(),
+        host: "api.example.test",
+        pathPattern: "/v1/*",
+        method: "POST",
+        injectKey: "Authorization",
+      });
+    await getDb().insert(secretRoutes).values({
+      id: routeId,
+      tenantId,
+      agentId,
+      secretId: crypto.randomUUID(),
+      hostPattern: "api.example.test",
+      pathPattern: "/v1/*",
+      method: "POST",
+      injectAs: "header",
+      injectKey: "Authorization",
+    });
+    await getDb().insert(capabilityGrants).values({
+      id: crypto.randomUUID(),
+      tenantId,
+      agentId,
+      capabilityId,
+      secretRouteId: routeId,
+      status: "active",
+    });
+    // The request-scope checker is active on the platform router: capability
+    // rows (class 9) locked before linked transactions (class 8) would throw.
+    const response = await platformTenantDelete(tenantId);
+    expect(response.status).toBe(200);
+    expect(await getDb().select().from(tenants).where(eq(tenants.id, tenantId))).toHaveLength(0);
+    expect(
+      await getDb().select().from(capabilities).where(eq(capabilities.tenantId, tenantId)),
+    ).toHaveLength(0);
+    expect(
+      await getDb().select().from(capabilityGrants).where(eq(capabilityGrants.tenantId, tenantId)),
+    ).toHaveLength(0);
+    expect(
+      await getDb().select().from(transactions).where(eq(transactions.agentId, agentId)),
+    ).toHaveLength(0);
+    const [deletion] = await getDb()
+      .select({ metadata: auditEvents.metadata })
+      .from(auditEvents)
+      .where(and(eq(auditEvents.tenantId, tenantId), eq(auditEvents.action, "tenant.delete")));
+    expect(
+      (deletion?.metadata as { capabilityCleanup?: { capabilitiesRemoved?: number } } | null)
+        ?.capabilityCleanup?.capabilitiesRemoved,
+    ).toBe(1);
+  });
+
   it("blocks tenant deletion on approved execution before revocation or deletion audit", async () => {
     const tenantId = `approved-tenant-deletion-${crypto.randomUUID()}`;
     const agentId = `approved-delete-${crypto.randomUUID()}`;

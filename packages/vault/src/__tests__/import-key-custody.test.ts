@@ -13,6 +13,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Keypair } from "@solana/web3.js";
 import {
+  agents,
   agentWallets,
   and,
   encryptedChainKeys,
@@ -341,6 +342,80 @@ describe("Vault.importKey custody hardening", () => {
       }),
     ).rejects.toThrow(/legacy server-managed key/);
     expect(provider.registrationCalls).toBe(0);
+  });
+
+  test("existing-only import authorizes the CURRENT row: a replacement with identical exposed fields is not mistaken for the original (#966)", async () => {
+    const agentId = "identical-replacement-agent";
+    const key = generatePrivateKey();
+    const original = await vault.importKey(TENANT_ID, agentId, key, "evm");
+    const [before] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+    // Replace the agent with a row that reproduces every exposed field: the
+    // same supplied key material (same address), the same createdAt
+    // millisecond and the same platform binding. Only its owner differs.
+    await getDb().delete(agents).where(eq(agents.id, agentId));
+    const replacement = await vault.importKey(TENANT_ID, agentId, key, "evm");
+    const replacementOwner = "00000000-0000-4000-8000-0000000000aa";
+    await getDb()
+      .update(agents)
+      .set({ createdAt: before.createdAt, ownerUserId: replacementOwner })
+      .where(eq(agents.id, agentId));
+    const [current] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+    expect(replacement.walletAddress).toBe(original.walletAddress);
+    expect(current.createdAt.getTime()).toBe(before.createdAt.getTime());
+    expect(current.walletAddress).toBe(before.walletAddress);
+    expect(current.platformId).toBe(before.platformId);
+    const keysBefore = await getDb()
+      .select()
+      .from(encryptedChainKeys)
+      .where(eq(encryptedChainKeys.agentId, agentId));
+
+    // The caller authorized an import into an agent with no owner. That is
+    // decided on the row locked now, so the identical-looking replacement is
+    // refused and nothing is written.
+    const seen: Array<string | null> = [];
+    await expect(
+      vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
+        expectedGeneration: {
+          kind: "existing",
+          authorize: (locked) => {
+            seen.push(locked.ownerUserId);
+            if (locked.ownerUserId !== null) throw new Error("not the authorized agent");
+          },
+        },
+      }),
+    ).rejects.toThrow("not the authorized agent");
+    expect(seen).toEqual([replacementOwner]);
+    expect(
+      await getDb()
+        .select()
+        .from(encryptedChainKeys)
+        .where(eq(encryptedChainKeys.agentId, agentId)),
+    ).toEqual(keysBefore);
+    expect((await getDb().select().from(agents).where(eq(agents.id, agentId)))[0]).toEqual(current);
+
+    // A missing row is a conflict, never a create; an authorized current row
+    // is written.
+    await expect(
+      vault.importKey(TENANT_ID, "identical-replacement-missing", generatePrivateKey(), "evm", {
+        expectedGeneration: { kind: "existing" },
+      }),
+    ).rejects.toThrow("Agent changed concurrently");
+    const accepted = await vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
+      expectedGeneration: {
+        kind: "existing",
+        authorize: (locked) => {
+          if (locked.ownerUserId !== replacementOwner) throw new Error("not the authorized agent");
+        },
+      },
+    });
+    expect(accepted.walletAddress).not.toBe(original.walletAddress);
+  });
+
+  test("non-EVM addresses are never case-folded when authorizing a restore (#966)", () => {
+    const source = readFileSync(join(import.meta.dir, "..", "vault.ts"), "utf8");
+    expect(source).not.toContain("sameAgentIncarnation");
+    expect(source).not.toContain("solanaAddress.toLowerCase()");
+    expect(source).toContain("solanaWallet.address !== material.solanaAddress");
   });
 
   // Structural guard (PGlite serializes transactions, so the lock itself is

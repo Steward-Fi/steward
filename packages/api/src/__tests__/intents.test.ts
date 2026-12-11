@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { readFileSync } from "node:fs";
 
 setDefaultTimeout(30000);
 
@@ -15,6 +16,8 @@ import {
   transactions,
   users,
   userTenants,
+  webhookConfigs,
+  webhookDeliveries,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { eq } from "drizzle-orm";
@@ -677,6 +680,137 @@ describe("generic intents API", () => {
           .where(eq(auditEvents.resourceId, intentId))
       ).map((row) => row.action),
     ).not.toContain("intent.execution.checkpointed");
+  });
+
+  it("finalizes with a webhook subscription present: delivery enqueued before the final audit (#966)", async () => {
+    const [config] = await getDb()
+      .insert(webhookConfigs)
+      .values({
+        tenantId: TENANT_ID,
+        url: "https://hooks.example.test/intents",
+        secret: "intent-webhook-signing-secret-with-enough-entropy",
+        events: [],
+      })
+      .returning({ id: webhookConfigs.id });
+    try {
+      const created = await adminApp.request("/intents", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          intentType: "wallet_update",
+          agentId: AGENT_ID,
+          payload: { displayName: "Treasury With Webhook" },
+        }),
+      });
+      expect(created.status).toBe(201);
+      const intentId = ((await created.json()) as { data: { id: string } }).data.id;
+      const post = (app: typeof adminApp, action: string) =>
+        app.request(`/intents/${intentId}/${action}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        });
+      expect((await post(otherAdminApp, "authorize")).status).toBe(200);
+      // The request-scope checker is active on this router: a delivery row
+      // lock requested after the final append would fail the request.
+      expect((await post(otherAdminApp, "execute")).status).toBe(200);
+      const deliveries = await getDb()
+        .select({ eventType: webhookDeliveries.eventType })
+        .from(webhookDeliveries)
+        .where(eq(webhookDeliveries.webhookConfigId, config.id));
+      expect(deliveries.map((row) => row.eventType)).toContain("intent.executed");
+      const actions = (
+        await getDb()
+          .select({ action: auditEvents.action })
+          .from(auditEvents)
+          .where(eq(auditEvents.resourceId, intentId))
+      ).map((row) => row.action);
+      expect(actions).toContain("intent.executed");
+    } finally {
+      await getDb()
+        .delete(webhookDeliveries)
+        .where(eq(webhookDeliveries.webhookConfigId, config.id));
+      await getDb().delete(webhookConfigs).where(eq(webhookConfigs.id, config.id));
+    }
+    // Source order: enqueue, then the final append, inside the finalize unit;
+    // manual transitions run the guarded UPDATE before any lifecycle audit.
+    const source = readFileSync(new URL("../routes/intents.ts", import.meta.url), "utf8");
+    const finalize = source.slice(
+      source.lastIndexOf("await enqueueIntentSuccessWebhooksWithinTx("),
+    );
+    expect(finalize.indexOf('action: "intent.executed"')).toBeGreaterThan(0);
+    const manual = source.slice(source.indexOf("const lifecycleStatus = status as"));
+    const guardedUpdate = manual.indexOf(".update(intents)");
+    expect(guardedUpdate).toBeGreaterThan(0);
+    expect(
+      manual.indexOf("writeIntentAudit(c, `intent.${lifecycleStatus}.authorized`"),
+    ).toBeGreaterThan(guardedUpdate);
+  });
+
+  it("manual transition updates exactly the addressed intent, then records attempt and completion evidence (#966)", async () => {
+    const bystander = await createReviewIntent("manual-order-bystander");
+    const intentId = await createReviewIntent("manual-order");
+    const cancel = () =>
+      adminApp.request(`/intents/${intentId}/cancel`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reason: "ordered evidence" }),
+      });
+    const firstCancel = await cancel();
+    expect(firstCancel.status).toBe(200);
+    // The guarded transition touches exactly the addressed intent: a second
+    // pending intent with a future expiry is not swept along with it.
+    expect(((await firstCancel.json()) as { data: { id: string } }).data.id).toBe(intentId);
+    const [bystanderRow] = await getDb().select().from(intents).where(eq(intents.id, bystander));
+    expect(bystanderRow?.status).toBe("pending");
+    expect((await cancel()).status).toBe(409);
+    const actions = (
+      await getDb()
+        .select({ action: auditEvents.action, seq: auditEvents.seq })
+        .from(auditEvents)
+        .where(eq(auditEvents.resourceId, intentId))
+    )
+      .sort((left, right) => Number(left.seq) - Number(right.seq))
+      .map((row) => row.action)
+      .filter((action) => action.startsWith("intent.canceled"));
+    // Evidence follows the guarded UPDATE. The repeat is refused by the
+    // status precheck before any transition, so it adds nothing.
+    expect(actions).toEqual(["intent.canceled.authorized", "intent.canceled"]);
+  });
+
+  it("refuses to install execution barriers outside an explicit test runtime (#966)", async () => {
+    const { __setIntentAfterAuthorityLockForTests, __setIntentReservationAfterFenceForTests } =
+      await import("../routes/intents");
+    const { __setAgentTokenMintUnderLockForTests } = await import("../services/context");
+    const previous = process.env.NODE_ENV;
+    try {
+      for (const value of [undefined, "", "development", "staging", "production"]) {
+        if (value === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = value;
+        for (const install of [
+          __setIntentAfterAuthorityLockForTests,
+          __setIntentReservationAfterFenceForTests,
+          __setAgentTokenMintUnderLockForTests,
+        ]) {
+          expect(() => install(async () => {})).toThrow(
+            "Test barriers can only be installed when NODE_ENV is test",
+          );
+          // Clearing is always allowed.
+          install(null);
+        }
+      }
+    } finally {
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
+    process.env.NODE_ENV = "test";
+    try {
+      __setIntentAfterAuthorityLockForTests(async () => {});
+    } finally {
+      __setIntentAfterAuthorityLockForTests(null);
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
   });
 
   it("executes typed policy and quorum mutation intents", async () => {

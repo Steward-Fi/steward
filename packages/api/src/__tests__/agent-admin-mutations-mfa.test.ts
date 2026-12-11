@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
 import { revocationStore } from "@stwd/auth";
 import {
   __resetAuditHmacKeyCacheForTests,
@@ -223,6 +223,204 @@ describe("agent admin mutations require human session + MFA (SEC-209)", () => {
     const app = await makeApp("member");
     const res = await app.request(`/agents/${AGENT_ID}`, { method: "DELETE" });
     expect(res.status).toBe(403);
+  });
+
+  it("mints inside the ordered agent-row unit: evidence last, and a failed completion audit withholds the token (#966)", async () => {
+    const app = await makeApp("admin");
+    // A dedicated agent keeps this test's evidence apart from the shared one.
+    const mintAgentId = `agent-admin-mint-${Date.now()}`;
+    await getDb().insert(agents).values({
+      id: mintAgentId,
+      tenantId: TENANT_ID,
+      name: "Ordered mint agent",
+      walletAddress: "0x00000000000000000000000000000000000000c1",
+    });
+    const mint = () =>
+      app.request(`/agents/${mintAgentId}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ expiresIn: "1h" }),
+      });
+    const tokenAudits = async () =>
+      (
+        await getDb()
+          .select({ action: auditEvents.action, seq: auditEvents.seq })
+          .from(auditEvents)
+          .where(and(eq(auditEvents.tenantId, TENANT_ID), eq(auditEvents.resourceId, mintAgentId)))
+      )
+        .sort((left, right) => Number(left.seq) - Number(right.seq))
+        .map((row) => row.action)
+        .filter((action) => action.startsWith("agent.token.create"));
+    const before = await tokenAudits();
+    // The request-scope checker is active on this router: the old shape
+    // (append, then agent FOR UPDATE) would fail this request.
+    const minted = await mint();
+    expect(minted.status).toBe(200);
+    expect(((await minted.json()) as { data: { token: string } }).data.token).toBeTruthy();
+    expect((await tokenAudits()).slice(before.length)).toEqual([
+      "agent.token.create.authorized",
+      "agent.token.create",
+    ]);
+
+    const suffix = `${AUDIT_TRIGGER_SUFFIX}_mint`;
+    await getDb().execute(
+      sql.raw(`
+      CREATE OR REPLACE FUNCTION fail_agent_token_audit_${suffix}()
+      RETURNS trigger AS $$
+      BEGIN
+        IF NEW.tenant_id = '${TENANT_ID}' AND NEW.action = 'agent.token.create' THEN
+          RAISE EXCEPTION 'token completion audit unavailable';
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql
+      `),
+    );
+    await getDb().execute(
+      sql.raw(`
+      CREATE TRIGGER agent_token_audit_failure_${suffix}
+      BEFORE INSERT ON audit_events
+      FOR EACH ROW EXECUTE FUNCTION fail_agent_token_audit_${suffix}()
+      `),
+    );
+    const settled = await tokenAudits();
+    try {
+      const refused = await mint();
+      expect(refused.status).toBe(500);
+      const text = await refused.text();
+      expect(text).not.toContain("eyJ");
+      expect(text).not.toContain("token completion audit unavailable");
+      // One unit: the queued authorization rolled back with the completion.
+      expect(await tokenAudits()).toEqual(settled);
+    } finally {
+      await getDb().execute(
+        sql.raw(`DROP TRIGGER IF EXISTS agent_token_audit_failure_${suffix} ON audit_events`),
+      );
+      await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS fail_agent_token_audit_${suffix}()`));
+    }
+    // A missing agent mints nothing.
+    const { createAgentTokenForExistingAgent } = await import("../services/context");
+    expect(await createAgentTokenForExistingAgent("no-such-agent", TENANT_ID, "1h")).toBeNull();
+    await getDb().delete(agents).where(eq(agents.id, mintAgentId));
+  });
+
+  it("rotate rechecks the claimed marker on the locked row: a reservation that lands after the unlocked read wins (#966)", async () => {
+    const app = await makeApp("admin");
+    const walletId = `pregenerated-rotate-${Date.now()}`;
+    const original = "pregenerated:originalhash";
+    await getDb().insert(agents).values({
+      id: walletId,
+      tenantId: TENANT_ID,
+      name: "Pregenerated rotate target",
+      walletAddress: "0x00000000000000000000000000000000000000b1",
+      walletType: "pregenerated_user",
+      platformId: original,
+    });
+    const rotate = () =>
+      app.request(`/agents/pregenerated/${walletId}/claim-token/rotate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+    // The route generates its new token (crypto.randomUUID) after the
+    // unlocked claimed-marker read and before its ordered unit. Land the
+    // claim reservation's marker exactly there: the write is queued ahead of
+    // the unit's first statement.
+    const realRandomUuid = crypto.randomUUID.bind(crypto);
+    let landed: Promise<unknown> | undefined;
+    const interleave = spyOn(crypto, "randomUUID").mockImplementation(() => {
+      landed ??= getDb()
+        .update(agents)
+        .set({ platformId: "claimed:originalhash" })
+        .where(eq(agents.id, walletId))
+        .then(() => undefined);
+      return realRandomUuid();
+    });
+    let raced: Response;
+    try {
+      raced = await rotate();
+      await landed;
+    } finally {
+      interleave.mockRestore();
+    }
+    // The unlocked read saw an unclaimed wallet; only the recheck on the
+    // locked row can refuse, and the reservation's marker must survive.
+    expect(landed).toBeDefined();
+    expect(raced.status).toBe(409);
+    expect(((await raced.json()) as { error?: string }).error).toBe(
+      "Pregenerated wallet is already claimed",
+    );
+    expect(
+      (
+        await getDb()
+          .select({ platformId: agents.platformId })
+          .from(agents)
+          .where(eq(agents.id, walletId))
+      )[0]?.platformId,
+    ).toBe("claimed:originalhash");
+    const rotateAudits = (
+      await getDb()
+        .select({ action: auditEvents.action })
+        .from(auditEvents)
+        .where(and(eq(auditEvents.tenantId, TENANT_ID), eq(auditEvents.resourceId, walletId)))
+    ).map((row) => row.action);
+    expect(rotateAudits).toEqual(["agent.pregenerated_user_wallet.claim_token.rotate.authorized"]);
+    // And an unclaimed wallet rotates.
+    await getDb().update(agents).set({ platformId: original }).where(eq(agents.id, walletId));
+    const rotated = await rotate();
+    expect(rotated.status).toBe(200);
+    const [finalRow] = await getDb()
+      .select({ platformId: agents.platformId })
+      .from(agents)
+      .where(eq(agents.id, walletId));
+    expect(finalRow?.platformId?.startsWith("pregenerated:")).toBe(true);
+    expect(finalRow?.platformId).not.toBe(original);
+    await getDb().delete(agents).where(eq(agents.id, walletId));
+  });
+
+  it("returns recoverable partial success when a later pregenerated wallet fails (#966)", async () => {
+    const app = await makeApp("admin");
+    const { Vault } = await import("@stwd/vault");
+    const originalCreateAgent = Vault.prototype.createAgent;
+    let calls = 0;
+    Vault.prototype.createAgent = async function (...args) {
+      calls += 1;
+      if (calls === 2) throw new Error("injected second wallet failure");
+      return originalCreateAgent.apply(this, args);
+    };
+    let response: Response;
+    try {
+      response = await app.request("/agents/pregenerated", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ count: 3, namePrefix: "Partial batch" }),
+      });
+    } finally {
+      Vault.prototype.createAgent = originalCreateAgent;
+    }
+    expect(response.status).toBe(207);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    const body = (await response.json()) as {
+      ok: boolean;
+      error: string;
+      data: {
+        partial: boolean;
+        requested: number;
+        created: number;
+        wallets: Array<{ agent: { id: string }; claimToken: string }>;
+      };
+    };
+    expect(body.ok).toBe(false);
+    expect(body.data).toMatchObject({ partial: true, requested: 3, created: 1 });
+    expect(body.data.wallets).toHaveLength(1);
+    expect(body.data.wallets[0].claimToken.startsWith("stwd_claim_")).toBe(true);
+    // Exactly the returned wallet persists; the failed item left nothing.
+    const persisted = await getDb()
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.walletType, "pregenerated_user")));
+    expect(persisted.map((row) => row.id)).toEqual([body.data.wallets[0].agent.id]);
+    await getDb().delete(agents).where(eq(agents.id, body.data.wallets[0].agent.id));
   });
 
   it("allows the explicit api-key opt-in (documented fully-root escape hatch)", async () => {
