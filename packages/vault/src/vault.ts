@@ -12,6 +12,7 @@ import {
   LockClass,
   lockAgentAuthorities,
   lockCustodyTuples,
+  markLockOrderSavepoint,
   noteRowLock,
   policies,
   rowLockKey,
@@ -740,34 +741,91 @@ async function acquireCustodySigningConnectionSlot(): Promise<() => void> {
  */
 type VaultDb = ReturnType<typeof getDb>;
 
-/** Caller-authorized agent generation for an existing-only custody write. */
-export interface ExpectedAgentGeneration {
+/**
+ * Identity of one agent incarnation, read from the row. The agents table has
+ * no generation column, so the incarnation is the creation instant together
+ * with the custody identity written at creation (the wallet address derived
+ * from the key material) and the platform binding. A deleted and recreated
+ * agent draws fresh key material, so it cannot present the same tuple even
+ * when both rows were created within one millisecond.
+ */
+export interface AgentIncarnation {
   createdAt: Date;
+  walletAddress: string;
+  platformId: string | null;
 }
+
+export function agentIncarnationOf(row: {
+  createdAt: Date;
+  walletAddress: string;
+  platformId?: string | null;
+}): AgentIncarnation {
+  return {
+    createdAt: row.createdAt,
+    walletAddress: row.walletAddress,
+    platformId: row.platformId ?? null,
+  };
+}
+
+function sameAgentIncarnation(
+  locked: { createdAt: Date; walletAddress: string; platformId: string | null },
+  expected: AgentIncarnation,
+): boolean {
+  return (
+    locked.createdAt.getTime() === expected.createdAt.getTime() &&
+    locked.walletAddress.toLowerCase() === expected.walletAddress.toLowerCase() &&
+    (locked.platformId ?? null) === (expected.platformId ?? null)
+  );
+}
+
+/**
+ * What the caller authorized, verified on the row locked FOR UPDATE and held
+ * to the end of the unit:
+ *  - `existing`: the locked row must be exactly this incarnation; a missing
+ *    or replaced row is a conflict, never a create.
+ *  - `absent`: the caller authorized a creation; if a row has appeared the
+ *    write is refused instead of overwriting it.
+ * Omitting the expectation is the unrestricted upsert of internal callers.
+ */
+export type ExpectedAgentGeneration =
+  | { kind: "existing"; incarnation: AgentIncarnation }
+  | { kind: "absent" };
 
 /** Transaction handle of a vault custody unit (a drizzle transaction). */
 export type CustodyUnitTx = Parameters<Parameters<VaultDb["transaction"]>[0]>[0];
 
+/** What the unit's key mutation did, handed to `withinUnit` so completion
+ * evidence records the result, not the request. */
+export interface CustodyUnitOutcome {
+  walletAddress: string;
+  /** True when the unit inserted the agent row. */
+  created: boolean;
+  /** Mnemonic restore only: an existing wallet was restored in place. */
+  restoredExisting?: boolean;
+}
+
 /** Hooks a caller runs inside the vault's ordered custody unit. */
 export interface CustodyUnitOptions {
-  /** Existing-only: the locked row must be this generation, else conflict. */
+  /** See `ExpectedAgentGeneration`. */
   expectedGeneration?: ExpectedAgentGeneration;
   /** Further venue-less families this caller will write later in the same
    * outer transaction; their custody tuples are locked now, in sorted order. */
   alsoLockFamilies?: Array<"evm" | "solana">;
   /** Other agent rows this outer transaction will change later; locked FOR
-   * UPDATE with the target row (class 7), before any child row. */
+   * UPDATE together with the target row, the complete set in ascending id
+   * order (class 7), before any child row. */
   alsoLockAgents?: Array<{ tenantId: string; agentId: string }>;
   /** Runs after the key mutation on the same transaction, before commit, so
    * defaults and completion evidence share one rollback boundary. */
-  withinUnit?: (tx: CustodyUnitTx) => Promise<void>;
+  withinUnit?: (tx: CustodyUnitTx, outcome: CustodyUnitOutcome) => Promise<void>;
 }
 
 /**
  * Canonical custody order (#966): tenant parent (key share, before any FK
- * insert), agent authority, sorted custody tuples, then the tenant agent row
- * FOR UPDATE carrying the immutable protected posture. Returns the locked row
- * or undefined when absent. Protected rows and generation mismatches throw.
+ * insert), agent authority, sorted custody tuples, then the agent rows FOR
+ * UPDATE in ascending id order, the target carrying the immutable protected
+ * posture. Returns the locked target row or undefined when absent. Protected
+ * rows and expectation mismatches throw.
  */
 async function lockTenantAgentForCustody(
   tx: CustodyUnitTx,
@@ -775,8 +833,9 @@ async function lockTenantAgentForCustody(
   agentId: string,
   tuples: Array<{ chainFamily: string; venue: string | null }>,
   expectedGeneration?: ExpectedAgentGeneration,
+  alsoLockAgents: Array<{ tenantId: string; agentId: string }> = [],
 ) {
-  noteRowLock(tx, LockClass.tenantParent, rowLockKey.tenantParent(tenantId));
+  noteRowLock(tx, LockClass.tenantParent, rowLockKey.tenantParent(tenantId), tenantId);
   const [parent] = await tx
     .select({ id: tenants.id })
     .from(tenants)
@@ -785,22 +844,54 @@ async function lockTenantAgentForCustody(
   if (!parent) throw new Error("Tenant not found");
   await lockAgentAuthorities(tx, tenantId, [agentId]);
   await lockCustodyTuples(tx, tenantId, agentId, tuples);
-  noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(tenantId, agentId));
-  const [locked] = await tx
-    .select()
-    .from(agents)
-    .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
-    .for("update");
+  // The complete agent set, target included, in ascending primary-key order.
+  const rowSet = [
+    { tenantId, agentId, target: true },
+    ...alsoLockAgents
+      .filter((other) => !(other.tenantId === tenantId && other.agentId === agentId))
+      .map((other) => ({ ...other, target: false })),
+  ].sort((left, right) =>
+    left.agentId < right.agentId ? -1 : left.agentId > right.agentId ? 1 : 0,
+  );
+  let locked: typeof agents.$inferSelect | undefined;
+  for (const row of rowSet) {
+    noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(row.tenantId, row.agentId), row.agentId);
+    const [current] = await tx
+      .select()
+      .from(agents)
+      .where(and(eq(agents.id, row.agentId), eq(agents.tenantId, row.tenantId)))
+      .for("update");
+    if (row.target) locked = current;
+  }
   if (locked?.isProtected) {
     throw new Error("Protected agent custody cannot be changed");
   }
+  if (expectedGeneration?.kind === "absent" && locked) {
+    throw new Error("Agent changed concurrently; retry the operation");
+  }
   if (
-    expectedGeneration &&
-    (!locked || locked.createdAt.getTime() !== expectedGeneration.createdAt.getTime())
+    expectedGeneration?.kind === "existing" &&
+    (!locked || !sameAgentIncarnation(locked, expectedGeneration.incarnation))
   ) {
     throw new Error("Agent changed concurrently; retry the operation");
   }
   return locked;
+}
+
+/** One vault custody unit. When it is a savepoint of a request transaction
+ * and rolls back, PostgreSQL releases the locks it took, so the lock-order
+ * observations are unwound with it. */
+async function custodyTransaction<T>(
+  db: VaultDb,
+  unit: (tx: CustodyUnitTx) => Promise<T>,
+): Promise<T> {
+  const unwind = markLockOrderSavepoint(db);
+  try {
+    return await db.transaction(unit);
+  } catch (error) {
+    unwind();
+    throw error;
+  }
 }
 
 async function withCustodySigningLock<T>(
@@ -1322,7 +1413,7 @@ export class Vault {
     const createdAt = new Date();
 
     // ── Persist all rows atomically - roll back everything on any failure ─
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
       // Absent agent (#966): take the tenant parent key share the insert's
       // FK needs, then the shared authority key, before creating the row, so
       // creation serializes with import, restore and deletion of this id.
@@ -1392,7 +1483,7 @@ export class Vault {
           createdAt,
         },
       ]);
-      await unit.withinUnit?.(tx);
+      await unit.withinUnit?.(tx, { walletAddress: evmAddress, created: true });
     });
 
     return {
@@ -1457,7 +1548,7 @@ export class Vault {
     });
     const createdAt = new Date();
 
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
       // Absent agent (#966): take the tenant parent key share the insert's
       // FK needs, then the shared authority key, before creating the row, so
       // creation serializes with import, restore and deletion of this id.
@@ -1524,7 +1615,11 @@ export class Vault {
           createdAt,
         },
       ]);
-      await unit.withinUnit?.(tx);
+      await unit.withinUnit?.(tx, {
+        walletAddress: material.evmAddress,
+        created: true,
+        restoredExisting: false,
+      });
     });
 
     return {
@@ -1657,7 +1752,7 @@ export class Vault {
     });
     const now = new Date();
 
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
       // Restore writes both venue-less key families. Join the same
       // custody-transition fence as importKey/importExternalKeyHandle in a
       // deterministic order, then repeat the guard under the locks so a
@@ -1673,7 +1768,7 @@ export class Vault {
           { chainFamily: "evm", venue: null },
           { chainFamily: "solana", venue: null },
         ],
-        { createdAt: existingAgent.createdAt },
+        { kind: "existing", incarnation: agentIncarnationOf(existingAgent) },
       );
       if (!lockedAgent) throw new Error("Agent changed concurrently; retry the restore");
       if (
@@ -1794,7 +1889,11 @@ export class Vault {
           },
         ])
         .onConflictDoNothing();
-      await unit.withinUnit?.(tx);
+      await unit.withinUnit?.(tx, {
+        walletAddress: material.evmAddress,
+        created: false,
+        restoredExisting: true,
+      });
     });
 
     const restored = await this.getAgent(tenantId, agentId);
@@ -2774,7 +2873,7 @@ export class Vault {
     const now = new Date();
 
     // Wrap all writes atomically - roll back on any failure
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
       // The SEC-024 custody guard below runs inside this transaction after the
       // per-scope advisory lock. A concurrent
       // importExternalKeyHandle for the same (agent, chain family) could
@@ -2797,17 +2896,8 @@ export class Vault {
           venue: null,
         })),
         unit.expectedGeneration,
+        unit.alsoLockAgents,
       );
-      for (const other of [...(unit.alsoLockAgents ?? [])].sort((a, b) =>
-        a.agentId < b.agentId ? -1 : a.agentId > b.agentId ? 1 : 0,
-      )) {
-        noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(other.tenantId, other.agentId));
-        await tx
-          .select({ id: agents.id })
-          .from(agents)
-          .where(and(eq(agents.id, other.agentId), eq(agents.tenantId, other.tenantId)))
-          .for("update");
-      }
 
       // SEC-024: refuse to silently convert an external-custody wallet back to
       // server custody — the reverse guard of importExternalKeyHandle. A local
@@ -2915,7 +3005,7 @@ export class Vault {
           set: { address: walletAddress },
         });
       noteRowLock(tx, LockClass.childRows);
-      await unit.withinUnit?.(tx);
+      await unit.withinUnit?.(tx, { walletAddress, created: !lockedAgent });
     });
 
     return { walletAddress };
@@ -3014,7 +3104,7 @@ export class Vault {
     const metadata = toExternalKeyWalletMetadata(registration) as Record<string, unknown>;
     const now = new Date();
 
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
       // The custody guards below run under DB serialization — a concurrent
       // importKey (or a second handle import)
       // for the same (agent, chain family, venue) scope could interleave
@@ -5127,7 +5217,7 @@ export class Vault {
       },
     ];
 
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
       // Canonical order (#966): revalidate the current tenant agent and its
       // immutable protected posture under the ordered locks before writing.
       const custodyAgent = await lockTenantAgentForCustody(tx, tenantId, agentId, [
@@ -5323,7 +5413,7 @@ export class Vault {
     });
     const createdAt = new Date();
 
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
       // Canonical order (#966): revalidate the current tenant agent and its
       // immutable protected posture under the ordered locks before writing.
       const custodyAgent = await lockTenantAgentForCustody(tx, agentRow.tenantId, agentId, [

@@ -423,8 +423,11 @@ export type {
   VaultConfig,
 } from "./vault";
 export {
+  type AgentIncarnation,
+  agentIncarnationOf,
   BackendBindingMismatchError,
   type CustodyUnitOptions,
+  type CustodyUnitOutcome,
   type CustodyUnitTx,
   custodyTransitionLockKey,
   type ExpectedAgentGeneration,

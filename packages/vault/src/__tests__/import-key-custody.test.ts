@@ -354,20 +354,22 @@ describe("Vault.importKey custody hardening", () => {
       source.indexOf("async importKey("),
       source.indexOf("async importExternalKeyHandle("),
     );
-    const ikTx = importKeyBody.indexOf("await db.transaction(");
+    const ikTx = importKeyBody.indexOf("await custodyTransaction(db,");
     // Canonical order (#966): one shared helper takes tenant parent,
     // authority, sorted custody and the agent row with its protected posture;
     // the custody guard and the branch then use that locked row.
     const helper = source.slice(
       source.indexOf("async function lockTenantAgentForCustody("),
-      source.indexOf("async function lockTenantAgentForCustody(") + 2500,
+      source.indexOf("async function lockTenantAgentForCustody(") + 3200,
     );
     const hParent = helper.indexOf('.for("key share")');
     const hAuthority = helper.indexOf("lockAgentAuthorities(");
     const hCustody = helper.indexOf("lockCustodyTuples(");
     const hRow = helper.indexOf('.for("update")');
     const hProtected = helper.indexOf("locked?.isProtected");
-    const hGeneration = helper.indexOf("expectedGeneration.createdAt");
+    const hGeneration = helper.indexOf(
+      "sameAgentIncarnation(locked, expectedGeneration.incarnation)",
+    );
     expect(hParent).toBeGreaterThan(0);
     expect(hAuthority).toBeGreaterThan(hParent);
     expect(hCustody).toBeGreaterThan(hAuthority);
@@ -388,7 +390,7 @@ describe("Vault.importKey custody hardening", () => {
       source.indexOf("async importExternalKeyHandle("),
       source.indexOf("async registerExternalKeyHandle("),
     );
-    const ieTx = importExternalBody.indexOf("await db.transaction(");
+    const ieTx = importExternalBody.indexOf("await custodyTransaction(db,");
     const ieLock = importExternalBody.indexOf("lockTenantAgentForCustody(");
     const ieGuard = importExternalBody.indexOf("over a server-managed signing key", ieLock);
     const ieWrite = importExternalBody.indexOf(".insert(agentWallets)");

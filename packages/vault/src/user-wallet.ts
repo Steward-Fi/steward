@@ -26,7 +26,7 @@ import type {
 import { isAddress, parseEther } from "viem";
 
 import { type EnvSource, getUserWalletRateLimitConfig, type WarnFn } from "./user-wallet-config";
-import type { CustodyUnitTx, Vault } from "./vault";
+import type { CustodyUnitOutcome, CustodyUnitTx, Vault } from "./vault";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -523,7 +523,7 @@ export async function restoreRecoverableUserWallet(
   mnemonic: string,
   tenantId?: string,
   walletIndex = 0,
-  withinUnit?: (tx: CustodyUnitTx, agentId: string) => Promise<void>,
+  withinUnit?: (tx: CustodyUnitTx, agentId: string, outcome: CustodyUnitOutcome) => Promise<void>,
 ): Promise<UserWalletRestoreResult> {
   if (!userId || userId.trim().length === 0) {
     throw new Error("userId is required");
@@ -549,9 +549,9 @@ export async function restoreRecoverableUserWallet(
       solanaAccount: normalizedWalletIndex,
     },
     {
-      withinUnit: async (tx) => {
+      withinUnit: async (tx, outcome) => {
         await applyUserWalletDefaults(userId, resolvedTenantId, normalizedWalletIndex, tx);
-        await withinUnit?.(tx, agentId);
+        await withinUnit?.(tx, agentId, outcome);
       },
     },
   );
