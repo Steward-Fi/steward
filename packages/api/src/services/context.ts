@@ -34,7 +34,6 @@ import {
   toPolicyRule,
   transactions,
   users,
-  withIndependentDatabase,
   withOrderedMutation,
   withTenantRlsTransaction,
   withTenantTransactionDatabase,
@@ -980,21 +979,7 @@ export async function withAuthenticatedTenantDatabase<T>(
  * later request rollback cannot erase a non-replayable execution fence or
  * evidence after an external side effect.
  */
-export async function withIndependentAuthenticatedTenantDatabase<T>(
-  tenantId: string,
-  method: string,
-  subject: string,
-  callback: () => Promise<T>,
-  userId?: string,
-): Promise<T> {
-  const context = tenantContextFromAuthenticatedPrincipal({ tenantId, method, subject, userId });
-  const driver = isPGLiteRuntime ? "pglite" : getDatabaseDriver();
-  return withIndependentDatabase((independentDb) =>
-    withTenantRlsTransaction(independentDb as never, driver, context, async (tx) =>
-      withTenantTransactionDatabase(tx as never, { tenantId, userId }, callback),
-    ),
-  );
-}
+export { withIndependentAuthenticatedTenantDatabase } from "@stwd/db";
 
 export async function continueWithTenantDatabase(
   tenantId: string,

@@ -51,6 +51,12 @@ export {
   withTenantTransactionDatabaseDeadline,
 } from "./client";
 export {
+  type CommittedUnitPrincipal,
+  committedUnitRlsUserId,
+  runCommittedUnit,
+  withIndependentAuthenticatedTenantDatabase,
+} from "./committed-unit";
+export {
   acquireOrderedLocks,
   agentAuthorityLockKey,
   type CustodyTuple,
