@@ -1,0 +1,52 @@
+/** Driver-independent predicates used at the decision, custody and result boundaries. */
+export function openVote(txStatus: string, queueStatus: string, consumed: boolean): boolean {
+  return txStatus === "pending" && queueStatus === "pending" && !consumed;
+}
+export function decidingVoteAllowed(satisfied: boolean, independent: boolean): boolean {
+  return !satisfied || independent;
+}
+export function canCloseUnclaimed(
+  txStatus: string,
+  consumed: boolean,
+  allowApproved = false,
+): boolean {
+  return !consumed && (txStatus === "pending" || (allowApproved && txStatus === "approved"));
+}
+export function canRecordClaimOutcome(
+  txStatus: string,
+  consumed: boolean,
+  otherWorker: boolean,
+): boolean {
+  return consumed && txStatus === "pending" && !otherWorker;
+}
+export function custodySnapshotAuthorized(
+  protectedRow: boolean,
+  generation: number,
+  expectedGeneration?: number,
+): boolean {
+  return expectedGeneration === undefined
+    ? !protectedRow
+    : protectedRow && generation === expectedGeneration;
+}
+class DispatchPermit {
+  readonly opaque = Symbol("protected dispatch");
+  toJSON(): never {
+    throw new Error("Dispatch permit cannot be serialized");
+  }
+}
+/** Each registry is a separate capability domain. Only the coordinator owns
+ * the production registry. A fixture's registry can never issue production
+ * permits; a DB lookup, object copy or cloned instance has no entry. */
+export class OneShotDispatchRegistry<T> {
+  readonly #entries = new WeakMap<object, T>();
+  issue(binding: T): object {
+    const token = Object.freeze(new DispatchPermit());
+    this.#entries.set(token, binding);
+    return token;
+  }
+  take(token: object): T | undefined {
+    const entry = this.#entries.get(token);
+    this.#entries.delete(token);
+    return entry;
+  }
+}

@@ -188,6 +188,13 @@ describe("getTransactionStats chain scoping (issue #110)", () => {
       expect(unknown.spentToday).toBe(baseline.spentToday + 37n);
       expect(unknown.spentThisWeek).toBe(baseline.spentThisWeek + 37n);
       expect((await getTransactionStats(AGENT_ID, SOLANA)).spentToday.toString()).toBe(SOL_SPEND);
+      await db
+        .update(transactions)
+        .set({ status: "signed", signedAt: new Date() })
+        .where(eq(transactions.id, id));
+      expect((await getTransactionStats(AGENT_ID, ETH_MAINNET)).spentToday).toBe(
+        baseline.spentToday + 37n,
+      );
     } finally {
       await db.delete(transactions).where(eq(transactions.id, id));
     }

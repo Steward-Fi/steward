@@ -22,8 +22,15 @@ import {
 } from "@stwd/db";
 import type { ExecutionAuthorization, PolicyResult, SignRequest } from "@stwd/shared";
 import { canonicalJsonStringify, type SignedArtifactEvidence } from "@stwd/shared";
-import { and, asc, eq, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { ProtectedUnitAdmission } from "./protected-admission";
+import {
+  canCloseUnclaimed,
+  canRecordClaimOutcome,
+  decidingVoteAllowed,
+  OneShotDispatchRegistry,
+  openVote,
+} from "./protected-claim-core";
 import {
   assertPinnedAdminForChain,
   computeProtectedReviewDigest,
@@ -84,12 +91,7 @@ export interface ClaimBinding {
   backendIdentityDigest?: string;
 }
 // Neither a serialized token nor an object with the right properties carries authority.
-class DispatchPermit {
-  toJSON(): never {
-    throw new Error("Dispatch permit cannot be serialized");
-  }
-}
-const permits = new WeakMap<object, Readonly<ClaimBinding>>();
+const permits = new OneShotDispatchRegistry<Readonly<ClaimBinding>>();
 const handoffs = new WeakMap<object, Readonly<ClaimBinding>>();
 export function takeProtectedPermit(
   permit: object,
@@ -99,8 +101,7 @@ export function takeProtectedPermit(
   digest: string,
   auth: ExecutionAuthorization,
 ) {
-  const claim = permits.get(permit);
-  permits.delete(permit);
+  const claim = permits.take(permit);
   if (
     !claim ||
     claim.txId !== txId ||
@@ -184,16 +185,25 @@ export async function expireDueProtectedProposal(
       ),
     )
     .for("update", { of: transactions });
-  if (row?.status !== "pending") return false;
+  if (!row || row.status !== "pending") return false;
   noteRowLock(tx, LockClass.childRows);
   const scope = proposalQueueWhere(tenantId, agentId, txId);
   const rows = await tx
-    .select({ id: approvalQueue.id, reviewDigest: approvalQueue.reviewDigest })
+    .select({
+      id: approvalQueue.id,
+      reviewDigest: approvalQueue.reviewDigest,
+      consumedAt: approvalQueue.consumedAt,
+    })
     .from(approvalQueue)
     .where(scope)
     .orderBy(asc(approvalQueue.id))
     .for("update");
-  if (rows.length !== 1 || !rows[0]?.reviewDigest) return false;
+  if (
+    rows.length !== 1 ||
+    !rows[0]?.reviewDigest ||
+    !canCloseUnclaimed(row.status, rows[0].consumedAt !== null)
+  )
+    return false;
   const [expired] = await tx
     .update(approvalQueue)
     .set({ status: "expired" })
@@ -252,8 +262,7 @@ export function evaluateProtectedVote(
       409,
       "Historical approval cannot authorize protected signing. Submit a fresh proposal.",
     );
-  if (proposal.status !== "pending" || queue.status !== "pending" || queue.consumedAt !== null)
-    throw conflict();
+  if (!openVote(proposal.status, queue.status, queue.consumedAt !== null)) throw conflict();
   const validated = validateProtectedSignerConfig(configValue);
   if (!validated.ok) throw new ProtectedSignerError(validated.code, validated.error);
   const config = validated.config;
@@ -438,7 +447,11 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
         nonceRows.length !== 1 ||
         !nonce ||
         !queue.resolvedById ||
-        !(await tryWorkerFence(tx, userId, nonce.authorizationId))
+        !canRecordClaimOutcome(
+          proposal.status,
+          queue.consumedAt !== null,
+          !(await tryWorkerFence(tx, userId, nonce.authorizationId)),
+        )
       )
         throw conflict();
       if (nonce.backend !== "local-vault" && nonce.backend !== "external-custody") throw conflict();
@@ -474,11 +487,39 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
       agent.config,
       now,
     );
-    if (!separated && step.satisfied)
+    if (!decidingVoteAllowed(step.satisfied, separated))
       throw new ClaimRefusal(
         "PROTECTED_COMMIT_BOUNDARY_UNAVAILABLE",
         503,
         "Protected execution requires an independent tenant transaction",
+      );
+    const [prior] = await tx
+      .select({ id: transactions.id })
+      .from(transactions)
+      .innerJoin(
+        approvalQueue,
+        and(
+          eq(approvalQueue.txId, transactions.id),
+          eq(approvalQueue.agentId, transactions.agentId),
+        ),
+      )
+      .where(
+        and(
+          eq(transactions.agentId, agentId),
+          ne(transactions.id, txId),
+          inArray(transactions.status, ["pending", "outcome_unknown"]),
+          eq(approvalQueue.approvalKind, "transaction"),
+          eq(approvalQueue.reviewDigest, reviewDigest),
+          eq(approvalQueue.consumedBy, CLAIM_CONSUMER),
+          isNotNull(approvalQueue.consumedAt),
+        ),
+      )
+      .limit(1);
+    if (prior)
+      throw new ClaimRefusal(
+        "PROTECTED_RECONCILIATION_REQUIRED",
+        409,
+        "Resolve the earlier spent proposal before voting on the same call",
       );
     const evaluation = await deps.validate(tx, proposal);
     const [changed] = await tx
@@ -590,9 +631,8 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
   });
   if (result.kind !== "claimed") return result;
   await observers.getStore()?.("committed");
-  const permit = Object.freeze(new DispatchPermit());
   const binding = Object.freeze(result.binding);
-  permits.set(permit, binding);
+  const permit = permits.issue(binding);
   claimUnits.set(binding, unit);
   return { ...result, permit };
 }
@@ -658,7 +698,7 @@ async function finalizeConsumedClaim(
     .where(identity)
     .for("update");
   if (!row || !(await matchesConsumedClaim(tx, claim))) throw conflict();
-  if (row.status !== "pending") return row.status;
+  if (!canRecordClaimOutcome(row.status, true, false)) return row.status;
   if (row.hash && details.hash && row.hash !== details.hash) throw conflict();
   const evidence = details.evidence;
   await observers.getStore()?.("recording");

@@ -852,17 +852,15 @@ export async function getTransactionStats(
   // A protected claim is the spend reservation. Keep unresolved attempts in
   // every window even if the proposal predates that window; a lost result is
   // not evidence that the value was never broadcast. EXISTS counts a tx once.
-  const reserved = sql`(${transactions.status} in ('pending','outcome_unknown') and exists (
-    select 1 from ${approvalQueue} q where q.tx_id = ${transactions.id} and q.agent_id = ${transactions.agentId}
-      and q.approval_kind = 'transaction' and q.status = 'approved'
-      and q.consumed_at is not null and q.consumed_by = 'steward-protected-signer'
-  ))`;
+  const claimTime = sql`(select max(q.consumed_at) from ${approvalQueue} q where q.tx_id=${transactions.id} and q.agent_id=${transactions.agentId} and q.approval_kind='transaction' and q.status='approved' and q.consumed_by='steward-protected-signer')`;
+  const chargeAt = sql`coalesce(${claimTime},${transactions.createdAt})`;
+  const reserved = sql`(${transactions.status} in ('pending','outcome_unknown') and ${claimTime} is not null)`;
   const [stats] = await query
     .select({
       solanaDay: sql<Record<string, string | null>>`${solanaWindow(true)}`,
       solanaWeek: sql<Record<string, string | null>>`${solanaWindow(false)}`,
-      recentTxCount1h: sql<number>`count(*) filter (where ${reserved} or ${transactions.createdAt} >= ${oneHourAgoStr}::timestamptz)`,
-      recentTxCount24h: sql<number>`count(*) filter (where ${reserved} or ${transactions.createdAt} >= ${oneDayAgoStr}::timestamptz)`,
+      recentTxCount1h: sql<number>`count(*) filter (where ${reserved} or ${chargeAt} >= ${oneHourAgoStr}::timestamptz)`,
+      recentTxCount24h: sql<number>`count(*) filter (where ${reserved} or ${chargeAt} >= ${oneDayAgoStr}::timestamptz)`,
       operatorTxCount1h: sql<number>`
         (select count(*)
          from ${operatorTransferReservations}
@@ -881,7 +879,7 @@ export async function getTransactionStats(
         coalesce(
           sum(
             case
-              when (${reserved} or ${transactions.createdAt} >= ${oneDayAgoStr}::timestamptz)${chainFilter}
+              when (${reserved} or ${chargeAt} >= ${oneDayAgoStr}::timestamptz)${chainFilter}
                 and not (
                   coalesce(${transactions.actionPayload}->>'type', '') = 'transfer'
                   and coalesce(${transactions.actionPayload}->>'token', 'native') <> 'native'
@@ -923,7 +921,7 @@ export async function getTransactionStats(
     .where(
       and(
         eq(transactions.agentId, agentId),
-        sql`(${reserved} or ${transactions.createdAt} >= ${oneWeekAgo.toISOString()}::timestamptz)`,
+        sql`(${reserved} or ${chargeAt} >= ${oneWeekAgo.toISOString()}::timestamptz)`,
         // An ambiguous broadcast may already have spent funds. Count it until
         // receipt reconciliation proves the final chain outcome.
         sql`(${reserved} or ${transactions.status} in ('approved', 'signed', 'broadcast', 'confirmed', 'outcome_unknown'))`,

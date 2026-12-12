@@ -1,4 +1,5 @@
 import { approvalQueue, type OrderedTx, transactions } from "@stwd/db";
+import { canCloseUnclaimed } from "@stwd/vault/src/protected-claim-core";
 import { and, eq, isNotNull, isNull, or } from "drizzle-orm";
 
 /** Take the linked row before inspecting the queue in a SECOND statement:
@@ -30,5 +31,5 @@ export async function lockUnclaimedProposal(
       ),
     )
     .limit(1);
-  return spent === undefined;
+  return canCloseUnclaimed(row.status, spent !== undefined, allowApproved);
 }

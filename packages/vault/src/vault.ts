@@ -22,6 +22,7 @@ import {
   toAgentIdentity,
   transactions,
   withTenantRlsTransaction,
+  withTenantTransactionDatabase,
 } from "@stwd/db";
 import type {
   AgentIdentity,
@@ -126,6 +127,7 @@ import {
   takeRawHandoff,
   withClaimSnapshot,
 } from "./protected-claim";
+import { custodySnapshotAuthorized } from "./protected-claim-core";
 import { computeProtectedReviewDigest } from "./protected-signer";
 import { assertVaultSigningActive } from "./signing-freeze";
 import {
@@ -1377,6 +1379,7 @@ export class Vault {
       agentId: string;
       chainFamily: (agentRow: { walletAddress: string }) => WalletChainFamily;
       venue: string | null;
+      custodyFamily?: WalletChainFamily;
       onAgent: (
         agentRow: { id: string; walletAddress: string; isProtected: boolean; generation: number },
         tx: VaultDb,
@@ -1391,6 +1394,17 @@ export class Vault {
   }> {
     return db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as VaultDb;
+      if (args.custodyFamily) {
+        await lockCustodyTuples(tx, args.tenantId, args.agentId, [
+          { chainFamily: args.custodyFamily, venue: args.venue },
+        ]);
+        noteRowLock(
+          tx,
+          LockClass.agentRow,
+          rowLockKey.agent(args.tenantId, args.agentId),
+          args.agentId,
+        );
+      }
       const [agentRow] = await tx
         .select({
           id: agents.id,
@@ -2235,6 +2249,8 @@ export class Vault {
     options: SignTransactionOptions = {},
   ): Promise<string> {
     const claim = takeRawHandoff(options);
+    request = Object.freeze({ ...request });
+    options = Object.freeze({ ...options });
     const chainId = request.chainId || this.config.chainId || 8453;
     // RPC readiness preflight BEFORE any key lookup or decrypt. A chain that
     // requires an explicit endpoint and has none throws here, deterministically,
@@ -2252,12 +2268,15 @@ export class Vault {
         tenantId: request.tenantId,
         agentId: request.agentId,
         chainFamily: () => family,
+        custodyFamily: claim ? family : undefined,
         venue,
         onAgent: async (row, tx) => {
+          if (!custodySnapshotAuthorized(row.isProtected, row.generation, claim?.generation)) {
+            if (claim) throw new ProtectedPreDispatchRefusal();
+            assertNotProtectedAgent(row, "Transaction signing");
+          }
           if (claim) {
             if (
-              !row.isProtected ||
-              row.generation !== claim.generation ||
               isSolana ||
               claim.reviewDigest !==
                 computeProtectedReviewDigest({ ...request, data: request.data ?? "0x" }) ||
@@ -2265,7 +2284,7 @@ export class Vault {
             )
               throw new ProtectedPreDispatchRefusal();
             const [pending] = await tx
-              .select({ id: transactions.id })
+              .select()
               .from(transactions)
               .where(
                 and(
@@ -2275,8 +2294,26 @@ export class Vault {
                   eq(transactions.executionPayloadDigest, claim.payloadDigest),
                 ),
               );
-            if (!pending) throw new ProtectedPreDispatchRefusal();
-          } else assertNotProtectedAgent(row, "Transaction signing");
+            const payload = pending?.actionPayload;
+            if (
+              !pending ||
+              !payload ||
+              payload.type !== "transaction" ||
+              (pending.actionType !== null && pending.actionType !== "transaction") ||
+              pending.executionBackend !== claim.backend ||
+              pending.executionBackendIdentityDigest !== (claim.backendIdentityDigest ?? null) ||
+              pending.toAddress !== request.to ||
+              pending.value !== request.value ||
+              (pending.data ?? "0x") !== (request.data ?? "0x") ||
+              pending.chainId !== request.chainId ||
+              payload.broadcast !== request.broadcast ||
+              payload.nonce !== request.nonce ||
+              payload.gasLimit !== request.gasLimit ||
+              payload.venue !== request.venue ||
+              payload.walletAddress !== request.walletAddress
+            )
+              throw new ProtectedPreDispatchRefusal();
+          }
           await assertVaultSigningActive({ ...request, chainFamily: family, venue, db: tx });
           if (!isSolana && venue && request.walletAddress) {
             const [wallet] = await tx
@@ -2312,7 +2349,12 @@ export class Vault {
                     tenantId: request.tenantId,
                     job: "venue-signing-snapshot",
                   }),
-              async (tx) => snapshot(tx as unknown as VaultDb),
+              async (tx) =>
+                withTenantTransactionDatabase(
+                  tx as never,
+                  { tenantId: request.tenantId, userId: claim?.userId },
+                  () => snapshot(tx as unknown as VaultDb),
+                ),
             )
           : claim
             ? await withClaimSnapshot(claim, (tx) => snapshot(tx as unknown as VaultDb))

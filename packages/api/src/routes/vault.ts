@@ -5088,7 +5088,9 @@ async function protectedVoteResponse(
       { ok: false, error: "Protected voting requires an authenticated officer" },
       403,
     );
-  const requestId = c.get("requestId") || crypto.randomUUID();
+  const correlation = c.get("requestId") || crypto.randomUUID();
+  const requestId =
+    correlation.length <= 64 ? correlation : createHash("sha256").update(correlation).digest("hex");
   const unknown = () =>
     c.json<ApiResponse & { code: string }>(
       {
