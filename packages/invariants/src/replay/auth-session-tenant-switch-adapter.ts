@@ -42,6 +42,7 @@ export const AUTH_MUTANTS = [
   // The pre-fix provenance lookup: a plain object indexed by the claim, so an
   // Object.prototype member name such as "constructor" resolves as a method.
   "auth_prototype_provenance_lookup",
+  "auth_keep_revoked_successor",
   "auth_inherited_mfa",
   "auth_inherited_passkey",
   "auth_inherited_enrollment_time",
@@ -170,7 +171,7 @@ class Lineage {
     const raw = await this.rows.get(String(n));
     if (raw === null) {
       if (!this.spent.has(n)) return "invalid";
-      await this.rows.delete(String(this.gen));
+      if (mutant !== "auth_keep_revoked_successor") await this.rows.delete(String(this.gen));
       this.revoked = true;
       return "reuse";
     }
@@ -264,7 +265,9 @@ export async function replayAuth(traces: readonly ItfTrace[], mutant: AuthMutant
           eq(field, asInt(model[field], field), sut[field]);
         eq("grantKeys", asInt(model.grantKeys, "grantKeys"), sut.grantCredentials.size);
         eq("revoked", asBool(model.revoked, "revoked"), sut.revoked);
-        eq("live row", !sut.revoked, (await sut.rows.get(String(sut.gen))) !== null);
+        const live = (await sut.rows.get(String(sut.gen))) !== null;
+        eq("liveTenant", asInt(model.liveTenant, "liveTenant"), live ? sut.tenant : -1);
+        eq("live row", !sut.revoked, live);
         const spent = asSet(model.spent, "spent");
         eq("spent count", spent.size, sut.spent.size);
         for (const n of sut.spent) eq("spent", true, spent.has(n));

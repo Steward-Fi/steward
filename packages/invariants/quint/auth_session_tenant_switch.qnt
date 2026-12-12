@@ -8,7 +8,9 @@
 // Step-up selects the newly issued MFA session. Older parallel sign-ins are
 // outside this lineage. A tick advances past the five-minute window.
 module auth_session_tenant_switch {
-  type Session = { tenant: int, gen: int, spent: Set[int], revoked: bool,
+  // tenant records the last binding for history; liveTenant tracks the usable row.
+  val NO_TENANT = -1
+  type Session = { tenant: int, liveTenant: int, gen: int, spent: Set[int], revoked: bool,
     clock: int, proofAt: int, proofTenant: int, enrollmentAt: int, admittedAt: int,
     sourceClient: bool, keys: int, grantKeys: int, provenance: str }
   var s: Session
@@ -16,7 +18,7 @@ module auth_session_tenant_switch {
   val PROVENANCE = Set("email", "passkey", "missing", "constructor")
   val verifiedMethod = Set("email", "passkey").contains(s.provenance)
   action initWith(provenance: str): bool = all {
-    s' = { tenant: 0, gen: 0, spent: Set(), revoked: false, clock: 0,
+    s' = { tenant: 0, liveTenant: 0, gen: 0, spent: Set(), revoked: false, clock: 0,
       proofAt: -1, proofTenant: -1, enrollmentAt: 0, admittedAt: -1, sourceClient: true, keys: 0, grantKeys: 0,
       provenance: provenance },
     outcome' = "init",
@@ -47,9 +49,9 @@ module auth_session_tenant_switch {
       else if (switching) "switched" else "rotated"
     val successor = { ...s, gen: s.gen + 1, spent: s.spent.union(Set(presented)) }
     all {
-      s' = if (result == "reuse") { ...s, revoked: true }
+      s' = if (result == "reuse") { ...s, revoked: true, liveTenant: NO_TENANT }
         else if (result == "rotated") successor
-        else if (result == "switched") { ...successor, tenant: target,
+        else if (result == "switched") { ...successor, tenant: target, liveTenant: target,
           admittedAt: s.proofAt, sourceClient: false, proofAt: -1, proofTenant: -1, enrollmentAt: -1 }
         else s,
       outcome' = result,
@@ -82,6 +84,9 @@ module auth_session_tenant_switch {
     and (s.proofAt >= 0 implies s.proofTenant == s.tenant)
     and (outcome == "switched" implies s.admittedAt == s.clock and s.proofAt == -1 and not(s.sourceClient))
     and (outcome == "reuse" implies s.revoked)
+    and (s.revoked implies s.liveTenant == NO_TENANT)
+    and (not(s.revoked) implies s.liveTenant == s.tenant)
+    and (s.revoked implies not(Set("rotated", "switched", "verified", "session_enrolled").contains(outcome)))
     and PROVENANCE.contains(s.provenance)
     and (s.tenant != 0 implies verifiedMethod)
     and (outcome == "switched" implies verifiedMethod and s.enrollmentAt == -1)
@@ -90,6 +95,12 @@ module auth_session_tenant_switch {
     and (outcome == "enrolled" implies s.grantKeys == 1)
     and s.grantKeys <= 1 and s.keys >= 0
 
+  run revokedLineageTest = initWith("email").then(factor(true, true)).then(rotate(1, 0))
+    .expect(s.liveTenant == 1 and inv)
+    .then(rotate(0, -1)).expect(outcome == "reuse" and s.liveTenant == NO_TENANT and inv)
+    .then(rotate(1, 0)).expect(outcome == "invalid" and s.gen == 1 and inv)
+    .then(factor(true, true)).expect(outcome == "factor_denied" and inv)
+    .then(enroll(false)).expect(outcome == "enrollment_denied" and s.keys == 0 and inv)
   run passkeyEnrollmentTest = initWith("passkey").then(enroll(false))
     .expect(outcome == "session_enrolled" and s.keys == 1 and not(recent) and inv)
     .then(rotate(1, 0)).expect(outcome == "step_up_required" and s.gen == 0 and inv)
