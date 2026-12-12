@@ -829,6 +829,144 @@ describe("request-scoped database context", () => {
     });
   });
 
+  describe("only primitives and deeply frozen plain data cross a pinned slot raw", () => {
+    const unavailable = "REQUEST_DATABASE_REFLECTION_UNAVAILABLE";
+    const rawClient = { end: () => "raw-client" };
+    function deep(levels: number): unknown {
+      let value: unknown = Object.freeze({ leaf: 1 });
+      for (let i = 0; i < levels; i++) value = Object.freeze({ next: value });
+      return value;
+    }
+    function cycle(): unknown {
+      const a: Record<string, unknown> = {};
+      const b: Record<string, unknown> = { a };
+      a.b = b;
+      const c: Record<string, unknown> = { b };
+      a.c = c;
+      Object.freeze(b);
+      Object.freeze(c);
+      return Object.freeze(a);
+    }
+    function revokedProxy(): unknown {
+      const { proxy, revoke } = Proxy.revocable(Object.freeze({}), {});
+      revoke();
+      return proxy;
+    }
+    const inert: Array<[string, unknown]> = [
+      ["number", 7],
+      ["string", "text"],
+      ["bigint", 9n],
+      ["boolean", true],
+      ["null", null],
+      ["undefined", undefined],
+      ["symbol", Symbol.for("inert")],
+      ["frozen plain object", Object.freeze({ a: 1, b: "two" })],
+      ["frozen array of primitives", Object.freeze([1, "two", null])],
+      [
+        "deeply frozen nested data",
+        Object.freeze({ list: Object.freeze([Object.freeze({ x: 1 })]) }),
+      ],
+      ["frozen null-prototype data", Object.freeze(Object.assign(Object.create(null), { a: 1 }))],
+    ];
+    const capabilityBearing: Array<[string, () => unknown]> = [
+      ["raw client", () => rawClient],
+      ["function", () => () => rawClient],
+      [
+        "frozen object with an accessor",
+        () =>
+          Object.freeze(
+            Object.defineProperty({}, "client", { get: () => rawClient, enumerable: true }),
+          ),
+      ],
+      [
+        "frozen object with a symbol-keyed function",
+        () => Object.freeze({ [Symbol("end")]: () => rawClient }),
+      ],
+      ["frozen array containing a function", () => Object.freeze([1, () => rawClient])],
+      ["frozen array containing a client-like object", () => Object.freeze([rawClient])],
+      [
+        "frozen null-prototype object with a nested non-frozen object",
+        () => Object.freeze(Object.assign(Object.create(null), { nested: { mutable: true } })),
+      ],
+      ["typed array", () => new Uint8Array([1, 2, 3])],
+      ["ArrayBuffer", () => new ArrayBuffer(8)],
+      ["frozen Date", () => Object.freeze(new Date(0))],
+      ["frozen Map", () => Object.freeze(new Map([["client", rawClient]]))],
+      ["frozen Set", () => Object.freeze(new Set([rawClient]))],
+      ["frozen RegExp", () => Object.freeze(/client/)],
+      ["frozen Proxy", () => new Proxy(Object.freeze({}), { get: (_target, _key) => rawClient })],
+      ["revoked Proxy", revokedProxy],
+      ["deep cycle", cycle],
+      ["very deep nesting", () => deep(10_000)],
+    ];
+
+    function pinned(entries: Array<[string, unknown]>) {
+      const source: Record<string, unknown> = { rows: () => [1] };
+      for (const [key, value] of entries) {
+        Object.defineProperty(source, key, { value, configurable: false, writable: false });
+      }
+      return source as unknown as ReturnType<typeof getDb>;
+    }
+
+    test.each(inert)("%s is inert and reads back exactly", async (key, value) => {
+      await withRequestDatabase(pinned([[key, value]]), async () => {
+        const db = getDb() as unknown as Record<string, unknown>;
+        expect(db[key]).toBe(value);
+        expect(Object.getOwnPropertyDescriptor(db, key)?.value).toBe(value);
+      });
+    });
+
+    test.each(capabilityBearing)("%s is not inert and never crosses raw", async (key, make) => {
+      const value = make();
+      await withRequestDatabase(pinned([[key, value]]), async () => {
+        const db = getDb() as unknown as Record<string, unknown>;
+        let read: unknown = unavailable;
+        let described: unknown = unavailable;
+        try {
+          read = db[key];
+        } catch (error) {
+          expect((error as Error).message).toBe(unavailable);
+        }
+        try {
+          described = Object.getOwnPropertyDescriptor(db, key)?.value;
+        } catch (error) {
+          expect((error as Error).message).toBe(unavailable);
+        }
+        expect(read).toBe(unavailable);
+        expect(described).toBe(unavailable);
+      });
+    });
+
+    test("getPrototypeOf through the membrane never yields the client's raw methods", async () => {
+      class RawClient {
+        end() {
+          return "raw-client";
+        }
+        query() {
+          return [1];
+        }
+      }
+      const raw = new RawClient();
+      let retained!: { end(): string };
+      await withRequestDatabase(raw as unknown as ReturnType<typeof getDb>, async () => {
+        const db = getDb() as unknown as RawClient;
+        const prototype = Object.getPrototypeOf(db) as RawClient;
+        expect(prototype).not.toBe(RawClient.prototype);
+        for (const method of ["end", "query", "constructor"] as const) {
+          expect(prototype[method]).not.toBe(RawClient.prototype[method]);
+          expect(Object.getOwnPropertyDescriptor(prototype, method)?.value).not.toBe(
+            RawClient.prototype[method],
+          );
+        }
+        expect(Object.getPrototypeOf(prototype)).not.toBe(Object.prototype);
+        expect(db.end()).toBe("raw-client");
+        retained = prototype;
+      });
+      expect(() => retained.end).toThrow("REQUEST_DATABASE_CONTEXT_CLOSED");
+      expect(() => Object.getPrototypeOf(retained)).toThrow("REQUEST_DATABASE_CONTEXT_CLOSED");
+    });
+  });
+
   test("a retained writable non-configurable guarded member is revoked with the request lease", async () => {
     // getOwnPropertyDescriptor reports a guarded substitute for a writable
     // non-configurable data slot (a function's `prototype`, Array `length`).

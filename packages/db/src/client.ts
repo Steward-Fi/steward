@@ -25,6 +25,7 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { types as nodeTypes } from "node:util";
 import { sql } from "drizzle-orm";
 import { drizzle as drizzleNeon, type NeonHttpDatabase } from "drizzle-orm/neon-http";
 import { drizzle as drizzleNeonWebSocket, type NeonDatabase } from "drizzle-orm/neon-serverless";
@@ -794,6 +795,10 @@ function isInertRequestDatabaseValue(value: unknown, depth = 0): boolean {
   if (typeof value !== "object" || value === null) return true;
   if (depth >= INERT_REQUEST_DATABASE_VALUE_MAX_DEPTH) return false;
   try {
+    // A Proxy answers every reflection below through its own traps (frozen,
+    // plain prototype, no keys) while any later [[Get]] can still return a
+    // capability. Its shape proves nothing, so it is never inert.
+    if (nodeTypes.isProxy(value)) return false;
     if (!Object.isFrozen(value)) return false;
     const prototype = Reflect.getPrototypeOf(value);
     if (prototype !== null && prototype !== Object.prototype && prototype !== Array.prototype) {
