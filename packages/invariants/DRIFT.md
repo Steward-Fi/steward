@@ -260,7 +260,7 @@ remodel item, listed below.
   mutants for an unknown outcome that releases spend, a missing post-submit
   revoke re-check, and a fence that ignores expiry.
 
-## Slice 3 model-first baseline at 68a05dbe
+## Historical slice 3 model-first baseline at 68a05dbe
 
 The standalone checker in this checkout reports seven file-level findings at
 `68a05dbe`, including the shallow-history entries above. The remodel still
@@ -303,3 +303,11 @@ faults, not edits to PostgreSQL's evaluator. Replay cannot prove SQL locking,
 commit acknowledgments, authenticated role visibility, provider behavior or
 crash recovery. The dedicated quorum-claim Integration step exercises those
 obligations; do not deploy without its restricted-role positive path.
+
+At `078d27ae` the decision service and its PG-dependent boundaries have been
+reviewed against this model, and the production replay now replaces the
+historical reference above. The signer pin covers both the route/gateway and
+the new decision, permit, nonce and committed-unit sources. The remaining
+checkout findings are two tenant-switch files, two trading files and a missing
+policy-approval review commit (`4134f2e1`, published PR ancestry). Do not
+repoint that independent policy spec to hide a history gap.

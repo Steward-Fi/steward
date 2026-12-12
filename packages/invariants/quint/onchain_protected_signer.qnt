@@ -1,7 +1,7 @@
-// covered_files: packages/vault/src/governed-vault.ts, packages/vault/src/protected-signer.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts
-// last_checked_sha: 68e6ae4f
-// TARGET of protected-agent-quorum-claim.md, not a certification of develop.
-// Pin at introduction of the pure evaluator; coordinator and raw boundary still drift.
+// covered_files: packages/vault/src/governed-vault.ts, packages/vault/src/protected-signer.ts, packages/vault/src/protected-claim-core.ts, packages/vault/src/protected-claim.ts, packages/vault/src/protected-admission.ts, packages/vault/src/vault.ts, packages/api/src/routes/vault.ts, packages/api/src/services/unclaimed-proposal.ts, packages/api/src/services/execution-authorization.ts, packages/db/src/committed-unit.ts
+// last_checked_sha: 078d27ae
+// Decision, one-shot handoff and outcome guards replay against production seams.
+// This pin does not certify the PostgreSQL schedules or provider behavior.
 // One fixed (tenant, agent, queue, linked primary EVM tx). Transitions linearize
 // at top-level commit, private handoff, first signer I/O, or result commit.
 // Worker handles stand for private request-local state, not client-supplied ids.
