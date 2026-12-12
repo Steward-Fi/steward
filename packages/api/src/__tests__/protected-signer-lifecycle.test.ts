@@ -23,6 +23,14 @@ import {
   setupAgentBehaviorTestDatabase,
   USING_REAL_POSTGRES,
 } from "./agent-behavior-test-database";
+import {
+  clearAgentAccounting,
+  connectConfiguredRedis,
+  disconnectConfiguredRedis,
+  expectAccountingRecordedOnce,
+  readAgentAccounting,
+  redisConfiguredForRun,
+} from "./configured-redis-accounting";
 
 const unique = crypto.randomUUID();
 const TEST_TENANT = `test-protected-${unique}`;
@@ -88,6 +96,9 @@ beforeAll(async () => {
     ]);
 
   const { tenantAuth } = contextModule;
+  // Integration configures REDIS_URL. Connect it as the server does at
+  // startup; otherwise every accounting completion fails closed.
+  await connectConfiguredRedis();
 
   const rpcSpy = spyOn(Vault.prototype, "rpcPassthrough").mockResolvedValue({
     jsonrpc: "2.0",
@@ -167,6 +178,8 @@ afterAll(async () => {
   restoreGovernedSign?.();
   restoreRpc?.();
   const db = getDb();
+  if (protectedAgentId) await clearAgentAccounting(protectedAgentId);
+  if (redisConfiguredForRun()) await disconnectConfiguredRedis();
   if (protectedAgentId) {
     await db.delete(approvalQueue).where(eq(approvalQueue.agentId, protectedAgentId));
     await db.delete(transactions).where(eq(transactions.agentId, protectedAgentId));
@@ -823,6 +836,52 @@ describe("Protected Signer API lifecycle", () => {
           .where(eq(transactions.id, queuedTxId));
         if (receiptHash !== hash) expect((await retry()).status).toBe(409);
       }
+      if (status === "confirmed" && redisConfiguredForRun()) {
+        // Pinned fail-closed contract (vault-accounting-effects): Redis is
+        // configured for the process but its API client is not connected,
+        // as when a process never ran the startup connect. The verified
+        // outcome stays recorded, but the request is not settled: 503 with
+        // accounting still pending, nothing written to Redis, no signing and
+        // no new permit. Only the API binding is dropped; the configuration
+        // and every other Redis consumer are untouched. Runs without a
+        // configured Redis have no such state to reach.
+        const { isRedisAvailable, isRedisConfigured, shutdownRedis } = await import(
+          "../middleware/redis"
+        );
+        await shutdownRedis();
+        let unavailable: Response;
+        try {
+          expect({ configured: isRedisConfigured(), available: isRedisAvailable() }).toEqual({
+            configured: true,
+            available: false,
+          });
+          unavailable = await retry();
+        } finally {
+          await connectConfiguredRedis();
+        }
+        expect(unavailable.status).toBe(503);
+        expect(unavailable.headers.get("Retry-After")).toBe("1");
+        expect(await unavailable.json()).toMatchObject({
+          ok: false,
+          data: { txId: queuedTxId, status: "confirmed", accounting: "pending" },
+        });
+        const [pending] = await db
+          .select()
+          .from(transactions)
+          .where(eq(transactions.id, queuedTxId));
+        const pendingPayload = pending!.actionPayload as Record<string, unknown>;
+        expect(pendingPayload.recoveryEffectsState).toBe("pending");
+        expect(pendingPayload.recoveryEffectsToken).toBeUndefined();
+        expect(pendingPayload.recoveryEffectsCompletedAt).toBeUndefined();
+        expect(await readAgentAccounting(protectedAgentId, queuedTxId)).toEqual({
+          aggregationRecorded: false,
+          spendRecorded: false,
+          txCount: 0,
+          spendUnits: 0,
+        });
+        expect(governedSignCalls).toBe(signs);
+        expect(await nonces()).toBe(nonceCount);
+      }
       const first = await retry();
       expect(first.status).toBe(200);
       expect(await first.json()).toMatchObject({
@@ -846,6 +905,9 @@ describe("Protected Signer API lifecycle", () => {
       );
       expect(again!.signedAt).toBeNull();
       expect(again!.status).toBe(status);
+      // A zero-value proposal aggregates but has no USD debit. The second
+      // status pass re-stages the same event id, which Redis deduplicates.
+      await expectAccountingRecordedOnce(protectedAgentId, queuedTxId, { spend: false });
     }
     const [queueAfter] = await db
       .select()
