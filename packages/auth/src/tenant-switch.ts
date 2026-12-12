@@ -152,8 +152,37 @@ export type TenantSwitchLoginPolicyResult =
   | { ok: true; method: SessionLoginMethod }
   | { ok: false; reason: TenantSwitchLoginPolicyDenial; error: string };
 
-function nonEmptyClaim(value: unknown): string | undefined {
+export const SESSION_PROVENANCE_CLAIM_KEYS = [
+  "authMethod",
+  "oauthProvider",
+  "oidcProviderId",
+  "oidcIssuer",
+  "samlIdpEntityId",
+] as const;
+
+/** Read a non-empty own string claim without walking the object prototype. */
+export function readOwnStringClaim(
+  claims: Record<string, unknown> | undefined,
+  key: string,
+): string | undefined {
+  if (!claims || !Object.hasOwn(claims, key)) return undefined;
+  const value = claims[key];
   return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+/** Extract own session provenance claims to carry across a same-tenant step-up. */
+export function extractSessionProvenanceClaims(
+  source: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  if (!source) return {};
+  const provenance: Record<string, unknown> = {};
+  for (const key of SESSION_PROVENANCE_CLAIM_KEYS) {
+    const value = readOwnStringClaim(source, key);
+    if (value !== undefined) {
+      provenance[key] = value;
+    }
+  }
+  return provenance;
 }
 
 /**
@@ -165,9 +194,7 @@ export function evaluateTenantSwitchLoginPolicy(
   claims: Record<string, unknown>,
   loginMethods: LoginMethodsPolicy,
 ): TenantSwitchLoginPolicyResult {
-  const method = resolveSessionLoginMethod(
-    Object.hasOwn(claims, "authMethod") ? claims.authMethod : undefined,
-  );
+  const method = resolveSessionLoginMethod(readOwnStringClaim(claims, "authMethod"));
   if (!method) {
     return {
       ok: false,
@@ -179,8 +206,9 @@ export function evaluateTenantSwitchLoginPolicy(
   if (method === "oauth" || method === "oidc") {
     const label = method === "oauth" ? "OAuth" : "OIDC";
     if (!Object.hasOwn(loginMethods, method) || !loginMethods[method]) return { ok: true, method };
-    const providerId = nonEmptyClaim(
-      method === "oauth" ? claims.oauthProvider : claims.oidcProviderId,
+    const providerId = readOwnStringClaim(
+      claims,
+      method === "oauth" ? "oauthProvider" : "oidcProviderId",
     );
     if (!providerId) {
       return {

@@ -2,7 +2,9 @@ import { describe, expect, it } from "bun:test";
 import {
   directLoginMethodDisabled,
   evaluateTenantSwitchLoginPolicy,
+  extractSessionProvenanceClaims,
   providerLoginMethodDisabled,
+  readOwnStringClaim,
   resolveSessionLoginMethod,
 } from "../tenant-switch";
 
@@ -44,12 +46,47 @@ describe("evaluateTenantSwitchLoginPolicy", () => {
     }
   });
 
-  it("does not read authMethod through the claims prototype", () => {
-    const claims = Object.create({ authMethod: "email" }) as Record<string, unknown>;
-    expect(evaluateTenantSwitchLoginPolicy(claims, { email: true })).toMatchObject({
+  it("does not read authMethod or provider provenance through the claims prototype", () => {
+    const inheritedMethod = Object.create({ authMethod: "email" }) as Record<string, unknown>;
+    expect(evaluateTenantSwitchLoginPolicy(inheritedMethod, { email: true })).toMatchObject({
       ok: false,
       reason: "provenance_unverified",
     });
+
+    const inheritedOauth = Object.assign(Object.create({ oauthProvider: "google" }), {
+      authMethod: "oauth",
+    }) as Record<string, unknown>;
+    expect(
+      evaluateTenantSwitchLoginPolicy(inheritedOauth, { oauth: { google: true } }),
+    ).toMatchObject({
+      ok: false,
+      reason: "provider_provenance_required",
+    });
+
+    const inheritedOidc = Object.assign(Object.create({ oidcProviderId: "okta" }), {
+      authMethod: "oidc",
+    }) as Record<string, unknown>;
+    expect(evaluateTenantSwitchLoginPolicy(inheritedOidc, { oidc: { okta: true } })).toMatchObject({
+      ok: false,
+      reason: "provider_provenance_required",
+    });
+
+    const inheritedAll = Object.create({
+      authMethod: "oidc",
+      oauthProvider: "google",
+      oidcProviderId: "okta",
+      oidcIssuer: "https://idp.example.test",
+      samlIdpEntityId: "https://saml.example.test",
+    }) as Record<string, unknown>;
+    expect(readOwnStringClaim(inheritedAll, "samlIdpEntityId")).toBeUndefined();
+    expect(readOwnStringClaim(inheritedAll, "oidcIssuer")).toBeUndefined();
+    expect(extractSessionProvenanceClaims(inheritedAll)).toEqual({});
+    expect(
+      evaluateTenantSwitchLoginPolicy(extractSessionProvenanceClaims(inheritedAll), {
+        email: true,
+        oidc: { okta: true },
+      }),
+    ).toMatchObject({ ok: false, reason: "provenance_unverified" });
   });
 
   it("admits an enabled direct method and denies a disabled one", () => {

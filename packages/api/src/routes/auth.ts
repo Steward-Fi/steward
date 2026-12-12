@@ -60,6 +60,7 @@ import {
   buildSamlAuthorizeUrl,
   ChallengeStore,
   createPublicInternetLookup,
+  type DirectLoginMethodName,
   directLoginMethodDisabled,
   EmailAuth,
   type EmailAuthConfig,
@@ -67,6 +68,7 @@ import {
   EmailDeliveryNotConfiguredError,
   evaluateSiwePolicy,
   evaluateTenantSwitchLoginPolicy,
+  extractSessionProvenanceClaims,
   type FarcasterLoginPayload,
   findUnusedRecoveryCode,
   generateApiKey,
@@ -97,6 +99,7 @@ import {
   REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
   type RecoveryCodeStore,
   ResendProvider,
+  readOwnStringClaim,
   renderCustomTemplate,
   revocationStore,
   SmsChallengeInProgressError,
@@ -1034,27 +1037,6 @@ type RefreshRotationResult =
       error: string;
     };
 
-const SESSION_PROVENANCE_CLAIM_KEYS = [
-  "authMethod",
-  "oauthProvider",
-  "oidcProviderId",
-  "oidcIssuer",
-  "samlIdpEntityId",
-] as const;
-
-function extractSessionProvenanceClaims(
-  source: Record<string, unknown> | undefined,
-): Record<string, unknown> {
-  if (!source) return {};
-  const provenance: Record<string, unknown> = {};
-  for (const key of SESSION_PROVENANCE_CLAIM_KEYS) {
-    if (typeof source[key] === "string" && source[key].length > 0) {
-      provenance[key] = source[key];
-    }
-  }
-  return provenance;
-}
-
 /**
  * Re-run the target tenant's login policy for the method that created the
  * session. A cross-tenant refresh must fail closed if provenance is missing or
@@ -1075,10 +1057,7 @@ async function refreshTenantSwitchLoginPolicyError(
 
   if (email && (await isSsoRequiredForEmailDomain(targetTenantId, email))) {
     if (authMethod === "saml") {
-      const samlIdpEntityId =
-        typeof claims.samlIdpEntityId === "string" && claims.samlIdpEntityId.trim().length > 0
-          ? claims.samlIdpEntityId
-          : undefined;
+      const samlIdpEntityId = readOwnStringClaim(claims, "samlIdpEntityId");
       if (
         !samlIdpEntityId ||
         !targetActiveSamlIdpEntityId ||
@@ -1087,10 +1066,7 @@ async function refreshTenantSwitchLoginPolicyError(
         return "This email domain requires SSO through an identity provider trusted by this tenant";
       }
     } else if (authMethod === "oidc") {
-      const oidcIssuer =
-        typeof claims.oidcIssuer === "string" && claims.oidcIssuer.trim().length > 0
-          ? claims.oidcIssuer
-          : undefined;
+      const oidcIssuer = readOwnStringClaim(claims, "oidcIssuer");
       if (!oidcIssuer) {
         return "This email domain requires SSO through an identity provider trusted by this tenant";
       }
@@ -5315,8 +5291,8 @@ auth.get("/providers", async (c) => {
   const tenantId = c.req.query("tenantId")?.trim() || c.req.header("X-Steward-Tenant")?.trim();
   const authAbuseConfig = tenantId ? await getTenantAuthAbuseConfig(tenantId) : {};
   const loginMethods = authAbuseConfig.loginMethods ?? {};
-  const methodEnabled = (method: keyof NonNullable<typeof authAbuseConfig.loginMethods>) =>
-    loginMethods[method] !== false;
+  const methodEnabled = (method: DirectLoginMethodName) =>
+    !directLoginMethodDisabled(loginMethods, method);
   const enabledOauth = oauth.filter(
     (provider) => !providerLoginMethodDisabled(loginMethods, "oauth", provider),
   );
