@@ -40,6 +40,33 @@ covered files have no diff in that range. `last_checked_sha` moves from
 42c535d0 to 4134f2e1. `onchain_protected_signer` is not bumped: its remodel is
 slice 3, and it stays listed as known drift.
 
+## Tenant switch re-verification at 079dff4a
+
+Reviewed `a0cece0a..079dff4a` for every covered file, including `user.ts`
+(new coverage; also compared with `9172115c`). A = outside the protocol,
+B = modeled behavior. The implementation is `f4c8daf6`; `079dff4a` adds
+first-factor replay without changing any covered source.
+
+| Covered file | Class | Evidence and scope at 079dff4a |
+| --- | --- | --- |
+| `packages/api/src/routes/user.ts` | B | `user.ts:1134-1138,1956-1972,7150-7226`: personal exchange requires own recent MFA and destination membership. It now applies the refresh login policy, using account email, not an optional JWT field. Destination SAML trust is read before entering the personal transaction and bound to the requested tenant. Refusals precede claim stripping and minting. The destination JWT inherits no source client or step-up and cannot renew the source expiry. Unlike refresh, exchange does not spend a generation. No S2 lock or ordered-audit changes. |
+| `packages/api/src/routes/auth.ts` | B | `auth.ts:1047-1089,1134,1256,4906-4909` share the destination decision and SAML issuer lookup. Refresh retains its original ordering. Direct methods are replayed; account email, SSO domains, issuer trust and transaction boundaries are route concerns, not simulated database reads. |
+| `packages/auth/src/tenant-switch.ts` | B | `tenant-switch.ts:22-23,70-86,231-235` share the age limit and strip all three client spellings read at `user.ts:1256` before rebinding the destination. |
+| `packages/auth/src/session.ts`, `packages/auth/src/jwt.ts`, `packages/auth/src/store-backends.ts` | A | No diff from `a0cece0a`. |
+
+`personalSwitchTest` and `personalSwitchRejectTest` distinguish a non-consuming
+exchange from rotation. Replay calls the shared decision and stripping helpers,
+not HTTP. Mounted regressions in `user-tenant-admin-users.test.ts:332-433`
+cover missing trust, a trusted SAML issuer and destination rebinding.
+`revokedLineageTest` checks the live tenant disappears on reuse; `tenant`
+remains history. A focused subset of `step` exercises enrollment after rotation.
+The replay probes the production guard with no durable factor on each live
+snapshot, separately from the existing-factor subject and simulated grant rows.
+
+Auth mutants are adapter-side substitutions for a guard or store operation,
+not edits to the production module. The clean run calls the real helpers;
+mutant runs must diverge from the same ITF expectations.
+
 ## Tenant switch re-verification at a0cece0a
 
 Reviewed both the develop pin (`0c85efa0..9172115c`) and the draft pin
