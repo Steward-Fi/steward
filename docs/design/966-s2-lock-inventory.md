@@ -162,3 +162,31 @@ These predate slice 2 (`872ca57c` has the same code shape) and sit outside the c
 - Fix when taken: pass the stage evidence into `createAgentTokenForExistingAgent` as `authorization` and `completion`, as the tenant and platform token routes now do.
 
 OpenAPI: the platform `DELETE /tenants/:id/agents/:agentId` route is not declared in the generated spec, so the new 403 `PROTECTED_AGENT_IMMUTABLE` refusal is documented here instead.
+
+## Deferred to s3b
+
+The slice 3 core branch carries the protected quorum claim and one minimal poller change: a held protected spend reservation is settled in the same guarded UPDATE that moves an outcome-unknown or broadcast row on an exact-hash receipt (review `966-s3-slice-r1-opus55` P2). The receipt poller below that change is still the develop poller. The defects below predate or sit beside that change. Branch `nyx/steward-966-s3b-webhook-lock-order` owns them, along with the webhook outbox and the config lock-order work. They are documented debt in core and are deliberately not fixed here.
+
+### s3b-1 Batch tenant transaction holds the audit chain (class 10) across rows
+
+- Where: `services/transaction-receipt-poller.ts`, `pollBroadcastTransactionReceipts` loops over every selected row inside the single tenant transaction that `pollBroadcastTransactionReceiptsForAllTenants` opens through `runInternalJobForEachTenant`. After the first audited transition, the savepoint keeps the class 10 advisory, and the next row's guarded UPDATE takes class 8. Two schedulers that select tied rows in different orders can deadlock. Selection has no unique tie-breaker.
+- Review: `966-s3-fixA-r2-astra.md` P2. This predates slice 3.
+- s3b fix: a short selection and cursor unit, then one short audited unit per row, with RPC outside the transactions and dispatch after commit.
+
+### s3b-2 Stale JSONB write-back
+
+- Where: `finalizeReceipt`, `reconcileOutcomeUnknownAsBroadcast` and `markStillPending` write the entire `action_payload` captured before the RPC call. A concurrent writer that updates other payload keys while the RPC is outstanding is overwritten. The reservation settle inherits this shape, but it does not widen it: it only changes `protectedSpendReservation.state` on the same snapshot.
+- Review: `966-s3-fixA-r1-astra.md` P2.
+- s3b fix: merge only the polling and reservation fields into the live column inside the guarded UPDATE.
+
+### s3b-3 Unclassified receipts
+
+- Where: `classifyReceiptLifecycle` maps every status that is not `success` to `transaction.execution_reverted`. A provider result with the right hash and block but a missing or unrecognized status is therefore finalized as reverted, and with the core settle change that also settles a held protected reservation.
+- Review: `966-s3-fixA-r1-astra.md`, rated P1 against the settle path. This is the most severe deferred item: s3b closes it before the poller is relied on for protected agents.
+- s3b fix: refuse any status other than exact `success` or `reverted` (and a bigint block) before any transition.
+
+### s3b-4 Webhook writer order
+
+- Where: config PATCH and DELETE (`routes/webhooks.ts`) append under the tenant audit advisory and then take the config row, while poller and dispatch paths can hold a config or delivery lock and then wait for the advisory. Lifecycle delivery intent is also not durable between the receipt commit and enqueue.
+- Reviews: `966-s3-fixC-r3-astra.md` P2 (delivery durability, duplicate reminders), `966-s3-fixD-r4-astra.md` P2 x3 (config vs poller order, transient enqueue loss, opposing CAS), `966-s3-fixE-r5-astra.md` P2 (PUT/DELETE vs test-send and audit-first fan-out), and `966-s3-fixF-r6-astra.md` P2 (cross-config DELETE / worker / manual retry deadlock).
+- s3b fix: config row before the audit chain on every writer, a deferred outbox, and the open r6 items tracked in the steward status file.
