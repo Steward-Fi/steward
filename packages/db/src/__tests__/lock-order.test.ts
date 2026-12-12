@@ -55,6 +55,23 @@ describe("canonical lock order", () => {
     noteLockAcquisition(tx, LockClass.agentAuthority, "authority:t:b", "t:b");
   });
 
+  test("spend precedes authority inside the shared class", async () => {
+    const { lockAgentAuthorities, lockAgentSpend } = await import("../lock-order");
+    const previous = process.env.STEWARD_DB_MODE;
+    process.env.STEWARD_DB_MODE = "pglite";
+    try {
+      const ordered = {};
+      await lockAgentSpend(ordered as never, "a");
+      await lockAgentAuthorities(ordered as never, "t", ["a"]);
+      const inverted = {};
+      await lockAgentAuthorities(inverted as never, "t", ["a"]);
+      await expect(lockAgentSpend(inverted as never, "a")).rejects.toThrow(LockOrderViolation);
+    } finally {
+      if (previous === undefined) delete process.env.STEWARD_DB_MODE;
+      else process.env.STEWARD_DB_MODE = previous;
+    }
+  });
+
   test("unwinds observations when a savepoint rolls back, keeps them when it is released", () => {
     const tx = {};
     noteLockAcquisition(tx, LockClass.agentAuthority, "authority:t:a", "t:a");
