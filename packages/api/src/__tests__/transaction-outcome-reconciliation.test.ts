@@ -1,5 +1,13 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
-import { agents, auditEvents, closeDb, getDb, tenants, transactions } from "@stwd/db";
+import {
+  agents,
+  approvalQueue,
+  auditEvents,
+  closeDb,
+  getDb,
+  tenants,
+  transactions,
+} from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { eq } from "drizzle-orm";
 import type { TransactionReceipt } from "viem";
@@ -29,6 +37,74 @@ function receipt(status: "success" | "reverted" = "success"): TransactionReceipt
     transactionHash: HASH,
     transactionIndex: 0,
     type: "legacy",
+  };
+}
+
+const EIGHT_DAYS_AGO = new Date(Date.now() - 8 * 86_400_000);
+
+/** The state a protected deciding vote leaves after a crash past the prepared
+ * checkpoint and recovery: a spent claim, an exact hash, outcome_unknown and a
+ * held reservation. The claim is older than every window, so only the held
+ * reservation keeps the value counted. */
+async function seedProtectedUnknown(id: string) {
+  await getDb()
+    .insert(transactions)
+    .values({
+      id,
+      agentId: AGENT_ID,
+      status: "outcome_unknown",
+      toAddress: "0x0000000000000000000000000000000000000002",
+      value: "1",
+      chainId: 8453,
+      txHash: HASH,
+      actionType: "transfer",
+      actionPayload: {
+        type: "transfer",
+        broadcast: true,
+        protectedSpendReservation: {
+          queueId: `q-${id}`,
+          amount: "1",
+          chainId: 8453,
+          state: "held",
+        },
+      },
+      createdAt: EIGHT_DAYS_AGO,
+    });
+  await getDb()
+    .insert(approvalQueue)
+    .values({
+      id: `q-${id}`,
+      txId: id,
+      agentId: AGENT_ID,
+      status: "approved",
+      approvalKind: "transaction",
+      requestedAt: EIGHT_DAYS_AGO,
+      consumedAt: EIGHT_DAYS_AGO,
+      consumedBy: "steward-protected-signer",
+    });
+}
+
+async function reservationState(id: string) {
+  const [row] = await getDb()
+    .select({ status: transactions.status, payload: transactions.actionPayload })
+    .from(transactions)
+    .where(eq(transactions.id, id));
+  return {
+    status: row?.status,
+    reservation: (row?.payload as { protectedSpendReservation?: { state?: string } } | null)
+      ?.protectedSpendReservation?.state,
+  };
+}
+
+function receiptClient(status: "success" | "reverted" | "absent"): TransactionReceiptClient {
+  return {
+    async getTransactionReceipt() {
+      if (status === "absent") throw new Error("transaction not found");
+      return receipt(status);
+    },
+    async getBlockNumber() {
+      return 100n;
+    },
   };
 }
 
@@ -78,6 +154,7 @@ describe("outcome_unknown receipt reconciliation", () => {
   });
 
   afterEach(async () => {
+    await getDb().delete(approvalQueue).where(eq(approvalQueue.agentId, AGENT_ID));
     await getDb().delete(auditEvents).where(eq(auditEvents.tenantId, TENANT_ID));
     await getDb().delete(transactions).where(eq(transactions.agentId, AGENT_ID));
   });
@@ -203,5 +280,58 @@ describe("outcome_unknown receipt reconciliation", () => {
       .from(transactions)
       .where(eq(transactions.id, "unknown-pending"));
     expect(row?.status).toBe("broadcast");
+  });
+
+  describe("protected held reservation after a crash past the prepared checkpoint", () => {
+    it("stays held and counted while the receipt is absent", async () => {
+      await seedProtectedUnknown("protected-absent");
+      await pollBroadcastTransactionReceipts({ clientFactory: () => receiptClient("absent") });
+      expect(await reservationState("protected-absent")).toEqual({
+        status: "outcome_unknown",
+        reservation: "held",
+      });
+      const stats = await getTransactionStats(AGENT_ID, 8453);
+      expect(stats.spentThisWeek).toBe(1n);
+    });
+
+    it("settles in the reconcile to broadcast and charges by claim time", async () => {
+      await seedProtectedUnknown("protected-broadcast");
+      expect((await getTransactionStats(AGENT_ID, 8453)).spentThisWeek).toBe(1n);
+      await pollBroadcastTransactionReceipts({
+        clientFactory: () => receiptClient("success"),
+        minConfirmations: 2,
+      });
+      expect(await reservationState("protected-broadcast")).toEqual({
+        status: "broadcast",
+        reservation: "settled",
+      });
+      // Settled: the row is charged by its own status and claim time. The
+      // eight-day-old claim is outside every window, so the cap is free.
+      const stats = await getTransactionStats(AGENT_ID, 8453);
+      expect(stats.spentToday).toBe(0n);
+      expect(stats.spentThisWeek).toBe(0n);
+      const [event] = await getDb()
+        .select({ metadata: auditEvents.metadata })
+        .from(auditEvents)
+        .where(eq(auditEvents.resourceId, "protected-broadcast"));
+      expect(event?.metadata).toMatchObject({ protectedSpendReservation: "settled" });
+    });
+
+    for (const outcome of ["success", "reverted"] as const) {
+      it(`settles on a ${outcome} receipt and frees the cap`, async () => {
+        const id = `protected-${outcome}`;
+        await seedProtectedUnknown(id);
+        expect((await getTransactionStats(AGENT_ID, 8453)).spentThisWeek).toBe(1n);
+        await pollBroadcastTransactionReceipts({ clientFactory: () => receiptClient(outcome) });
+        expect(await reservationState(id)).toEqual({
+          status: outcome === "success" ? "confirmed" : "failed",
+          reservation: "settled",
+        });
+        const stats = await getTransactionStats(AGENT_ID, 8453);
+        expect(stats.spentToday).toBe(0n);
+        expect(stats.spentThisWeek).toBe(0n);
+        expect(stats.recentTxCount24h).toBe(0);
+      });
+    }
   });
 });

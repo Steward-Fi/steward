@@ -168,6 +168,37 @@ function mergePollingMetadata(
   };
 }
 
+/**
+ * A protected claim holds its spend reservation until the outcome is known.
+ * The poller only handles rows with an exact hash, and a receipt for that hash
+ * proves that the value left custody (or was mined and reverted). Either way
+ * the reservation is settled: from then on the row is charged by its own
+ * status and claim time, like any other recorded spend. A hashless verified
+ * failure is released only by the claim finalizer, and receipt absence never
+ * reaches this helper, so an unknown outcome always stays held.
+ */
+export function settleHeldProtectedReservation(payload: Record<string, unknown>): {
+  payload: Record<string, unknown>;
+  settled: boolean;
+} {
+  const reservation = payload.protectedSpendReservation;
+  if (
+    !reservation ||
+    typeof reservation !== "object" ||
+    Array.isArray(reservation) ||
+    (reservation as Record<string, unknown>).state !== "held"
+  ) {
+    return { payload, settled: false };
+  }
+  return {
+    payload: {
+      ...payload,
+      protectedSpendReservation: { ...(reservation as Record<string, unknown>), state: "settled" },
+    },
+    settled: true,
+  };
+}
+
 function shouldEmitStillPending(
   row: PollableTransaction,
   now: Date,
@@ -269,14 +300,18 @@ async function finalizeReceipt(
   const now = new Date();
   const nextStatus = eventType === "transaction.confirmed" ? "confirmed" : "failed";
   const blockNumber = receipt.blockNumber.toString();
-  const actionPayload = mergePollingMetadata(row.actionPayload ?? null, {
-    lastCheckedAt: now.toISOString(),
-    receiptStatus: receipt.status,
-    blockNumber,
-    confirmations,
-    effectiveGasPrice: receipt.effectiveGasPrice?.toString(),
-    gasUsed: receipt.gasUsed?.toString(),
-  });
+  // The reservation lives on this row, so settling it in the same guarded
+  // UPDATE keeps the canonical lock order (linked tx, then reservation).
+  const { payload: actionPayload, settled: reservationSettled } = settleHeldProtectedReservation(
+    mergePollingMetadata(row.actionPayload ?? null, {
+      lastCheckedAt: now.toISOString(),
+      receiptStatus: receipt.status,
+      blockNumber,
+      confirmations,
+      effectiveGasPrice: receipt.effectiveGasPrice?.toString(),
+      gasUsed: receipt.gasUsed?.toString(),
+    }),
+  );
 
   const updated = await withTenantAuditedTransaction(
     row.tenantId,
@@ -313,6 +348,7 @@ async function finalizeReceipt(
             previousStatus: "outcome_unknown",
             chainId: row.chainId,
             evidence: "transaction_receipt",
+            ...(reservationSettled ? { protectedSpendReservation: "settled" } : {}),
           },
         });
       }
@@ -330,6 +366,7 @@ async function finalizeReceipt(
           blockNumber,
           confirmations,
           previousStatus: row.status,
+          ...(reservationSettled ? { protectedSpendReservation: "settled" } : {}),
         },
       });
       return transitioned;
@@ -371,12 +408,14 @@ async function reconcileOutcomeUnknownAsBroadcast(
   receipt: TransactionReceipt,
 ): Promise<PollableTransaction | null> {
   const now = new Date();
-  const actionPayload = mergePollingMetadata(row.actionPayload ?? null, {
-    lastCheckedAt: now.toISOString(),
-    receiptStatus: receipt.status,
-    blockNumber: receipt.blockNumber.toString(),
-    reconciledAt: now.toISOString(),
-  });
+  const { payload: actionPayload, settled: reservationSettled } = settleHeldProtectedReservation(
+    mergePollingMetadata(row.actionPayload ?? null, {
+      lastCheckedAt: now.toISOString(),
+      receiptStatus: receipt.status,
+      blockNumber: receipt.blockNumber.toString(),
+      reconciledAt: now.toISOString(),
+    }),
+  );
   const updated = await withTenantAuditedTransaction(
     row.tenantId,
     async (rawTx, appendRequiredAudit) => {
@@ -407,6 +446,7 @@ async function reconcileOutcomeUnknownAsBroadcast(
           status: "broadcast",
           chainId: row.chainId,
           evidence: "transaction_receipt",
+          ...(reservationSettled ? { protectedSpendReservation: "settled" } : {}),
         },
       });
       return { ...transitioned, tenantId: row.tenantId } as PollableTransaction;
