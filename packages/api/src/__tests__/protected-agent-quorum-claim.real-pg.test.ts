@@ -12,6 +12,13 @@ import {
 } from "@stwd/vault/src/protected-claim";
 import { sql } from "drizzle-orm";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import {
+  clearAgentAccounting,
+  connectConfiguredRedis,
+  disconnectConfiguredRedis,
+  expectAccountingRecordedOnce,
+  redisConfiguredForRun,
+} from "./configured-redis-accounting";
 import { fixtureSecrets, redactedTail, runSecretStatement } from "./pg-output-redaction";
 import { ERROR_CODE_HEADER, protectedQuorumPgClient } from "./protected-quorum-pg-client";
 
@@ -120,6 +127,8 @@ let appPid: number;
 let app2Pid: number;
 let platformPid: number;
 let createdDatabase = false;
+// Fixture agents are unique per test; remove what each one wrote to Redis.
+const accountedAgents: string[] = [];
 describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
   beforeAll(async () => {
     await control.unsafe(`create database ${database}`);
@@ -220,10 +229,16 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       ]).size,
     ).toBe(4);
     process.env.DATABASE_URL = login(roles.app);
+    // Integration configures REDIS_URL. The mounted routes complete durable
+    // accounting in-process, so connect the API binding as the server does
+    // at startup; a configured but unconnected binding fails closed (503).
+    await connectConfiguredRedis();
   }, 120_000);
 
   afterAll(async () => {
     process.env.DATABASE_URL = source;
+    for (const agentId of accountedAgents) await clearAgentAccounting(agentId);
+    if (redisConfiguredForRun()) await disconnectConfiguredRedis();
     try {
       await Promise.all(
         [app, app2, requestPool, platform, inspector].map((client) => client.end({ timeout: 2 })),
@@ -294,6 +309,7 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
   ) {
     const tenantId = `q-${crypto.randomUUID()}`,
       agentId = `a-${crypto.randomUUID()}`;
+    accountedAgents.push(agentId);
     const key = generatePrivateKey(),
       account = privateKeyToAccount(key);
     const users = Array.from({ length: 4 }, () => crypto.randomUUID());
@@ -861,6 +877,9 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     expect(duplicate.status).toBe(200);
     expect(await duplicate.json()).toMatchObject({ data: { txId: f.txId, txHash: row.hash } });
     expect(f.effects.calls).toBe(1);
+    // Zero value: one aggregation event, no USD debit, and the duplicate
+    // read did not record a second event.
+    await expectAccountingRecordedOnce(f.agentId, f.txId, { spend: false });
   });
   test("a receipt-reconciled claim repairs pending accounting once on retry with no new permit", async () => {
     const f = await fixture(1, null, { broadcast: true });
@@ -903,6 +922,7 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       await inspector`select consumed_at from approval_queue where tx_id=${f.txId}`;
     expect(after).toEqual(consumedAt);
     expect(f.effects.calls).toBe(calls);
+    await expectAccountingRecordedOnce(f.agentId, f.txId, { spend: false });
   });
   test("a signed-only claim found landed stages its debit atomically and the officer retry completes it", async () => {
     const f = await fixture(1);
@@ -945,6 +965,10 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       decisions: 1,
     });
     expect(f.effects.calls).toBe(1);
+    // The landed transition completed accounting once before the simulated
+    // revert to pending; the retry re-runs it under the same event id, and
+    // Redis records the event exactly once.
+    await expectAccountingRecordedOnce(f.agentId, f.txId, { spend: false });
   });
   test("pending claim reserves the cap and ambiguous completion does not release it", async () => {
     const f = await fixture(1, null, { cap: true });
