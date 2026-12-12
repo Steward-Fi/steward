@@ -715,6 +715,120 @@ describe("request-scoped database context", () => {
     }
   }, 20_000);
 
+  test("a tenant transaction membrane over the request membrane reads inert non-configurable data", async () => {
+    // Production shape: tenantAuth opens its RLS transaction on the
+    // request-owned handle, so the transaction object is already a request
+    // membrane when withTenantTransactionDatabase wraps it again. Drizzle's
+    // mergeQueries reads `chunks.length`; the outer [[Get]] invariant check
+    // then asks the inner membrane for Array `length`'s non-configurable
+    // descriptor. That used to throw REQUEST_DATABASE_REFLECTION_UNAVAILABLE.
+    const rawClient = { end: () => "raw-client" };
+    const frozenConfig = Object.freeze({ mode: "strict", limits: Object.freeze([1, 2]) });
+    function callable() {
+      return rawClient;
+    }
+    function Legacy(this: { kind: string }) {
+      this.kind = "legacy";
+    }
+    const transaction = {
+      legacy: new (Legacy as unknown as new () => { kind: string })(),
+      rows: () => [1, 2, 3],
+      callable,
+      frozenConfig,
+      client: rawClient,
+    };
+    Object.defineProperty(transaction, "pinnedClient", {
+      value: rawClient,
+      configurable: false,
+      writable: false,
+      enumerable: true,
+    });
+    Object.defineProperty(transaction, "pinnedFrozen", {
+      value: frozenConfig,
+      configurable: false,
+      writable: false,
+      enumerable: true,
+    });
+    const requestDb = {
+      transaction: async (callback: (tx: typeof transaction) => Promise<unknown>) =>
+        callback(transaction),
+    } as unknown as ReturnType<typeof getDb>;
+    type Tx = typeof transaction & {
+      pinnedClient: typeof rawClient;
+      pinnedFrozen: typeof frozenConfig;
+    };
+
+    await withRequestDatabase(requestDb, async () => {
+      await (
+        getDb() as unknown as typeof requestDb & {
+          transaction(callback: (tx: unknown) => Promise<unknown>): Promise<unknown>;
+        }
+      ).transaction(async (requestTransaction) =>
+        withTenantTransactionDatabase(
+          requestTransaction as ReturnType<typeof getDb>,
+          { tenantId: "tenant-a" },
+          async () => {
+            const tx = getDb() as unknown as Tx;
+            const rows = tx.rows();
+            expect(rows.length).toBe(3);
+            expect([...rows]).toEqual([1, 2, 3]);
+            expect(rows.map((row) => row * 2)).toEqual([2, 4, 6]);
+            // Inert frozen data may cross as-is; it carries no capability.
+            expect(tx.pinnedFrozen).toBe(frozenConfig);
+            expect(Object.getOwnPropertyDescriptor(tx, "pinnedFrozen")?.value).toBe(frozenConfig);
+            // A plain function's `prototype` is writable but non-configurable:
+            // the invariant allows a substitute value, so it stays guarded.
+            const legacyConstructor = tx.legacy.constructor as unknown as typeof Legacy;
+            expect(legacyConstructor).not.toBe(Legacy);
+            expect(legacyConstructor.prototype).not.toBe(Legacy.prototype);
+            const prototypeDescriptor = Object.getOwnPropertyDescriptor(
+              legacyConstructor,
+              "prototype",
+            );
+            expect(prototypeDescriptor?.configurable).toBe(false);
+            expect(prototypeDescriptor?.value).not.toBe(Legacy.prototype);
+            // The raw client never escapes, through either a guarded member
+            // or a pinned non-configurable slot.
+            expect(tx.client).not.toBe(rawClient);
+            expect(tx.callable()).not.toBe(rawClient);
+            expect(() => tx.pinnedClient).toThrow("REQUEST_DATABASE_REFLECTION_UNAVAILABLE");
+            expect(() => Object.getOwnPropertyDescriptor(tx, "pinnedClient")).toThrow(
+              "REQUEST_DATABASE_REFLECTION_UNAVAILABLE",
+            );
+          },
+        ),
+      );
+    });
+  });
+
+  test("a single request membrane keeps refusing non-inert non-configurable slots", async () => {
+    const rawClient = { end: () => "raw-client" };
+    const notFrozen = { mutable: true };
+    const requestDbSource = { rows: () => [4, 5] };
+    for (const [key, value] of [
+      ["pinnedClient", rawClient],
+      ["pinnedMutable", notFrozen],
+      ["pinnedFunction", () => rawClient],
+      ["pinnedClass", Object.freeze(new (class Holder {})())],
+    ] as const) {
+      Object.defineProperty(requestDbSource, key, { value, configurable: false, writable: false });
+    }
+    Object.defineProperty(requestDbSource, "pinnedNumber", { value: 7, configurable: false });
+    const requestDb = requestDbSource as unknown as ReturnType<typeof getDb>;
+    await withRequestDatabase(requestDb, async () => {
+      const db = getDb() as unknown as Record<string, unknown> & { rows(): number[] };
+      expect(db.rows().length).toBe(2);
+      expect(db.pinnedNumber).toBe(7);
+      expect(Object.getOwnPropertyDescriptor(db, "pinnedNumber")?.value).toBe(7);
+      for (const key of ["pinnedClient", "pinnedMutable", "pinnedFunction", "pinnedClass"]) {
+        expect(() => db[key]).toThrow("REQUEST_DATABASE_REFLECTION_UNAVAILABLE");
+        expect(() => Object.getOwnPropertyDescriptor(db, key)).toThrow(
+          "REQUEST_DATABASE_REFLECTION_UNAVAILABLE",
+        );
+      }
+    });
+  });
+
   test("drains registered detached work before revoking its database capability", async () => {
     const requestDb = { marker: "request" } as unknown as ReturnType<typeof getDb>;
     const release = deferred();
