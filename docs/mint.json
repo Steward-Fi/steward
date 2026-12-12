@@ -59,7 +59,11 @@
   "navigation": [
     {
       "group": "Get Started",
-      "pages": ["introduction", "quickstart"]
+      "pages": ["introduction", "THESIS", "quickstart", "SELF-HOSTING"]
+    },
+    {
+      "group": "Security",
+      "pages": ["security/TRUST-MODEL", "security/custody-posture"]
     },
     {
       "group": "Authentication",
