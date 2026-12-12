@@ -1,5 +1,5 @@
 // covered_files: packages/policy-engine/src/engine.ts, packages/policy-engine/src/manual-approval.ts, packages/policy-engine/src/evaluators.ts, packages/api/src/routes/vault.ts
-// last_checked_sha: 42fc80ca
+// last_checked_sha: a4c6b750
 //
 // Protocol: policy evaluation and the manual-approval queue for a native EVM
 // transfer with an address allowlist and a base-unit auto-approve threshold.

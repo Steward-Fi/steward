@@ -429,16 +429,16 @@ after an authorization has been consumed, and they refuse rather than execute.
 Quint (`--invariant=inv`, all witnesses, signer 23 tests), `REPLAY_MUTANT=0`
 parity and `REPLAY_MUTANT=1` (19/19 killed) were rerun on the final code.
 
-## Pin remap to 42fc80ca after rebase onto 5da98315
+## Pin remap to a4c6b750 after rebase onto 5da98315
 
 This is a rebase remap, not a re-verification. Rebasing the slice 3 core
 branch onto `5da98315` (#982, on top of #976 and #980) rewrote every branch
 SHA, so the `0b117070` pin on `onchain_protected_signer` and
 `policy_approval_lifecycle` named a commit outside the published ancestry.
-Both pins move to `42fc80ca`, the rebased form of `0b117070` ("docs(vault):
+Both pins move to `a4c6b750`, the rebased form of `0b117070` ("docs(vault):
 rewrap the receipt-verified outcome comment"). This replaces the earlier remap
 to `efdc54ad`, which is not in this history. Every `covered_files` entry of
-both specs has a byte-identical blob at `0b117070`, `42fc80ca` and the branch
+both specs has a byte-identical blob at `0b117070`, `a4c6b750` and the branch
 head. #982 changes only `DRIFT.md` and the tenant-switch pin. The later
 commits on this branch change tests and generated API docs only, none of them
 covered. No model, replay adapter or covered source of either spec changed.
