@@ -799,19 +799,28 @@ describe("Protected Signer API lifecycle", () => {
     expect((await retry()).status).toBe(409);
 
     for (const status of ["confirmed", "broadcast"] as const) {
-      await db
-        .update(transactions)
-        .set({
-          status,
-          txHash: hash,
-          signedAt: null,
-          actionPayload: {
-            ...staged,
-            protectedSpendReservation: { ...staged.protectedSpendReservation, state: "settled" },
-            lifecyclePolling: { receiptStatus: "success", blockNumber: "100" },
-          },
-        })
-        .where(eq(transactions.id, queuedTxId));
+      // A receipt recorded without the hash it was verified for, or for a
+      // different hash, is not a verified outcome for this row.
+      for (const receiptHash of [undefined, `0x${"ef".repeat(32)}`, hash]) {
+        await db
+          .update(transactions)
+          .set({
+            status,
+            txHash: hash,
+            signedAt: null,
+            actionPayload: {
+              ...staged,
+              protectedSpendReservation: { ...staged.protectedSpendReservation, state: "settled" },
+              lifecyclePolling: {
+                receiptStatus: "success",
+                blockNumber: "100",
+                ...(receiptHash ? { receiptHash } : {}),
+              },
+            },
+          })
+          .where(eq(transactions.id, queuedTxId));
+        if (receiptHash !== hash) expect((await retry()).status).toBe(409);
+      }
       const first = await retry();
       expect(first.status).toBe(200);
       expect(await first.json()).toMatchObject({
