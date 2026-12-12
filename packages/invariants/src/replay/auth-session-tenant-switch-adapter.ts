@@ -1,10 +1,19 @@
 /** Replay one refresh lineage. Database membership, credential rows and the
  * rotation transaction are fixtures; JWT issuer verification, claim stripping,
- * freshness, direct-method policy and one-time store operations are live code.
+ * freshness, the production tenant-switch login policy (provenance resolution
+ * plus direct-method check) and one-time store operations are live code.
+ *
+ * Reuse is simulated here: presenting a spent generation revokes the lineage.
+ * In production the spent marker records the SOURCE tenant and the route then
+ * revokes every refresh row for the user, which is what kills a destination
+ * successor after a cross-tenant switch. That wiring is proven by the route
+ * regression "revokes the destination successor when the spent source token is
+ * replayed" in packages/api/src/__tests__/auth-refresh-tenant-switch.test.ts,
+ * not by this harness.
  */
 import { randomBytes } from "node:crypto";
 import {
-  directLoginMethodDisabled,
+  evaluateTenantSwitchLoginPolicy,
   isRecentMfaTimestamp,
   MemoryBackend,
   REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
@@ -24,7 +33,43 @@ import {
   ReplayDivergence,
 } from "./itf";
 
-export const AUTH_MUTANT = "auth_leak_source_claims";
+export const AUTH_MUTANTS = [
+  // Carry source-tenant MFA and app-client claims into the destination token.
+  "auth_leak_source_claims",
+  // The pre-fix provenance lookup: a plain object indexed by the claim, so an
+  // Object.prototype member name such as "constructor" resolves as a method.
+  "auth_prototype_provenance_lookup",
+] as const;
+export type AuthMutant = (typeof AUTH_MUTANTS)[number];
+
+/** Model provenance value -> stored authMethod claim (undefined = claim absent). */
+const PROVENANCE_CLAIM: Record<string, string | undefined> = {
+  email: "email",
+  missing: undefined,
+  constructor: "constructor",
+};
+
+const LEGACY_METHOD_TABLE: Record<string, string> = { email: "email" };
+
+function switchPolicyOutcome(
+  stored: Claims,
+  target: number,
+  mutant: AuthMutant | "none",
+): "provenance_unverified" | "login_method_not_allowed" | null {
+  // Tenant 2 disables email, every other member tenant admits it.
+  const loginMethods = { email: target !== 2 };
+  if (mutant === "auth_prototype_provenance_lookup") {
+    const raw = stored.authMethod;
+    if (typeof raw !== "string" || raw.length === 0 || !LEGACY_METHOD_TABLE[raw])
+      return "provenance_unverified";
+    return raw === "email" && !loginMethods.email ? "login_method_not_allowed" : null;
+  }
+  const decision = evaluateTenantSwitchLoginPolicy(stored, loginMethods);
+  if (decision.ok) return null;
+  return decision.reason === "provenance_unverified"
+    ? "provenance_unverified"
+    : "login_method_not_allowed";
+}
 const key = randomBytes(32);
 const interval = 300_001;
 const origin = 1_000_000;
@@ -43,12 +88,15 @@ class Lineage {
   keys = 0;
   revoked = false;
   outcome = "init";
-  claims: Claims = {
-    authMethod: "email",
-    appClientId: "source-client",
-    tenantId: 0,
-    activeTenantId: 0,
-  };
+  claims: Claims = {};
+  constructor(readonly authMethod: string | undefined) {
+    this.claims = {
+      ...(authMethod === undefined ? {} : { authMethod }),
+      appClientId: "source-client",
+      tenantId: 0,
+      activeTenantId: 0,
+    };
+  }
   get now() {
     return origin + this.clock * interval;
   }
@@ -90,7 +138,7 @@ class Lineage {
     await this.save();
     return "verified";
   }
-  async rotate(target: number, delta: number, leak: boolean) {
+  async rotate(target: number, delta: number, mutant: AuthMutant | "none") {
     const n = this.gen + delta;
     const raw = await this.rows.get(String(n));
     if (raw === null) {
@@ -111,23 +159,21 @@ class Lineage {
         )
       )
         return "step_up_required";
-      if (
-        stored.authMethod !== "email" ||
-        directLoginMethodDisabled({ email: target !== 2 }, stored.authMethod)
-      )
-        return "login_method_not_allowed";
+      const denied = switchPolicyOutcome(stored, target, mutant);
+      if (denied) return denied;
     }
     if ((await this.rows.consume(String(n))) !== raw)
       throw new Error("Refresh fixture lost its current row");
     this.spent.add(n);
     if (switching) this.admittedAt = (Number(stored.mfaVerifiedAt) - origin) / interval;
+    const leak = mutant === "auth_leak_source_claims";
     this.claims = switching && !leak ? stripTenantScopedSessionClaims(stored) : stored;
     this.tenant = target;
     this.gen++;
     await this.save();
     return switching ? "switched" : "rotated";
   }
-  async apply(state: ItfState, leak: boolean) {
+  async apply(state: ItfState, mutant: AuthMutant | "none") {
     const action = asStr(state.vars["mbt::actionTaken"], "action");
     const bool = (k: string) => asBool(nondetPick(state, k), k);
     const int = (k: string) => asInt(nondetPick(state, k), k);
@@ -143,7 +189,7 @@ class Lineage {
         this.outcome = "tick";
         break;
       case "rotate":
-        this.outcome = await this.rotate(int("target"), int("delta"), leak);
+        this.outcome = await this.rotate(int("target"), int("delta"), mutant);
         break;
       case "enroll":
         if (bool("grant")) {
@@ -160,14 +206,23 @@ class Lineage {
   }
 }
 
-export async function replayAuth(traces: readonly ItfTrace[], leak: boolean) {
+function initialAuthMethod(trace: ItfTrace): string | undefined {
+  const first = trace.states[0];
+  if (!first) throw new Error("auth trace has no initial state");
+  const provenance = asStr(asRecord(first.vars.s, "session").provenance, "provenance");
+  if (!Object.hasOwn(PROVENANCE_CLAIM, provenance))
+    throw new Error(`Unknown auth provenance '${provenance}'`);
+  return PROVENANCE_CLAIM[provenance];
+}
+
+export async function replayAuth(traces: readonly ItfTrace[], mutant: AuthMutant | "none") {
   let steps = 0;
   const outcomes: Record<string, number> = {};
   for (const trace of traces) {
-    const sut = new Lineage();
+    const sut = new Lineage(initialAuthMethod(trace));
     try {
       for (const state of trace.states) {
-        await sut.apply(state, leak);
+        await sut.apply(state, mutant);
         const model = asRecord(state.vars.s, "session");
         const eq = (field: string, expected: unknown, observed: unknown) => {
           if (expected !== observed)
@@ -204,7 +259,11 @@ export async function replayAuth(traces: readonly ItfTrace[], leak: boolean) {
         const bound = asBool(model.sourceClient, "sourceClient");
         eq("appClientId", bound ? "source-client" : undefined, sut.claims.appClientId);
         for (const k of ["tenantId", "activeTenantId"]) eq(k, bound ? 0 : undefined, sut.claims[k]);
-        eq("authMethod", "email", sut.claims.authMethod);
+        eq(
+          "authMethod",
+          PROVENANCE_CLAIM[asStr(model.provenance, "provenance")],
+          sut.claims.authMethod,
+        );
         outcomes[sut.outcome] = (outcomes[sut.outcome] ?? 0) + 1;
         steps++;
       }

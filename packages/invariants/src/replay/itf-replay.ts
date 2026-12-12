@@ -20,7 +20,7 @@
  *
  * The gate's `itf-mutant` target inverts the exit code: the mutant run must FAIL.
  */
-import { AUTH_MUTANT, replayAuth } from "./auth-session-tenant-switch-adapter";
+import { AUTH_MUTANTS, type AuthMutant, replayAuth } from "./auth-session-tenant-switch-adapter";
 import {
   CREDENTIAL_PROXY_MUTANTS,
   type CredentialProxyMutant,
@@ -34,17 +34,13 @@ import {
   type TradingMutant,
 } from "./trading-session-adapter";
 
-export type ReplayMutant =
-  | PolicyMutant
-  | TradingMutant
-  | CredentialProxyMutant
-  | typeof AUTH_MUTANT;
+export type ReplayMutant = PolicyMutant | TradingMutant | CredentialProxyMutant | AuthMutant;
 
 export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...POLICY_MUTANTS,
   ...TRADING_MUTANTS,
   ...CREDENTIAL_PROXY_MUTANTS,
-  AUTH_MUTANT,
+  ...AUTH_MUTANTS,
 ];
 
 export interface ReplaySummary {
@@ -90,6 +86,22 @@ const REQUIRED_TRADING_OUTCOMES = [
   "reserve:session-not-active",
   "settle:filled",
   "settle:released",
+];
+const REQUIRED_AUTH_OUTCOMES = [
+  "verified",
+  "factor_denied",
+  "rotated",
+  "switched",
+  "invalid",
+  "reuse",
+  "step_up_required",
+  "login_method_not_allowed",
+  // Fresh MFA and a member destination, but missing or prototype-named provenance.
+  "provenance_unverified",
+  "not_member",
+  "enrolled",
+  "enrollment_denied",
+  "already_registered",
 ];
 const REQUIRED_CREDENTIAL_PROXY_OUTCOMES = [
   "invoke:signature_rejected",
@@ -161,6 +173,10 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
       }),
     ],
   };
+}
+
+function isAuthMutant(m: ReplayMutant): m is AuthMutant | "none" {
+  return m === "none" || (AUTH_MUTANTS as readonly string[]).includes(m);
 }
 
 function isPolicyMutant(m: ReplayMutant): m is PolicyMutant {
@@ -237,23 +253,10 @@ export async function replayCorpus(
       outcomes: res.outcomes,
     });
   }
-  if (mutant === "none" || mutant === AUTH_MUTANT) {
-    const res = await replayAuth(corpus.auth, mutant === AUTH_MUTANT);
+  if (isAuthMutant(mutant)) {
+    const res = await replayAuth(corpus.auth, mutant);
     if (mutant === "none")
-      assertCoverage("auth_session_tenant_switch", res.outcomes, [
-        "verified",
-        "factor_denied",
-        "rotated",
-        "switched",
-        "invalid",
-        "reuse",
-        "step_up_required",
-        "login_method_not_allowed",
-        "not_member",
-        "enrolled",
-        "enrollment_denied",
-        "already_registered",
-      ]);
+      assertCoverage("auth_session_tenant_switch", res.outcomes, REQUIRED_AUTH_OUTCOMES);
     summaries.push({
       protocol: "auth_session_tenant_switch",
       seed,

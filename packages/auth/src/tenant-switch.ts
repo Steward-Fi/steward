@@ -44,10 +44,166 @@ export function stripTenantScopedSessionClaims(
   return next;
 }
 
-/** Direct login methods have boolean policy entries. Provider policies are separate. */
+/** Login methods a tenant policy can allow or deny. */
+export type LoginMethodName =
+  | "passkey"
+  | "email"
+  | "sms"
+  | "whatsapp"
+  | "totp"
+  | "siwe"
+  | "siws"
+  | "telegram"
+  | "farcaster"
+  | "oauth"
+  | "oidc";
+
+/** Methods with a boolean policy entry. OAuth and OIDC use per-provider records. */
+export type DirectLoginMethodName = Exclude<LoginMethodName, "oauth" | "oidc">;
+
+/** Provenance a session can carry: a policy-checked login method, or SAML. */
+export type SessionLoginMethod = LoginMethodName | "saml";
+
+type LoginMethodsPolicy = TenantAuthAbuseConfig["loginMethods"];
+
+const DIRECT_LOGIN_METHODS: ReadonlySet<string> = new Set<DirectLoginMethodName>([
+  "passkey",
+  "email",
+  "sms",
+  "whatsapp",
+  "totp",
+  "siwe",
+  "siws",
+  "telegram",
+  "farcaster",
+]);
+
+/**
+ * Session `authMethod` claims that map to a tenant login method. A Map is used
+ * so a claim such as "constructor" or "toString" never resolves through the
+ * Object prototype. `totp` is a second factor, never a session's first method.
+ */
+const SESSION_AUTH_METHOD_TO_LOGIN_METHOD: ReadonlyMap<string, LoginMethodName> = new Map<
+  string,
+  LoginMethodName
+>([
+  ["passkey", "passkey"],
+  ["email", "email"],
+  ["sms", "sms"],
+  ["whatsapp", "whatsapp"],
+  ["siwe", "siwe"],
+  ["siws", "siws"],
+  ["telegram", "telegram"],
+  ["farcaster", "farcaster"],
+  ["oauth", "oauth"],
+  ["oidc", "oidc"],
+]);
+
+/**
+ * Resolve a session's `authMethod` claim. Returns undefined (fail closed) for
+ * anything that is not an own, recognized method: missing, empty, non-string,
+ * unknown, or a prototype-inherited name.
+ */
+export function resolveSessionLoginMethod(authMethod: unknown): SessionLoginMethod | undefined {
+  if (typeof authMethod !== "string" || authMethod.length === 0) return undefined;
+  if (authMethod === "saml") return "saml";
+  return SESSION_AUTH_METHOD_TO_LOGIN_METHOD.get(authMethod);
+}
+
+/** Normalize a provider id the same way tenant config normalizes policy keys. */
+export function loginMethodProviderKey(providerId: string | undefined): string {
+  return providerId?.trim().toLowerCase() ?? "";
+}
+
+/**
+ * Direct login methods have boolean policy entries. Only an own `false` entry
+ * disables a method (absent means the default, enabled). A value that is not a
+ * direct method at runtime is treated as disabled, so a widened caller fails closed.
+ */
 export function directLoginMethodDisabled(
-  loginMethods: TenantAuthAbuseConfig["loginMethods"],
-  method: Exclude<keyof NonNullable<TenantAuthAbuseConfig["loginMethods"]>, "oauth" | "oidc">,
+  loginMethods: LoginMethodsPolicy,
+  method: DirectLoginMethodName,
 ): boolean {
-  return loginMethods?.[method] === false;
+  if (!DIRECT_LOGIN_METHODS.has(method)) return true;
+  if (!loginMethods || !Object.hasOwn(loginMethods, method)) return false;
+  return loginMethods[method] === false;
+}
+
+/** Provider policy lookup that only reads own keys of the provider record. */
+export function providerLoginMethodDisabled(
+  loginMethods: LoginMethodsPolicy,
+  kind: "oauth" | "oidc",
+  providerId: string | undefined,
+): boolean {
+  if (!loginMethods || !Object.hasOwn(loginMethods, kind)) return false;
+  const providers = loginMethods[kind];
+  if (!providers) return false;
+  const key = loginMethodProviderKey(providerId);
+  return Object.hasOwn(providers, key) && providers[key] === false;
+}
+
+export type TenantSwitchLoginPolicyDenial =
+  | "provenance_unverified"
+  | "method_disabled"
+  | "provider_provenance_required"
+  | "provider_disabled";
+
+export type TenantSwitchLoginPolicyResult =
+  | { ok: true; method: SessionLoginMethod }
+  | { ok: false; reason: TenantSwitchLoginPolicyDenial; error: string };
+
+function nonEmptyClaim(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+/**
+ * Synchronous part of the cross-tenant refresh login policy: the session must
+ * carry recognized provenance, and the destination must not disable that
+ * method or provider. SSO-required email domains are checked by the caller.
+ */
+export function evaluateTenantSwitchLoginPolicy(
+  claims: Record<string, unknown>,
+  loginMethods: LoginMethodsPolicy,
+): TenantSwitchLoginPolicyResult {
+  const method = resolveSessionLoginMethod(
+    Object.hasOwn(claims, "authMethod") ? claims.authMethod : undefined,
+  );
+  if (!method) {
+    return {
+      ok: false,
+      reason: "provenance_unverified",
+      error: "Session authentication method cannot be verified for tenant switching",
+    };
+  }
+  if (method === "saml" || !loginMethods) return { ok: true, method };
+  if (method === "oauth" || method === "oidc") {
+    const label = method === "oauth" ? "OAuth" : "OIDC";
+    if (!Object.hasOwn(loginMethods, method) || !loginMethods[method]) return { ok: true, method };
+    const providerId = nonEmptyClaim(
+      method === "oauth" ? claims.oauthProvider : claims.oidcProviderId,
+    );
+    if (!providerId) {
+      return {
+        ok: false,
+        reason: "provider_provenance_required",
+        error: `${label} provider provenance is required for tenant switching`,
+      };
+    }
+    if (providerLoginMethodDisabled(loginMethods, method, providerId)) {
+      return {
+        ok: false,
+        reason: "provider_disabled",
+        error: `${label} login is disabled for this tenant`,
+      };
+    }
+    return { ok: true, method };
+  }
+  if (directLoginMethodDisabled(loginMethods, method)) {
+    return {
+      ok: false,
+      reason: "method_disabled",
+      error: `${method} login is disabled for this tenant`,
+    };
+  }
+  return { ok: true, method };
 }

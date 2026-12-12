@@ -1,19 +1,28 @@
 // covered_files: packages/api/src/routes/auth.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/jwt.ts, packages/auth/src/store-backends.ts
 // last_checked_sha: 0af70d3a
-// One user's refresh lineage, starting with an email session in tenant 0.
+// One user's refresh lineage, starting with a session in tenant 0.
+// provenance is the session's stored authMethod claim: "email" (verified),
+// "missing" (no claim) or "constructor" (an Object.prototype member name).
+// Only verified provenance can pass the destination login policy.
 // Tenant 1 admits email, tenant 2 disables it, tenant 3 has no membership, tenant 4 admits email.
 // Step-up selects the newly issued MFA session. Older parallel sign-ins are
 // outside this lineage. A tick advances past the five-minute window.
 module auth_session_tenant_switch {
   type Session = { tenant: int, gen: int, spent: Set[int], revoked: bool,
     clock: int, proofAt: int, proofTenant: int, admittedAt: int,
-    sourceClient: bool, keys: int, grantKeys: int }
+    sourceClient: bool, keys: int, grantKeys: int, provenance: str }
   var s: Session
   var outcome: str
-  action init = all {
+  val PROVENANCE = Set("email", "missing", "constructor")
+  action initWith(provenance: str): bool = all {
     s' = { tenant: 0, gen: 0, spent: Set(), revoked: false, clock: 0,
-      proofAt: -1, proofTenant: -1, admittedAt: -1, sourceClient: true, keys: 0, grantKeys: 0 },
+      proofAt: -1, proofTenant: -1, admittedAt: -1, sourceClient: true, keys: 0, grantKeys: 0,
+      provenance: provenance },
     outcome' = "init",
+  }
+  action init = {
+    nondet provenance = PROVENANCE.oneOf()
+    initWith(provenance)
   }
   val recent = s.proofTenant == s.tenant and s.proofAt == s.clock
   action factor(enrolled: bool, local: bool): bool = {
@@ -32,6 +41,7 @@ module auth_session_tenant_switch {
       else if (s.revoked or delta != 0) "invalid"
       else if (not(Set(0, 1, 2, 4).contains(target))) "not_member"
       else if (switching and not(recent)) "step_up_required"
+      else if (switching and s.provenance != "email") "provenance_unverified"
       else if (switching and target == 2) "login_method_not_allowed"
       else if (switching) "switched" else "rotated"
     val successor = { ...s, gen: s.gen + 1, spent: s.spent.union(Set(presented)) }
@@ -68,16 +78,18 @@ module auth_session_tenant_switch {
     and (s.proofAt >= 0 implies s.proofTenant == s.tenant)
     and (outcome == "switched" implies s.admittedAt == s.clock and s.proofAt == -1 and not(s.sourceClient))
     and (outcome == "reuse" implies s.revoked)
+    and PROVENANCE.contains(s.provenance)
+    and (s.tenant != 0 implies s.provenance == "email")
     and s.grantKeys <= 1 and s.keys >= 0
 
-  run switchReachableTest = init.then(enroll(true)).then(factor(true, true))
+  run switchReachableTest = initWith("email").then(enroll(true)).then(factor(true, true))
     .then(rotate(1, 0)).expect(s.gen == 1 and s.tenant == 1 and not(recent) and inv)
     .then(rotate(4, 0)).expect(outcome == "step_up_required" and s.tenant == 1 and s.gen == 1 and inv)
     .then(enroll(false)).expect(outcome == "enrollment_denied" and s.keys == 0 and inv)
     .then(factor(true, true)).then(enroll(false)).expect(s.keys == 1 and inv)
     .then(rotate(1, 0)).expect(s.gen == 2 and recent and inv)
     .then(rotate(4, 0)).expect(outcome == "switched" and s.tenant == 4 and not(recent) and inv)
-  run switchRejectTest = init.then(factor(false, true)).expect(not(recent) and inv)
+  run switchRejectTest = initWith("email").then(factor(false, true)).expect(not(recent) and inv)
     .then(factor(true, false)).expect(not(recent) and inv)
     .then(factor(true, true)).then(rotate(2, 0)).expect(outcome == "login_method_not_allowed" and s.gen == 0 and inv)
     .then(rotate(3, 0)).expect(outcome == "not_member" and s.gen == 0 and inv)
@@ -86,4 +98,13 @@ module auth_session_tenant_switch {
     .then(rotate(0, -1)).expect(s.revoked and outcome == "reuse" and inv)
     .then(rotate(0, 0)).expect(outcome == "invalid" and s.gen == 1 and inv)
     .then(enroll(true)).then(enroll(true)).expect(outcome == "already_registered" and s.grantKeys == 1 and inv)
+  // Fresh MFA, destination membership and an email-enabled destination, but
+  // no verifiable session provenance: refused without consuming a generation.
+  run missingProvenanceTest = initWith("missing").then(factor(true, true)).expect(recent and inv)
+    .then(rotate(1, 0)).expect(outcome == "provenance_unverified" and s.gen == 0
+      and s.spent.size() == 0 and s.tenant == 0 and not(s.revoked) and recent and inv)
+    .then(rotate(4, 0)).expect(outcome == "provenance_unverified" and s.gen == 0 and inv)
+    .then(rotate(0, 0)).expect(outcome == "rotated" and s.gen == 1 and s.tenant == 0 and inv)
+  run inheritedProvenanceTest = initWith("constructor").then(factor(true, true))
+    .then(rotate(1, 0)).expect(outcome == "provenance_unverified" and s.gen == 0 and inv)
 }

@@ -42,17 +42,31 @@ slice 3, and it stays listed as known drift.
 
 ## Tenant switch coverage at 0af70d3a
 
-The remodeled refresh lineage checks destination membership, recent source MFA
-and the destination's direct login-method policy before consuming a generation.
-The admission timestamp remains a historical fact, not a destination MFA claim.
-The witnesses distinguish denial without rotation, reuse of a spent token,
-new destination step-up, and first-passkey enrollment by verified-email grant.
+The remodeled refresh lineage checks destination membership, recent source MFA,
+the session's login provenance and the destination's direct login-method policy
+before consuming a generation. Provenance is explicit model state: a verified
+`email` claim, a missing claim, or an `Object.prototype` member name
+(`constructor`). The admission timestamp remains a historical fact, not a
+destination MFA claim. The witnesses distinguish denial without rotation, reuse
+of a spent token, new destination step-up, first-passkey enrollment by
+verified-email grant, and refusal of missing or prototype-named provenance with
+fresh MFA, membership and an email-enabled destination
+(`missingProvenanceTest`, `inheritedProvenanceTest`).
 
-Replay uses the production JWT issuer verifier, freshness and direct-method
-checks, tenant claim stripping, and in-memory store operations. Membership,
-refresh transaction ordering and passkey rows are modeled, not HTTP or SQL
-integration tests. The fixed email login fixture does not exercise provider
-allowlists, SSO domains, WebAuthn ceremonies, or concurrent database locks.
+Replay uses the production JWT issuer verifier, freshness check,
+`evaluateTenantSwitchLoginPolicy` (provenance resolution and direct-method
+policy, the helper the refresh route calls), tenant claim stripping, and
+in-memory store operations. `provenance_unverified` is a required clean-replay
+outcome, and the `auth_prototype_provenance_lookup` mutant reinstates the old
+plain-object lookup to prove the replay detects it. Membership, refresh
+transaction ordering and passkey rows are modeled, not HTTP or SQL integration
+tests. The email-only policy fixture does not exercise provider allowlists, SSO
+domains, WebAuthn ceremonies, or concurrent database locks.
+
+Reuse after a cross-tenant switch is simulated in the adapter. Production stores
+the source tenant on the spent marker and relies on user-wide revocation to kill
+the destination successor; that route wiring is covered by the regression in
+`packages/api/src/__tests__/auth-refresh-tenant-switch.test.ts`, not by replay.
 
 ## Re-verification at 20cc840e (2026-12-11)
 

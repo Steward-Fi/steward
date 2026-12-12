@@ -66,6 +66,7 @@ import {
   EmailDeliveryError,
   EmailDeliveryNotConfiguredError,
   evaluateSiwePolicy,
+  evaluateTenantSwitchLoginPolicy,
   type FarcasterLoginPayload,
   findUnusedRecoveryCode,
   generateApiKey,
@@ -79,6 +80,7 @@ import {
   InMemoryRecoveryCodeStore,
   isBuiltInProvider,
   isValidE164,
+  type LoginMethodName,
   type MagicLinkTemplateData,
   type ManagedSmsOtpProvider,
   MockEmailInbox,
@@ -91,6 +93,7 @@ import {
   otpTemplateValues,
   PasskeyAuth,
   PhoneAuth,
+  providerLoginMethodDisabled,
   REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
   type RecoveryCodeStore,
   ResendProvider,
@@ -738,23 +741,6 @@ async function getTenantAppClientLoginMethods(
   return (row?.login_methods as TenantAuthAbuseConfig["loginMethods"] | undefined) ?? undefined;
 }
 
-type LoginMethodName =
-  | "passkey"
-  | "email"
-  | "sms"
-  | "whatsapp"
-  | "totp"
-  | "siwe"
-  | "siws"
-  | "telegram"
-  | "farcaster"
-  | "oauth"
-  | "oidc";
-
-function loginMethodProviderKey(providerId: string | undefined): string {
-  return providerId?.trim().toLowerCase() ?? "";
-}
-
 async function requireTenantLoginMethodAllowed(
   c: Context,
   tenantId: string | undefined,
@@ -773,14 +759,13 @@ async function requireTenantLoginMethodAllowed(
       403,
     );
   }
-  const normalizedProviderId = loginMethodProviderKey(providerId);
-  if (method === "oauth" && loginMethods.oauth?.[normalizedProviderId] === false) {
+  if (method === "oauth" && providerLoginMethodDisabled(loginMethods, "oauth", providerId)) {
     return c.json<ApiResponse>(
       { ok: false, error: "OAuth login is disabled for this tenant" },
       403,
     );
   }
-  if (method === "oidc" && loginMethods.oidc?.[normalizedProviderId] === false) {
+  if (method === "oidc" && providerLoginMethodDisabled(loginMethods, "oidc", providerId)) {
     return c.json<ApiResponse>({ ok: false, error: "OIDC login is disabled for this tenant" }, 403);
   }
   return null;
@@ -1070,19 +1055,6 @@ function extractSessionProvenanceClaims(
   return provenance;
 }
 
-const SESSION_AUTH_METHOD_TO_LOGIN_METHOD: Record<string, LoginMethodName> = {
-  passkey: "passkey",
-  email: "email",
-  sms: "sms",
-  whatsapp: "whatsapp",
-  siwe: "siwe",
-  siws: "siws",
-  telegram: "telegram",
-  farcaster: "farcaster",
-  oauth: "oauth",
-  oidc: "oidc",
-};
-
 /**
  * Re-run the target tenant's login policy for the method that created the
  * session. A cross-tenant refresh must fail closed if provenance is missing or
@@ -1096,49 +1068,10 @@ async function refreshTenantSwitchLoginPolicyError(
   email: string | undefined,
   targetActiveSamlIdpEntityId?: string | null,
 ): Promise<string | null> {
-  const authMethod =
-    typeof claims.authMethod === "string" && claims.authMethod.length > 0
-      ? claims.authMethod
-      : undefined;
-  const method = authMethod ? SESSION_AUTH_METHOD_TO_LOGIN_METHOD[authMethod] : undefined;
-  if (!authMethod || (authMethod !== "saml" && !method)) {
-    return "Session authentication method cannot be verified for tenant switching";
-  }
-
   const loginMethods = (await getTenantAuthAbuseConfig(targetTenantId)).loginMethods;
-  if (method && loginMethods) {
-    if (
-      method !== "oauth" &&
-      method !== "oidc" &&
-      directLoginMethodDisabled(loginMethods, method)
-    ) {
-      return `${method} login is disabled for this tenant`;
-    }
-    if (method === "oauth" && loginMethods.oauth) {
-      const oauthProvider =
-        typeof claims.oauthProvider === "string" && claims.oauthProvider.trim().length > 0
-          ? claims.oauthProvider
-          : undefined;
-      if (!oauthProvider) {
-        return "OAuth provider provenance is required for tenant switching";
-      }
-      if (loginMethods.oauth[loginMethodProviderKey(oauthProvider)] === false) {
-        return "OAuth login is disabled for this tenant";
-      }
-    }
-    if (method === "oidc" && loginMethods.oidc) {
-      const providerId =
-        typeof claims.oidcProviderId === "string" && claims.oidcProviderId.trim().length > 0
-          ? claims.oidcProviderId
-          : undefined;
-      if (!providerId) {
-        return "OIDC provider provenance is required for tenant switching";
-      }
-      if (loginMethods.oidc[loginMethodProviderKey(providerId)] === false) {
-        return "OIDC login is disabled for this tenant";
-      }
-    }
-  }
+  const decision = evaluateTenantSwitchLoginPolicy(claims, loginMethods);
+  if (!decision.ok) return decision.error;
+  const authMethod = decision.method;
 
   if (email && (await isSsoRequiredForEmailDomain(targetTenantId, email))) {
     if (authMethod === "saml") {
@@ -1166,7 +1099,7 @@ async function refreshTenantSwitchLoginPolicyError(
         (provider) =>
           provider.enabled !== false &&
           provider.issuer === oidcIssuer &&
-          loginMethods?.oidc?.[loginMethodProviderKey(provider.id)] !== false,
+          !providerLoginMethodDisabled(loginMethods, "oidc", provider.id),
       );
       if (!trustedMatch) {
         return "This email domain requires SSO through an identity provider trusted by this tenant";
@@ -5384,11 +5317,13 @@ auth.get("/providers", async (c) => {
   const loginMethods = authAbuseConfig.loginMethods ?? {};
   const methodEnabled = (method: keyof NonNullable<typeof authAbuseConfig.loginMethods>) =>
     loginMethods[method] !== false;
-  const enabledOauth = oauth.filter((provider) => loginMethods.oauth?.[provider] !== false);
+  const enabledOauth = oauth.filter(
+    (provider) => !providerLoginMethodDisabled(loginMethods, "oauth", provider),
+  );
   const oidc = tenantId
     ? (await getTenantOidcProviders(tenantId))
         .filter((provider) => provider.enabled !== false)
-        .filter((provider) => loginMethods.oidc?.[loginMethodProviderKey(provider.id)] !== false)
+        .filter((provider) => !providerLoginMethodDisabled(loginMethods, "oidc", provider.id))
         .map((provider) => provider.id)
     : [];
 
