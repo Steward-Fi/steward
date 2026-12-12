@@ -508,7 +508,8 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
       if (!(await matchesConsumedClaim(tx, claim))) throw conflict();
       if (proposal.status === "outcome_unknown") return { kind: "unknown" as const };
       if (proposal.status === "broadcast" || proposal.status === "confirmed") {
-        if (!proposal.txHash || !proposal.signedAt) throw conflict();
+        if (!proposal.txHash || !(proposal.signedAt || receiptVerifiedOutcome(proposal)))
+          throw conflict();
         return { kind: "recorded" as const, txHash: proposal.txHash, status: proposal.status };
       }
       if (
@@ -753,6 +754,36 @@ export async function liveClaimForSnapshot(
   return (
     (await matchesConsumedClaim(tx, claim)) &&
     !(await tryWorkerFence(tx, claim.userId, claim.authorizationId))
+  );
+}
+/**
+ * A claimed row reaches broadcast or confirmed without signedAt only through
+ * the receipt poller: an exact-hash, classified success receipt promotes an
+ * unknown outcome and settles the reservation in the same guarded UPDATE.
+ * That is a verified chain outcome, so the recorded branch may repair its
+ * idempotent accounting. It grants no signing authority: the branch returns
+ * before any permit, nonce or signer call, and never clears consumed_at.
+ */
+export function receiptVerifiedOutcome(row: {
+  status: string;
+  txHash: string | null;
+  actionPayload: unknown;
+}): boolean {
+  if (row.status !== "broadcast" && row.status !== "confirmed") return false;
+  if (!row.txHash || !/^0x[0-9a-f]{64}$/i.test(row.txHash)) return false;
+  const payload = row.actionPayload as Record<string, unknown> | null;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+  const polling = payload.lifecyclePolling as Record<string, unknown> | undefined;
+  const reservation = payload.protectedSpendReservation as Record<string, unknown> | undefined;
+  return (
+    !!polling &&
+    typeof polling === "object" &&
+    polling.receiptStatus === "success" &&
+    typeof polling.blockNumber === "string" &&
+    /^[0-9]+$/.test(polling.blockNumber) &&
+    !!reservation &&
+    typeof reservation === "object" &&
+    reservation.state === "settled"
   );
 }
 export type ClaimOutcome = "prepared" | "signed" | "broadcast" | "failed" | "outcome_unknown";

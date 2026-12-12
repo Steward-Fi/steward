@@ -742,4 +742,107 @@ describe("Protected Signer API lifecycle", () => {
     expect(rejection.status).toBe(409);
     expect(governedSignCalls).toBe(before);
   });
+  it("repairs a reconciled claim's pending accounting once on retry without signing again", async () => {
+    // Continues from the consumed outcome_unknown claim above. The receipt
+    // poller promotes it on an exact-hash success receipt and settles the
+    // reservation, but signedAt stays null and the staged accounting effect
+    // is still pending (worker died before finishAccounting, or a stale
+    // write reverted it).
+    const db = getDb();
+    const hash = `0x${"cd".repeat(32)}`;
+    const [before] = await db.select().from(transactions).where(eq(transactions.id, queuedTxId));
+    const [queueBefore] = await db
+      .select()
+      .from(approvalQueue)
+      .where(eq(approvalQueue.txId, queuedTxId));
+    const payload = before!.actionPayload as Record<string, unknown>;
+    const staged = {
+      ...payload,
+      protectedSpendReservation: { queueId: queueBefore!.id, amount: "0", chainId: 8453 },
+      recoveryEffectsType: "non_solana_vault_accounting",
+      recoveryEffectsVersion: 1,
+      recoveryEffectsState: "pending",
+      recoveryEffectsEventId: `vault:${queuedTxId}`,
+      recoveryEffectsOccurredAt: new Date().toISOString(),
+      recoveryEffectsSpendContract: "broadcast_or_outcome_unknown",
+      recoveryEffectsRecordSpend: true,
+    };
+    const nonces = async () =>
+      (
+        await db
+          .select({ id: executionAuthorizationNonces.id })
+          .from(executionAuthorizationNonces)
+          .where(eq(executionAuthorizationNonces.approvalId, queueBefore!.id))
+      ).length;
+    const nonceCount = await nonces();
+    const retry = () =>
+      app.request(`/vault/${protectedAgentId}/approve/${queuedTxId}`, {
+        method: "POST",
+        headers: authedHeaders(officer2Token),
+        body: JSON.stringify({ reviewDigest: queuedReviewDigest }),
+      });
+    const signs = governedSignCalls;
+
+    // Without verified chain evidence a null signedAt stays a conflict.
+    await db
+      .update(transactions)
+      .set({
+        status: "confirmed",
+        txHash: hash,
+        signedAt: null,
+        actionPayload: {
+          ...staged,
+          protectedSpendReservation: { ...staged.protectedSpendReservation, state: "held" },
+        },
+      })
+      .where(eq(transactions.id, queuedTxId));
+    expect((await retry()).status).toBe(409);
+
+    for (const status of ["confirmed", "broadcast"] as const) {
+      await db
+        .update(transactions)
+        .set({
+          status,
+          txHash: hash,
+          signedAt: null,
+          actionPayload: {
+            ...staged,
+            protectedSpendReservation: { ...staged.protectedSpendReservation, state: "settled" },
+            lifecyclePolling: { receiptStatus: "success", blockNumber: "100" },
+          },
+        })
+        .where(eq(transactions.id, queuedTxId));
+      const first = await retry();
+      expect(first.status).toBe(200);
+      expect(await first.json()).toMatchObject({
+        ok: true,
+        data: { txId: queuedTxId, txHash: hash },
+      });
+      const [repaired] = await db
+        .select()
+        .from(transactions)
+        .where(eq(transactions.id, queuedTxId));
+      const repairedPayload = repaired!.actionPayload as Record<string, unknown>;
+      expect(repairedPayload.recoveryEffectsState).toBe("complete");
+      const completedAt = repairedPayload.recoveryEffectsCompletedAt;
+      expect(completedAt).toEqual(expect.any(String));
+      // Idempotent: a second retry reads the recorded hash, writes nothing.
+      const second = await retry();
+      expect(second.status).toBe(200);
+      const [again] = await db.select().from(transactions).where(eq(transactions.id, queuedTxId));
+      expect((again!.actionPayload as Record<string, unknown>).recoveryEffectsCompletedAt).toBe(
+        completedAt,
+      );
+      expect(again!.signedAt).toBeNull();
+      expect(again!.status).toBe(status);
+    }
+    const [queueAfter] = await db
+      .select()
+      .from(approvalQueue)
+      .where(eq(approvalQueue.txId, queuedTxId));
+    expect(queueAfter!.consumedAt?.getTime()).toBe(queueBefore!.consumedAt?.getTime());
+    expect(queueAfter!.status).toBe("approved");
+    expect(await nonces()).toBe(nonceCount);
+    expect(governedSignCalls).toBe(signs);
+  });
 });
