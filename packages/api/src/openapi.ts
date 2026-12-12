@@ -465,6 +465,28 @@ function errorResponse(): JsonSchema {
   };
 }
 
+/**
+ * 409 from a generic transaction writer that reached a row owned by a
+ * consumed protected proposal. Other 409 conflicts on the same operation
+ * (stale state, hash mismatch) omit `code`.
+ */
+function protectedClaimOwnedErrorResponse(): JsonSchema {
+  return {
+    type: "object",
+    required: ["ok", "error"],
+    properties: {
+      ok: { type: "boolean", const: false },
+      error: stringSchema,
+      code: {
+        type: "string",
+        enum: ["PROTECTED_CLAIM_OWNED"],
+        description:
+          "Present when the transaction belongs to a consumed protected proposal; only the protected claim path may change its outcome.",
+      },
+    },
+  };
+}
+
 function jsonResponse(schema: JsonSchema): JsonSchema {
   return {
     description: "JSON response",
@@ -7496,6 +7518,78 @@ export function getOpenApiSpec() {
               }),
             ),
             ...errorResponses(),
+          },
+        },
+      },
+      "/vault/{agentId}/transactions/{txId}/lifecycle": {
+        parameters: [parameter("agentId", "path"), parameter("txId", "path")],
+        post: {
+          tags: ["Vault"],
+          summary: "Record a generic transaction lifecycle event",
+          description:
+            "Requires an owner/admin browser session with recent MFA. Records an externally observed lifecycle event for an ordinary vault transaction. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing (no state change, audit, or webhook).",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["type"],
+            properties: {
+              type: {
+                type: "string",
+                enum: [
+                  "transaction.broadcasted",
+                  "transaction.confirmed",
+                  "transaction.execution_reverted",
+                  "transaction.replaced",
+                  "transaction.failed",
+                  "transaction.provider_error",
+                  "transaction.still_pending",
+                  "wallet.funds_deposited",
+                  "wallet.funds_withdrawn",
+                ],
+              },
+              txHash: stringSchema,
+              replacementTxHash: stringSchema,
+              reason: stringSchema,
+              error: stringSchema,
+              provider: stringSchema,
+              blockNumber: { anyOf: [{ type: "number" }, { type: "string" }] },
+              confirmations: { type: "integer" },
+              amount: stringSchema,
+              asset: { type: "object", additionalProperties: true },
+              sender: stringSchema,
+              recipient: stringSchema,
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse({ type: "object", additionalProperties: true })),
+            ...errorResponses(),
+            "409": jsonResponse(protectedClaimOwnedErrorResponse()),
+          },
+        },
+      },
+      "/vault/{agentId}/transactions/{txId}/replace": {
+        parameters: [parameter("agentId", "path"), parameter("txId", "path")],
+        post: {
+          tags: ["Vault"],
+          summary: "Record an ordinary transaction replacement",
+          description:
+            "Requires an owner/admin browser session with recent MFA. Records that an ordinary broadcast transaction was replaced by replacementTxHash. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing, even after its accounting completes.",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["replacementTxHash"],
+            properties: {
+              replacementTxHash: stringSchema,
+              reason: stringSchema,
+              provider: stringSchema,
+              blockNumber: { anyOf: [{ type: "number" }, { type: "string" }] },
+              confirmations: { type: "integer" },
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse({ type: "object", additionalProperties: true })),
+            ...errorResponses(),
+            "409": jsonResponse(protectedClaimOwnedErrorResponse()),
           },
         },
       },
