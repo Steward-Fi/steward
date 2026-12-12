@@ -81,13 +81,13 @@ docker compose --env-file deploy/enterprise-reference/.env \
 bun run packages/cli/src/index.ts doctor --env deploy/enterprise-reference/.env
 ```
 
-The compose file builds the image from source. There is no public image to pull yet (gap 4).
+The compose file builds the image from source. It does not pull the published image (gap 4).
 
 `steward doctor --strict` also checks the audit chain and needs an owner or admin session with recent MFA. Getting that first human session is gap 7.
 
 ## Configuration inventory
 
-The server packages read about 200 distinct environment variables, 21 of which are `STEWARD_ALLOW_*` escape hatches. You need very few of them. This inventory comes from the code and the compose files, not from memory. When it disagrees with the code, the code wins.
+The server packages read about 200 distinct environment variables, and more than 40 distinct `STEWARD_ALLOW_*` flags appear in their source. You need very few of them. This inventory comes from the code and the compose files, not from memory. When it disagrees with the code, the code wins.
 
 ### Required in production
 
@@ -147,7 +147,7 @@ Each item is a concrete place where the code or the shipped files make self-host
 1. **`.env.example` does not match the root compose file.** `docker-compose.yml` requires `STEWARD_ADMIN_DATABASE_URL`, `MIGRATION_DATABASE_URL`, and `STEWARD_KDF_SALT`, none of which appear in `.env.example` (it lists a commented `STEWARD_MIGRATION_DATABASE_URL`, a different name). It also omits the role passwords and `STEWARD_BOOTSTRAP_SET_ROLE_PASSWORDS`. `cp .env.example .env` followed by `docker compose up` does not work.
 2. **`steward init` output does not satisfy the root compose file.** `init` writes `STEWARD_PROXY_REQUEST_SIGNING_SECRETS` (plural). `docker-compose.yml` requires `STEWARD_PROXY_REQUEST_SIGNING_SECRET` (singular), so `docker compose config` fails. The enterprise reference file accepts the plural form.
 3. **Embedded mode needs undocumented settings.** Without `NODE_ENV=development` every request returns `429`. Without `STEWARD_AUDIT_HMAC_KEY` tenant creation returns `500`. The existing guides say embedded mode needs no configuration.
-4. **No public image.** The release workflow pushes to `ghcr.io/steward-fi/steward`, but the image is not publicly pullable today, and `docs/deployment.md` names a different registry path that is not pullable either. Every Docker path builds from source.
+4. **The compose files do not use the published image.** `.github/workflows/docker.yml` publishes `ghcr.io/steward-fi/steward` on pushes to `develop` and `main` and on version tags, and the image can be pulled without credentials. The root and enterprise reference compose files do not reference it. They build a local `steward:<tag>` image, so every Docker path except the institutional profile builds from source. The workflow attaches build provenance and an SBOM but does not sign the image.
 5. **Email sign-in has one delivery vendor.** The only production email integration is Resend (`packages/auth/src/email-provider.ts`). There is no SMTP option, so a self-hoster who wants email sign-in must send every sign-in link through a third party that can use those links. See [ADR-0005](adrs/0005-email-trust-and-passkey-native-auth.md).
 6. **The email callback redirects to a third-party origin by default.** When a magic link is opened through Steward's built-in callback, the browser is redirected with a one-time exchange code to `EMAIL_AUTH_REDIRECT_BASE_URL`, which defaults to `https://www.elizacloud.ai` (`packages/api/src/routes/auth.ts`). The variable is not in `.env.example` or any compose file. Set it, or configure tenant-hosted callbacks, before enabling email sign-in.
 7. **No documented path to the first human owner with MFA.** Signing, signer creation, policy replacement, agent token minting, and `doctor --strict` need an owner or admin session with recent MFA. A tenant API key cannot do these unless you set `STEWARD_ALLOW_API_KEY_ADMIN_MUTATIONS=true`, which makes the key fully root. The pieces exist (`POST /platform/tenants/:id/members` adds a member by email, then that person signs in and enrolls a passkey or TOTP), but the first sign-in needs email delivery, SIWE, or an SSO provider, and no guide walks through it.
@@ -156,6 +156,7 @@ Each item is a concrete place where the code or the shipped files make self-host
 10. **The web dashboard has no self-hosted deployment.** `web/` ships only a Cloudflare Workers workflow. None of the compose files run it.
 11. **Two docs instruct a reserved tenant id.** `docs/deployment.md` and `deploy/README.md` created a tenant with id `default`, which the API rejects as reserved. Fixed in this change; noted here because older copies of the instructions exist.
 12. **Embedded mode is not a production posture.** PGLite has no row-level security roles, auth state falls back to process memory, and protected signing fails closed there. This is intended, but it means there is no small-footprint production option between embedded and a full Postgres and Redis stack.
+13. **The development compose override does not start as documented.** `deploy/README.md` says `STEWARD_MASTER_PASSWORD` is the only variable needed for `docker compose -f docker-compose.yml -f docker-compose.dev.yml up`. The override swaps PostgreSQL for PGLite, but the migration services in the base file still require `STEWARD_ADMIN_DATABASE_URL` and `MIGRATION_DATABASE_URL`, so `docker compose config` fails before anything starts. Use the embedded path above for local work.
 
 ## Related
 

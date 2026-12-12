@@ -33,7 +33,9 @@ with the code.
 ## Writing a new ADR
 
 1. Copy the last ADR as a template.
-2. Number it `NNNN-kebab-title.mdx`, four-digit zero-padded.
+2. Number it `NNNN-kebab-title.mdx`, four-digit zero-padded. Plain `.md`
+   is also accepted when the ADR uses no MDX components, so that it
+   renders on GitHub (0005 does this).
 3. Frontmatter: `title`, `status` (`Proposed` / `Accepted` /
    `Deprecated` / `Superseded by NNNN`), `date`.
 4. Sections: **Context** (what forces the decision), **Decision**

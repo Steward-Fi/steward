@@ -129,7 +129,7 @@ This is the most important outside party today. [ADR-0005](../adrs/0005-email-tr
 
 **Today.** The code is MIT licensed and public. CI pins actions by commit. Container base images are pinned by digest. The institutional runbook requires deploying by image digest ([immutable releases](../runbooks/immutable-releases.md)).
 
-**Gap.** There is no public, signed release image yet, and builds are not reproducible. Operators build from source and must review what they build.
+**Gap.** Published images (`ghcr.io/steward-fi/steward`, built by `.github/workflows/docker.yml`) carry build provenance and an SBOM but are not signed, and builds are not reproducible. The root and enterprise reference compose files build from source instead of pulling a pinned digest, so operators must review what they build.
 
 ## Related
 

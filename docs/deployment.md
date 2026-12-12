@@ -117,7 +117,7 @@ Railway deployment is a Docker-managed deploy of the application image plus mana
 Use the project image convention when pulling a published image:
 
 ```text
-ghcr.io/0xsolace/steward:<tag>
+ghcr.io/steward-fi/steward:<tag>
 ```
 
 Configure the Railway service with the normal production environment plus Railway-provided connection URLs:
