@@ -1,7 +1,8 @@
+import { type AppendRequiredAudit, getDb, withTenantAuditedTransactionOnDb } from "@stwd/db";
 import { redactedThrownDiagnostics, toCaip2 } from "@stwd/shared";
-import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, not, type SQL, sql } from "drizzle-orm";
 import { createPublicClient, http, type TransactionReceipt } from "viem";
-import { withTenantAuditedTransaction, writeAuditEvent } from "./audit";
+import { writeAuditEvent } from "./audit";
 import { agents, db, transactions } from "./context";
 import { resolveRuntimeChainId, runtimeCustodyValue } from "./custody-runtime";
 import { runInternalJobForEachTenant } from "./tenant-job";
@@ -165,55 +166,6 @@ function userOperationEventPayload(
   };
 }
 
-function mergePollingMetadata(
-  payload: Record<string, unknown> | null,
-  metadata: Record<string, unknown>,
-): Record<string, unknown> {
-  const existing = payload && typeof payload === "object" ? payload : {};
-  const existingPolling =
-    existing.lifecyclePolling && typeof existing.lifecyclePolling === "object"
-      ? (existing.lifecyclePolling as Record<string, unknown>)
-      : {};
-  return {
-    ...existing,
-    lifecyclePolling: {
-      ...existingPolling,
-      ...metadata,
-    },
-  };
-}
-
-/**
- * A protected claim holds its spend reservation until the outcome is known.
- * The poller only handles rows with an exact hash, and a receipt for that hash
- * proves that the value left custody (or was mined and reverted). Either way
- * the reservation is settled: from then on the row is charged by its own
- * status and claim time, like any other recorded spend. A hashless verified
- * failure is released only by the claim finalizer, and receipt absence never
- * reaches this helper, so an unknown outcome always stays held.
- */
-export function settleHeldProtectedReservation(payload: Record<string, unknown>): {
-  payload: Record<string, unknown>;
-  settled: boolean;
-} {
-  const reservation = payload.protectedSpendReservation;
-  if (
-    !reservation ||
-    typeof reservation !== "object" ||
-    Array.isArray(reservation) ||
-    (reservation as Record<string, unknown>).state !== "held"
-  ) {
-    return { payload, settled: false };
-  }
-  return {
-    payload: {
-      ...payload,
-      protectedSpendReservation: { ...(reservation as Record<string, unknown>), state: "settled" },
-    },
-    settled: true,
-  };
-}
-
 function shouldEmitStillPending(
   row: PollableTransaction,
   now: Date,
@@ -277,14 +229,80 @@ async function writeSystemLifecycleAudit(
   });
 }
 
+/**
+ * Merge only the poller-owned lifecyclePolling key into the LIVE column. The
+ * payload read before the RPC is stale: accounting may have claimed or
+ * completed its effect meanwhile without changing status or hash, and writing
+ * the snapshot back would undo it.
+ */
+function mergeLivePollingMetadata(metadata: Record<string, unknown>): SQL {
+  const live = sql`coalesce(${transactions.actionPayload}, '{}'::jsonb)`;
+  const polling = sql`case when jsonb_typeof(${transactions.actionPayload}->'lifecyclePolling') = 'object' then ${transactions.actionPayload}->'lifecyclePolling' else '{}'::jsonb end`;
+  return sql`jsonb_set(${live}, '{lifecyclePolling}', ${polling} || ${JSON.stringify(metadata)}::jsonb, true)`;
+}
+
+/** True only while the live row still holds a protected reservation. */
+const liveReservationHeld = sql`coalesce(${transactions.actionPayload}->'protectedSpendReservation'->>'state' = 'held', false)`;
+
+/**
+ * Apply one receipt transition to the live row. A protected claim holds its
+ * spend reservation until the outcome is known; a classified receipt for the
+ * exact hash proves the value left custody (or was mined and reverted), so a
+ * still-held reservation is settled in the same guarded UPDATE. Both the merge
+ * and the held predicate read the current row version (PostgreSQL re-evaluates
+ * a concurrently updated row before writing it), so the settled bit and the
+ * audit derive from the fresh value, not the pre-RPC snapshot.
+ *
+ * Lock order: the linked transaction row is the only row this unit locks; the
+ * audit chain lock is deferred so it follows the row, never precedes it.
+ */
+async function transitionPolledRow(
+  tx: typeof db,
+  row: PollableTransaction,
+  set: { status: "broadcast" | "confirmed" | "failed"; confirmedAt?: Date | null },
+  polling: Record<string, unknown>,
+): Promise<{ transitioned: typeof transactions.$inferSelect; reservationSettled: boolean } | null> {
+  const guard = and(
+    eq(transactions.id, row.id),
+    eq(transactions.agentId, row.agentId),
+    eq(transactions.status, row.status),
+    sql`${transactions.txHash} = ${row.txHash}`,
+  );
+  const merged = mergeLivePollingMetadata(polling);
+  const [settled] = await tx
+    .update(transactions)
+    .set({
+      ...set,
+      actionPayload: sql`jsonb_set(${merged}, '{protectedSpendReservation,state}', '"settled"'::jsonb, false)`,
+    })
+    .where(and(guard, liveReservationHeld))
+    .returning();
+  if (settled) return { transitioned: settled, reservationSettled: true };
+  const [plain] = await tx
+    .update(transactions)
+    .set({ ...set, actionPayload: merged })
+    .where(and(guard, not(liveReservationHeld)))
+    .returning();
+  return plain ? { transitioned: plain, reservationSettled: false } : null;
+}
+
+/** Audited unit whose chain lock is deferred until after the row update. */
+function withPolledRowAuditedTransaction<T>(
+  tenantId: string,
+  fn: (tx: unknown, appendRequiredAudit: AppendRequiredAudit) => Promise<T>,
+): Promise<T> {
+  return withTenantAuditedTransactionOnDb(getDb(), tenantId, fn, undefined, true);
+}
+
 async function markStillPending(row: PollableTransaction, now: Date): Promise<void> {
-  const actionPayload = mergePollingMetadata(row.actionPayload ?? null, {
-    lastCheckedAt: now.toISOString(),
-    lastStillPendingAt: now.toISOString(),
-  });
   const [updated] = await db
     .update(transactions)
-    .set({ actionPayload })
+    .set({
+      actionPayload: mergeLivePollingMetadata({
+        lastCheckedAt: now.toISOString(),
+        lastStillPendingAt: now.toISOString(),
+      }),
+    })
     .where(
       and(
         eq(transactions.id, row.id),
@@ -300,10 +318,14 @@ async function markStillPending(row: PollableTransaction, now: Date): Promise<vo
     status: "broadcast",
     chainId: row.chainId,
   });
-  dispatchTransactionLifecycleWebhook({ ...row, actionPayload }, "transaction.still_pending", {
-    status: "broadcast",
-    transactionRequest: transactionRequestPayload(row),
-  });
+  dispatchTransactionLifecycleWebhook(
+    { ...row, actionPayload: updated.actionPayload },
+    "transaction.still_pending",
+    {
+      status: "broadcast",
+      transactionRequest: transactionRequestPayload(row),
+    },
+  );
 }
 
 async function finalizeReceipt(
@@ -315,40 +337,29 @@ async function finalizeReceipt(
   const now = new Date();
   const nextStatus = eventType === "transaction.confirmed" ? "confirmed" : "failed";
   const blockNumber = receipt.blockNumber.toString();
-  // The reservation lives on this row, so settling it in the same guarded
-  // UPDATE keeps the canonical lock order (linked tx, then reservation).
-  const { payload: actionPayload, settled: reservationSettled } = settleHeldProtectedReservation(
-    mergePollingMetadata(row.actionPayload ?? null, {
-      lastCheckedAt: now.toISOString(),
-      receiptStatus: receipt.status,
-      blockNumber,
-      confirmations,
-      effectiveGasPrice: receipt.effectiveGasPrice?.toString(),
-      gasUsed: receipt.gasUsed?.toString(),
-    }),
-  );
+  const polling = {
+    lastCheckedAt: now.toISOString(),
+    receiptStatus: receipt.status,
+    blockNumber,
+    confirmations,
+    effectiveGasPrice: receipt.effectiveGasPrice?.toString(),
+    gasUsed: receipt.gasUsed?.toString(),
+  };
 
-  const updated = await withTenantAuditedTransaction(
+  const updated = await withPolledRowAuditedTransaction(
     row.tenantId,
     async (rawTx, appendRequiredAudit) => {
-      const tx = rawTx as typeof db;
-      const [transitioned] = await tx
-        .update(transactions)
-        .set({
+      const result = await transitionPolledRow(
+        rawTx as typeof db,
+        row,
+        {
           status: nextStatus,
           confirmedAt: eventType === "transaction.confirmed" ? now : row.confirmedAt,
-          actionPayload,
-        })
-        .where(
-          and(
-            eq(transactions.id, row.id),
-            eq(transactions.agentId, row.agentId),
-            eq(transactions.status, row.status),
-            sql`${transactions.txHash} = ${row.txHash}`,
-          ),
-        )
-        .returning();
-      if (!transitioned) return null;
+        },
+        polling,
+      );
+      if (!result) return null;
+      const { transitioned, reservationSettled } = result;
 
       if (row.status === "outcome_unknown") {
         await appendRequiredAudit({
@@ -389,7 +400,7 @@ async function finalizeReceipt(
   );
   if (!updated) return;
 
-  dispatchTransactionLifecycleWebhook({ ...row, actionPayload }, eventType, {
+  dispatchTransactionLifecycleWebhook({ ...row, actionPayload: updated.actionPayload }, eventType, {
     status: nextStatus,
     blockNumber,
     confirmations,
@@ -423,31 +434,24 @@ async function reconcileOutcomeUnknownAsBroadcast(
   receipt: TransactionReceipt,
 ): Promise<PollableTransaction | null> {
   const now = new Date();
-  const { payload: actionPayload, settled: reservationSettled } = settleHeldProtectedReservation(
-    mergePollingMetadata(row.actionPayload ?? null, {
-      lastCheckedAt: now.toISOString(),
-      receiptStatus: receipt.status,
-      blockNumber: receipt.blockNumber.toString(),
-      reconciledAt: now.toISOString(),
-    }),
-  );
-  const updated = await withTenantAuditedTransaction(
+  if (row.status !== "outcome_unknown") return null;
+  const polling = {
+    lastCheckedAt: now.toISOString(),
+    receiptStatus: receipt.status,
+    blockNumber: receipt.blockNumber.toString(),
+    reconciledAt: now.toISOString(),
+  };
+  const updated = await withPolledRowAuditedTransaction(
     row.tenantId,
     async (rawTx, appendRequiredAudit) => {
-      const tx = rawTx as typeof db;
-      const [transitioned] = await tx
-        .update(transactions)
-        .set({ status: "broadcast", actionPayload })
-        .where(
-          and(
-            eq(transactions.id, row.id),
-            eq(transactions.agentId, row.agentId),
-            eq(transactions.status, "outcome_unknown"),
-            sql`${transactions.txHash} = ${row.txHash}`,
-          ),
-        )
-        .returning();
-      if (!transitioned) return null;
+      const result = await transitionPolledRow(
+        rawTx as typeof db,
+        row,
+        { status: "broadcast" },
+        polling,
+      );
+      if (!result) return null;
+      const { transitioned, reservationSettled } = result;
       await appendRequiredAudit({
         tenantId: row.tenantId,
         actorType: "system",
@@ -530,7 +534,6 @@ async function pollOneTransaction(
     console.warn(`[tx-poller] Receipt hash mismatch for ${row.id}; refusing reconciliation`);
     return "skipped";
   }
-
   // A missing or unrecognized status is not a proven revert, and a protected
   // hold must never be cleared on it. Refuse before both the finalize and the
   // under-confirmed reconcile paths: no transition, no settlement, no audit.
