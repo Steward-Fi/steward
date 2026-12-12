@@ -526,6 +526,12 @@ describe("generated OpenAPI contract", () => {
     expect(
       approvalApprove.requestBody.content["application/json"].schema.properties.comment.maxLength,
     ).toBe(1000);
+    const vote = spec.paths["/vault/{agentId}/approve/{txId}"].post;
+    expect(vote.security).toEqual([{ bearerAuth: [] }]);
+    expect(
+      vote.responses["409"].content["application/json"].schema.anyOf[0].properties.code.const,
+    ).toBe("outcome_unknown");
+    expect(vote.responses["503"].description).toContain("PGlite refuses");
     const approvalDeny = spec.paths["/approvals/{txId}/deny"].post;
     expect(approvalDeny.requestBody.content["application/json"].schema.required).toEqual([
       "reason",
@@ -1015,6 +1021,32 @@ describe("generated OpenAPI contract", () => {
     expect(paths["/v2/delegations/reservations/{reservationId}/release"]).toHaveProperty("post");
     expectHardening(paths["/v2/delegations/{id}/reserve"].post, "/v2/delegations");
     expect(paths["/v2/delegations/{id}"].get.description).toContain("union over all ancestors");
+  });
+
+  it("documents the PROTECTED_CLAIM_OWNED refusal on generic lifecycle and replace", () => {
+    const paths = getOpenApiSpec().paths;
+    for (const path of [
+      "/vault/{agentId}/transactions/{txId}/lifecycle",
+      "/vault/{agentId}/transactions/{txId}/replace",
+    ]) {
+      const operation = paths[path].post;
+      expect(operation.security).toEqual([{ bearerAuth: [] }]);
+      expect(operation.description).toContain("PROTECTED_CLAIM_OWNED");
+      const conflict = operation.responses["409"].content["application/json"].schema;
+      expect(conflict.properties.code.enum).toEqual(["PROTECTED_CLAIM_OWNED"]);
+      expect(conflict.required).toEqual(["ok", "error"]);
+      expectHardening(operation, "/vault");
+    }
+    expect(
+      paths["/vault/{agentId}/transactions/{txId}/lifecycle"].post.requestBody.content[
+        "application/json"
+      ].schema.required,
+    ).toEqual(["type"]);
+    expect(
+      paths["/vault/{agentId}/transactions/{txId}/replace"].post.requestBody.content[
+        "application/json"
+      ].schema.required,
+    ).toEqual(["replacementTxHash"]);
   });
 
   it("serves the generated contract at /openapi.json", async () => {

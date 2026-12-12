@@ -1,13 +1,8 @@
-# Open model drift at 9dddb4f3
+# Open model drift
 
-The following models still have their old freshness headers intentionally. Passing
+The following models intentionally remain flagged. Passing
 Quint simulations or replaying the existing adapters does not resolve these differences.
 
-- **Protected signing:** `packages/vault/src/protected-signer.ts` checks officer
-  eligibility and each vote's digest against the current configuration, with a
-  configured threshold and pinned admin per chain. A proposer read-back followed
-  by two distinct votes does not model those checks. Include the signer core in
-  coverage when remodeling the voting and execution transitions.
 - **Trade settlement:** `TradeSessionManager.reserveSpend` still gates new spend
   atomically, but its submission fence releases the database lock before venue
   I/O. `packages/plugin-trading/src/routes/trade.ts` distinguishes a pre-submit
@@ -39,6 +34,46 @@ request digest binding (`vault.ts:3992`, `vault.ts:10617`) and the single-use
 covered files have no diff in that range. `last_checked_sha` moves from
 42c535d0 to 4134f2e1. `onchain_protected_signer` is not bumped: its remodel is
 slice 3, and it stays listed as known drift.
+
+Re-pinned at 01244af9 (#966 slice 3 core). `4134f2e1` was a pre-squash #979
+commit that is not in this repository's history, so the checker reported
+`last-checked-sha-unknown`. The supervisor verified that
+`git diff 4134f2e1 9172115c` is empty on all four covered files, so
+`9172115c` (develop) is an equivalent verified tree. Slice 3 changes only
+`routes/vault.ts` among the covered files; the three policy-engine files have
+no diff in `9172115c..01244af9`. The core branch carries the protected
+quorum claim without the receipt poller, outbox and webhook lock-order work
+(deferred to s3b); its `routes/vault.ts` diff from `9172115c` is
+byte-identical to the one reviewed on the full slice 3 branch, so the
+classification below is unchanged. Classification of the vault.ts hunks against
+this model:
+
+- Protected `/approve`: a protected agent now returns from
+  `protectedVoteResponse` before the ordinary path runs, and the in-route
+  officer-step logic and final-vote `officerApprovals` write are removed. That
+  protocol is modeled by `onchain_protected_signer`, not here.
+- Ordinary `/approve`: rejects a queued row that carries a `reviewDigest`
+  (protected posture changed), and the approval CAS and the Solana claim
+  select additionally require `consumed_at is null` and `review_digest is null`.
+  These narrow the queued set to ordinary rows only. The stored digest check
+  (`executionPayloadDigest` against the recomputed replay request), the
+  current-policy re-evaluation inside `withAgentSpendLock`, and the single-use
+  `pending -> approved` CAS are unchanged. The preflight approve audit moved
+  inside the spend lock; it does not affect the modeled decision.
+- `/sign`: under the spend lock, a protected digest whose spent proposal is
+  still `pending` or `outcome_unknown` returns `PROTECTED_RECONCILIATION_REQUIRED`
+  before evaluation. The failure cleanup marks a row `failed` only when this
+  request staged it, and only while the linked row is unclaimed. Neither
+  changes auto-approval, queueing or the evaluation verdict for ordinary rows.
+- `/reject`: takes the spend lock and refuses a consumed proposal. Rejection is
+  not a model action.
+- Direct signing routes: protected agents are refused before any compatibility
+  flag. These routes are outside this model.
+
+The ordinary path's modeled semantics are therefore unchanged apart from
+excluding protected rows, so no remodel is needed. Quint, the replay and all
+three policy mutants were rerun at `01244af9`. `last_checked_sha` moves from
+`4134f2e1` to `01244af9`.
 
 ## Tenant switch re-verification at ee73954d
 
@@ -264,3 +299,147 @@ remodel item, listed below.
   and `releaseSpend`) on PGlite instead of only `checkOrderAllowed`. Add
   mutants for an unknown outcome that releases spend, a missing post-submit
   revoke re-check, and a fence that ignores expiry.
+
+## Historical slice 3 model-first baseline at 68a05dbe
+
+The standalone checker in this checkout reports seven file-level findings at
+`68a05dbe`, including the shallow-history entries above. The remodel still
+reports the same count, not the same findings: two auth, three signer, two trading. Within signer coverage,
+`local-evm-broadcast.ts` leaves and `vault/src/vault.ts` enters. The pure
+signer source has not changed since its introduction at `68e6ae4f`.
+This pin skips changes in the route, governed vault and raw vault between
+`0c85efa0` and `68e6ae4f` that were never reviewed against this model. Those
+coordinator paths remain flagged only because of later commits `497320a6`
+and `e3b2e417`. Keep the pin for its pure-core meaning; a quiet checker would
+not certify coordinator parity. The reference replay
+is not evidence of PG visibility, restricted-role permissions, lock ordering,
+atomic nonce/audit writes, raw key snapshotting, or provider behavior. Replace
+it and run the design's named PG integration schedules before certifying parity.
+
+Signer mutants perturbing usage of production rules (adapter inputs or outputs):
+`signer_count_duplicate_person`, `signer_ignore_digest`, `signer_trust_vote_length`,
+`signer_allow_proposer`. Mutants perturbing **only** the `TODO(slice3)` reference:
+`signer_double_claim`, `signer_remint_permit`, `signer_retry_unknown`,
+`signer_expire_consumed`, `signer_direct_without_permit`. The `foreignTenant`
+input is an abstract failed join, not a tenant isolation test.
+
+## Protected signer production replay
+
+The slice 3 vote adapter now applies `evaluateProtectedVote` to the stored
+proposal and officer list, and applies `protectedVoteWrite` to the simulated
+queue. It uses a separate instance of the production one-shot registry.
+Custody generation, terminal outcome and cleanup decisions call the production
+guards. Expiry projects to the real `expired` queue and `rejected` transaction
+rather than inventing a transaction status. The live-worker success fence has
+a rejection witness as well as a successful completion witness.
+
+The four rule mutants still perturb officer, proposer, digest or threshold
+inputs at the production decision. The five former reference mutants now
+exercise these seams: stale pending/unconsumed input to the CAS decision,
+issuing a second capability with the registry, issuing after an unknown
+outcome, hiding consumption from the expiry predicate, and sending ordinary
+posture to the raw snapshot gate. No mutant was retired. These are interface
+faults, not edits to PostgreSQL's evaluator. Replay cannot prove SQL locking,
+commit acknowledgments, authenticated role visibility, provider behavior or
+crash recovery. The dedicated quorum-claim Integration step exercises those
+obligations; do not deploy without its restricted-role positive path.
+
+At `f14a70d4` the decision service and its PG-dependent boundaries have been
+reviewed against this model, and the production replay now replaces the
+historical reference above. The signer pin covers both the route/gateway and
+the new decision, permit, nonce and committed-unit sources. The remaining
+checkout findings were two tenant-switch files, two trading files and a missing
+policy-approval review commit (`4134f2e1`, published PR ancestry). The policy
+spec was not repointed then. It is now re-pinned to `01244af9` after an explicit
+re-verification against the slice 3 `routes/vault.ts` changes (see Approval
+coverage), not to hide the history gap.
+
+## Re-pin at 37c2516a (#966 slice 3 core r1)
+
+Both specs move from `01244af9` to `37c2516a`, the last code commit of the
+core r1 fix for review `966-s3-core-r1-astra` (P2, s3b-2). Covered-file diff
+in `01244af9..37c2516a`:
+
+- `routes/vault.ts` (both models): the protected aggregation gate query moved
+  verbatim into `findUnsettledProtectedSpend`
+  (`services/vault-accounting-effects.ts`). The predicate, its position after
+  the rate limit and before policy evaluation, and the
+  `PROTECTED_ACCOUNTING_PENDING` refusal are unchanged. The ordinary approval
+  path, digest binding, current-policy evaluation and single-use CAS that
+  `policy_approval_lifecycle` tracks are untouched.
+- `protected-claim.ts` (signer model): the recorded branch of a spent claim
+  now also accepts a broadcast or confirmed row with a null `signedAt` when
+  `receiptVerifiedOutcome` holds (exact-hash success receipt with a block
+  number, settled reservation). The branch still runs after the full lock
+  order and consumed-claim identity match, and it returns before permit,
+  nonce or signer I/O.
+
+The signer model has no broadcast, confirmed or accounting state. A recorded
+read changes none of `row`, `permit`, `prepared`, `inFlight`, `uses`, `calls`
+or `claims`, so the modeled outcome semantics are unchanged and no remodel
+was needed. The "repair re-mints a permit" fault is the existing
+`signer_remint_permit` mutant at the registry seam, and it is still killed.
+The idempotent repair itself (no signer call, no new nonce, unchanged
+`consumed_at`, accounting completed exactly once) is a PostgreSQL obligation,
+proven by the new quorum-claim real-PG case and the PGlite lifecycle case.
+Quint (`--invariant=inv`, all witnesses), `REPLAY_MUTANT=0` parity and
+`REPLAY_MUTANT=1` (18/18 killed) were rerun at `37c2516a`.
+
+## Re-pin at 0b117070 (#966 slice 3 core r2)
+
+Both specs move from `37c2516a` to `0b117070`, the last code commit of the
+core r2 fix for review `966-s3-core-r2-astra` (P1 1, P2 2). The signer spec
+also gains `services/protected-claim-owned.ts` as a covered file. Covered-file
+diff in `37c2516a..0b117070`:
+
+- `routes/vault.ts` (both models): generic lifecycle, lifecycle
+  `transaction.replaced` and `/replace` take the linked transaction row lock,
+  re-read the durable consumed identity and refuse a claimed row with
+  `PROTECTED_CLAIM_OWNED`. Their payload writes derive from the live locked
+  row. `/retire-signed` locks the row in its audited unit and, when it lands a
+  claimed signed-only row, stages the debit intent in the same UPDATE.
+- `protected-claim.ts` (signer model): `receiptVerifiedOutcome` additionally
+  requires `lifecyclePolling.receiptHash` to equal the row hash. The last
+  commit only rewraps that function's comment.
+- `protected-claim-core.ts` (signer model): new rule `nonClaimWriteRefused`.
+
+Signer model: REMODELED. The refusal of a non-claim writer is new modeled
+behavior, so the spec gains the `genericWrite` event (verdicts `claim_owned`,
+`generic_written`, `generic_permitted`), the `nonClaimWriterInert` conjunct of
+`inv`, and three witnesses (`genericWriterClaimOwnedRejectTest`,
+`genericWriterSignedRejectTest`, `genericWriterFirstReachableTest`). The
+replay adapter drives the production `nonClaimWriteRefused` rule, replay
+coverage requires all three verdicts, and the new mutant
+`signer_generic_write_consumed` (the writer ignores the consumed identity) is
+killed. The model abstracts the writer to its effect on a still-pending
+proposal; the lifecycle of an ordinary, never consumed row is out of scope.
+
+Not modeled, and proven on PostgreSQL instead: the row lock that orders the
+guard against the deciding vote (quorum-claim real-PG race case), the receipt
+hash binding, and landed accounting. The signer model still has no broadcast,
+confirmed or accounting state, so the `/retire-signed` debit staging changes
+no modeled variable; its recovery through the officer retry is the second new
+quorum-claim real-PG case.
+
+Policy approval model: no remodel. The ordinary approval path, digest
+binding, current-policy re-evaluation and single-use consumption that
+`policy_approval_lifecycle` tracks are untouched; the guarded routes act only
+after an authorization has been consumed, and they refuse rather than execute.
+
+Quint (`--invariant=inv`, all witnesses, signer 23 tests), `REPLAY_MUTANT=0`
+parity and `REPLAY_MUTANT=1` (19/19 killed) were rerun on the final code.
+
+## Pin remap to a4c6b750 after rebase onto 5da98315
+
+This is a rebase remap, not a re-verification. Rebasing the slice 3 core
+branch onto `5da98315` (#982, on top of #976 and #980) rewrote every branch
+SHA, so the `0b117070` pin on `onchain_protected_signer` and
+`policy_approval_lifecycle` named a commit outside the published ancestry.
+Both pins move to `a4c6b750`, the rebased form of `0b117070` ("docs(vault):
+rewrap the receipt-verified outcome comment"). This replaces the earlier remap
+to `efdc54ad`, which is not in this history. Every `covered_files` entry of
+both specs has a byte-identical blob at `0b117070`, `a4c6b750` and the branch
+head. #982 changes only `DRIFT.md` and the tenant-switch pin. The later
+commits on this branch change tests and generated API docs only, none of them
+covered. No model, replay adapter or covered source of either spec changed.
+The review recorded under "Re-pin at 0b117070" above still applies unchanged.

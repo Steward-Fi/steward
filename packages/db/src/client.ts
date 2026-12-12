@@ -25,6 +25,7 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { types as nodeTypes } from "node:util";
 import { sql } from "drizzle-orm";
 import { drizzle as drizzleNeon, type NeonHttpDatabase } from "drizzle-orm/neon-http";
 import { drizzle as drizzleNeonWebSocket, type NeonDatabase } from "drizzle-orm/neon-serverless";
@@ -782,6 +783,38 @@ export function afterTenantTransactionCommit(task: () => void | Promise<void>): 
   return true;
 }
 
+const INERT_REQUEST_DATABASE_VALUE_MAX_DEPTH = 8;
+
+/**
+ * Whether a value carries no capability: a primitive, or deeply frozen plain
+ * data (Object/Array/null prototype, data properties only). Reflection
+ * failures classify as capability-bearing so the caller fails closed.
+ */
+function isInertRequestDatabaseValue(value: unknown, depth = 0): boolean {
+  if (typeof value === "function") return false;
+  if (typeof value !== "object" || value === null) return true;
+  if (depth >= INERT_REQUEST_DATABASE_VALUE_MAX_DEPTH) return false;
+  try {
+    // A Proxy answers every reflection below through its own traps (frozen,
+    // plain prototype, no keys) while any later [[Get]] can still return a
+    // capability. Its shape proves nothing, so it is never inert.
+    if (nodeTypes.isProxy(value)) return false;
+    if (!Object.isFrozen(value)) return false;
+    const prototype = Reflect.getPrototypeOf(value);
+    if (prototype !== null && prototype !== Object.prototype && prototype !== Array.prototype) {
+      return false;
+    }
+    for (const key of Reflect.ownKeys(value)) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !("value" in descriptor)) return false;
+      if (!isInertRequestDatabaseValue(descriptor.value, depth + 1)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Build a revocable membrane around a request-owned Drizzle handle.
  *
@@ -873,7 +906,18 @@ function guardRequestDatabaseValue<T>(value: T, context: RequestDatabaseContext)
   const guarded = new Proxy(objectValue, {
     get(target, property) {
       assertRequestDatabaseContextActive(context);
+      // Proxy invariants require a non-configurable, non-writable own data
+      // property to read back as its exact value. Only inert data may cross
+      // the membrane raw; anything else fails closed instead of tripping the
+      // engine invariant with a guarded replacement.
       const member = Reflect.get(target, property, target);
+      if ((typeof member === "object" && member !== null) || typeof member === "function") {
+        const own = Reflect.getOwnPropertyDescriptor(target, property);
+        if (own && !own.configurable && "value" in own && !own.writable) {
+          if (isInertRequestDatabaseValue(own.value)) return own.value;
+          throw new Error("REQUEST_DATABASE_REFLECTION_UNAVAILABLE");
+        }
+      }
       return guardMember(target, member, property);
     },
     set() {
@@ -897,6 +941,21 @@ function guardRequestDatabaseValue<T>(value: T, context: RequestDatabaseContext)
       const descriptor = Reflect.getOwnPropertyDescriptor(target, property);
       if (!descriptor) return undefined;
       if (!descriptor.configurable) {
+        // Proxy invariants constrain what a non-configurable descriptor may
+        // report. The engine also reaches this trap when a membrane wraps
+        // another membrane (tenantAuth opens its RLS transaction on the
+        // request-owned handle): the outer [[Get]] invariant check reads the
+        // inner target's own descriptor, for example an Array's `length`.
+        // A writable data slot (Array `length`, a function's `prototype`) may
+        // legally report a substitute value, so it keeps the guarded member.
+        // A non-writable one must report the exact value, so it is disclosed
+        // only when inert. Accessors and raw capabilities still fail closed.
+        if ("value" in descriptor) {
+          if (descriptor.writable) {
+            return { ...descriptor, value: guardMember(target, descriptor.value, property) };
+          }
+          if (isInertRequestDatabaseValue(descriptor.value)) return descriptor;
+        }
         throw new Error("REQUEST_DATABASE_REFLECTION_UNAVAILABLE");
       }
       if ("value" in descriptor) {

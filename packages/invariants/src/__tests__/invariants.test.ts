@@ -100,15 +100,18 @@ describe("ITF replay against real Steward code", () => {
     policyTraces: 200,
     tradingTraces: 400,
     credentialProxyTraces: 30,
+    signerTraces: 12,
   });
 
   it("replays clean traces with full state parity and non-vacuous coverage", async () => {
+    expect(corpus.signer.filter((t) => t.source.startsWith("trace_")).length).toBe(12);
     const summaries = await replayCorpus(corpus, "none");
     expect(summaries.map((s) => s.protocol)).toEqual([
       "policy_approval_lifecycle",
       "trading_session_policy",
       "credential_proxy_capability",
       "auth_session_tenant_switch",
+      "onchain_protected_signer",
     ]);
     for (const s of summaries) expect(s.stepsReplayed).toBeGreaterThan(100);
   }, 60_000);

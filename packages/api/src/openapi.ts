@@ -465,6 +465,28 @@ function errorResponse(): JsonSchema {
   };
 }
 
+/**
+ * 409 from a generic transaction writer that reached a row owned by a
+ * consumed protected proposal. Other 409 conflicts on the same operation
+ * (stale state, hash mismatch) omit `code`.
+ */
+function protectedClaimOwnedErrorResponse(): JsonSchema {
+  return {
+    type: "object",
+    required: ["ok", "error"],
+    properties: {
+      ok: { type: "boolean", const: false },
+      error: stringSchema,
+      code: {
+        type: "string",
+        enum: ["PROTECTED_CLAIM_OWNED"],
+        description:
+          "Present when the transaction belongs to a consumed protected proposal; only the protected claim path may change its outcome.",
+      },
+    },
+  };
+}
+
 function jsonResponse(schema: JsonSchema): JsonSchema {
   return {
     description: "JSON response",
@@ -7119,6 +7141,125 @@ export function getOpenApiSpec() {
           },
         },
       },
+      "/vault/{agentId}/approve/{txId}": {
+        parameters: [parameter("agentId", "path"), parameter("txId", "path")],
+        post: {
+          tags: ["Vault"],
+          summary: "Approve a pending transaction or record an officer vote",
+          security: [{ bearerAuth: [] }],
+          description:
+            "Requires a current owner/admin session and recent MFA. For protected primary EVM proposals, supply the review digest: a below-threshold vote returns pending. The deciding vote is consumed before a single dispatch. An approved legacy proposal cannot be resumed. A spent attempt with an unknown result requires reconciliation, not another signature.",
+          requestBody: jsonRequestBody(
+            {
+              type: "object",
+              properties: {
+                reviewDigest: {
+                  type: "string",
+                  pattern: "^sha256:[0-9a-f]{64}$",
+                  description: "Required for protected officer votes",
+                },
+              },
+            },
+            false,
+          ),
+          responses: {
+            ...errorResponses(),
+            "200": jsonResponse(
+              apiResponse({
+                oneOf: [
+                  vaultSignSuccessSchema,
+                  {
+                    type: "object",
+                    required: ["txId", "status", "remaining", "reviewDigest"],
+                    properties: {
+                      txId: stringSchema,
+                      status: { type: "string", const: "pending" },
+                      remaining: { type: "integer", minimum: 1 },
+                      reviewDigest: stringSchema,
+                      requiredApprovals: { type: "integer" },
+                      approvalsRecorded: { type: "integer" },
+                      officerApprovals: {
+                        type: "array",
+                        items: {
+                          type: "object",
+                          required: ["userId", "approvedAt", "reviewDigest"],
+                          properties: {
+                            userId: stringSchema,
+                            approvedAt: { type: "string", format: "date-time" },
+                            reviewDigest: stringSchema,
+                          },
+                        },
+                      },
+                    },
+                  },
+                ],
+              }),
+            ),
+            "202": jsonResponse(vaultSignOutcomeUnknownSchema),
+            "409": {
+              description:
+                "Vote conflict, legacy proposal requiring fresh submission, or a spent claim. Never auto-sign on outcome_unknown.",
+              content: {
+                "application/json": {
+                  schema: {
+                    anyOf: [
+                      {
+                        type: "object",
+                        required: ["ok", "error", "code", "data"],
+                        properties: {
+                          ok: { type: "boolean", const: false },
+                          error: stringSchema,
+                          code: { type: "string", const: "outcome_unknown" },
+                          data: {
+                            type: "object",
+                            required: ["txId", "status"],
+                            properties: {
+                              txId: stringSchema,
+                              status: { type: "string", const: "outcome_unknown" },
+                            },
+                          },
+                        },
+                      },
+                      {
+                        type: "object",
+                        required: ["ok", "error"],
+                        not: {
+                          required: ["code"],
+                          properties: { code: { const: "outcome_unknown" } },
+                        },
+                        properties: {
+                          ok: { type: "boolean", const: false },
+                          error: stringSchema,
+                          code: stringSchema,
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            "423": jsonResponse(errorResponse()),
+            "429": jsonResponse(errorResponse()),
+            "503": {
+              description:
+                "Execution capacity or an independent commit boundary is unavailable, or durable accounting remains pending. PGlite refuses a deciding protected vote.",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    required: ["ok", "error"],
+                    properties: {
+                      ok: { type: "boolean", const: false },
+                      error: stringSchema,
+                      code: stringSchema,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
       "/vault/{agentId}/actions/transfer/quote": {
         parameters: [parameter("agentId", "path")],
         post: {
@@ -7377,6 +7518,78 @@ export function getOpenApiSpec() {
               }),
             ),
             ...errorResponses(),
+          },
+        },
+      },
+      "/vault/{agentId}/transactions/{txId}/lifecycle": {
+        parameters: [parameter("agentId", "path"), parameter("txId", "path")],
+        post: {
+          tags: ["Vault"],
+          summary: "Record a generic transaction lifecycle event",
+          description:
+            "Requires an owner/admin browser session with recent MFA. Records an externally observed lifecycle event for an ordinary vault transaction. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing (no state change, audit, or webhook).",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["type"],
+            properties: {
+              type: {
+                type: "string",
+                enum: [
+                  "transaction.broadcasted",
+                  "transaction.confirmed",
+                  "transaction.execution_reverted",
+                  "transaction.replaced",
+                  "transaction.failed",
+                  "transaction.provider_error",
+                  "transaction.still_pending",
+                  "wallet.funds_deposited",
+                  "wallet.funds_withdrawn",
+                ],
+              },
+              txHash: stringSchema,
+              replacementTxHash: stringSchema,
+              reason: stringSchema,
+              error: stringSchema,
+              provider: stringSchema,
+              blockNumber: { anyOf: [{ type: "number" }, { type: "string" }] },
+              confirmations: { type: "integer" },
+              amount: stringSchema,
+              asset: { type: "object", additionalProperties: true },
+              sender: stringSchema,
+              recipient: stringSchema,
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse({ type: "object", additionalProperties: true })),
+            ...errorResponses(),
+            "409": jsonResponse(protectedClaimOwnedErrorResponse()),
+          },
+        },
+      },
+      "/vault/{agentId}/transactions/{txId}/replace": {
+        parameters: [parameter("agentId", "path"), parameter("txId", "path")],
+        post: {
+          tags: ["Vault"],
+          summary: "Record an ordinary transaction replacement",
+          description:
+            "Requires an owner/admin browser session with recent MFA. Records that an ordinary broadcast transaction was replaced by replacementTxHash. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing, even after its accounting completes.",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["replacementTxHash"],
+            properties: {
+              replacementTxHash: stringSchema,
+              reason: stringSchema,
+              provider: stringSchema,
+              blockNumber: { anyOf: [{ type: "number" }, { type: "string" }] },
+              confirmations: { type: "integer" },
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse({ type: "object", additionalProperties: true })),
+            ...errorResponses(),
+            "409": jsonResponse(protectedClaimOwnedErrorResponse()),
           },
         },
       },

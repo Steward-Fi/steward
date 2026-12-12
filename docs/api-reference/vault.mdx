@@ -188,6 +188,22 @@ This endpoint is intentionally narrower than the generic transaction lifecycle. 
 
 Retirement first checks the exact artifact. A landed artifact is reconciled to its chain state. An absent recent-blockhash Solana artifact can retire only beyond its recorded last-valid height; an absent durable-nonce artifact only after the exact nonce account advances; and an absent EVM artifact only after the signer’s finalized nonce is greater than the recorded nonce. Live artifacts, malformed evidence, and any RPC uncertainty remain signed and continue to block deletion. The evidence digest is part of the retirement CAS and the state transition plus required audit commit atomically.
 
+A transaction that belongs to a consumed protected proposal has one family of writers. The generic lifecycle and replacement endpoints refuse it with `409` and code `PROTECTED_CLAIM_OWNED`, and change nothing. This endpoint remains available for it because it inspects the exact artifact on chain; when a protected signed-only artifact is found landed, the reconciliation stages its spend debit in the same transaction.
+
+#### Upgrade note: protected rows without a receipt binding
+
+An officer retry repairs the idempotent accounting of a consumed protected claim, without signing, only when the row has `signedAt`, or when the receipt poller recorded the exact hash it verified (`lifecyclePolling.receiptHash` equal to the row's `txHash`). Steward never infers that binding for older rows. A row the poller confirmed before the binding existed therefore has `status = confirmed`, a null `signedAt` and no `receiptHash`, and it cannot take that repair. A `confirmed` row is also terminal for the poller, so it is not polled again.
+
+If such a row's durable accounting never completed (`action_payload->>'recoveryEffectsState'` is not `complete`), it keeps the protected aggregation gate closed for its agent: every later protected proposal under an enabled `aggregation` rule is refused with `409 PROTECTED_ACCOUNTING_PENDING`. Neither the generic lifecycle nor the replacement endpoint can change it (`409 PROTECTED_CLAIM_OWNED`). `/retire-signed` applies only to rows still in `signed`, so it does not apply here.
+
+To reconcile after upgrading, a database operator should:
+
+1. Find candidate rows: `transactions` joined to `approval_queue` on `tx_id` and `agent_id`, where `approval_queue.consumed_by = 'steward-protected-signer'`, `consumed_at` is set, `transactions.status = 'confirmed'`, `signed_at` is null, `action_payload->'lifecyclePolling'->>'receiptHash'` is null and `recoveryEffectsState` is not `complete`.
+2. Independently verify each row's exact `tx_hash` on chain: a successful, finalized receipt from the recorded signer.
+3. Complete the accounting manually. Make sure the spend and aggregation debit for that transaction is recorded once, under its `vault:<txId>` identity and the row's recorded time. Then set `recoveryEffectsState` to `complete` in the same row, under a row lock, and record the operator action in your change log. Do not write a `receiptHash`: it asserts that Steward's poller verified the receipt, and here it did not.
+
+If the receipt can't be verified, leave the row as it is. The gate then stays closed, which is the conservative outcome. Rows written by this release carry the binding and need no action.
+
 ---
 
 ## Sign Typed Data (EIP-712)

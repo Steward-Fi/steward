@@ -10,6 +10,7 @@ import {
   type SignTypedDataRequest,
 } from "@stwd/shared";
 import { createGovernedParsedSolanaSigningGrant } from "./governed-solana-signing";
+import { takeProtectedPermit } from "./protected-claim";
 import { normalizedSolanaMessageDigest } from "./solana";
 import type { SignTransactionOptions, Vault } from "./vault";
 
@@ -41,6 +42,7 @@ export class GovernedVaultError extends Error {
 }
 
 export interface GovernedSignTransactionOptions extends SignTransactionOptions {
+  protectedPermit?: object;
   executionAuthorization?: ExecutionAuthorization;
   executionPayloadDigest?: string;
 }
@@ -271,6 +273,27 @@ export class GovernedVault {
       );
     }
 
+    if (options.protectedPermit !== undefined) {
+      const auth = options.executionAuthorization;
+      if (auth.backend !== "local-vault" && auth.backend !== "external-custody")
+        throw new GovernedVaultError("Unsupported backend", "authorization_rejected");
+      const rawOptions: SignTransactionOptions = {
+        txId: options.txId,
+        policyResults: options.policyResults,
+        status: options.status,
+        expectedBackend: auth.backend,
+        expectedBackendIdentityDigest: auth.backendIdentityDigest,
+      };
+      takeProtectedPermit(
+        options.protectedPermit,
+        rawOptions,
+        request,
+        options.txId,
+        requestPayloadDigest,
+        auth,
+      );
+      return this.rawVault.signTransaction(Object.freeze({ ...request }), rawOptions);
+    }
     try {
       const backend = options.executionAuthorization.backend;
       if (backend !== "local-vault" && backend !== "external-custody") {

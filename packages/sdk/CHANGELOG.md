@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Document digest-bound officer vote results, embedded execution refusal and non-retryable `outcome_unknown` in generated vault approval types.
 - Add offline JWKS and JWT verification helpers (`verifyStewardToken`, `createJwksVerifier`) for institutional self-hosted deployments.
 - Add attended officer approval CLI (`steward-approve`) for digest-bound protected-signer approvals.
 - Offline-verifiable receipts (`steward.receipt.v1`): `signStewardReceipt` (EdDSA/Ed25519 or ES256/P-256 detached JWS over canonical payload bytes), `verifyStewardReceipt`, and `verifyStewardReceiptBundle`. They verify against a caller-supplied JWK, JWKS, or pinned PEM with zero network calls and fail closed on unknown schema, a tampered field or digest, an unknown/ambiguous `kid`, a wrong key, unexpected JWS header members, a key outside its validity window at `verifyAt`, duplicate approvers, approvals bound to a different request digest, an unmet quorum, a cyclic authority chain, or a mismatched RFC 3161 imprint. Also adds `attachRfc3161Checkpoint`, `buildStewardReceiptBundle`, and the shared receipt types and redaction helpers.

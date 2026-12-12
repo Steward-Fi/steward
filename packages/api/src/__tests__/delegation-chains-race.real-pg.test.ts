@@ -244,7 +244,7 @@ async function expectConsistentCounters(tenantId: string, ids: readonly string[]
   }
 }
 
-const MODES: readonly LockMode[] = ["audit-lock-first", "row-locks-only"];
+const MODES: LockMode[] = ["audit-lock-first", "row-locks-only"];
 
 suite("delegation chain races across real PostgreSQL connections", () => {
   const setup = new DelegationChainService();

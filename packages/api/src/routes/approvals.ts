@@ -4,14 +4,11 @@
  * Mount: app.route("/approvals", approvalRoutes)
  */
 
+import { lockAgentSpend, withOrderedAuditedTransaction } from "@stwd/db";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { and, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
-import {
-  appendAuditEventWithinTx,
-  withTenantAuditedTransaction,
-  writeAuditEvent,
-} from "../services/audit";
+import { appendAuditEventWithinTx, withTenantAuditedTransaction } from "../services/audit";
 import {
   type ApiResponse,
   type AppVariables,
@@ -25,7 +22,9 @@ import {
   setNoStoreHeaders,
   transactions,
 } from "../services/context";
+import { commitPreflightAudit } from "../services/ordered-audit";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
+import { lockUnclaimedProposal } from "../services/unclaimed-proposal";
 import { dispatchWebhook } from "../services/webhook-dispatch";
 
 /**
@@ -265,13 +264,6 @@ function approvalAuditEvent(c: Context<{ Variables: AppVariables }>, event: Appr
     userAgent: c.req.header("user-agent") ?? null,
     requestId: c.get("requestId") ?? null,
   };
-}
-
-async function writeApprovalAudit(
-  c: Context<{ Variables: AppVariables }>,
-  event: ApprovalAuditEvent,
-): Promise<void> {
-  await writeAuditEvent(approvalAuditEvent(c, event));
 }
 
 // ─── List pending approvals for a tenant ──────────────────────────────────────
@@ -863,26 +855,31 @@ approvalRoutes.post("/:txId/deny", async (c) => {
   const resolvedBy = approvalActor(c);
   const principal = approvalPrincipal(c);
 
-  await writeApprovalAudit(c, {
-    action: "approval.deny.authorized",
-    resourceType: "transaction",
-    resourceId: txId,
-    metadata: {
-      approvalId: entry.id,
-      agentId: entry.agentId,
-      previousStatus: entry.status,
-      previousTransactionStatus: entry.transactionStatus,
-      reason,
-    },
-  });
+  await commitPreflightAudit(
+    approvalAuditEvent(c, {
+      action: "approval.deny.authorized",
+      resourceType: "transaction",
+      resourceId: txId,
+      metadata: {
+        approvalId: entry.id,
+        agentId: entry.agentId,
+        previousStatus: entry.status,
+        previousTransactionStatus: entry.transactionStatus,
+        reason,
+      },
+    }),
+    { authType: c.get("authType"), userId: c.get("userId") },
+  );
 
   // The queue+transaction rejection and its completion `approval.deny` audit
   // event commit in one transaction. The pre-mutation
   // `approval.deny.authorized` intent log remains a durable record that the
   // decision was attempted. Guarded `status = 'pending'` predicates make crash
   // retries idempotent because already-rejected rows are not re-selected.
-  const updated = await withTenantAuditedTransaction(tenantId, async (tx, appendRequiredAudit) => {
+  const updated = await withOrderedAuditedTransaction(tenantId, async (tx, appendRequiredAudit) => {
     const dbTx = tx as typeof db;
+    await lockAgentSpend(dbTx, entry.agentId);
+    if (!(await lockUnclaimedProposal(dbTx, tenantId, entry.agentId, txId))) return null;
     const updatedRows = await dbTx
       .update(approvalQueue)
       .set({

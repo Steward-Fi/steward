@@ -31,9 +31,15 @@ describe("transaction receipt poller", () => {
     expect(pollerSource).toContain(
       "receipt.transactionHash.toLowerCase() !== row.txHash.toLowerCase()",
     );
-    expect(pollerSource).toContain('eq(transactions.status, "outcome_unknown")');
+    // Reconcile-to-broadcast is reachable only from outcome_unknown, and the
+    // guarded UPDATE re-checks the polled status and exact hash on the live row.
+    expect(pollerSource).toContain('if (row.status !== "outcome_unknown") return null;');
+    expect(pollerSource).toContain("eq(transactions.status, row.status)");
     expect(pollerSource).toContain('action: "transaction.broadcast.reconciled"');
-    expect(pollerSource).toContain("withTenantAuditedTransaction(");
+    // Audited unit with the chain lock deferred until after the row lock.
+    expect(pollerSource).toContain(
+      "withTenantAuditedTransactionOnDb(getDb(), tenantId, fn, undefined, true)",
+    );
     expect(pollerSource).not.toContain("sendRawTransaction");
     expect(pollerSource).not.toContain("writeContract");
   });

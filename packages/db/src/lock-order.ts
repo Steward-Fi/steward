@@ -73,6 +73,16 @@ export async function lockTenantDeletionFence(tx: LockTx, tenantId: string): Pro
   await tx.execute(sql`SELECT public.steward_lock_tenant_deletion(${tenantId})`);
 }
 
+/** Shared spend key used by ordinary signing, protected voting and
+ * transaction cleanup. When both are needed, spend precedes authority. */
+export async function lockAgentSpend(tx: LockTx, agentId: string): Promise<void> {
+  // Same class as authority, but ordered first ("0:" < "1:"), so the checker
+  // reports an authority-then-spend inversion instead of accepting it.
+  noteLockAcquisition(tx, LockClass.agentAuthority, `spend:${agentId}`, `0:${agentId}`);
+  if (usesAdvisoryLocks())
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${agentId},0))`);
+}
+
 /** Take the shared agent-authority advisory key for each agent, ascending. */
 export async function lockAgentAuthorities(
   tx: LockTx,
@@ -85,7 +95,7 @@ export async function lockAgentAuthorities(
       tx,
       LockClass.agentAuthority,
       `authority:${tenantId}:${agentId}`,
-      `${tenantId}:${agentId}`,
+      `1:${tenantId}:${agentId}`,
     );
   }
   if (!usesAdvisoryLocks()) return;

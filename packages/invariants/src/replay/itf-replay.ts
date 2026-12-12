@@ -9,6 +9,7 @@
  * - `policy_approval_lifecycle.qnt`  -> `@stwd/policy-engine` (`PolicyEngine`)
  * - `trading_session_policy.qnt`     -> `@stwd/trade-sessions` (`checkOrderAllowed`)
  * - `credential_proxy_capability.qnt` -> `@stwd/proxy` + `@stwd/plugin-capabilities` (in-memory PGLite)
+ * - `onchain_protected_signer.qnt` -> production officer decision + private handoff on an in-memory store
  *
  * State and verdict parity is asserted after EVERY transition.
  *
@@ -26,7 +27,19 @@ import {
   type CredentialProxyMutant,
   replayCredentialProxyCapability,
 } from "./credential-proxy-capability-adapter";
-import { generateMbtTraces, type ItfTrace, ReplayDivergence } from "./itf";
+import {
+  generateMbtTraces,
+  generateTestWitnessTraces,
+  type ItfTrace,
+  ReplayDivergence,
+} from "./itf";
+import {
+  replaySigner,
+  SIGNER_COORDINATOR_MUTANTS,
+  SIGNER_CORE_MUTANTS,
+  SIGNER_MUTANTS,
+  type SignerMutant,
+} from "./onchain-protected-signer-adapter";
 import { POLICY_MUTANTS, type PolicyMutant, replayPolicyApproval } from "./policy-approval-adapter";
 import {
   replayTradingSession,
@@ -34,13 +47,19 @@ import {
   type TradingMutant,
 } from "./trading-session-adapter";
 
-export type ReplayMutant = PolicyMutant | TradingMutant | CredentialProxyMutant | AuthMutant;
+export type ReplayMutant =
+  | PolicyMutant
+  | TradingMutant
+  | CredentialProxyMutant
+  | AuthMutant
+  | SignerMutant;
 
 export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...POLICY_MUTANTS,
   ...TRADING_MUTANTS,
   ...CREDENTIAL_PROXY_MUTANTS,
   ...AUTH_MUTANTS,
+  ...SIGNER_MUTANTS,
 ];
 
 export interface ReplaySummary {
@@ -48,7 +67,8 @@ export interface ReplaySummary {
     | "policy_approval_lifecycle"
     | "trading_session_policy"
     | "credential_proxy_capability"
-    | "auth_session_tenant_switch";
+    | "auth_session_tenant_switch"
+    | "onchain_protected_signer";
   readonly seed: string;
   readonly traces: number;
   readonly stepsReplayed: number;
@@ -61,6 +81,8 @@ export interface ReplayOptions {
   readonly policyTraces?: number;
   readonly tradingTraces?: number;
   readonly credentialProxyTraces?: number;
+  /** Random traces, in addition to all deterministic signer witnesses. */
+  readonly signerTraces?: number;
   readonly maxSteps?: number;
 }
 
@@ -118,6 +140,7 @@ const REQUIRED_CREDENTIAL_PROXY_OUTCOMES = [
 
 interface TraceCorpus {
   readonly auth: readonly ItfTrace[];
+  readonly signer: readonly ItfTrace[];
   readonly policy: readonly ItfTrace[];
   readonly trading: readonly ItfTrace[];
   readonly credentialProxy: readonly ItfTrace[];
@@ -143,6 +166,15 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         traces: 64,
         maxSteps: 9,
         step: "enrollmentStep",
+      }),
+    ],
+    signer: [
+      ...generateTestWitnessTraces("onchain_protected_signer.qnt"),
+      ...generateMbtTraces({
+        spec: "onchain_protected_signer.qnt",
+        seed,
+        traces: opts.signerTraces ?? 40,
+        maxSteps,
       }),
     ],
     policy: generateMbtTraces({
@@ -279,6 +311,48 @@ export async function replayCorpus(
       outcomes: res.outcomes,
     });
   }
+  if (mutant === "none" || (SIGNER_MUTANTS as readonly string[]).includes(mutant)) {
+    const res = replaySigner(corpus.signer, mutant as SignerMutant);
+    if (mutant === "none")
+      assertCoverage("onchain_protected_signer", res.outcomes, [
+        "below_threshold",
+        "claimed",
+        "committed_without_ack",
+        "worker_gone",
+        "request_rolled_back",
+        "failed",
+        "signed",
+        "taken",
+        "permit_denied",
+        "completion_denied",
+        "dispatched",
+        "outcome_unknown",
+        "direct_denied",
+        "claim_owned",
+        "generic_written",
+        "generic_permitted",
+        "expiry_denied",
+        "expired",
+        "rollback",
+        "no_top_level_commit",
+        "locked_digest_mismatch",
+        "PROTECTED_CONFIG_INVALID",
+        "unlinked",
+        "PROTECTED_ADMIN_MISMATCH",
+        "OFFICER_NOT_ELIGIBLE",
+        "OFFICER_SELF_APPROVAL_FORBIDDEN",
+        "OFFICER_DUPLICATE_APPROVAL",
+        "REVIEW_DIGEST_MISMATCH",
+      ]);
+    summaries.push({
+      protocol: "onchain_protected_signer",
+      seed,
+      traces: corpus.signer.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
   return summaries;
 }
 
@@ -319,11 +393,17 @@ async function main(): Promise<number> {
   const corpus = generateCorpus({ seed });
   const mutants = selectedMutants(process.env.REPLAY_MUTANT);
 
+  console.log(
+    `[itf-replay] signer mutants perturbing production rule usage: ${SIGNER_CORE_MUTANTS.join(", ")}`,
+  );
+  console.log(
+    `[itf-replay] signer mutants at production decision/permit/finalization seams: ${SIGNER_COORDINATOR_MUTANTS.join(", ")}`,
+  );
   if (mutants === null) {
     const summaries = await replayCorpus(corpus, "none", seed);
     for (const s of summaries) {
       console.log(
-        `[itf-replay] ${s.protocol}: ${String(s.traces)} traces, ${String(s.stepsReplayed)} steps replayed against real code, parity OK`,
+        `[itf-replay] ${s.protocol}: ${String(s.traces)} traces, ${String(s.stepsReplayed)} steps replayed${s.protocol === "onchain_protected_signer" ? " against production claim core + in-memory commit/worker harness" : " against real code"}, parity OK`,
       );
     }
     return 0;

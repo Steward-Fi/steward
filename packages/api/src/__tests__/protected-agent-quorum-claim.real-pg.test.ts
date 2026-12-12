@@ -1,0 +1,1040 @@
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import {
+  createDb,
+  createPostgresClient,
+  getDb,
+  type OrderedTx,
+  withOrderedAuditedTransaction,
+} from "@stwd/db";
+import {
+  expireDueProtectedProposal,
+  observeProtectedVoteForTests,
+} from "@stwd/vault/src/protected-claim";
+import { sql } from "drizzle-orm";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import {
+  clearAgentAccounting,
+  connectConfiguredRedis,
+  disconnectConfiguredRedis,
+  expectAccountingRecordedOnce,
+  redisConfiguredForRun,
+} from "./configured-redis-accounting";
+import { fixtureSecrets, redactedTail, runSecretStatement } from "./pg-output-redaction";
+import { ERROR_CODE_HEADER, protectedQuorumPgClient } from "./protected-quorum-pg-client";
+
+setDefaultTimeout(30000);
+const source = process.env.DATABASE_URL;
+if (
+  !source ||
+  !/^postgres(?:ql)?:\/\//.test(source) ||
+  process.env.STEWARD_PGLITE_MEMORY === "true" ||
+  process.env.STEWARD_DB_MODE === "pglite"
+) {
+  throw new Error("Protected quorum proof requires a real PostgreSQL DATABASE_URL");
+}
+
+// The production barrier seams refuse installation unless NODE_ENV is exactly
+// "test". Bun's runner sets that when it is unset; keep it explicit so the
+// suite fails closed (the barriers throw) under any other runtime value.
+process.env.NODE_ENV ??= "test";
+// Root-level CI runs without the API test preload. Each run owns its JWT,
+// pepper, nonce, audit and custody secrets; subprocess logs redact them all.
+const ephemeralSecret = () => `${crypto.randomUUID()}${crypto.randomUUID()}`.replaceAll("-", "");
+process.env.STEWARD_MASTER_PASSWORD = ephemeralSecret();
+const masterPassword = process.env.STEWARD_MASTER_PASSWORD;
+process.env.STEWARD_AUDIT_HMAC_KEY = ephemeralSecret();
+process.env.STEWARD_JWT_SECRET = ephemeralSecret();
+process.env.STEWARD_SIGNER_CREDENTIAL_PEPPER = ephemeralSecret();
+process.env.STEWARD_EXECUTION_AUTH_SECRET = `v2-quorum-1:${ephemeralSecret()}`;
+delete process.env.STEWARD_ALLOW_DEV_SECRETS;
+// The legacy singular alias is an accepted opt-in too (packages/auth/src/jwt.ts).
+delete process.env.STEWARD_ALLOW_DEV_SECRET;
+const mountedSecrets = [
+  process.env.STEWARD_JWT_SECRET,
+  process.env.STEWARD_SIGNER_CREDENTIAL_PEPPER,
+  process.env.STEWARD_EXECUTION_AUTH_SECRET,
+  process.env.STEWARD_AUDIT_HMAC_KEY,
+].filter((value): value is string => typeof value === "string" && value.length > 0);
+
+// Integration's service login is the migration administrator. Never run the
+// operations under test as that identity or change the shared service schema.
+const suffix = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
+const database = `quorum_claim_${suffix}`;
+const roles = {
+  app: `app_${suffix}`,
+  platform: `platform_${suffix}`,
+  migration: `migration_${suffix}`,
+  bootstrap: `bootstrap_${suffix}`,
+};
+const passwords = Object.fromEntries(
+  [roles.app, roles.platform, roles.migration].map((role) => [role, crypto.randomUUID()]),
+);
+const isolatedUrl = new URL(source);
+isolatedUrl.pathname = `/${database}`;
+function login(role: string) {
+  const url = new URL(isolatedUrl);
+  url.username = role;
+  url.password = passwords[role];
+  return url.href;
+}
+const options = {
+  max: 1,
+  lockTimeoutMs: 8000,
+  statementTimeoutMs: 15000,
+  connectTimeoutSeconds: 5,
+};
+const control = createPostgresClient(source, options);
+const inspector = createPostgresClient(isolatedUrl.href, options);
+const platform = createPostgresClient(login(roles.platform), options);
+const { client: app } = createDb(login(roles.app), options);
+const { client: app2 } = createDb(login(roles.app), options);
+// Mounted requests hold their request transaction while reservation and
+// execution each take an independent connection, and a second request is
+// queued behind them. A one-connection pool would turn that into a pool wait
+// that PostgreSQL cannot see, so the mounted cases get their own pool.
+const { client: requestPool, db: requestDb } = createDb(login(roles.app), { ...options, max: 8 });
+
+// Every connection string and generated password this fixture knows about.
+function knownSecrets(): string[] {
+  const roleUrls = [roles.app, roles.platform, roles.migration].map(login);
+  return fixtureSecrets(
+    [source, isolatedUrl, ...roleUrls],
+    [...Object.values(passwords), masterPassword, ...mountedSecrets],
+  );
+}
+
+async function command(label: string, args: string[], env: Record<string, string>) {
+  const child = Bun.spawn(args, {
+    cwd: new URL("../../../../", import.meta.url).pathname,
+    env: { ...process.env, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [code, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  if (code !== 0) {
+    const tail = (text: string) => redactedTail(text, knownSecrets());
+    throw new Error(
+      `${label} failed with exit code ${code}\n--- stderr tail ---\n${tail(stderr)}\n--- stdout tail ---\n${tail(stdout)}`,
+    );
+  }
+}
+
+let appPid: number;
+let app2Pid: number;
+let platformPid: number;
+let createdDatabase = false;
+// Fixture agents are unique per test; remove what each one wrote to Redis.
+const accountedAgents: string[] = [];
+describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
+  beforeAll(async () => {
+    await control.unsafe(`create database ${database}`);
+    createdDatabase = true;
+    // Mirror the canonical docker-compose activation chain
+    // (docs/runbooks/institutional-self-hosting.md 3.2, docker-compose.yml):
+    // admin through 0112, bootstrap, prepare-0113, migrator through 0113,
+    // upgrade-pre, migrator through 0129 (the already-deployed release), then
+    // 0130 and 0131 as the restricted migrator, bootstrap-final, upgrade-final, activate.
+    const migrate = (label: string, url: string, throughTag?: string) =>
+      command(
+        label,
+        throughTag
+          ? [
+              "bun",
+              "-e",
+              `import { runMigrations } from "./packages/db/src/migrate"; await runMigrations({throughTag: ${JSON.stringify(throughTag)}});`,
+            ]
+          : ["bun", "packages/db/src/migrate.ts"],
+        { DATABASE_URL: url },
+      );
+    const operator = (file: string, connectionString: string) => {
+      const url = new URL(connectionString);
+      const password = decodeURIComponent(url.password);
+      url.password = "";
+      return command(
+        file,
+        [
+          "psql",
+          "--no-psqlrc",
+          "--dbname",
+          url.href,
+          ...Object.entries(roles).flatMap(([kind, role]) => [
+            "-v",
+            `steward_${kind}_role=${role}`,
+          ]),
+          "-f",
+          `scripts/postgres/${file}.sql`,
+        ],
+        { PGPASSWORD: password },
+      );
+    };
+    await migrate(
+      "admin migration through 0112",
+      isolatedUrl.href,
+      "0112_rls_activation_release_gates",
+    );
+    await operator("rls-bootstrap", isolatedUrl.href);
+    for (const role of [roles.app, roles.platform, roles.migration]) {
+      await runSecretStatement(`alter role ${role} password`, () =>
+        control.unsafe(`alter role ${role} password '${passwords[role]}'`),
+      );
+    }
+    await operator("rls-prepare-personal-lifecycle", isolatedUrl.href);
+    await migrate(
+      "restricted migration through 0113",
+      login(roles.migration),
+      "0113_personal_tenant_account_lifecycle",
+    );
+    await operator("rls-upgrade-personal-lifecycle", isolatedUrl.href);
+    await migrate(
+      "restricted migration through 0129",
+      login(roles.migration),
+      "0129_delegation_chains",
+    );
+    await operator("rls-bootstrap", isolatedUrl.href);
+    await operator("rls-upgrade-personal-lifecycle", isolatedUrl.href);
+    await migrate("restricted 0130 and 0131 migrations", login(roles.migration));
+    await operator("rls-bootstrap", isolatedUrl.href);
+    await operator("rls-upgrade-personal-lifecycle", isolatedUrl.href);
+    // Activation requires both current_user and session_user to be the migrator.
+    await operator("rls-activate", login(roles.migration));
+    for (const [client, role] of [
+      [app, roles.app],
+      [platform, roles.platform],
+    ] as const) {
+      const [identity] = await client`select current_user as role, session_user as login,
+        r.rolsuper or r.rolbypassrls or r.oid in (t.relowner,a.relowner) as privileged
+        from pg_roles r, pg_class t, pg_class a where r.rolname=current_user
+        and t.oid='public.tenants'::regclass and a.oid='public.agents'::regclass`;
+      expect(identity).toEqual({ role, login: role, privileged: false });
+    }
+    const [wrapper] = await inspector`select pg_get_userbyid(proowner) as owner, prosecdef,
+      has_any_column_privilege(proowner,'public.agents','UPDATE') as can_update_agents
+      from pg_proc where oid='steward_bootstrap.platform_personal_tenant_delete(text,boolean)'::regprocedure`;
+    expect(wrapper).toEqual({ owner: roles.bootstrap, prosecdef: true, can_update_agents: false });
+    [appPid, platformPid, app2Pid] = await Promise.all(
+      [app, platform, app2].map(async (client) =>
+        Number((await client`select pg_backend_pid() as pid`)[0]?.pid),
+      ),
+    );
+    expect(
+      new Set([
+        appPid,
+        platformPid,
+        app2Pid,
+        Number((await inspector`select pg_backend_pid() as pid`)[0]?.pid),
+      ]).size,
+    ).toBe(4);
+    process.env.DATABASE_URL = login(roles.app);
+    // Integration configures REDIS_URL. The mounted routes complete durable
+    // accounting in-process, so connect the API binding as the server does
+    // at startup; a configured but unconnected binding fails closed (503).
+    await connectConfiguredRedis();
+  }, 120_000);
+
+  afterAll(async () => {
+    process.env.DATABASE_URL = source;
+    for (const agentId of accountedAgents) await clearAgentAccounting(agentId);
+    if (redisConfiguredForRun()) await disconnectConfiguredRedis();
+    try {
+      await Promise.all(
+        [app, app2, requestPool, platform, inspector].map((client) => client.end({ timeout: 2 })),
+      );
+      if (createdDatabase) {
+        await control.unsafe(`drop database ${database} with (force)`);
+        for (const role of Object.values(roles))
+          await control.unsafe(`drop role if exists ${role}`);
+      }
+    } finally {
+      await control.end();
+    }
+  }, 30_000);
+
+  async function currentBackendPid() {
+    const rows = (await getDb().execute(sql`select pg_backend_pid() as pid`)) as unknown as Array<{
+      pid: number;
+    }>;
+    return Number(rows[0]?.pid);
+  }
+  // A barrier installed at a production seam: the production code reports the
+  // backend it is running on and then waits to be released.
+  function barrier() {
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reach = (_pid: number) => {};
+    const reached = new Promise<number>((resolve) => {
+      reach = resolve;
+    });
+    return {
+      hook: async () => {
+        reach(await currentBackendPid());
+        await released;
+      },
+      release,
+      reached: Promise.race([
+        reached,
+        Bun.sleep(8000).then(() => {
+          throw new Error("Production code did not reach the barrier");
+        }),
+      ]),
+    };
+  }
+  // The ACTUAL waiting backend: whichever backend PostgreSQL reports as
+  // blocked by `holder`. It must be a different restricted app backend.
+  async function waiterBlockedBy(holder: number) {
+    const until = performance.now() + 6000;
+    do {
+      const [row] = await inspector`select l.pid::int as pid, a.usename::text as role
+        from pg_locks l join pg_stat_activity a on a.pid = l.pid
+        where not l.granted and ${holder}::int = any(pg_blocking_pids(l.pid)) limit 1`;
+      if (row) {
+        expect(row.role).toBe(roles.app);
+        expect(Number(row.pid)).not.toBe(holder);
+        return Number(row.pid);
+      }
+      await Bun.sleep(15);
+    } while (performance.now() < until);
+    throw new Error("Did not observe a backend blocked by the paused production transaction");
+  }
+  const target = "0x0000000000000000000000000000000000000002";
+  async function fixture(
+    threshold = 2,
+    venue: string | null = null,
+    options: { broadcast?: boolean; cap?: boolean } = {},
+  ) {
+    const tenantId = `q-${crypto.randomUUID()}`,
+      agentId = `a-${crypto.randomUUID()}`;
+    accountedAgents.push(agentId);
+    const key = generatePrivateKey(),
+      account = privateKeyToAccount(key);
+    const users = Array.from({ length: 4 }, () => crypto.randomUUID());
+    const { signAccessToken } = await import("@stwd/auth");
+    const tokens = await Promise.all(
+      users.map((userId) =>
+        signAccessToken({
+          tenantId,
+          userId,
+          address: account.address,
+          mfaVerifiedAt: Date.now(),
+        } as never),
+      ),
+    );
+    await inspector.begin(async (tx) => {
+      await tx`insert into tenants (id,name,api_key_hash) values (${tenantId},'Quorum',${tenantId})`;
+      for (const id of users) {
+        await tx`insert into users (id,email) values (${id},${`${id}@example.test`})`;
+        await tx`insert into user_tenants (tenant_id,user_id,role) values (${tenantId},${id},'admin')`;
+      }
+      const cfg = {
+        version: 1,
+        pinnedAdminByChain: { "8453": target },
+        officerUserIds: users,
+        requiredApprovals: threshold,
+        reviewDigestPolicy: "required",
+      };
+      await tx`insert into agents (id,tenant_id,name,wallet_address,is_protected,protected_config) values (${agentId},${tenantId},'Quorum',${account.address},true,${JSON.stringify(cfg)}::text::jsonb)`;
+      const meta = {
+        custody: "external",
+        externalKey: {
+          providerId: "quorum-test",
+          keyId: agentId,
+          signingAvailability: "provider-signing",
+          exportablePrivateKey: false,
+        },
+      };
+      await tx`insert into agent_wallets(agent_id,chain_family,address,venue,metadata) values (${agentId},'evm',${account.address},${venue},${JSON.stringify(meta)}::text::jsonb)`;
+      await tx`insert into policies(id,agent_id,type,enabled,config) values (${crypto.randomUUID()},${agentId},'approved-addresses',true,${JSON.stringify({ addresses: [target], mode: "whitelist" })}::text::jsonb)`;
+      if (options.cap)
+        await tx`insert into policies(id,agent_id,type,enabled,config) values (${crypto.randomUUID()},${agentId},'spending-limit',true,'{"maxPerTx":"10","maxPerDay":"10","maxPerWeek":"10"}'::jsonb)`;
+    });
+    const effects = { calls: 0, accepted: 0, timeout: false };
+    const client = await protectedQuorumPgClient(requestDb, key, async (phase) => {
+      if (phase === "enter") {
+        effects.calls++;
+        if (effects.timeout) throw new Error("Provider acknowledgment unavailable");
+      } else effects.accepted++;
+    });
+    const request = {
+      tenantId,
+      agentId,
+      chainId: 8453,
+      to: target,
+      value: options.cap ? "6" : "0",
+      data: "0x1234",
+      broadcast: options.broadcast ?? false,
+      nonce: 0,
+      ...(venue ? { venue, walletAddress: account.address } : {}),
+    };
+    const response = await client.request(`/vault/${agentId}/sign`, tokens[0]!, tenantId, request);
+    // Report the handler's error code alongside the status so a fixture
+    // failure names its cause instead of a bare 500.
+    expect({ status: response.status, code: response.headers.get(ERROR_CODE_HEADER) }).toEqual({
+      status: 202,
+      code: null,
+    });
+    const { data } = (await response.json()) as { data: { txId: string; reviewDigest: string } };
+    const path = `/vault/${agentId}/approve/${data.txId}`;
+    const vote = (n: number, digest = data.reviewDigest, rollback = false) =>
+      client.request(path, tokens[n]!, tenantId, { reviewDigest: digest }, { rollback });
+    const inspect = async () => {
+      const [row] =
+        await inspector`select q.id as queue,q.status as status,q.consumed_at is not null as spent,q.consumed_by,q.resolved_by,q.resolved_by_id,q.officer_approvals as votes,t.status as result,t.tx_hash as hash,t.action_payload->'protectedSpendReservation'->>'state' as reservation,t.action_payload->>'recoveryEffectsState' as accounting,t.signed_artifact_evidence is not null as evidence,(select count(*)::int from audit_events where tenant_id=${tenantId} and resource_id=t.id and action='vault.approve.protected_claimed') as decisions,(select count(*)::int from execution_authorization_nonces where approval_id=q.id and status='consumed') as nonces from approval_queue q join transactions t on t.id=q.tx_id and t.agent_id=q.agent_id where t.id=${data.txId}`;
+      if (!row) throw new Error("Missing proposal");
+      return row;
+    };
+    return {
+      tenantId,
+      agentId,
+      key,
+      users,
+      tokens,
+      client,
+      effects,
+      request,
+      vote,
+      inspect,
+      path,
+      ...data,
+    };
+  }
+  test("competing last votes expose the full quorum, resolver, nonce and audit before the venue signer", async () => {
+    const f = await fixture(2, "hyperliquid"),
+      locked = barrier(),
+      committed = barrier();
+    expect((await f.vote(0)).status).toBe(403);
+    expect((await f.vote(2, "wrong")).status).toBe(409);
+    expect((await f.vote(1)).status).toBe(200);
+    expect((await f.vote(1)).status).toBe(409);
+    const winner = observeProtectedVoteForTests(
+      (p) =>
+        p === "locked" ? locked.hook() : p === "committed" ? committed.hook() : Promise.resolve(),
+      () => f.vote(2),
+    );
+    let loser: Promise<Response> | undefined;
+    try {
+      const i = await locked.reached;
+      loser = f.vote(3);
+      const other = await waiterBlockedBy(i);
+      expect(other).not.toBe(i);
+      locked.release();
+      const r = await committed.reached;
+      expect(r).not.toBe(i);
+      const observer = Number((await inspector`select pg_backend_pid() as pid`)[0]?.pid);
+      expect(new Set([observer, r, i]).size).toBe(3);
+      expect(f.effects.calls).toBe(0);
+      const row = await f.inspect();
+      expect(row).toMatchObject({
+        status: "approved",
+        spent: true,
+        consumed_by: "steward-protected-signer",
+        resolved_by: `user:${f.users[2]}`,
+        resolved_by_id: f.users[2],
+        result: "pending",
+        decisions: 1,
+        nonces: 1,
+      });
+      expect(row.votes.map((v: { userId: string }) => v.userId)).toEqual([f.users[1], f.users[2]]);
+    } finally {
+      locked.release();
+      committed.release();
+    }
+    expect((await winner).status).toBe(200);
+    expect((await loser)!.status).toBe(409);
+    expect(f.effects).toMatchObject({ calls: 1, accepted: 1 });
+    expect(await f.inspect()).toMatchObject({ result: "signed", evidence: true });
+  }, 30000);
+  test("two votes starting two short both persist, with exactly one dispatch", async () => {
+    const f = await fixture(),
+      hold = barrier();
+    const first = observeProtectedVoteForTests(
+      (p) => (p === "locked" ? hold.hook() : Promise.resolve()),
+      () => f.vote(1),
+    );
+    let second: Promise<Response> | undefined;
+    try {
+      const pid = await hold.reached;
+      second = f.vote(2);
+      await waiterBlockedBy(pid);
+    } finally {
+      hold.release();
+    }
+    expect((await first).status).toBe(200);
+    expect((await second)!.status).toBe(200);
+    expect(f.effects.calls).toBe(1);
+    expect((await f.inspect()).votes).toHaveLength(2);
+  }, 20000);
+  test("foreign tenant neither sees nor votes the linked row with its app login", async () => {
+    const f = await fixture(1),
+      foreign = await fixture(1);
+    const res = await foreign.client.request(f.path, foreign.tokens[1]!, foreign.tenantId, {
+      reviewDigest: f.reviewDigest,
+    });
+    expect(res.status).toBe(404);
+    await app.begin(async (tx) => {
+      await tx`select set_config('steward.tenant_id',${foreign.tenantId},true)`;
+      expect(await tx`select id from transactions where id=${f.txId}`).toHaveLength(0);
+      expect(await tx`select id from approval_queue where tx_id=${f.txId}`).toHaveLength(0);
+    });
+    expect(await f.inspect()).toMatchObject({ spent: false, votes: [], nonces: 0, decisions: 0 });
+  });
+  for (const stage of ["nonce", "audit"] as const)
+    test(`${stage} failure rolls back the vote, claim and authorization`, async () => {
+      const f = await fixture(1);
+      const table = stage === "audit" ? "audit_events" : "execution_authorization_nonces";
+      const predicate =
+        stage === "audit"
+          ? "NEW.action = 'vault.approve.protected_claimed'"
+          : "NEW.status = 'consumed'";
+      await inspector.unsafe(
+        `create function pg_claim_refusal() returns trigger language plpgsql as $$ begin raise exception 'fixture refusal'; end $$`,
+      );
+      try {
+        await inspector.unsafe(
+          `create trigger pg_claim_refusal before ${stage === "audit" ? "insert" : "update"} on ${table} for each row when (${predicate}) execute function pg_claim_refusal()`,
+        );
+        expect((await f.vote(1)).status).not.toBe(200);
+        expect(await f.inspect()).toMatchObject({
+          status: "pending",
+          result: "pending",
+          spent: false,
+          decisions: 0,
+          votes: [],
+          nonces: 0,
+        });
+        expect(f.effects.calls).toBe(0);
+      } finally {
+        await inspector.unsafe(`drop trigger if exists pg_claim_refusal on ${table}`);
+        await inspector.unsafe(`drop function pg_claim_refusal()`);
+      }
+    });
+  test("request rollback cannot erase signed-only evidence or reopen the vote", async () => {
+    const f = await fixture(1);
+    expect((await f.vote(1, f.reviewDigest, true)).status).toBe(500);
+    expect(await f.inspect()).toMatchObject({
+      result: "signed",
+      evidence: true,
+      spent: true,
+      decisions: 1,
+    });
+    expect((await f.vote(2)).status).toBe(409);
+    expect(f.effects.calls).toBe(1);
+  });
+  test("an ambiguous provider error is spent and never signs again", async () => {
+    const f = await fixture(1);
+    f.effects.timeout = true;
+    const res = await f.vote(1);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "outcome_unknown" });
+    expect(await f.inspect()).toMatchObject({ result: "outcome_unknown", spent: true });
+    expect((await f.vote(2)).status).toBe(409);
+    expect(f.effects.calls).toBe(1);
+  });
+  for (const stop of ["committed", "accepted"] as const)
+    test(`killed at ${stop}: a new request only reconciles, never takes over`, async () => {
+      const f = await fixture(1, null, { broadcast: stop === "accepted" });
+      const reached = Promise.withResolvers<number>();
+      let calls = 0;
+      const child = Bun.spawn(
+        ["bun", new URL("./protected-quorum-pg-worker.ts", import.meta.url).pathname],
+        {
+          env: { ...process.env, NODE_ENV: "test", DATABASE_URL: login(roles.app) },
+          stdin: "pipe",
+          stdout: "ignore",
+          stderr: "pipe",
+          ipc(message) {
+            const m = message as { phase?: string; pid?: number };
+            if (m.phase === "enter") calls++;
+            if (m.phase === stop && m.pid) reached.resolve(m.pid);
+          },
+        },
+      );
+      child.stdin.write(
+        JSON.stringify({
+          stop,
+          key: f.key,
+          token: f.tokens[1],
+          tenantId: f.tenantId,
+          path: f.path,
+          digest: f.reviewDigest,
+        }),
+      );
+      child.stdin.end();
+      let pid: number;
+      try {
+        pid = await Promise.race([
+          reached.promise,
+          child.exited.then(() => {
+            throw new Error("Worker exited before barrier");
+          }),
+          Bun.sleep(10000).then(() => {
+            throw new Error("Worker failed to reach barrier");
+          }),
+        ]);
+        expect(await f.inspect()).toMatchObject({
+          spent: true,
+          result: "pending",
+          decisions: 1,
+          nonces: 1,
+        });
+        if (stop === "accepted") expect((await f.inspect()).hash).toMatch(/^0x[0-9a-f]{64}$/);
+        expect(calls).toBe(stop === "accepted" ? 1 : 0);
+      } finally {
+        child.kill("SIGKILL");
+        await child.exited;
+      }
+      const until = performance.now() + 5000;
+      for (;;) {
+        const [row] =
+          await inspector`select exists(select from pg_stat_activity where pid=${pid}) as alive`;
+        if (!row?.alive) break;
+        if (performance.now() > until) throw new Error("Worker backend still alive");
+        await Bun.sleep(10);
+      }
+      const res = await f.vote(2);
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ code: "outcome_unknown" });
+      expect(await f.inspect()).toMatchObject({
+        result: "outcome_unknown",
+        spent: true,
+        decisions: 1,
+      });
+      await expect(
+        f.client.run(async () => {
+          const { withAuthenticatedTenantDatabase } = await import("../services/context");
+          return withAuthenticatedTenantDatabase(
+            f.tenantId,
+            "session-jwt",
+            f.users[2]!,
+            () => f.client.raw.signTransaction(f.request),
+            f.users[2],
+          );
+        }),
+      ).rejects.toThrow("PROTECTED_AGENT_IMMUTABLE");
+      expect(f.effects.calls).toBe(0);
+    }, 25000);
+  for (const [venue, expected] of [
+    [null, 2],
+    ["hyperliquid", 3],
+  ] as const)
+    test(`connection high water for ${venue ?? "unscoped"} signing`, async () => {
+      const f = await fixture(1, venue);
+      let peak = 0;
+      const res = await observeProtectedVoteForTests(
+        async (phase) => {
+          if (phase !== "locked" && phase !== "recording") return;
+          const [row] =
+            await inspector`select count(*)::int as n from pg_stat_activity a where a.datname=${database} and a.usename=${roles.app} and (a.state <> 'idle' or exists (select from pg_locks l where l.pid=a.pid and l.locktype='advisory' and l.granted))`;
+          peak = Math.max(peak, Number(row?.n));
+        },
+        () => f.vote(1),
+      );
+      expect(res.status).toBe(200);
+      console.info(`[quorum-claim-pool] scope=${venue ?? "unscoped"} observed_peak=${peak}`);
+      expect(peak).toBe(expected);
+    });
+  test("saturated pool denies a vote before nonce, claim or signer", async () => {
+    const f = await fixture(1);
+    const single = createDb(login(roles.app), options);
+    try {
+      const client = await protectedQuorumPgClient(single.db, f.key, async () => {
+        throw new Error("unexpected dispatch");
+      });
+      const start = performance.now();
+      const res = await client.request(f.path, f.tokens[1]!, f.tenantId, {
+        reviewDigest: f.reviewDigest,
+      });
+      expect(res.status).toBe(503);
+      expect(performance.now() - start).toBeLessThan(5000);
+      expect(await f.inspect()).toMatchObject({ spent: false, nonces: 0, decisions: 0, votes: [] });
+    } finally {
+      await single.client.end({ timeout: 2 });
+    }
+  }, 10000);
+  async function onUnit<T>(f: Awaited<ReturnType<typeof fixture>>, op: () => Promise<T>) {
+    const { withAuthenticatedTenantDatabase } = await import("../services/context");
+    return f.client.run(() =>
+      withAuthenticatedTenantDatabase(f.tenantId, "session-jwt", f.users[1]!, op, f.users[1]),
+    );
+  }
+  for (const first of ["expiry", "vote"] as const)
+    test(`${first} first: transaction expiry and the deciding vote exclude each other`, async () => {
+      const f = await fixture(1),
+        held = barrier();
+      // A deterministic maintenance cutoff permits both lock orders without a
+      // race against the CI clock. Both workers use the production expiry CAS.
+      const deadline = new Date(Date.now() + 60000);
+      await inspector`update approval_queue set expires_at=${deadline} where tx_id=${f.txId}`;
+      const expire = () =>
+        onUnit(f, () =>
+          withOrderedAuditedTransaction(f.tenantId, async (tx, audit) => {
+            const won = await expireDueProtectedProposal(
+              tx as OrderedTx,
+              audit,
+              { ...f, userId: f.users[1]! },
+              deadline,
+            );
+            if (first === "expiry") await held.hook();
+            return won;
+          }),
+        );
+      const vote = () =>
+        observeProtectedVoteForTests(
+          (p) => (first === "vote" && p === "locked" ? held.hook() : Promise.resolve()),
+          () => f.vote(1),
+        );
+      let expiry: Promise<boolean> | undefined, officer: Promise<Response> | undefined;
+      if (first === "vote") officer = vote();
+      else expiry = expire();
+      try {
+        const pid = await held.reached;
+        if (first === "vote") expiry = expire();
+        else officer = vote();
+        await waiterBlockedBy(pid);
+      } finally {
+        held.release();
+      }
+      expect(await expiry).toBe(first === "expiry");
+      expect((await officer)!.status).toBe(first === "expiry" ? 409 : 200);
+      expect(await f.inspect()).toMatchObject(
+        first === "expiry"
+          ? { status: "expired", spent: false, result: "rejected", decisions: 0 }
+          : { status: "approved", spent: true, result: "signed", decisions: 1 },
+      );
+      expect(f.effects.calls).toBe(first === "expiry" ? 0 : 1);
+    }, 25000);
+  test("a generic lifecycle writer waits for the deciding unit and is refused the consumed claim", async () => {
+    const f = await fixture(1),
+      held = barrier();
+    // The vote holds the linked row, unconsumed, when the generic writer
+    // arrives. The guard takes the same row lock, so it must wait, and its
+    // second statement must observe the committed consumption.
+    const officer = observeProtectedVoteForTests(
+      (p) => (p === "locked" ? held.hook() : Promise.resolve()),
+      () => f.vote(1),
+    );
+    let generic: Promise<Response> | undefined;
+    try {
+      const pid = await held.reached;
+      expect(await f.inspect()).toMatchObject({ spent: false, result: "pending" });
+      generic = f.client.request(
+        `/vault/${f.agentId}/transactions/${f.txId}/lifecycle`,
+        f.tokens[2]!,
+        f.tenantId,
+        { type: "transaction.failed", reason: "generic relabel" },
+      );
+      await waiterBlockedBy(pid);
+    } finally {
+      held.release();
+    }
+    expect((await officer).status).toBe(200);
+    const refused = await generic!;
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ code: "PROTECTED_CLAIM_OWNED" });
+    expect(await f.inspect()).toMatchObject({
+      status: "approved",
+      spent: true,
+      result: "signed",
+      evidence: true,
+      decisions: 1,
+    });
+    // Refused before any lifecycle evidence was appended for the claimed row.
+    const [{ n }] =
+      await inspector`select count(*)::int as n from audit_events where tenant_id=${f.tenantId} and resource_id=${f.txId} and action like 'transaction.%'`;
+    expect(n).toBe(0);
+    expect(f.effects.calls).toBe(1);
+  }, 25000);
+  test("deletion waits for the deciding unit and refuses the protected generation", async () => {
+    const { deleteAgentAuthority } = await import("../services/agent-deletion");
+    const f = await fixture(1),
+      held = barrier();
+    const officer = observeProtectedVoteForTests(
+      (p) => (p === "locked" ? held.hook() : Promise.resolve()),
+      () => f.vote(1),
+    );
+    let deleting: Promise<string> | undefined;
+    try {
+      const pid = await held.reached;
+      deleting = onUnit(f, () =>
+        deleteAgentAuthority({
+          tenantId: f.tenantId,
+          agentId: f.agentId,
+          completionAudit: {
+            tenantId: f.tenantId,
+            actorType: "user",
+            actorId: f.users[1],
+            action: "agent.delete",
+            resourceType: "agent",
+            resourceId: f.agentId,
+          },
+        }),
+      );
+      await waiterBlockedBy(pid);
+    } finally {
+      held.release();
+    }
+    expect(await deleting).toBe("protected");
+    expect((await officer).status).toBe(200);
+    expect(await f.inspect()).toMatchObject({ spent: true, result: "signed", decisions: 1 });
+    expect(f.effects.calls).toBe(1);
+  }, 25000);
+  test("admin holding the authority lock refuses a stale posture before the officer proceeds", async () => {
+    const f = await fixture(1);
+    const [original] = await inspector`select protected_config from agents where id=${f.agentId}`;
+    await inspector`update agents set is_protected=false,protected_config=null where id=${f.agentId}`;
+    let admin: Promise<Response> | undefined, officer: Promise<Response> | undefined;
+    await app2.begin(async (chain) => {
+      await chain`select pg_advisory_xact_lock(hashtextextended(${"steward_audit_" + f.tenantId},0))`;
+      let adminPid = 0;
+      await app.begin(async (row) => {
+        await row`select set_config('steward.tenant_id',${f.tenantId},true)`;
+        await row`update agents set is_protected=true,protected_config=${JSON.stringify(original!.protected_config)}::text::jsonb where id=${f.agentId}`;
+        admin = f.client.request(`/agents/${f.agentId}/policies/rules`, f.tokens[1]!, f.tenantId, {
+          type: "allowed-chains",
+          enabled: true,
+          config: { chains: ["eip155:8453"] },
+        });
+        adminPid = await waiterBlockedBy(appPid);
+      });
+      expect(await waiterBlockedBy(app2Pid)).toBe(adminPid);
+      officer = f.vote(2);
+      await waiterBlockedBy(adminPid);
+    });
+    expect((await admin)!.status).toBe(403);
+    expect((await officer)!.status).toBe(200);
+    const rules = await inspector`select type from policies where agent_id=${f.agentId}`;
+    expect(rules.map((row) => row.type)).toEqual(["approved-addresses"]);
+    expect(await f.inspect()).toMatchObject({ spent: true, result: "signed", decisions: 1 });
+  }, 30000);
+  test("direct signer waiting on recreation never sees a signable new-generation key", async () => {
+    const f = await fixture(1);
+    const [original] = await inspector`select protected_config from agents where id=${f.agentId}`;
+    await inspector`update agents set is_protected=false,protected_config=null where id=${f.agentId}`;
+    let direct: Promise<string> | undefined;
+    // The old row is visible as unprotected before the writer commits. The
+    // locked statement must see its removal (or the protected replacement).
+    await app.begin(async (writer) => {
+      await writer`select set_config('steward.tenant_id',${f.tenantId},true)`;
+      await writer`delete from agents where id=${f.agentId}`;
+      await writer`insert into agents(id,tenant_id,name,wallet_address,is_protected,protected_config) values (${f.agentId},${f.tenantId},'Recreated',${target},true,${JSON.stringify(original!.protected_config)}::text::jsonb)`;
+      direct = onUnit(f, () => f.client.raw.signTransaction(f.request));
+      direct.catch(() => {});
+      await waiterBlockedBy(appPid);
+    });
+    await expect(direct!).rejects.toThrow();
+    expect(f.effects.calls).toBe(0);
+    await expect(onUnit(f, () => f.client.raw.signTransaction(f.request))).rejects.toThrow(
+      "PROTECTED_AGENT_IMMUTABLE",
+    );
+  });
+  for (const change of ["generation", "binding", "payload"] as const)
+    test(`${change} changed after commit: refuse before dispatch without reopening`, async () => {
+      const f = await fixture(1),
+        post = barrier();
+      const vote = observeProtectedVoteForTests(
+        (p) => (p === "committed" ? post.hook() : Promise.resolve()),
+        () => f.vote(1),
+      );
+      try {
+        await post.reached;
+        if (change === "generation")
+          await inspector`update agents set name='replacement' where id=${f.agentId}`;
+        else if (change === "payload")
+          await inspector`update transactions set action_payload=jsonb_set(action_payload,'{nonce}','99') where id=${f.txId}`;
+        else
+          await inspector`update agent_wallets set metadata=jsonb_set(metadata,'{externalKey,version}','"new"') where agent_id=${f.agentId}`;
+      } finally {
+        post.release();
+      }
+      expect((await vote).status).toBe(409);
+      expect(await f.inspect()).toMatchObject({
+        spent: true,
+        result: "failed",
+        decisions: 1,
+        nonces: 1,
+      });
+      expect(f.effects.calls).toBe(0);
+      expect((await f.vote(2)).status).toBe(409);
+    });
+  test("signed broadcast evidence and accounting survive R; duplicate reads the recorded hash", async () => {
+    const f = await fixture(1, null, { broadcast: true });
+    expect((await f.vote(1, f.reviewDigest, true)).status).toBe(500);
+    const row = await f.inspect();
+    expect(row).toMatchObject({
+      spent: true,
+      result: "broadcast",
+      decisions: 1,
+      nonces: 1,
+      reservation: "settled",
+      accounting: "complete",
+    });
+    expect(row.hash).toMatch(/^0x[0-9a-f]{64}$/);
+    const duplicate = await f.vote(2);
+    expect(duplicate.status).toBe(200);
+    expect(await duplicate.json()).toMatchObject({ data: { txId: f.txId, txHash: row.hash } });
+    expect(f.effects.calls).toBe(1);
+    // Zero value: one aggregation event, no USD debit, and the duplicate
+    // read did not record a second event.
+    await expectAccountingRecordedOnce(f.agentId, f.txId, { spend: false });
+  });
+  test("a receipt-reconciled claim repairs pending accounting once on retry with no new permit", async () => {
+    const f = await fixture(1, null, { broadcast: true });
+    f.effects.timeout = true;
+    expect((await f.vote(1)).status).toBe(409);
+    expect(await f.inspect()).toMatchObject({ spent: true, result: "outcome_unknown", nonces: 1 });
+    const calls = f.effects.calls;
+    // The poller's exact-hash success receipt promotes the row and settles the
+    // reservation without signedAt; accounting is still pending.
+    const hash = `0x${"cd".repeat(32)}`;
+    await inspector`update transactions set status='confirmed',tx_hash=${hash},signed_at=null,action_payload=jsonb_set(jsonb_set(jsonb_set(action_payload,'{protectedSpendReservation,state}','"settled"'),'{recoveryEffectsState}','"pending"'),'{lifecyclePolling}','{"receiptStatus":"success","blockNumber":"100"}') where id=${f.txId}`;
+    // A receipt not bound to the row's exact hash proves nothing: the legacy
+    // shape and a receipt verified for another hash both fail closed.
+    expect((await f.vote(3)).status).toBe(409);
+    await inspector`update transactions set action_payload=jsonb_set(action_payload,'{lifecyclePolling,receiptHash}',to_jsonb(${`0x${"ef".repeat(32)}`}::text)) where id=${f.txId}`;
+    expect((await f.vote(3)).status).toBe(409);
+    await inspector`update transactions set action_payload=jsonb_set(action_payload,'{lifecyclePolling,receiptHash}',to_jsonb(${hash}::text)) where id=${f.txId}`;
+    const [{ consumed_at: consumedAt }] =
+      await inspector`select consumed_at from approval_queue where tx_id=${f.txId}`;
+    const retry = await f.vote(2);
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ data: { txId: f.txId, txHash: hash } });
+    const [first] =
+      await inspector`select action_payload->>'recoveryEffectsCompletedAt' as done,signed_at from transactions where id=${f.txId}`;
+    expect(first?.done).toEqual(expect.any(String));
+    expect(first?.signed_at).toBeNull();
+    expect((await f.vote(3)).status).toBe(200);
+    const [second] =
+      await inspector`select action_payload->>'recoveryEffectsCompletedAt' as done from transactions where id=${f.txId}`;
+    expect(second?.done).toBe(first?.done);
+    expect(await f.inspect()).toMatchObject({
+      spent: true,
+      result: "confirmed",
+      accounting: "complete",
+      reservation: "settled",
+      nonces: 1,
+      decisions: 1,
+    });
+    const [{ consumed_at: after }] =
+      await inspector`select consumed_at from approval_queue where tx_id=${f.txId}`;
+    expect(after).toEqual(consumedAt);
+    expect(f.effects.calls).toBe(calls);
+    await expectAccountingRecordedOnce(f.agentId, f.txId, { spend: false });
+  });
+  test("a signed-only claim found landed stages its debit atomically and the officer retry completes it", async () => {
+    const f = await fixture(1);
+    expect((await f.vote(1)).status).toBe(200);
+    expect(await f.inspect()).toMatchObject({ result: "signed", accounting: null, spent: true });
+    // The artifact was published externally. Only the chain inspection is
+    // replaced; the route, its guard and its audited unit are production.
+    const raw = f.client.raw as unknown as { inspectEvmSignedArtifact: unknown };
+    const original = raw.inspectEvmSignedArtifact;
+    raw.inspectEvmSignedArtifact = async () => ({ result: "landed_confirmed" });
+    try {
+      const landed = await f.client.request(
+        `/vault/${f.agentId}/transactions/${f.txId}/retire-signed`,
+        f.tokens[2]!,
+        f.tenantId,
+        { reason: "artifact published externally" },
+      );
+      expect(landed.status).toBe(409);
+      expect(await landed.json()).toMatchObject({ data: { txId: f.txId, status: "confirmed" } });
+    } finally {
+      raw.inspectEvmSignedArtifact = original;
+    }
+    const [staged] =
+      await inspector`select action_payload->>'recoveryEffectsEventId' as event,action_payload->'signedArtifactResolution'->>'result' as resolution from transactions where id=${f.txId}`;
+    expect(staged).toMatchObject({ event: `vault:${f.txId}`, resolution: "landed_confirmed" });
+    // The worker died before completion: the durable intent is still pending
+    // and gates the agent. The same-proposal officer retry repairs it once.
+    await inspector`update transactions set action_payload=jsonb_set(action_payload,'{recoveryEffectsState}','"pending"') - 'recoveryEffectsCompletedAt' where id=${f.txId}`;
+    const [{ gated }] =
+      await inspector`select count(*)::int as gated from transactions t join approval_queue q on q.tx_id=t.id and q.agent_id=t.agent_id where t.id=${f.txId} and q.consumed_at is not null and t.status in ('broadcast','confirmed') and coalesce(t.action_payload->>'recoveryEffectsState','') <> 'complete'`;
+    expect(gated).toBe(1);
+    const retry = await f.vote(3);
+    expect(retry.status).toBe(200);
+    expect(await f.inspect()).toMatchObject({
+      spent: true,
+      result: "confirmed",
+      accounting: "complete",
+      reservation: "settled",
+      nonces: 1,
+      decisions: 1,
+    });
+    expect(f.effects.calls).toBe(1);
+    // The landed transition completed accounting once before the simulated
+    // revert to pending; the retry re-runs it under the same event id, and
+    // Redis records the event exactly once.
+    await expectAccountingRecordedOnce(f.agentId, f.txId, { spend: false });
+  });
+  test("pending claim reserves the cap and ambiguous completion does not release it", async () => {
+    const f = await fixture(1, null, { cap: true });
+    const queued = await f.client.request(`/vault/${f.agentId}/sign`, f.tokens[0]!, f.tenantId, {
+      ...f.request,
+      data: "0x5678",
+    });
+    expect(queued.status).toBe(202);
+    const { data: second } = (await queued.json()) as {
+      data: { txId: string; reviewDigest: string };
+    };
+    const voteSecond = () =>
+      f.client.request(`/vault/${f.agentId}/approve/${second.txId}`, f.tokens[2]!, f.tenantId, {
+        reviewDigest: second.reviewDigest,
+      });
+    const hold = barrier();
+    f.effects.timeout = true;
+    const first = observeProtectedVoteForTests(
+      (p) => (p === "committed" ? hold.hook() : Promise.resolve()),
+      () => f.vote(1),
+    );
+    try {
+      await hold.reached;
+      expect(await f.inspect()).toMatchObject({ result: "pending", reservation: "held" });
+      expect((await voteSecond()).status).toBe(403);
+    } finally {
+      hold.release();
+    }
+    expect((await first).status).toBe(409);
+    expect(await f.inspect()).toMatchObject({ result: "outcome_unknown", reservation: "held" });
+    expect((await voteSecond()).status).toBe(403);
+    expect(f.effects.calls).toBe(1);
+  });
+  test("lost acknowledgment verifies the committed claim but releases no permit", async () => {
+    const f = await fixture(1);
+    const response = await observeProtectedVoteForTests(
+      async (phase) => {
+        if (phase === "commit_returned") throw new Error("Lost commit acknowledgment");
+      },
+      () => f.vote(1),
+    );
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "outcome_unknown" });
+    expect(await f.inspect()).toMatchObject({
+      spent: true,
+      nonces: 1,
+      decisions: 1,
+      result: "outcome_unknown",
+      reservation: "held",
+    });
+    expect(f.effects.calls).toBe(0);
+  });
+  test("a changed locked transaction digest records neither vote nor claim", async () => {
+    const f = await fixture(1);
+    await inspector`update transactions set data='0x5678' where id=${f.txId}`;
+    const res = await f.vote(1);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "REVIEW_DIGEST_MISMATCH" });
+    expect(await f.inspect()).toMatchObject({
+      status: "pending",
+      spent: false,
+      result: "pending",
+      votes: [],
+      nonces: 0,
+      decisions: 0,
+    });
+    expect(f.effects.calls).toBe(0);
+  });
+});

@@ -20,11 +20,15 @@ import {
   agents,
   appendRequiredAuditOnTransaction,
   executionAuthorizationNonces,
+  getDatabaseDriver,
+  getDb,
+  lockAgentSpend,
   runInRequestLockOrderScope,
   tenantConfigs as tenantConfigsTable,
   users,
   userTenants,
   withTenantAuditedTransaction,
+  withTenantAuditedTransactionOnDb,
 } from "@stwd/db";
 import { recordAggregationEvent } from "@stwd/redis";
 import {
@@ -42,6 +46,7 @@ import {
   assertMoneroAddress,
   assertPinnedAdminForChain,
   assertSolanaPriorityFeeWithinCap,
+  assertVaultSigningActive,
   BackendBindingMismatchError,
   computeProtectedReviewDigest,
   type DerivedSolanaPolicyFields,
@@ -50,7 +55,6 @@ import {
   ENTRY_POINT_V07,
   type ExportPrivateKeyResult,
   ExternalBroadcastOutcomeUnknownError,
-  evaluateOfficerApprovalStep,
   executionClaimDigestForGovernedSolanaParsedSign,
   executionPayloadDigestForGovernedSolanaNativeSign,
   executionPayloadDigestForGovernedSolanaParsedSign,
@@ -68,11 +72,9 @@ import {
   MoneroRelayRejectedError,
   normalizedSolanaMessageDigest,
   ProtectedAgentCustodyError,
-  type ProtectedOfficerApproval,
   ProtectedSignerError,
   packUserOperation,
   parseMoneroWalletScope,
-  parseProtectedOfficerApprovals,
   parseSolanaTransaction,
   readEip7702Delegation,
   resolveSolanaLookupTables,
@@ -80,6 +82,14 @@ import {
   SolanaRecoveryOwnershipLostError,
   type UnpackedUserOperationFields,
 } from "@stwd/vault";
+import { ProtectedAdmissionError } from "@stwd/vault/src/protected-admission";
+import {
+  ClaimRefusal,
+  coordinateProtectedVote,
+  ProtectedPreDispatchRefusal,
+  recordProtectedOutcome,
+  runProtectedUnit,
+} from "@stwd/vault/src/protected-claim";
 import { and, desc, eq, inArray, type SQL, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 import {
@@ -136,6 +146,7 @@ import {
 } from "../services/custody-runtime";
 import {
   consumeExecutionAuthorization,
+  consumeExecutionAuthorizationNonce,
   executionPayloadDigestForEvmSign,
   executionPayloadDigestForTypedData,
   mintExecutionAuthorization,
@@ -148,10 +159,13 @@ import {
 } from "../services/gas-sponsorship";
 import { plaintextKeyExportResponseGateError } from "../services/key-export-plaintext-gate";
 import { commitPreflightAudit } from "../services/ordered-audit";
+import { lockRowForNonClaimWrite, PROTECTED_CLAIM_OWNED } from "../services/protected-claim-owned";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { verifySignerCredential } from "../services/signer-credentials";
+import { lockUnclaimedProposal } from "../services/unclaimed-proposal";
 import {
   completeNonSolanaAccountingEffects,
+  findUnsettledProtectedSpend,
   stageNonSolanaAccountingEffects,
 } from "../services/vault-accounting-effects";
 import { dispatchWebhook, dispatchWebhookDurably } from "../services/webhook-dispatch";
@@ -2106,6 +2120,29 @@ function applySignerPolicyScope(
   }
 }
 
+/**
+ * Fail-closed guard for every direct (non-quorum) signing and key-mutation
+ * route. A protected signer agent may only produce signatures through the
+ * governed `/sign` -> M-of-N officer `/approve` path, so this runs BEFORE any
+ * break-glass or compatibility flag is consulted: no flag combination can
+ * re-open a direct path on a protected agent.
+ *
+ * Posture is only disclosed to callers already scoped to the agent. Callers
+ * that fail the route's own access check fall through to that route's
+ * existing denial, so responses for unprotected agents are unchanged.
+ */
+async function rejectProtectedAgentDirectAccess(
+  c: Context<{ Variables: AppVariables }>,
+  actionLabel: string,
+  hasRouteAccess: (c: Context<{ Variables: AppVariables }>) => boolean = requireAgentAccess,
+): Promise<Response | null> {
+  if (!hasRouteAccess(c)) return null;
+  const tenantId = c.get("tenantId");
+  const agentId = c.req.param("agentId");
+  if (!tenantId || !agentId) return null;
+  return rejectIfProtectedAgent(c, tenantId, agentId, actionLabel);
+}
+
 async function requireSignerPermission(
   c: Context<{ Variables: AppVariables }>,
   tenantId: string,
@@ -2396,6 +2433,19 @@ async function withAgentTransferSpendLock<T>(agentId: string, fn: () => Promise<
     release();
     if (pgliteAgentSpendQueues.get(agentId) === tail) pgliteAgentSpendQueues.delete(agentId);
   }
+}
+
+/** A writer outside the protected claim family reached a claimed row. */
+function protectedClaimOwnedResponse(c: Context<{ Variables: AppVariables }>): Response {
+  return c.json(
+    {
+      ok: false,
+      code: PROTECTED_CLAIM_OWNED,
+      error:
+        "Transaction belongs to a consumed protected proposal; only the protected claim path may change its outcome",
+    },
+    409,
+  );
 }
 
 function accountingEffectsPendingResponse(
@@ -2732,6 +2782,39 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
   }
 
   return withAgentSpendLock(agentId, async () => {
+    if (protectedReviewDigest) {
+      const [unresolved] = await db
+        .select({ id: transactions.id })
+        .from(transactions)
+        .innerJoin(
+          approvalQueue,
+          and(
+            eq(approvalQueue.txId, transactions.id),
+            eq(approvalQueue.agentId, transactions.agentId),
+          ),
+        )
+        .where(
+          and(
+            eq(transactions.agentId, agentId),
+            inArray(transactions.status, ["pending", "outcome_unknown"]),
+            eq(approvalQueue.approvalKind, "transaction"),
+            eq(approvalQueue.reviewDigest, protectedReviewDigest),
+            eq(approvalQueue.status, "approved"),
+            sql`${approvalQueue.consumedAt} is not null`,
+          ),
+        )
+        .limit(1);
+      if (unresolved)
+        return c.json(
+          {
+            ok: false,
+            code: "PROTECTED_RECONCILIATION_REQUIRED",
+            error: "Reconcile the spent protected proposal before submitting the same call",
+            data: { txId: unresolved.id },
+          },
+          409,
+        );
+    }
     const idempotencyKey = c.req.header("Idempotency-Key");
     if (isEvmSignRequest && idempotencyKey && executionPayloadDigest) {
       const [priorAuthorization] = await db
@@ -3050,6 +3133,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
       : null;
     const executionTxId = solanaNativeBinding?.txId ?? crypto.randomUUID();
     const nonSolanaEffectsOccurredAt = new Date();
+    let stagedDirectExecution = false;
     let solanaNativeExecutionToken: string | null = null;
     try {
       const txId = executionTxId;
@@ -3184,6 +3268,7 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
                     },
                   ),
                 });
+                stagedDirectExecution = true;
               } catch (error) {
                 await writeVaultAudit(c, {
                   tenantId,
@@ -3458,17 +3543,20 @@ vaultRoutes.post("/:agentId/sign", async (c) => {
         ) {
           return solanaLostOwnershipResponse(c, executionTxId, agentId, "sign");
         }
-      } else {
-        await db
-          .update(transactions)
-          .set({ status: "failed" })
-          .where(
-            and(
-              eq(transactions.id, executionTxId),
-              eq(transactions.agentId, agentId),
-              inArray(transactions.status, ["pending", "approved"]),
-            ),
-          );
+      } else if (stagedDirectExecution) {
+        await db.transaction(async (tx) => {
+          if (await lockUnclaimedProposal(tx, tenantId, agentId, executionTxId, true))
+            await tx
+              .update(transactions)
+              .set({ status: "failed" })
+              .where(
+                and(
+                  eq(transactions.id, executionTxId),
+                  eq(transactions.agentId, agentId),
+                  eq(transactions.status, "approved"),
+                ),
+              );
+        });
       }
       const requestId = c.get("requestId") || "unknown";
       console.error(
@@ -5008,6 +5096,277 @@ vaultRoutes.get("/:agentId/actions/:actionId", async (c) => {
 
 // ─── Approve transaction ──────────────────────────────────────────────────────
 
+async function protectedVoteResponse(
+  c: Context<{ Variables: AppVariables }>,
+  tenantId: string,
+  agentId: string,
+  txId: string,
+  suppliedDigest: unknown,
+): Promise<Response> {
+  const userId = c.get("userId");
+  if (!userId || !hasTenantAdminSession(c) || !hasRecentSessionMfa(c))
+    return c.json<ApiResponse>(
+      { ok: false, error: "Protected voting requires an authenticated officer" },
+      403,
+    );
+  const correlation = c.get("requestId") || crypto.randomUUID();
+  const requestId =
+    correlation.length <= 64 ? correlation : createHash("sha256").update(correlation).digest("hex");
+  const finishAccounting = () =>
+    runProtectedUnit(tenantId, userId, () =>
+      completeNonSolanaAccountingEffects({ tenantId, agentId, txId }),
+    ).catch(() => false);
+  const unknown = () =>
+    c.json<ApiResponse & { code: string }>(
+      {
+        ok: false,
+        code: "outcome_unknown",
+        error: "Protected execution outcome is unknown. Do not retry signing.",
+        data: { txId, status: "outcome_unknown" },
+      },
+      409,
+    );
+  try {
+    const decision = await coordinateProtectedVote(
+      { tenantId, agentId, txId, userId, suppliedDigest },
+      {
+        validate: async (tx, row) => {
+          const payload = getTransactionActionPayload(row.actionPayload);
+          if (!payload)
+            throw new ClaimRefusal(
+              "PROTECTED_PRIMARY_EVM_REQUIRED",
+              409,
+              "Missing primary EVM execution payload",
+            );
+          const request: SignRequest = {
+            ...toSignRequest(row),
+            tenantId,
+            broadcast: payload.broadcast,
+            nonce: payload.nonce,
+            gasLimit: payload.gasLimit,
+            venue: payload.venue,
+            walletAddress: payload.walletAddress,
+          };
+          if (payload.venue && payload.walletAddress && getDatabaseDriver() !== "postgres-js")
+            throw new ClaimRefusal(
+              "PROTECTED_COMMIT_BOUNDARY_UNAVAILABLE",
+              503,
+              "Venue custody requires a PostgreSQL session transport",
+            );
+          const digest = executionPayloadDigestForEvmSign(request);
+          if (digest !== row.executionPayloadDigest)
+            throw new ClaimRefusal(
+              "REVIEW_DIGEST_MISMATCH",
+              409,
+              "Protected execution payload changed",
+            );
+          const policies = await getScopedPolicySet(tenantId, agentId, c.get("agentPolicyIds"), tx);
+          const revision = policyRevisionHashForPolicySet(policies);
+          if (revision !== row.executionPolicyRevisionHash)
+            throw new ClaimRefusal(
+              "PROTECTED_POLICY_CHANGED",
+              409,
+              "Protected policy revision changed",
+            );
+          await assertVaultSigningActive({
+            ...request,
+            chainFamily: "evm",
+            venue: payload.venue ?? null,
+            db: tx as unknown as typeof db,
+          });
+          const target = await vault.resolveProtectedExecutionTarget(request, tx);
+          if (
+            target.backend !== row.executionBackend ||
+            (target.backendIdentityDigest ?? null) !== row.executionBackendIdentityDigest
+          )
+            throw new ClaimRefusal(
+              "PROTECTED_CUSTODY_CHANGED",
+              409,
+              "Protected custody binding changed",
+            );
+          vault.assertChainRpcReady(request.chainId);
+          const limit = await enforceRateLimit(agentId, policies);
+          if (!limit.allowed)
+            throw new ClaimRefusal("PROTECTED_RATE_LIMIT", 429, "Rate limit exceeded");
+          // Redis aggregates cannot include a claim still in flight. Serialize
+          // this policy family conservatively until the prior debit is settled.
+          if (policies.some((rule) => rule.enabled && rule.type === "aggregation")) {
+            const unsettled = await findUnsettledProtectedSpend(tx, agentId);
+            if (unsettled)
+              throw new ClaimRefusal(
+                "PROTECTED_ACCOUNTING_PENDING",
+                409,
+                "An earlier protected attempt has unresolved spend",
+              );
+          }
+          const stats = await getTransactionStats(agentId, request.chainId, tx);
+          const evaluation = await policyEngine.evaluate(policies, {
+            request,
+            ...stats,
+            priceOracle,
+            conditionSets: await loadConditionSetsForPolicies(tenantId, policies, tx),
+            aggregations: await loadAggregationsForPolicies(policies, request),
+          });
+          if (!evaluation.approved && !evaluation.requiresManualApproval)
+            throw new ClaimRefusal(
+              "PROTECTED_POLICY_DENIED",
+              403,
+              "Current policy refuses the protected proposal",
+            );
+          return {
+            request,
+            payloadDigest: digest,
+            policyRevisionHash: revision,
+            policyResults: evaluation.results,
+            ...target,
+          };
+        },
+        authorize: async (tx, evaluation, queueId, authorizationId, proposal) => {
+          // The held amount and chain are the original locked values. A
+          // status-only cleanup, or even a much later unknown outcome, cannot
+          // reopen spend. Only the claim-aware finalizer settles/releases it.
+
+          const [staged] = await tx
+            .update(transactions)
+            .set({
+              actionPayload: stageNonSolanaAccountingEffects(
+                {
+                  ...proposal.actionPayload,
+                  protectedSpendReservation: {
+                    queueId,
+                    amount: proposal.value,
+                    chainId: proposal.chainId,
+                    state: "held",
+                  },
+                },
+                {
+                  txId,
+                  occurredAt: new Date(),
+                  shouldAccount: evaluation.request.broadcast !== false,
+                },
+              ),
+            })
+            .where(
+              and(
+                eq(transactions.id, txId),
+                eq(transactions.agentId, agentId),
+                eq(transactions.status, "pending"),
+              ),
+            )
+            .returning({ id: transactions.id });
+          if (!staged)
+            throw new ClaimRefusal(
+              "PROTECTED_PROPOSAL_CLOSED",
+              409,
+              "Protected proposal no longer pending",
+            );
+
+          const expected = {
+            tenantId,
+            agentId,
+            capability: "wallet.sign_transaction" as const,
+            backend: evaluation.backend,
+            backendIdentityDigest: evaluation.backendIdentityDigest,
+            payloadDigest: evaluation.payloadDigest,
+          };
+          const auth = await mintExecutionAuthorization(
+            {
+              ...expected,
+              requestId,
+              policyRevisionHash: evaluation.policyRevisionHash,
+              approvalId: queueId,
+            },
+            tx,
+            authorizationId,
+          );
+          const nonceId = await consumeExecutionAuthorizationNonce(auth, expected, tx);
+          return { authorization: auth, nonceId };
+        },
+      },
+    );
+    if (decision.kind === "expired")
+      return c.json(
+        { ok: false, code: "PROTECTED_PROPOSAL_EXPIRED", error: "Protected proposal expired" },
+        409,
+      );
+    if (decision.kind === "recorded")
+      return (await finishAccounting())
+        ? c.json({ ok: true, data: { txId, txHash: decision.txHash } })
+        : accountingEffectsPendingResponse(c, txId, decision.status);
+    if (decision.kind === "unknown") {
+      await finishAccounting();
+      return unknown();
+    }
+    if (decision.kind === "pending") return c.json<ApiResponse>({ ok: true, data: decision.data });
+    const { evaluation, authorization, binding, permit } = decision;
+    try {
+      const governed = new GovernedVault(vault, async () => {
+        throw new Error("Protected nonce was already consumed");
+      });
+      const broadcast = evaluation.request.broadcast !== false;
+      const result = await governed.signTransactionAuthorized(evaluation.request, {
+        executionAuthorization: authorization,
+        executionPayloadDigest: evaluation.payloadDigest,
+        protectedPermit: permit,
+        txId,
+        policyResults: evaluation.policyResults,
+        status: broadcast ? "broadcast" : "signed",
+      });
+      if (broadcast && !(await finishAccounting()))
+        return accountingEffectsPendingResponse(c, txId, "broadcast");
+      dispatchWebhook(tenantId, agentId, "tx_signed", {
+        txId,
+        txHash: broadcast ? result : undefined,
+        chainId: evaluation.request.chainId,
+      });
+      return c.json<ApiResponse>({
+        ok: true,
+        data: broadcast ? { txId, txHash: result } : { txId, signedTx: result },
+      });
+    } catch (error) {
+      const refused =
+        error instanceof ProtectedPreDispatchRefusal || error instanceof GovernedVaultError;
+      const status = await recordProtectedOutcome(
+        binding,
+        refused ? "failed" : "outcome_unknown",
+      ).catch(() => null);
+      if (refused && status === "failed")
+        return c.json<ApiResponse>({ ok: false, error: "Protected signer refused dispatch" }, 409);
+      if (status === "outcome_unknown") await finishAccounting();
+      return unknown();
+    }
+  } catch (error) {
+    if (error instanceof ProtectedPreDispatchRefusal)
+      return c.json(
+        {
+          ok: false,
+          code: "PROTECTED_CUSTODY_CHANGED",
+          error: "Protected custody is unavailable or no longer matches",
+        },
+        409,
+      );
+    if (error instanceof ProtectedSignerError)
+      return c.json(
+        { ok: false, code: error.code, error: error.message },
+        mapProtectedSignerErrorStatus(error.code),
+      );
+    if (error instanceof ClaimRefusal)
+      return error.code === "outcome_unknown"
+        ? unknown()
+        : c.json({ ok: false, code: error.code, error: error.message }, error.status);
+    if (error instanceof ProtectedAdmissionError)
+      return c.json({ ok: false, error: "Protected execution capacity unavailable" }, 503);
+    const frozen = frozenSigningResponse(c, error);
+    if (frozen) return frozen;
+    if (
+      error instanceof TransactionActionPayloadValidationError ||
+      error instanceof ExecutionPayloadNormalizationError
+    )
+      return c.json({ ok: false, error: "Malformed protected execution payload" }, 409);
+    return c.json({ ok: false, error: "Protected execution could not be confirmed" }, 503);
+  }
+}
+
 vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
   if (!hasTenantAdminSession(c)) {
     return c.json<ApiResponse>(
@@ -5044,10 +5403,10 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
   const protectedPosture = await loadProtectedAgentPosture(tenantId, agentId);
-  const approveBody = protectedPosture.isProtected
-    ? await safeJsonParse<{ reviewDigest?: unknown }>(c)
-    : null;
-
+  if (protectedPosture.isProtected) {
+    const body = await safeJsonParse<{ reviewDigest?: unknown }>(c);
+    return protectedVoteResponse(c, tenantId, agentId, txId, body?.reviewDigest);
+  }
   const [transaction] = await db
     .select({
       transaction: transactions,
@@ -5071,53 +5430,14 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Transaction not found" }, 404);
   }
   const pendingApproval = transaction.approval;
+  if (pendingApproval.reviewDigest !== null)
+    return c.json<ApiResponse>(
+      { ok: false, error: "Protected proposal posture changed. Submit a fresh proposal." },
+      409,
+    );
   const transactionRow = transaction.transaction;
   const approverPrincipal = approvalPrincipal(c, agentId);
-  if (protectedPosture.isProtected) {
-    if (protectedPosture.configInvalid || !protectedPosture.protectedConfig) {
-      return c.json<ApiResponse & { code: string }>(
-        {
-          ok: false,
-          code: "PROTECTED_CONFIG_INVALID",
-          error: "Protected signer configuration is invalid",
-        },
-        403,
-      );
-    }
-    try {
-      assertPinnedAdminForChain(
-        protectedPosture.protectedConfig,
-        transactionRow.chainId,
-        transactionRow.toAddress,
-      );
-      const recomputedDigest = computeProtectedReviewDigest({
-        tenantId,
-        agentId,
-        chainId: transactionRow.chainId,
-        to: transactionRow.toAddress,
-        value: transactionRow.value,
-        data: transactionRow.data ?? "0x",
-      });
-      if (pendingApproval.reviewDigest !== recomputedDigest) {
-        return c.json<ApiResponse & { code: string }>(
-          {
-            ok: false,
-            code: "REVIEW_DIGEST_MISMATCH",
-            error: "Stored review digest does not match pending transaction payload",
-          },
-          409,
-        );
-      }
-    } catch (error) {
-      if (error instanceof ProtectedSignerError) {
-        return c.json<ApiResponse & { code: string }>(
-          { ok: false, code: error.code, error: error.message },
-          mapProtectedSignerErrorStatus(error.code),
-        );
-      }
-      throw error;
-    }
-  } else if (isSameApprovalPrincipal(pendingApproval, approverPrincipal)) {
+  if (isSameApprovalPrincipal(pendingApproval, approverPrincipal)) {
     return c.json<ApiResponse>(
       {
         ok: false,
@@ -5318,120 +5638,37 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
       403,
     );
   }
-  await writeVaultAudit(c, {
-    tenantId,
-    actorType: "user",
-    actorId,
-    action: transferPayload
-      ? "wallet_action.transfer.approve.authorized"
-      : isSendCallsAction
-        ? "wallet_action.send_calls.approve.authorized"
-        : "vault.approve.authorized",
-    resourceType: transferPayload || isSendCallsAction ? "wallet_action" : "transaction",
-    resourceId: txId,
-    metadata: {
-      agentId,
-      chainId: transactionRow.chainId,
-      to: transactionRow.toAddress,
-      value: transactionRow.value,
-      broadcast:
-        transferPayload?.broadcast ?? sendCallsPayload?.broadcast ?? transactionPayload?.broadcast,
-    },
-  });
-
   return withAgentSpendLock(agentId, async () => {
+    // Resource-before-chain, including the ordinary path. Do not hold a
+    // linked-row lock on R across the venue session's durable checkpoint.
+    await writeVaultAudit(c, {
+      tenantId,
+      actorType: "user",
+      actorId,
+      action: transferPayload
+        ? "wallet_action.transfer.approve.authorized"
+        : isSendCallsAction
+          ? "wallet_action.send_calls.approve.authorized"
+          : "vault.approve.authorized",
+      resourceType: transferPayload || isSendCallsAction ? "wallet_action" : "transaction",
+      resourceId: txId,
+      metadata: {
+        agentId,
+        chainId: transactionRow.chainId,
+        to: transactionRow.toAddress,
+        value: transactionRow.value,
+        broadcast:
+          transferPayload?.broadcast ??
+          sendCallsPayload?.broadcast ??
+          transactionPayload?.broadcast,
+      },
+    });
     const resolvedAt = new Date();
     let irreversibleResult = false;
     let completedTxHash: string | null = null;
     let approvedSolanaExecutionToken: string | null = null;
     let approvedSolanaActionPayload: Record<string, unknown> | null = null;
-    let protectedFinalApprovals: ProtectedOfficerApproval[] | null = null;
     try {
-      if (protectedPosture.isProtected && protectedPosture.protectedConfig) {
-        const [freshApproval] = await db
-          .select({
-            status: approvalQueue.status,
-            reviewDigest: approvalQueue.reviewDigest,
-            officerApprovals: approvalQueue.officerApprovals,
-            requestedByType: approvalQueue.requestedByType,
-            requestedById: approvalQueue.requestedById,
-          })
-          .from(approvalQueue)
-          .where(and(eq(approvalQueue.txId, txId), eq(approvalQueue.agentId, agentId)))
-          .limit(1);
-        if (!freshApproval || freshApproval.status !== "pending") {
-          return c.json<ApiResponse>(
-            { ok: false, error: "Transaction already processed or not found" },
-            409,
-          );
-        }
-        const step = evaluateOfficerApprovalStep({
-          config: protectedPosture.protectedConfig,
-          proposerUserId:
-            freshApproval.requestedByType === "user" ? freshApproval.requestedById : null,
-          existingApprovals: parseProtectedOfficerApprovals(freshApproval.officerApprovals),
-          approverUserId: c.get("userId"),
-          suppliedReviewDigest: approveBody?.reviewDigest,
-          expectedReviewDigest: freshApproval.reviewDigest,
-          now: resolvedAt,
-        });
-        if (!step.ok) {
-          return c.json<ApiResponse & { code: string }>(
-            { ok: false, code: step.code, error: step.error },
-            mapProtectedSignerErrorStatus(step.code),
-          );
-        }
-        if (!step.satisfied) {
-          const updated = await db
-            .update(approvalQueue)
-            .set({ officerApprovals: step.approvals })
-            .where(
-              and(
-                eq(approvalQueue.txId, txId),
-                eq(approvalQueue.agentId, agentId),
-                eq(approvalQueue.status, "pending"),
-              ),
-            )
-            .returning({ id: approvalQueue.id });
-          if (updated.length === 0) {
-            return c.json<ApiResponse>(
-              { ok: false, error: "Transaction already processed or not found" },
-              409,
-            );
-          }
-          await writeVaultAudit(c, {
-            tenantId,
-            actorType: "user",
-            actorId,
-            action: "vault.approve.officer_vote_recorded",
-            resourceType: "transaction",
-            resourceId: txId,
-            metadata: {
-              agentId,
-              reviewDigest: freshApproval.reviewDigest,
-              approvalsRecorded: step.approvals.length,
-              requiredApprovals: protectedPosture.protectedConfig.requiredApprovals,
-              remaining: step.remaining,
-            },
-          });
-          return c.json<ApiResponse>(
-            {
-              ok: true,
-              data: {
-                txId,
-                status: "pending",
-                approvalsRecorded: step.approvals.length,
-                requiredApprovals: protectedPosture.protectedConfig.requiredApprovals,
-                remaining: step.remaining,
-                reviewDigest: freshApproval.reviewDigest,
-                officerApprovals: step.approvals,
-              },
-            },
-            200,
-          );
-        }
-        protectedFinalApprovals = step.approvals;
-      }
       const requestedBroadcast = transferPayload
         ? transferPayload.broadcast
         : sendCallsPayload
@@ -5713,6 +5950,8 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
                   eq(approvalQueue.txId, txId),
                   eq(approvalQueue.agentId, agentId),
                   eq(approvalQueue.status, "pending"),
+                  sql`${approvalQueue.consumedAt} is null`,
+                  sql`${approvalQueue.reviewDigest} is null`,
                 ),
               )
               .limit(1)
@@ -5724,13 +5963,14 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
                 resolvedBy: `${approverPrincipal.type}:${approverPrincipal.id}`,
                 resolvedByType: approverPrincipal.type,
                 resolvedById: approverPrincipal.id,
-                ...(protectedFinalApprovals ? { officerApprovals: protectedFinalApprovals } : {}),
               })
               .where(
                 and(
                   eq(approvalQueue.txId, txId),
                   eq(approvalQueue.agentId, agentId),
                   eq(approvalQueue.status, "pending"),
+                  sql`${approvalQueue.consumedAt} is null`,
+                  sql`${approvalQueue.reviewDigest} is null`,
                 ),
               )
               .returning();
@@ -6488,17 +6728,25 @@ vaultRoutes.post("/:agentId/reject/:txId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
 
-  await writeVaultAudit(c, {
-    tenantId,
-    actorType: "user",
-    actorId,
-    action: "vault.reject.authorized",
-    resourceType: "transaction",
-    resourceId: txId,
-    metadata: { agentId },
-  });
+  await commitPreflightAudit(
+    {
+      tenantId,
+      actorType: "user",
+      actorId,
+      action: "vault.reject.authorized",
+      resourceType: "transaction",
+      resourceId: txId,
+      metadata: { agentId },
+      ipAddress: c.req.header("x-forwarded-for") ?? null,
+      userAgent: c.req.header("user-agent") ?? null,
+      requestId: c.get("requestId") ?? null,
+    },
+    { authType: c.get("authType"), userId: c.get("userId") },
+  );
 
   const [rejectedTransaction] = await db.transaction(async (tx) => {
+    await lockAgentSpend(tx, agentId);
+    if (!(await lockUnclaimedProposal(tx, tenantId, agentId, txId, true))) return [];
     const rejectResult = await tx
       .update(approvalQueue)
       .set({
@@ -6812,6 +7060,12 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     .from(transactions)
     .where(and(eq(transactions.id, txId), eq(transactions.agentId, agentId)));
   if (!row) return c.json<ApiResponse>({ ok: false, error: "Transaction not found" }, 404);
+  // Take the linked row before any preflight effect or audit append, in the
+  // canonical order (row, then audit chain). Inside a request transaction the
+  // lock is held to the end; the write unit below re-checks under its own
+  // lock for runtimes where this statement is its own transaction.
+  if ((await lockRowForNonClaimWrite(db, agentId, txId)).claimOwned)
+    return protectedClaimOwnedResponse(c);
   const lifecycleMetadata = readSolanaRecoveryMetadata(row.actionPayload);
 
   // A signed artifact remains independently broadcastable after Steward loses
@@ -6915,6 +7169,8 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     typeof body.recipient === "string" && body.recipient.trim() ? body.recipient.trim() : undefined;
 
   const update: Partial<typeof transactions.$inferInsert> = {};
+  // Payload writes derive from the live locked row, never this snapshot.
+  let nextPayload: ((live: unknown) => Record<string, unknown>) | undefined;
   let eventTxHash = txHash ?? row.txHash;
   let nextStatus = row.status;
   const now = new Date();
@@ -6928,16 +7184,20 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
       update.txHash = eventTxHash;
       update.signedAt = row.signedAt ?? now;
       if (row.chainId === 101 || row.chainId === 102) {
-        update.actionPayload = {
-          ...lifecycleMetadata,
-          lifecycleOriginStatus: lifecycleMetadata.lifecycleOriginStatus ?? row.status,
+        nextPayload = (live) => {
+          const metadata = readSolanaRecoveryMetadata(live);
+          return {
+            ...metadata,
+            lifecycleOriginStatus: metadata.lifecycleOriginStatus ?? row.status,
+          };
         };
       } else if (row.status === "signed") {
-        update.actionPayload = stageNonSolanaAccountingEffects(row.actionPayload, {
-          txId,
-          occurredAt: row.signedAt ?? now,
-          shouldAccount: true,
-        });
+        nextPayload = (live) =>
+          stageNonSolanaAccountingEffects(live, {
+            txId,
+            occurredAt: row.signedAt ?? now,
+            shouldAccount: true,
+          });
       }
       nextStatus = "broadcast";
       break;
@@ -6967,9 +7227,12 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
       update.status = "broadcast";
       update.txHash = replacementTxHash;
       update.signedAt = row.signedAt ?? now;
-      update.actionPayload = {
-        ...lifecycleMetadata,
-        lifecycleOriginStatus: lifecycleMetadata.lifecycleOriginStatus ?? row.status,
+      nextPayload = (live) => {
+        const metadata = readSolanaRecoveryMetadata(live);
+        return {
+          ...metadata,
+          lifecycleOriginStatus: metadata.lifecycleOriginStatus ?? row.status,
+        };
       };
       eventTxHash = replacementTxHash;
       nextStatus = "broadcast";
@@ -7014,24 +7277,35 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     },
   });
 
-  const [updated] =
+  const updated =
     Object.keys(update).length > 0
-      ? await db
-          .update(transactions)
-          .set(update)
-          .where(
-            and(
-              eq(transactions.id, txId),
-              eq(transactions.agentId, agentId),
-              eq(transactions.status, row.status),
-              row.txHash === null
-                ? sql`${transactions.txHash} is null`
-                : eq(transactions.txHash, row.txHash),
-            ),
-          )
-          .returning()
-      : [row];
+      ? await db.transaction(async (tx) => {
+          const locked = await lockRowForNonClaimWrite(tx, agentId, txId);
+          if (locked.claimOwned) return PROTECTED_CLAIM_OWNED;
+          if (!locked.row) return undefined;
+          const [written] = await tx
+            .update(transactions)
+            .set(
+              nextPayload
+                ? { ...update, actionPayload: nextPayload(locked.row.actionPayload) }
+                : update,
+            )
+            .where(
+              and(
+                eq(transactions.id, txId),
+                eq(transactions.agentId, agentId),
+                eq(transactions.status, row.status),
+                row.txHash === null
+                  ? sql`${transactions.txHash} is null`
+                  : eq(transactions.txHash, row.txHash),
+              ),
+            )
+            .returning();
+          return written;
+        })
+      : row;
 
+  if (updated === PROTECTED_CLAIM_OWNED) return protectedClaimOwnedResponse(c);
   if (!updated) {
     return c.json<ApiResponse>(
       { ok: false, error: "Transaction state changed concurrently; retry" },
@@ -7184,6 +7458,10 @@ vaultRoutes.post("/:agentId/transactions/:txId/replace", async (c) => {
     .from(transactions)
     .where(and(eq(transactions.id, txId), eq(transactions.agentId, agentId)));
   if (!row) return c.json<ApiResponse>({ ok: false, error: "Transaction not found" }, 404);
+  // Take the linked row before the audit append, in the canonical order.
+  // The write unit below re-checks under its own lock.
+  if ((await lockRowForNonClaimWrite(db, agentId, txId)).claimOwned)
+    return protectedClaimOwnedResponse(c);
   if (!["signed", "broadcast"].includes(row.status)) {
     return c.json<ApiResponse>(
       { ok: false, error: "Transaction must be signed or broadcast before replacement" },
@@ -7241,30 +7519,39 @@ vaultRoutes.post("/:agentId/transactions/:txId/replace", async (c) => {
     },
   });
 
-  const [updated] = await db
-    .update(transactions)
-    .set({
-      status: "broadcast",
-      txHash: replacementTxHash,
-      signedAt: row.signedAt ?? now,
-      actionPayload: {
-        ...readSolanaRecoveryMetadata(row.actionPayload),
-        lifecycleOriginStatus:
-          readSolanaRecoveryMetadata(row.actionPayload).lifecycleOriginStatus ?? row.status,
-      },
-    })
-    .where(
-      and(
-        eq(transactions.id, txId),
-        eq(transactions.agentId, agentId),
-        eq(transactions.status, row.status),
-        row.txHash === null
-          ? sql`${transactions.txHash} is null`
-          : eq(transactions.txHash, row.txHash),
-      ),
-    )
-    .returning();
+  const updated = await db.transaction(async (tx) => {
+    const locked = await lockRowForNonClaimWrite(tx, agentId, txId);
+    if (locked.claimOwned) return PROTECTED_CLAIM_OWNED;
+    if (!locked.row) return undefined;
+    // The payload derives from the live locked row: a completed accounting
+    // effect committed after the read above is never written back as pending.
+    const liveMetadata = readSolanaRecoveryMetadata(locked.row.actionPayload);
+    const [written] = await tx
+      .update(transactions)
+      .set({
+        status: "broadcast",
+        txHash: replacementTxHash,
+        signedAt: row.signedAt ?? now,
+        actionPayload: {
+          ...liveMetadata,
+          lifecycleOriginStatus: liveMetadata.lifecycleOriginStatus ?? row.status,
+        },
+      })
+      .where(
+        and(
+          eq(transactions.id, txId),
+          eq(transactions.agentId, agentId),
+          eq(transactions.status, row.status),
+          row.txHash === null
+            ? sql`${transactions.txHash} is null`
+            : eq(transactions.txHash, row.txHash),
+        ),
+      )
+      .returning();
+    return written;
+  });
 
+  if (updated === PROTECTED_CLAIM_OWNED) return protectedClaimOwnedResponse(c);
   if (!updated) {
     return c.json<ApiResponse>(
       { ok: false, error: "Transaction state changed concurrently; retry" },
@@ -7323,6 +7610,8 @@ vaultRoutes.post("/:agentId/transactions/:txId/replace", async (c) => {
 // body: { "message": "<string>" }
 // resp: { ok: true, data: { signature: "0x..." } }
 vaultRoutes.post("/:agentId/sign-message", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "Message signing");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!allowUnsafeMessageSigning() || !allowVaultUnsafeMessageSigning()) {
     return c.json<ApiResponse>(
       {
@@ -7424,6 +7713,8 @@ vaultRoutes.post("/:agentId/sign-message", async (c) => {
 // body: { "hash": "0x<32-byte digest>", "referenceId"?: "caller-id" }
 // resp: { ok: true, data: { signature, hash, walletAddress } }
 vaultRoutes.post("/:agentId/sign-raw-hash", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "Raw hash signing");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!allowUnsafeRawSigning() || !allowVaultUnsafeRawSigning()) {
     return c.json<ApiResponse>(
       {
@@ -7530,6 +7821,8 @@ vaultRoutes.post("/:agentId/sign-raw-hash", async (c) => {
 // signatures that bypass transaction/message policy controls. Fail-closed by
 // default; auth gate fires before any parsing.
 vaultRoutes.post("/:agentId/sign-raw-digest", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "Raw digest signing");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!allowUnsafeRawSigning() || !allowVaultUnsafeRawSigning()) {
     return c.json<ApiResponse>(
       {
@@ -7761,6 +8054,8 @@ vaultRoutes.post("/:agentId/sign-raw-digest", async (c) => {
 // body: { "walletScope": "bitcoin:testnet:p2wpkh:0:0:0", "psbtBase64": "...", "finalize"?: true, "referenceId"?: "caller-id" }
 // resp: { ok: true, data: { signedPsbtBase64, signedInputs, addressType, network, walletScope, walletAddress, transactionId, finalizedTxHex?, txId?, vsize?, feeSats? } }
 vaultRoutes.post("/:agentId/sign-bitcoin-psbt", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "Bitcoin PSBT signing");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!requireAgentAccess(c)) {
     return c.json<ApiResponse>(
       { ok: false, error: "Forbidden: token scope does not match agent" },
@@ -8227,6 +8522,8 @@ vaultRoutes.get("/:agentId/monero/balance", async (c) => {
 // body: { "walletScope": "monero:mainnet:0", "destinations": [{ "address": "4...", "amountPiconero": "1000000000000" }], "priority"?: 0-3, "referenceId"?: "caller-id" }
 // resp: { ok: true, data: { transactionId, txHash, feePiconero, amountPiconero, totalPiconero, walletScope, walletAddress, network } }
 vaultRoutes.post("/:agentId/monero/transfer", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "Monero transfer");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!requireAgentAccess(c)) {
     return c.json<ApiResponse>(
       { ok: false, error: "Forbidden: token scope does not match agent" },
@@ -9102,6 +9399,8 @@ vaultRoutes.post("/:agentId/monero/transactions/:txId/reconcile", async (c) => {
 });
 
 vaultRoutes.post("/:agentId/sign-typed-data", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "Typed data signing");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!requireAgentAccess(c)) {
     return c.json<ApiResponse>(
       { ok: false, error: "Forbidden: token scope does not match agent" },
@@ -9437,6 +9736,8 @@ vaultRoutes.post("/:agentId/sign-typed-data", async (c) => {
 // ─── ERC-4337 User Operation Signing ─────────────────────────────────────────
 
 vaultRoutes.post("/:agentId/sign-user-operation", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "User operation signing");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!allowUnsafeUserOperationSigning()) {
     return c.json<ApiResponse>(
       {
@@ -9830,6 +10131,11 @@ vaultRoutes.get("/:agentId/eip7702-delegation", async (c) => {
 });
 
 vaultRoutes.post("/:agentId/sign-authorization", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(
+    c,
+    "EIP-7702 authorization signing",
+  );
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!allowUnsafeAuthorizationSigning()) {
     return c.json<ApiResponse>(
       {
@@ -12766,10 +13072,32 @@ vaultRoutes.post("/:agentId/transactions/:txId/retire-signed", async (c) => {
           ? "failed"
           : null;
   const nextStatus = landedStatus ?? "retired";
-  const transitioned = await withTenantAuditedTransaction(
+  // Chain-authoritative reconciliation is the one writer outside the claim
+  // machinery that may land a claimed protected row: the exact artifact was
+  // inspected on chain. A protected signed-only claim staged no debit, so a
+  // landed result stages the stable debit intent in this same UPDATE; the
+  // claim-aware retry completes it if the completion below does not.
+  // Lock order: linked transaction row first, audit chain deferred after it.
+  let stagedProtectedDebit = false;
+  const transitioned = await withTenantAuditedTransactionOnDb(
+    getDb(),
     tenantId,
     async (rawTx, appendRequiredAudit) => {
       const tx = rawTx as typeof db;
+      const locked = await lockRowForNonClaimWrite(tx, agentId, txId);
+      if (!locked.row) return false;
+      stagedProtectedDebit =
+        locked.claimOwned &&
+        row.chainId !== 101 &&
+        row.chainId !== 102 &&
+        (nextStatus === "confirmed" || nextStatus === "broadcast");
+      const livePayload = stagedProtectedDebit
+        ? stageNonSolanaAccountingEffects(locked.row.actionPayload, {
+            txId,
+            occurredAt: locked.row.signedAt ?? checkedAt,
+            shouldAccount: true,
+          })
+        : readSolanaRecoveryMetadata(locked.row.actionPayload);
       const [updated] = await tx
         .update(transactions)
         .set({
@@ -12777,7 +13105,7 @@ vaultRoutes.post("/:agentId/transactions/:txId/retire-signed", async (c) => {
           txHash: artifactId,
           confirmedAt: nextStatus === "confirmed" ? checkedAt : row.confirmedAt,
           actionPayload: {
-            ...readSolanaRecoveryMetadata(row.actionPayload),
+            ...livePayload,
             signedArtifactResolution: {
               checkedAt: checkedAt.toISOString(),
               evidence:
@@ -12817,6 +13145,7 @@ vaultRoutes.post("/:agentId/transactions/:txId/retire-signed", async (c) => {
           evidenceDigest,
           inspectionResult,
           reason,
+          ...(stagedProtectedDebit ? { protectedDebitStaged: true } : {}),
         },
         ipAddress: c.req.header("x-forwarded-for") ?? null,
         userAgent: c.req.header("user-agent") ?? null,
@@ -12824,6 +13153,8 @@ vaultRoutes.post("/:agentId/transactions/:txId/retire-signed", async (c) => {
       });
       return true;
     },
+    undefined,
+    true,
   );
   if (!transitioned) {
     return c.json<ApiResponse>(
@@ -12831,6 +13162,10 @@ vaultRoutes.post("/:agentId/transactions/:txId/retire-signed", async (c) => {
       409,
     );
   }
+
+  // Best effort: the staged intent is durable, and a same-proposal officer
+  // retry repairs it through the recorded claim branch if this fails.
+  if (stagedProtectedDebit) await completeNonSolanaAccountingEffects({ tenantId, agentId, txId });
 
   if (landedStatus) {
     return c.json<ApiResponse>(
