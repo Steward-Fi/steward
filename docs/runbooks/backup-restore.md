@@ -70,6 +70,11 @@ that subsystem's documented rotation or re-enrollment path, not database
 decryption. `STEWARD_PLATFORM_KEYS` and raw tenant API keys are not recoverable
 from stored hashes.
 
+Restore the public origin configuration (`APP_URL`, `PASSKEY_ORIGIN`,
+`PASSKEY_RP_ID`, and `EMAIL_FROM` when mail delivery is enabled) exactly. The API
+has no hosted-domain fallback and refuses to start in production without them,
+and a different `PASSKEY_RP_ID` orphans every enrolled passkey.
+
 The KDF salt is configuration, not a per-row database salt. Row-level IVs,
 authentication tags, and salts are already in the full database dump, but they
 do not replace `STEWARD_MASTER_PASSWORD` plus `STEWARD_KDF_SALT`.

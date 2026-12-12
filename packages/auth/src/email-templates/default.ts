@@ -37,8 +37,9 @@ export function renderDefaultTemplate({
 }: MagicLinkTemplateData): RenderedMagicLinkTemplate {
   const brandName = tenantName?.trim() || "Steward";
   const escapedBrand = escapeEmailHtml(brandName);
-  const footer =
-    brandName === "Steward" ? "steward.fi — agent wallet infrastructure" : escapedBrand;
+  // Neutral footer: the brand only. Never a hosted domain, because the
+  // deployment sending this mail may not be the one that owns it.
+  const footer = escapedBrand;
   const codeText = code
     ? [
         "Or enter this 6-digit code from the same email challenge:",

@@ -17,6 +17,7 @@ import { assertRlsDeploymentSafety, closeDb, getDb, getMigrationExpectation } fr
 import { shouldUsePGLite } from "@stwd/db/pglite";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { composeApp, getComposedPluginMigrationSources } from "./compose";
+import { assertPublicOriginConfig } from "./config/public-origin";
 import { globalRateLimitRequiresRedis } from "./middleware/global-rate-limit";
 import {
   checkRedisConnectionReadiness,
@@ -72,6 +73,10 @@ if (!Number.isInteger(PORT) || PORT <= 0) {
   throw new Error("PORT must be a positive integer");
 }
 validateJwtSecretEnv();
+// Production refuses to boot without an explicit public origin (APP_URL,
+// PASSKEY_ORIGIN, PASSKEY_RP_ID, EMAIL_FROM when mail is delivered). There is
+// no hosted-domain fallback.
+assertPublicOriginConfig();
 
 const skipMigrations =
   process.env.SKIP_MIGRATIONS === "true" || process.env.SKIP_MIGRATIONS === "1";

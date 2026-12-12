@@ -66,7 +66,7 @@ export interface EmailProvider {
 
 export interface ResendProviderConfig {
   apiKey: string;
-  from: string; // e.g. "Steward <login@steward.fi>"
+  from: string; // e.g. "Steward <login@example.com>"
   replyTo?: string;
 }
 

@@ -607,6 +607,61 @@ describe("StewardAuth multi-tenant", () => {
     });
   });
 
+  describe("SIWE sign-in origin outside a browser", () => {
+    async function capturedSiweMessage(config: { signInOrigin?: string }): Promise<{
+      message: string;
+      baseUrl: string;
+    }> {
+      let message = "";
+      const token = fakeJwt({ address: "0xabc", userId: "user-siwe" });
+      const server = await startStewardServer((request) => {
+        if (request.path === "/auth/nonce") return { json: { nonce: "nonce-origin" } };
+        message = (request.bodyJson as { message: string }).message;
+        return {
+          json: { ok: true, token, refreshToken: "r", expiresIn: 900, userId: "user-siwe" },
+        };
+      });
+      try {
+        const auth = new StewardAuth({ baseUrl: server.baseUrl, storage, ...config });
+        await auth.signInWithSIWE("0xabc", async () => "0xsigned");
+        return { message, baseUrl: server.baseUrl };
+      } finally {
+        await server.close();
+      }
+    }
+
+    test("binds the configured Steward baseUrl origin, never a hosted default", async () => {
+      const { message, baseUrl } = await capturedSiweMessage({});
+      const origin = new URL(baseUrl);
+      expect(message.split("\n")[0]).toBe(
+        `${origin.host} wants you to sign in with your Ethereum account:`,
+      );
+      expect(message).toContain(`URI: ${origin.origin}`);
+      expect(message).not.toContain("steward.fi");
+    });
+
+    test("honours an explicit signInOrigin", async () => {
+      const { message } = await capturedSiweMessage({ signInOrigin: "https://app.example.com/" });
+      expect(message.split("\n")[0]).toBe(
+        "app.example.com wants you to sign in with your Ethereum account:",
+      );
+      expect(message).toContain("URI: https://app.example.com");
+    });
+
+    test("rejects a signInOrigin that is not a bare origin", () => {
+      expect(
+        () =>
+          new StewardAuth({
+            baseUrl: "http://localhost:3200",
+            signInOrigin: "https://app.example.com/login",
+          }),
+      ).toThrow("signInOrigin must be a bare credential-free http(s) origin");
+      expect(
+        () => new StewardAuth({ baseUrl: "http://localhost:3200", signInOrigin: "nope" }),
+      ).toThrow("signInOrigin must be an absolute http(s) origin");
+    });
+  });
+
   describe("signInWithSolana", () => {
     test("builds SIWS message, signs bytes, and stores session", async () => {
       const signedMessages: string[] = [];

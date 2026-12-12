@@ -12,7 +12,7 @@ import { createMiddleware } from "hono/factory";
  * Configuration
  * ─────────────
  * STEWARD_PLATFORM_KEYS — comma-separated list of valid raw platform key
- *   strings (e.g. "stw_platform_elizacloud_xxx,stw_platform_internal_yyy").
+ *   strings (e.g. "stw_platform_partner_xxx,stw_platform_internal_yyy").
  *
  * STEWARD_PLATFORM_KEY_SCOPES — optional JSON object mapping a raw key or its
  *   sha256 hex hash to an array of scopes (e.g. {"<hash>": ["platform:read"]}).

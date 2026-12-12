@@ -26,6 +26,9 @@ mock.module("../services/webhook-dispatch", () => ({
 // these have to exist up front, not in beforeAll.
 process.env.NODE_ENV = "test";
 process.env.SMS_PROVIDER = "mock";
+// SIWE messages below are signed for steward.fi; bind it explicitly (there is
+// no hosted-domain fallback for the default SIWE domain).
+process.env.APP_URL = "https://steward.fi";
 process.env.STEWARD_MASTER_PASSWORD = "mfa-sms-test-master-password";
 process.env.STEWARD_PGLITE_MEMORY = "true";
 process.env.STEWARD_JWT_SECRET =

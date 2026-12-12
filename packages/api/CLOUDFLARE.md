@@ -107,7 +107,7 @@ rejected before any database handle is selected.
 | `EMAIL_FROM`                    | Optional: from address for magic links.                                |
 | `APP_URL`                       | Canonical HTTPS public base for identity discovery/tokens and magic links. Required unless `STEWARD_IDENTITY_JWT_ISSUER` is set. |
 | `STEWARD_IDENTITY_JWT_ISSUER`   | Optional dedicated canonical HTTPS identity base. Required when `APP_URL` is absent. |
-| `EMAIL_AUTH_REDIRECT_BASE_URL`  | Optional: where to redirect after email auth (defaults elizacloud.ai). |
+| `EMAIL_AUTH_REDIRECT_BASE_URL`  | Optional: origin to redirect to after email auth (defaults to the `APP_URL` origin). |
 | `GOOGLE_CLIENT_ID`/`_SECRET`    | Google OAuth.                                                          |
 | `DISCORD_CLIENT_ID`/`_SECRET`   | Discord OAuth.                                                         |
 | `GITHUB_CLIENT_ID`/`_SECRET`    | GitHub OAuth.                                                          |

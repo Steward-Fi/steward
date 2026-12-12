@@ -39,7 +39,19 @@ const MANAGED_KEYS = [
   "STEWARD_IDENTITY_JWT_ISSUER",
   "STEWARD_IDENTITY_JWT_AUDIENCE",
   "APP_URL",
+  "PASSKEY_ORIGIN",
+  "PASSKEY_RP_ID",
+  "EMAIL_FROM",
+  "RESEND_API_KEY",
 ] as const;
+
+// Production Workers also refuse to boot without explicit public origin
+// bindings (no hosted-domain fallback).
+const PUBLIC_ORIGIN = {
+  APP_URL: "https://workers.test",
+  PASSKEY_ORIGIN: "https://workers.test",
+  PASSKEY_RP_ID: "workers.test",
+} as const;
 
 describe("workers boot JWT env validation (SEC-134)", () => {
   const saved = new Map<string, string | undefined>();
@@ -97,6 +109,39 @@ describe("workers boot JWT env validation (SEC-134)", () => {
         {},
       ),
     ).rejects.toThrow("at least 32 characters in production");
+  });
+
+  it("refuses to boot a production Worker without explicit public origin bindings", async () => {
+    snapshotEnv();
+    const secret = "workers-public-origin-secret-at-least-32-chars";
+    await expect(
+      worker.fetch(
+        new Request("https://workers.test/"),
+        { NODE_ENV: "production", STEWARD_JWT_SECRET: secret, DATABASE_DRIVER: "bogus" },
+        {},
+      ),
+    ).rejects.toThrow("APP_URL is required in production");
+    await expect(
+      worker.fetch(
+        new Request("https://workers.test/"),
+        {
+          NODE_ENV: "production",
+          STEWARD_JWT_SECRET: secret,
+          DATABASE_DRIVER: "bogus",
+          ...PUBLIC_ORIGIN,
+          PASSKEY_RP_ID: "elsewhere.test",
+        },
+        {},
+      ),
+    ).rejects.toThrow("PASSKEY_RP_ID must equal the PASSKEY_ORIGIN host");
+    // Omitted NODE_ENV on Workers is production too.
+    await expect(
+      worker.fetch(
+        new Request("https://workers.test/"),
+        { STEWARD_JWT_SECRET: secret, DATABASE_DRIVER: "bogus" },
+        {},
+      ),
+    ).rejects.toThrow("Refusing to start: invalid public origin configuration");
   });
 
   it("rejects a missing JWT secret at cold start in production", async () => {
@@ -204,7 +249,7 @@ describe("workers boot JWT env validation (SEC-134)", () => {
       get() {
         const nestedRequest = worker.fetch(
           new Request("https://workers.test/runtime-snapshot-missing"),
-          { STEWARD_JWT_SECRET: secret, DATABASE_DRIVER: "bogus" },
+          { STEWARD_JWT_SECRET: secret, DATABASE_DRIVER: "bogus", ...PUBLIC_ORIGIN },
           nestedContext,
         );
         nestedRejection = nestedRequest.then(
@@ -228,6 +273,7 @@ describe("workers boot JWT env validation (SEC-134)", () => {
           STEWARD_JWT_SECRET: secret,
           STEWARD_OIDC_JWKS_MAX_AGE_MS: "60000",
           DATABASE_DRIVER: "bogus",
+          ...PUBLIC_ORIGIN,
         },
         firstContext,
       ),

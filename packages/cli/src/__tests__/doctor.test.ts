@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ApiError, type StewardApiClient } from "../api";
-import { runDoctor } from "../doctor";
+import { publicOriginChecks, runDoctor } from "../doctor";
 import { describeSecret } from "../format";
 import { INSTITUTIONAL_ENV_KEYS } from "../institutional";
 
@@ -27,6 +27,13 @@ const DOCTOR_ENV_KEYS = [
   "STEWARD_AUDIT_SIGNING_KEY",
   "STEWARD_PLATFORM_KEY_SCOPES",
   "STEWARD_PROXY_REQUEST_SIGNING_SECRETS",
+  "NODE_ENV",
+  "APP_URL",
+  "PASSKEY_ORIGIN",
+  "PASSKEY_RP_ID",
+  "EMAIL_FROM",
+  "RESEND_API_KEY",
+  "EMAIL_AUTH_REDIRECT_BASE_URL",
 ] as const;
 const savedDoctorEnv = new Map<string, string | undefined>();
 beforeAll(() => {
@@ -411,6 +418,7 @@ describe("steward doctor --institutional", () => {
       APP_URL: "https://wallet.institution.test",
       PASSKEY_ORIGIN: "https://wallet.institution.test",
       PASSKEY_ALLOWED_ORIGINS: "https://wallet.institution.test,https://ops.institution.test",
+      PASSKEY_RP_ID: "institution.test",
       STEWARD_INSTITUTIONAL_JWT_ALG: "RS256",
       STEWARD_IDENTITY_JWT_ALG: "RS256",
       STEWARD_IDENTITY_JWT_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----fake-----END PRIVATE KEY-----",
@@ -726,6 +734,78 @@ describe("steward doctor --institutional", () => {
       const result = runCli(writeEnv(dir, goodEnv()));
       expect(result.status).toBe(0);
       expect((JSON.parse(result.stdout) as { ok: boolean }).ok).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("doctor public origin config (no hosted-domain fallback)", () => {
+  const good = {
+    APP_URL: "https://wallet.example.com",
+    PASSKEY_ORIGIN: "https://wallet.example.com",
+    PASSKEY_RP_ID: "example.com",
+    EMAIL_FROM: "login@example.com",
+    RESEND_API_KEY: "re_test",
+  };
+
+  test("production-like config fails on every unset public origin value", () => {
+    const [check] = publicOriginChecks({ RESEND_API_KEY: "re_test" }, true);
+    expect(check?.name).toBe("config:public-origin");
+    expect(check?.ok).toBe(false);
+    for (const key of ["APP_URL", "PASSKEY_ORIGIN", "PASSKEY_RP_ID", "EMAIL_FROM"]) {
+      expect(check?.detail).toContain(`${key} is not set`);
+    }
+    expect(check?.detail).toContain("no hosted-domain fallback");
+  });
+
+  test("production-like config rejects http and a mismatched RP ID", () => {
+    const [http] = publicOriginChecks({ ...good, APP_URL: "http://wallet.example.com" }, true);
+    expect(http?.ok).toBe(false);
+    expect(http?.detail).toContain("APP_URL must be https");
+    const [rp] = publicOriginChecks({ ...good, PASSKEY_RP_ID: "other.example" }, true);
+    expect(rp?.ok).toBe(false);
+    expect(rp?.detail).toContain("PASSKEY_RP_ID must equal the PASSKEY_ORIGIN host");
+  });
+
+  test("a complete production config passes without a warning", () => {
+    const [check] = publicOriginChecks(good, true);
+    expect(check?.ok).toBe(true);
+    expect(check?.warning).toBeUndefined();
+  });
+
+  test("an external email-auth redirect base is flagged as a warning", () => {
+    const [check] = publicOriginChecks(
+      { ...good, EMAIL_AUTH_REDIRECT_BASE_URL: "https://other.example" },
+      true,
+    );
+    expect(check?.ok).toBe(true);
+    expect(check?.warning).toBe(true);
+    expect(check?.detail).toContain("https://other.example");
+  });
+
+  test("development config warns about loopback defaults instead of failing", () => {
+    const [check] = publicOriginChecks({}, false);
+    expect(check?.ok).toBe(true);
+    expect(check?.warning).toBe(true);
+    expect(check?.detail).toContain("loopback development defaults");
+  });
+
+  test("runDoctor reports the check and fails it for NODE_ENV=production", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "steward-doctor-origin-"));
+    try {
+      const envPath = join(dir, ".env");
+      writeFileSync(envPath, "NODE_ENV=production\n");
+      const api = {
+        baseUrl: "http://stub.local",
+        request: async () => {
+          throw new Error("offline");
+        },
+      } as unknown as StewardApiClient;
+      const result = await runDoctor({ envPath, api });
+      const check = result.checks.find((entry) => entry.name === "config:public-origin");
+      expect(check?.ok).toBe(false);
+      expect(result.ok).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

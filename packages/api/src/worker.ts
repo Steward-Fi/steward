@@ -31,7 +31,9 @@
  *   - STEWARD_AUDIT_HMAC_KEY        Tamper-evident audit-chain HMAC root
  *   - RESEND_API_KEY                Magic-link email provider
  *   - GOOGLE/DISCORD/GITHUB/TWITTER OAuth client IDs + secrets
+ *   - APP_URL                       Public https base URL (no hosted-domain fallback)
  *   - PASSKEY_RP_ID, PASSKEY_ORIGIN, PASSKEY_RP_NAME
+ *   - EMAIL_FROM                    Required when RESEND_API_KEY is set
  *
  * Optional client-IP trust bindings (auth rate limiting):
  *   - STEWARD_TRUSTED_PROXY_HOPS    Trusted proxies appending to x-forwarded-for
@@ -60,6 +62,7 @@ import {
   withRequestDatabase,
 } from "@stwd/db";
 import { runtimeEnvironmentValue, withRuntimeEnvironment } from "@stwd/shared/runtime-env";
+import { assertPublicOriginConfig } from "./config/public-origin";
 import { initRedis } from "./middleware/redis";
 
 export interface Env {
@@ -527,6 +530,9 @@ function validateWorkerSecurityEnv(): void {
   // bindings. This validation never consults the process.env compatibility
   // mirror, even after another request hydrates a different binding set.
   validateJwtSecretEnv();
+  // Same boot gate as the Bun entry: no hosted-domain fallback for APP_URL,
+  // passkey, mail sender, or email-auth redirect settings.
+  assertPublicOriginConfig();
 }
 
 export async function assertWorkerMigrationReadiness(

@@ -358,6 +358,14 @@ export interface StewardAuthConfig {
    * off-loopback.
    */
   allowInsecureBaseUrl?: boolean;
+  /**
+   * Origin bound into SIWE/SIWS sign-in messages when running outside a
+   * browser (for example "https://app.example.com"). Browsers always use the
+   * page origin. When unset outside a browser, the origin of `baseUrl` is
+   * used. The server only accepts domains in its SIWE_ALLOWED_DOMAINS (default:
+   * the host of its APP_URL).
+   */
+  signInOrigin?: string;
 }
 
 /** Response shape from POST /auth/refresh */

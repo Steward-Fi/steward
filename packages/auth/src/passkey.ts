@@ -53,9 +53,9 @@ import { ChallengeStore } from "./challenge-store";
 export interface PasskeyConfig {
   /** Friendly human-readable name shown in browser dialogs, e.g. "Steward" */
   rpName: string;
-  /** Effective domain, e.g. "steward.fi" — must match the browser's origin */
+  /** Effective domain, e.g. "example.com"; must match the browser's origin */
   rpID: string;
-  /** Full origin URL, e.g. "https://steward.fi" (or array for multi-origin) */
+  /** Full origin URL, e.g. "https://example.com" (or array for multi-origin) */
   origin: string | string[];
   /**
    * Optional external challenge store to share across instances or swap out.

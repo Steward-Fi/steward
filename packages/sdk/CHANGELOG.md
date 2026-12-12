@@ -11,6 +11,7 @@
 - `jose` moves from devDependencies to dependencies (used at runtime by the receipt verifier and OIDC middleware).
 
 ### Security (BREAKING)
+- Outside a browser, SIWE/SIWS sign-in messages no longer default to the hosted `steward.fi` domain. They now bind the origin of the configured `baseUrl`, or the new explicit `signInOrigin` option. Browsers still use the page origin. Server-side callers that relied on the old default must set `signInOrigin` to a domain in the server's `SIWE_ALLOWED_DOMAINS` (which defaults to the host of its `APP_URL`).
 - `authProxyUrl` now enforces its documented same-origin, credential-free URL contract, refuses redirects, and rejects protocol-relative/query/fragment destinations before any refresh token can be deposited.
 - Production auth-proxy custody now uses a `__Host-` refresh cookie, preventing sibling subdomains from shadowing the host-only session with a parent-domain cookie.
 - SDK HTTP clients now refuse redirects rather than replaying Steward bearer,

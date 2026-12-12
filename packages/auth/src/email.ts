@@ -26,9 +26,9 @@ import { TokenStore } from "./token-store";
 // ---------------------------------------------------------------------------
 
 export interface EmailAuthConfig {
-  /** Sender address, e.g. "login@steward.fi" */
+  /** Sender address, e.g. "login@example.com" */
   from: string;
-  /** Base URL for building the callback link, e.g. "https://steward.fi" */
+  /** Base URL for building the callback link, e.g. "https://app.example.com" */
   baseUrl: string;
   /**
    * Pluggable email provider.
