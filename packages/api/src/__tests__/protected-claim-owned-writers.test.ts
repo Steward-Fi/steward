@@ -18,6 +18,14 @@ import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import type { TransactionReceipt } from "viem";
 import type { AppVariables } from "../services/context";
+import {
+  clearAgentAccounting,
+  connectConfiguredRedis,
+  disconnectConfiguredRedis,
+  expectAccountingRecordedOnce,
+  readAgentAccounting,
+  redisConfiguredForRun,
+} from "./configured-redis-accounting";
 
 setDefaultTimeout(120_000);
 
@@ -27,6 +35,11 @@ const HASH_A = `0x${"ab".repeat(32)}` as const;
 const HASH_B = `0x${"cd".repeat(32)}` as const;
 const TARGET = "0x0000000000000000000000000000000000000002";
 const CODE = "PROTECTED_CLAIM_OWNED";
+const originalRedisUrl = process.env.REDIS_URL;
+function restoreRedisUrl() {
+  if (originalRedisUrl === undefined) delete process.env.REDIS_URL;
+  else process.env.REDIS_URL = originalRedisUrl;
+}
 
 let app: Hono<{ Variables: AppVariables }>;
 let context: typeof import("../services/context");
@@ -237,15 +250,23 @@ describe("a consumed protected proposal has one family of writers", () => {
     app.route("/vault", vaultRoutes);
     app.route("/approvals", approvalRoutes);
     app.onError((_error, c) => c.json({ ok: false, error: "Internal server error" }, 500));
+    // Integration configures REDIS_URL; connect it as the server does at
+    // startup so completion writes the real backend instead of failing closed.
+    await connectConfiguredRedis();
   });
 
   beforeEach(async () => {
+    restoreRedisUrl();
+    await clearAgentAccounting(AGENT_ID);
     await getDb().delete(approvalQueue).where(eq(approvalQueue.agentId, AGENT_ID));
     await getDb().delete(auditEvents).where(eq(auditEvents.tenantId, TENANT_ID));
     await getDb().delete(transactions).where(eq(transactions.agentId, AGENT_ID));
   });
 
   afterAll(async () => {
+    restoreRedisUrl();
+    await clearAgentAccounting(AGENT_ID);
+    if (redisConfiguredForRun()) await disconnectConfiguredRedis();
     await closeDb();
     delete process.env.STEWARD_PGLITE_MEMORY;
     delete process.env.STEWARD_MASTER_PASSWORD;
@@ -313,6 +334,7 @@ describe("a consumed protected proposal has one family of writers", () => {
         protectedSpendReservation: { state: "settled" },
       });
       expect(await effects.findUnsettledProtectedSpend(getDb(), AGENT_ID)).toBeUndefined();
+      await expectAccountingRecordedOnce(AGENT_ID, id, { spend: true });
     });
 
   it("leaves a durable intent that a later completion finishes when the first one fails", async () => {
@@ -323,8 +345,16 @@ describe("a consumed protected proposal has one family of writers", () => {
     try {
       expect((await withInspection("landed_confirmed", () => retire(id))).status).toBe(409);
     } finally {
-      delete process.env.REDIS_URL;
+      // Back to the run's own binding (none locally, the real one in CI).
+      restoreRedisUrl();
     }
+    if (redisConfiguredForRun())
+      expect(await readAgentAccounting(AGENT_ID, id)).toEqual({
+        aggregationRecorded: false,
+        spendRecorded: false,
+        txCount: 0,
+        spendUnits: 0,
+      });
     const landed = await read(id);
     expect(landed.status).toBe("confirmed");
     expect(landed.actionPayload).toMatchObject({
@@ -340,6 +370,7 @@ describe("a consumed protected proposal has one family of writers", () => {
       }),
     ).toBe(true);
     expect(await effects.findUnsettledProtectedSpend(getDb(), AGENT_ID)).toBeUndefined();
+    await expectAccountingRecordedOnce(AGENT_ID, id, { spend: true });
   });
 
   it("does not stage a debit when an ordinary signed artifact lands", async () => {
