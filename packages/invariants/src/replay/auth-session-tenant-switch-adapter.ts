@@ -43,6 +43,8 @@ export const AUTH_MUTANTS = [
   // Object.prototype member name such as "constructor" resolves as a method.
   "auth_prototype_provenance_lookup",
   "auth_keep_revoked_successor",
+  "auth_personal_skip_policy",
+  "auth_personal_leak_client",
   "auth_inherited_mfa",
   "auth_inherited_passkey",
   "auth_inherited_enrollment_time",
@@ -91,6 +93,7 @@ class Lineage {
   readonly rows = new MemoryBackend();
   readonly spent = new Set<number>();
   readonly grantCredentials = new Set<string>();
+  issuedTo = -1;
   tenant = 0;
   gen = 0;
   clock = 0;
@@ -104,6 +107,8 @@ class Lineage {
       ...(authMethod === undefined ? {} : { authMethod }),
       factorEnrollmentVerifiedAt: this.now,
       appClientId: "source-client",
+      clientId: "source-client",
+      client_id: "source-client",
       tenantId: 0,
       activeTenantId: 0,
     };
@@ -203,6 +208,36 @@ class Lineage {
     await this.save();
     return switching ? "switched" : "rotated";
   }
+  personalSwitch(target: number, mutant: AuthMutant | "none") {
+    if (this.revoked || this.tenant !== 0) return "personal_denied";
+    if (!hasRecentOwnMfaStepUp(this.claims, REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS, this.now))
+      return "step_up_required";
+    if (!members.has(target)) return "not_member";
+    if (mutant !== "auth_personal_skip_policy") {
+      const denied = switchPolicyOutcome(this.claims, target, "none");
+      if (denied)
+        return denied === "provenance_unverified" ? "personal_unverified" : "personal_disabled";
+    }
+    const issued = stripTenantScopedSessionClaims(this.claims);
+    if (mutant === "auth_personal_leak_client") issued.appClientId = this.claims.appClientId;
+    for (const field of [
+      "mfaVerifiedAt",
+      "mfaMethod",
+      "factorEnrollmentVerifiedAt",
+      "tenantId",
+      "activeTenantId",
+      "appClientId",
+      "clientId",
+      "client_id",
+    ]) {
+      if (Object.hasOwn(issued, field))
+        throw new ReplayDivergence(
+          `[auth_session_tenant_switch] divergence: personal exchange retained ${field}`,
+        );
+    }
+    this.issuedTo = target;
+    return "personal_issued";
+  }
   async apply(state: ItfState, mutant: AuthMutant | "none") {
     const action = asStr(state.vars["mbt::actionTaken"], "action");
     const bool = (k: string) => asBool(nondetPick(state, k), k);
@@ -217,6 +252,9 @@ class Lineage {
       case "tick":
         this.clock++;
         this.outcome = "tick";
+        break;
+      case "personalSwitch":
+        this.outcome = this.personalSwitch(int("target"), mutant);
         break;
       case "rotate":
         this.outcome = await this.rotate(int("target"), int("delta"), mutant);
@@ -261,7 +299,7 @@ export async function replayAuth(traces: readonly ItfTrace[], mutant: AuthMutant
             );
         };
         eq("outcome", asStr(state.vars.outcome, "outcome"), sut.outcome);
-        for (const field of ["gen", "clock", "tenant", "admittedAt", "keys"] as const)
+        for (const field of ["gen", "clock", "tenant", "issuedTo", "admittedAt", "keys"] as const)
           eq(field, asInt(model[field], field), sut[field]);
         eq("grantKeys", asInt(model.grantKeys, "grantKeys"), sut.grantCredentials.size);
         eq("revoked", asBool(model.revoked, "revoked"), sut.revoked);
@@ -290,7 +328,8 @@ export async function replayAuth(traces: readonly ItfTrace[], mutant: AuthMutant
           sut.claims.mfaMethod ? sut.tenant : -1,
         );
         const bound = asBool(model.sourceClient, "sourceClient");
-        eq("appClientId", bound ? "source-client" : undefined, sut.claims.appClientId);
+        for (const k of ["appClientId", "clientId", "client_id"])
+          eq(k, bound ? "source-client" : undefined, sut.claims[k]);
         for (const k of ["tenantId", "activeTenantId"]) eq(k, bound ? 0 : undefined, sut.claims[k]);
         eq(
           "authMethod",

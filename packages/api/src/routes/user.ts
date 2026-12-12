@@ -39,8 +39,11 @@ import {
   MemoryBackend,
   NamespacedStoreBackend,
   OAuthClient,
+  REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
+  readOwnStringClaim,
   revocationStore,
   type StoreBackend,
+  stripTenantScopedSessionClaims,
   type TelegramLoginPayload,
   uint8ArrayToBase64url,
   verifyFarcasterLogin,
@@ -164,6 +167,8 @@ import {
   getImportSessionBackend,
   getPhoneAuth,
   releaseUnattemptedSmsVerifyClaim,
+  tenantSwitchLoginPolicyError,
+  tenantSwitchSamlIssuer,
 } from "./auth";
 
 // ─── Session payload types ────────────────────────────────────────────────────
@@ -184,6 +189,7 @@ interface UserSessionPayload {
 type UserVariables = {
   userId: string;
   userSession: UserSessionPayload;
+  switchSaml?: { tenantId: string; issuer: string | null };
   authType?: "session-jwt" | "user-wallet-signer";
   userWalletSignerAuth?: {
     signerId: string;
@@ -1125,7 +1131,10 @@ async function writeInvalidUserWalletIndexAudit(
   }
 }
 
-function hasRecentMfaStepUp(session: UserSessionPayload, maxAgeMs = 5 * 60_000): boolean {
+function hasRecentMfaStepUp(
+  session: UserSessionPayload,
+  maxAgeMs = REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
+): boolean {
   return hasRecentOwnMfaStepUp(session as Record<string, unknown>, maxAgeMs);
 }
 
@@ -1943,6 +1952,23 @@ export async function userSessionAuth(
   if (isInvitationTransition) {
     await next();
     return undefined;
+  }
+  // Like refresh, read SAML trust before binding the source RLS transaction.
+  // Bind the result to the parsed destination, never to a caller-supplied issuer.
+  if (
+    c.req.method === "POST" &&
+    /^\/(?:user\/)?me\/tenants\/switch$/.test(c.req.path) &&
+    payload.tenantId === personalTenantId(userId) &&
+    readOwnStringClaim(payload, "authMethod") === "saml" &&
+    hasRecentMfaStepUp(payload)
+  ) {
+    const body = await safeJsonParse<{ tenantId?: string }>(c);
+    if (isValidTenantId(body?.tenantId)) {
+      c.set("switchSaml", {
+        tenantId: body.tenantId,
+        issuer: await tenantSwitchSamlIssuer(body.tenantId),
+      });
+    }
   }
   await continueWithTenantDatabase(payload.tenantId, "user-session-jwt", userId, next, userId);
 }
@@ -7148,12 +7174,24 @@ user.post("/me/tenants/switch", async (c) => {
   const db = getDb();
 
   const [membership] = await db
-    .select({ tenantId: userTenants.tenantId, role: userTenants.role })
+    .select({ tenantId: userTenants.tenantId, role: userTenants.role, email: users.email })
     .from(userTenants)
+    .innerJoin(users, eq(users.id, userTenants.userId))
     .where(and(eq(userTenants.userId, userId), eq(userTenants.tenantId, body.tenantId)));
 
   if (!membership) {
     return c.json<ApiResponse>({ ok: false, error: "Not a member of this tenant" }, 403);
+  }
+
+  const saml = c.get("switchSaml");
+  const policyError = await tenantSwitchLoginPolicyError(
+    membership.tenantId,
+    session,
+    membership.email ?? undefined,
+    saml?.tenantId === membership.tenantId ? saml.issuer : null,
+  );
+  if (policyError) {
+    return c.json({ ok: false, code: "login_method_not_allowed", error: policyError }, 403);
   }
 
   if (typeof session.exp !== "number" || !Number.isFinite(session.exp)) {
@@ -7170,13 +7208,8 @@ user.post("/me/tenants/switch", async (c) => {
     jti: _jti,
     iss: _iss,
     aud: _aud,
-    tenantId: _tenantId,
-    activeTenantId: _activeTenantId,
-    mfaVerifiedAt: _mfaVerifiedAt,
-    mfaMethod: _mfaMethod,
-    factorEnrollmentVerifiedAt: _factorEnrollmentVerifiedAt,
     ...sessionClaims
-  } = session;
+  } = stripTenantScopedSessionClaims(session);
   // MFA freshness is scoped to the tenant where it was performed. A switched
   // tenant token must perform its own step-up before sensitive tenant actions.
   const token = await createSessionToken(

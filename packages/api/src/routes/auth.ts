@@ -1044,7 +1044,7 @@ type RefreshRotationResult =
  * that tenant has disabled, and must require a target-trusted SSO issuer on
  * SSO-required email domains.
  */
-async function refreshTenantSwitchLoginPolicyError(
+export async function tenantSwitchLoginPolicyError(
   targetTenantId: string,
   claims: Record<string, unknown>,
   email: string | undefined,
@@ -1131,7 +1131,7 @@ async function rotateRefreshTokenForUserSession(
   // RLS transaction so cross-tenant policy checks never nest tenant contexts.
   const targetActiveSamlIdpEntityId =
     requestedTenantId && requestedTenantId !== tenantId
-      ? ((await getActiveSamlSsoConfig(requestedTenantId))?.idpEntityId ?? null)
+      ? await tenantSwitchSamlIssuer(requestedTenantId)
       : null;
   return withVerifiedAuthTenant(tenantId, userId, () =>
     rotateRefreshTokenInsideTenant(raw, requestedTenantId, targetActiveSamlIdpEntityId),
@@ -1253,7 +1253,7 @@ async function rotateRefreshTokenInsideTenant(
           error: "Tenant switching requires a recent MFA step-up session",
         };
       }
-      const policyError = await refreshTenantSwitchLoginPolicyError(
+      const policyError = await tenantSwitchLoginPolicyError(
         targetTenantId,
         storedClaims,
         email,
@@ -4901,6 +4901,11 @@ function samlMetadataXml(config: TenantSamlSsoConfig): string {
     <AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="${acsUrl}" index="0" isDefault="true"/>
   </SPSSODescriptor>
 </EntityDescriptor>`;
+}
+
+/** Resolve the destination issuer before entering the source tenant transaction. */
+export async function tenantSwitchSamlIssuer(tenantId: string): Promise<string | null> {
+  return (await getActiveSamlSsoConfig(tenantId))?.idpEntityId ?? null;
 }
 
 async function getActiveSamlSsoConfig(tenantId: string): Promise<TenantSamlSsoConfig | null> {

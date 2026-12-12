@@ -1,11 +1,13 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { createHash } from "node:crypto";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
 
 import {
   closeDb,
   getDb,
   tenantConfigs,
   tenantInvitations,
+  tenantSamlSsoConfigs,
+  tenantSsoDomains,
   tenants,
   users,
   userTenants,
@@ -13,6 +15,7 @@ import {
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { and, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
+import { buildSamlServiceProviderUrls } from "../services/saml-sso-config";
 
 const TENANT_ID = "user-tenant-admin-users";
 const OTHER_TENANT_ID = "user-tenant-admin-users-other";
@@ -152,6 +155,7 @@ describe("user tenant-admin user directory routes", () => {
     return createSessionToken("0x0000000000000000000000000000000000000000", personalTenantId, {
       userId,
       tenantId: personalTenantId,
+      authMethod: "email",
       mfaVerifiedAt: Date.now(),
     });
   }
@@ -279,6 +283,137 @@ describe("user tenant-admin user directory routes", () => {
       error: "Personal and reserved tenant membership is immutable",
     });
     expect(await getDb().select().from(tenantInvitations)).toEqual([]);
+  });
+
+  async function switchTarget() {
+    const tenantId = `switch-${randomUUID()}`;
+    await getDb().insert(tenants).values({ id: tenantId, name: tenantId, apiKeyHash: tenantId });
+    await getDb().insert(userTenants).values({ userId: ownerId, tenantId, role: "member" });
+    return tenantId;
+  }
+
+  async function exchange(tenantId: string, claims: Record<string, unknown>) {
+    const source = `personal-${ownerId}`;
+    const token = await createSessionToken("", source, {
+      userId: ownerId,
+      mfaVerifiedAt: Date.now(),
+      mfaMethod: "totp",
+      factorEnrollmentVerifiedAt: Date.now(),
+      activeTenantId: source,
+      ...claims,
+    });
+    return mountedUserRoutes.request("/user/me/tenants/switch", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ tenantId }),
+    });
+  }
+
+  let ssoTenant: string | undefined;
+  afterEach(async () => {
+    if (ssoTenant) {
+      await getDb().delete(tenantSsoDomains).where(eq(tenantSsoDomains.tenantId, ssoTenant));
+      ssoTenant = undefined;
+    }
+  });
+
+  async function requireSso(tenantId: string) {
+    ssoTenant = tenantId;
+    await getDb().insert(tenantSsoDomains).values({
+      tenantId,
+      domain: "example.test",
+      verificationToken: randomUUID(),
+      status: "verified",
+      ssoRequired: true,
+      verifiedAt: new Date(),
+    });
+  }
+
+  it("refuses prototype-named provenance on personal exchange", async () => {
+    const response = await exchange(await switchTarget(), { authMethod: "constructor" });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({
+      ok: false,
+      code: "login_method_not_allowed",
+      error: "Session authentication method cannot be verified for tenant switching",
+    });
+  });
+
+  it("refuses destination-disabled SMS on personal exchange", async () => {
+    const tenantId = await switchTarget();
+    await getDb()
+      .insert(tenantConfigs)
+      .values({ tenantId, authAbuseConfig: { loginMethods: { sms: false } } });
+    const response = await exchange(tenantId, { authMethod: "sms" });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({
+      ok: false,
+      code: "login_method_not_allowed",
+      error: "sms login is disabled for this tenant",
+    });
+  });
+
+  it("uses the account email for SSO on personal exchange even without a token email", async () => {
+    const tenantId = await switchTarget();
+    await requireSso(tenantId);
+    const response = await exchange(tenantId, { authMethod: "email" });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({
+      ok: false,
+      code: "login_method_not_allowed",
+      error: "This email domain requires SSO for this tenant",
+    });
+  });
+
+  it("checks destination SAML trust on personal exchange", async () => {
+    const tenantId = await switchTarget();
+    await requireSso(tenantId);
+    const { spEntityId, acsUrl } = buildSamlServiceProviderUrls(tenantId);
+    const samlIdpEntityId = "https://idp.example.test/saml";
+    await getDb()
+      .insert(tenantSamlSsoConfigs)
+      .values({
+        tenantId,
+        enabled: true,
+        status: "active",
+        idpEntityId: samlIdpEntityId,
+        idpSsoUrl: "https://idp.example.test/sso",
+        idpCertPems: ["fixture"],
+        spEntityId,
+        acsUrl,
+      });
+    expect(
+      (await exchange(tenantId, { authMethod: "saml", samlIdpEntityId: "other" })).status,
+    ).toBe(403);
+    expect((await exchange(tenantId, { authMethod: "saml", samlIdpEntityId })).status).toBe(200);
+  });
+
+  it("strips scoped claims and rebinds only the destination on personal exchange", async () => {
+    const tenantId = await switchTarget();
+    const response = await exchange(tenantId, {
+      authMethod: "email",
+      appClientId: "source",
+      clientId: "source",
+      client_id: "source",
+    });
+    expect(response.status).toBe(200);
+    const { data } = (await response.json()) as { data: { token: string } };
+    const issued = await verifySessionToken(data.token);
+    expect(issued).toMatchObject({
+      userId: ownerId,
+      tenantId,
+      activeTenantId: tenantId,
+      authMethod: "email",
+    });
+    for (const key of [
+      "mfaVerifiedAt",
+      "mfaMethod",
+      "factorEnrollmentVerifiedAt",
+      "appClientId",
+      "clientId",
+      "client_id",
+    ])
+      expect(issued).not.toHaveProperty(key);
   });
 
   it("does not carry MFA freshness across tenant switches", async () => {

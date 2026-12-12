@@ -1,4 +1,4 @@
-// covered_files: packages/api/src/routes/auth.ts, packages/auth/src/session.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/jwt.ts, packages/auth/src/store-backends.ts
+// covered_files: packages/api/src/routes/auth.ts, packages/api/src/routes/user.ts, packages/auth/src/session.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/jwt.ts, packages/auth/src/store-backends.ts
 // last_checked_sha: a0cece0a
 // One user's refresh lineage, starting with a session in tenant 0.
 // provenance is the session's stored authMethod claim: "email" or "passkey" (verified),
@@ -10,7 +10,7 @@
 module auth_session_tenant_switch {
   // tenant records the last binding for history; liveTenant tracks the usable row.
   val NO_TENANT = -1
-  type Session = { tenant: int, liveTenant: int, gen: int, spent: Set[int], revoked: bool,
+  type Session = { tenant: int, liveTenant: int, issuedTo: int, gen: int, spent: Set[int], revoked: bool,
     clock: int, proofAt: int, proofTenant: int, enrollmentAt: int, admittedAt: int,
     sourceClient: bool, keys: int, grantKeys: int, provenance: str }
   var s: Session
@@ -18,7 +18,7 @@ module auth_session_tenant_switch {
   val PROVENANCE = Set("email", "passkey", "missing", "constructor")
   val verifiedMethod = Set("email", "passkey").contains(s.provenance)
   action initWith(provenance: str): bool = all {
-    s' = { tenant: 0, liveTenant: 0, gen: 0, spent: Set(), revoked: false, clock: 0,
+    s' = { tenant: 0, liveTenant: 0, issuedTo: NO_TENANT, gen: 0, spent: Set(), revoked: false, clock: 0,
       proofAt: -1, proofTenant: -1, enrollmentAt: 0, admittedAt: -1, sourceClient: true, keys: 0, grantKeys: 0,
       provenance: provenance },
     outcome' = "init",
@@ -57,6 +57,20 @@ module auth_session_tenant_switch {
       outcome' = result,
     }
   }
+  // Personal access-token exchange does not consume the source refresh row.
+  // issuedTo is the last successful exchange, not a second refresh lineage.
+  action personalSwitch(target: int): bool = {
+    val result = if (s.revoked or s.tenant != 0) "personal_denied"
+      else if (not(recent)) "step_up_required"
+      else if (target == 3) "not_member"
+      else if (not(verifiedMethod)) "personal_unverified"
+      else if (target == 2) "personal_disabled"
+      else "personal_issued"
+    all {
+      s' = if (result == "personal_issued") { ...s, issuedTo: target } else s,
+      outcome' = result,
+    }
+  }
   // The grant subject is a separate otherwise eligible new/bare account at
   // one fixed RP. The authenticated subject already has an enrolled factor.
   // keys counts additional session-authorized credentials for that subject.
@@ -76,7 +90,17 @@ module auth_session_tenant_switch {
     nondet target = 0.to(4).oneOf()
     nondet delta = Set(-1, 0, 1).oneOf()
     nondet grant = Set(true, false).oneOf()
-    any { factor(enrolled, local), tick, rotate(target, delta), enroll(grant) }
+    any { factor(enrolled, local), tick, rotate(target, delta), personalSwitch(target), enroll(grant) }
+  }
+  // A subset of step that exercises enrollment immediately after a switch.
+  // Broad sampling alone rarely selects that sequence for passkey sessions.
+  action enrollmentStep = {
+    nondet enrolled = Set(true).oneOf()
+    nondet local = Set(true).oneOf()
+    nondet target = Set(1).oneOf()
+    nondet delta = Set(0).oneOf()
+    nondet grant = Set(false).oneOf()
+    any { factor(enrolled, local), rotate(target, delta), enroll(grant) }
   }
   val inv = Set(0, 1, 4).contains(s.tenant) and s.spent.size() == s.gen
     and not(s.spent.contains(s.gen)) and s.spent.forall(g => g >= 0 and g < s.gen)
@@ -86,7 +110,9 @@ module auth_session_tenant_switch {
     and (outcome == "reuse" implies s.revoked)
     and (s.revoked implies s.liveTenant == NO_TENANT)
     and (not(s.revoked) implies s.liveTenant == s.tenant)
-    and (s.revoked implies not(Set("rotated", "switched", "verified", "session_enrolled").contains(outcome)))
+    and (s.revoked implies not(Set("rotated", "switched", "verified", "session_enrolled", "personal_issued").contains(outcome)))
+    and (outcome == "personal_issued" implies recent and verifiedMethod and s.tenant == 0
+      and Set(0, 1, 4).contains(s.issuedTo))
     and PROVENANCE.contains(s.provenance)
     and (s.tenant != 0 implies verifiedMethod)
     and (outcome == "switched" implies verifiedMethod and s.enrollmentAt == -1)
@@ -95,6 +121,12 @@ module auth_session_tenant_switch {
     and (outcome == "enrolled" implies s.grantKeys == 1)
     and s.grantKeys <= 1 and s.keys >= 0
 
+  run personalSwitchTest = initWith("email").then(factor(true, true)).then(personalSwitch(1))
+    .expect(outcome == "personal_issued" and s.issuedTo == 1 and s.gen == 0 and recent and inv)
+    .then(personalSwitch(2)).expect(outcome == "personal_disabled" and s.issuedTo == 1 and inv)
+    .then(rotate(1, 0)).expect(outcome == "switched" and s.gen == 1 and inv)
+  run personalSwitchRejectTest = initWith("constructor").then(factor(true, true)).then(personalSwitch(1))
+    .expect(outcome == "personal_unverified" and s.issuedTo == NO_TENANT and s.gen == 0 and inv)
   run revokedLineageTest = initWith("email").then(factor(true, true)).then(rotate(1, 0))
     .expect(s.liveTenant == 1 and inv)
     .then(rotate(0, -1)).expect(outcome == "reuse" and s.liveTenant == NO_TENANT and inv)

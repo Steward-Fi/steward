@@ -19,7 +19,7 @@ export function isRecentMfaTimestamp(
   return ageMs >= 0 && ageMs <= maxAgeMs;
 }
 
-/** MFA step-up age accepted for a cross-tenant switch (matches /user/me/tenants/switch). */
+/** Shared MFA age limit for refresh rotation across tenants and personal session exchange. */
 export const REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS = 5 * 60_000;
 
 /**
@@ -74,6 +74,8 @@ const TENANT_SCOPED_SESSION_CLAIMS = [
   "tenantId",
   "activeTenantId",
   "appClientId",
+  "clientId",
+  "client_id",
 ] as const;
 
 export function stripTenantScopedSessionClaims(
@@ -226,7 +228,7 @@ export function extractSessionProvenanceClaims(
 }
 
 /**
- * Synchronous part of the cross-tenant refresh login policy: the session must
+ * Synchronous part of both tenant-switch routes' login policy: the session must
  * carry recognized provenance, and the destination must not disable that
  * method or provider. SSO-required email domains are checked by the caller.
  */

@@ -100,6 +100,9 @@ const REQUIRED_AUTH_OUTCOMES = [
   "provenance_unverified",
   "not_member",
   "enrolled",
+  "personal_issued",
+  "personal_unverified",
+  "personal_disabled",
   "session_enrolled",
   "enrollment_denied",
   "already_registered",
@@ -127,12 +130,21 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
   const tradingTraces = opts.tradingTraces ?? 600;
   const credentialProxyTraces = opts.credentialProxyTraces ?? 40;
   return {
-    auth: generateMbtTraces({
-      spec: "auth_session_tenant_switch.qnt",
-      seed,
-      traces: 200,
-      maxSteps,
-    }),
+    auth: [
+      ...generateMbtTraces({
+        spec: "auth_session_tenant_switch.qnt",
+        seed,
+        traces: 200,
+        maxSteps,
+      }),
+      ...generateMbtTraces({
+        spec: "auth_session_tenant_switch.qnt",
+        seed,
+        traces: 64,
+        maxSteps: 9,
+        step: "enrollmentStep",
+      }),
+    ],
     policy: generateMbtTraces({
       spec: "policy_approval_lifecycle.qnt",
       seed,
