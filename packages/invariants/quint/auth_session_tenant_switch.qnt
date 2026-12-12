@@ -1,5 +1,5 @@
 // covered_files: packages/api/src/routes/auth.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/jwt.ts, packages/auth/src/store-backends.ts
-// last_checked_sha: 11239dfb
+// last_checked_sha: 572bef54
 // One user's refresh lineage, starting with a session in tenant 0.
 // provenance is the session's stored authMethod claim: "email" (verified),
 // "missing" (no claim) or "constructor" (an Object.prototype member name).

@@ -33,6 +33,7 @@ import {
   generateApiKey,
   getProviderConfig,
   hashSha256Hex,
+  hasRecentOwnMfaStepUp,
   isBuiltInProvider,
   isValidE164,
   MemoryBackend,
@@ -136,7 +137,6 @@ import {
 } from "../services/gas-sponsorship";
 import { plaintextKeyExportResponseGateError } from "../services/key-export-plaintext-gate";
 import { commitPreflightAudit, runCommittedAuditedUnit } from "../services/ordered-audit";
-import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { lockPlatformUserAccount, lockUserSession } from "../services/session-lock";
 import { createSignerCredentialHash, verifySignerCredential } from "../services/signer-credentials";
 import { getConfiguredVault } from "../services/vault-factory";
@@ -1126,7 +1126,7 @@ async function writeInvalidUserWalletIndexAudit(
 }
 
 function hasRecentMfaStepUp(session: UserSessionPayload, maxAgeMs = 5 * 60_000): boolean {
-  return isRecentMfaTimestamp(session.mfaVerifiedAt, maxAgeMs);
+  return hasRecentOwnMfaStepUp(session as Record<string, unknown>, maxAgeMs);
 }
 
 async function readPersonalTenantMfaPolicy(tenantId: string): Promise<TenantMfaPolicyConfig> {

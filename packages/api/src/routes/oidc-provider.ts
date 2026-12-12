@@ -35,6 +35,7 @@ import {
   hashSha256Hex,
   IdentityJwtConfigurationError,
   isAsymmetricIdentityJwtConfigured,
+  readOwnStringClaim,
   signIdentityJwtPayload,
 } from "@stwd/auth";
 import { redactedThrownDiagnostics } from "@stwd/shared";
@@ -264,10 +265,17 @@ function amrFromSession(payload: { authMethod?: string; mfaVerifiedAt?: number }
     oidc: "fed",
     saml: "fed",
   };
+  const claims = payload as Record<string, unknown>;
   const amr = new Set<string>();
-  const method = payload.authMethod;
-  if (method) amr.add(methodMap[method] ?? method);
-  if (typeof payload.mfaVerifiedAt === "number") amr.add("mfa");
+  const method = readOwnStringClaim(claims, "authMethod");
+  if (method) amr.add(Object.hasOwn(methodMap, method) ? methodMap[method] : method);
+  if (
+    Object.hasOwn(claims, "mfaVerifiedAt") &&
+    typeof claims.mfaVerifiedAt === "number" &&
+    Number.isFinite(claims.mfaVerifiedAt)
+  ) {
+    amr.add("mfa");
+  }
   return amr.size ? [...amr] : ["unknown"];
 }
 

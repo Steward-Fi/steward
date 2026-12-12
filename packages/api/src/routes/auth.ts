@@ -82,6 +82,7 @@ import {
   IdentityJwtConfigurationError,
   InMemoryRecoveryCodeStore,
   isBuiltInProvider,
+  isRecentMfaTimestamp,
   isValidE164,
   type LoginMethodName,
   type MagicLinkTemplateData,
@@ -3386,21 +3387,20 @@ function sessionHasRecentFactorEnrollmentStepUp(
   existingDurableFactor: boolean,
 ): boolean {
   const now = Date.now();
-  if (
-    typeof session.payload.mfaVerifiedAt === "number" &&
-    now - session.payload.mfaVerifiedAt >= 0 &&
-    now - session.payload.mfaVerifiedAt <= FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS
-  ) {
+  const payload = session.payload as Record<string, unknown>;
+  if (hasRecentOwnMfaStepUp(payload, FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS, now)) {
     return true;
   }
-  if (existingDurableFactor && session.payload.authMethod !== "passkey") {
+  if (existingDurableFactor && readOwnStringClaim(payload, "authMethod") !== "passkey") {
     return false;
   }
   if (
-    typeof session.payload.factorEnrollmentVerifiedAt === "number" &&
-    Number.isFinite(session.payload.factorEnrollmentVerifiedAt) &&
-    now - session.payload.factorEnrollmentVerifiedAt >= 0 &&
-    now - session.payload.factorEnrollmentVerifiedAt <= FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS
+    Object.hasOwn(payload, "factorEnrollmentVerifiedAt") &&
+    isRecentMfaTimestamp(
+      payload.factorEnrollmentVerifiedAt,
+      FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS,
+      now,
+    )
   ) {
     return true;
   }
