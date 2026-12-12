@@ -2436,8 +2436,9 @@ export class Vault {
         // S owns a separate socket. Prove the authenticated request agrees
         // with the selector before leaving R's ambient capability; then bind
         // the transaction on S, not another checkout from R's pool.
+        // Called only for its throw-on-mismatch check; the boolean is unused.
         if (session)
-          hasTenantTransactionDatabase({ tenantId: request.tenantId, userId: claim?.userId });
+          void hasTenantTransactionDatabase({ tenantId: request.tenantId, userId: claim?.userId });
         captured = session
           ? await withIndependentDatabase(() =>
               withTenantRlsTransaction(
