@@ -46,6 +46,7 @@ export const AUTH_MUTANTS = [
   "auth_personal_skip_policy",
   "auth_personal_leak_client",
   "auth_inherited_mfa",
+  "auth_first_factor_requires_passkey",
   "auth_inherited_passkey",
   "auth_inherited_enrollment_time",
 ] as const;
@@ -316,6 +317,16 @@ export async function replayAuth(traces: readonly ItfTrace[], mutant: AuthMutant
           sut.claims.mfaVerifiedAt,
         );
         const enrollmentAt = asInt(model.enrollmentAt, "enrollmentAt");
+        // Probe first-factor eligibility on the same live claim snapshot. This
+        // does not enroll a key or turn the grant fixture into a session.
+        if (live) {
+          const existingFactor = mutant === "auth_first_factor_requires_passkey";
+          eq(
+            "first-factor eligibility",
+            enrollmentAt === asInt(model.clock, "clock"),
+            sessionHasRecentFactorEnrollmentStepUp(sut.claims, existingFactor, sut.now),
+          );
+        }
         eq(
           "factorEnrollmentVerifiedAt",
           enrollmentAt === -1 ? undefined : origin + enrollmentAt * interval,
