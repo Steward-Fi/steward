@@ -340,6 +340,9 @@ async function finalizeReceipt(
   const polling = {
     lastCheckedAt: now.toISOString(),
     receiptStatus: receipt.status,
+    // The exact hash this receipt was verified for. The guarded UPDATE only
+    // matches while the row still carries it, so the pair is bound on write.
+    receiptHash: row.txHash,
     blockNumber,
     confirmations,
     effectiveGasPrice: receipt.effectiveGasPrice?.toString(),
@@ -438,6 +441,9 @@ async function reconcileOutcomeUnknownAsBroadcast(
   const polling = {
     lastCheckedAt: now.toISOString(),
     receiptStatus: receipt.status,
+    // The exact hash this receipt was verified for. The guarded UPDATE only
+    // matches while the row still carries it, so the pair is bound on write.
+    receiptHash: row.txHash,
     blockNumber: receipt.blockNumber.toString(),
     reconciledAt: now.toISOString(),
   };

@@ -761,7 +761,9 @@ export async function liveClaimForSnapshot(
  * the receipt poller: an exact-hash, classified success receipt promotes an
  * unknown outcome and settles the reservation in the same guarded UPDATE.
  * That is a verified chain outcome, so the recorded branch may repair its
- * idempotent accounting. It grants no signing authority: the branch returns
+ * idempotent accounting. The poller records the exact hash it verified, and
+ * the row's current hash must equal it, so a hash changed by any other writer
+ * is never attributed a receipt it did not have. It grants no signing authority: the branch returns
  * before any permit, nonce or signer call, and never clears consumed_at.
  */
 export function receiptVerifiedOutcome(row: {
@@ -779,6 +781,9 @@ export function receiptVerifiedOutcome(row: {
     !!polling &&
     typeof polling === "object" &&
     polling.receiptStatus === "success" &&
+    // Bound to the hash the receipt was verified for. Rows written before
+    // the binding existed carry no receiptHash and are not verified.
+    polling.receiptHash === row.txHash &&
     typeof polling.blockNumber === "string" &&
     /^[0-9]+$/.test(polling.blockNumber) &&
     !!reservation &&
