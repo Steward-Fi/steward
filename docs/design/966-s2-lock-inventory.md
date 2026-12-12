@@ -165,7 +165,7 @@ OpenAPI: the platform `DELETE /tenants/:id/agents/:agentId` route is not declare
 
 ## Deferred to s3b
 
-The slice 3 core branch carries the protected quorum claim and one minimal poller change: a held protected spend reservation is settled in the same guarded UPDATE that moves an outcome-unknown or broadcast row on an exact-hash receipt (review `966-s3-slice-r1-opus55` P2). The receipt poller below that change is still the develop poller. The defects below predate or sit beside that change. Branch `nyx/steward-966-s3b-webhook-lock-order` owns them, along with the webhook outbox and the config lock-order work. They are documented debt in core and are deliberately not fixed here.
+The slice 3 core branch carries the protected quorum claim and two poller changes: a held protected spend reservation is settled in the same guarded UPDATE that moves an outcome-unknown or broadcast row on an exact-hash receipt (review `966-s3-slice-r1-opus55` P2), and every poller write merges into the live `action_payload` instead of writing back the pre-RPC snapshot (s3b-2, closed below). The batch shape of the poller is still the develop shape. The remaining defects below predate or sit beside those changes. Branch `nyx/steward-966-s3b-webhook-lock-order` owns them, along with the webhook outbox and the config lock-order work. They are documented debt in core and are deliberately not fixed here.
 
 ### s3b-1 Batch tenant transaction holds the audit chain (class 10) across rows
 
@@ -173,11 +173,13 @@ The slice 3 core branch carries the protected quorum claim and one minimal polle
 - Review: `966-s3-fixA-r2-astra.md` P2. This predates slice 3.
 - s3b fix: a short selection and cursor unit, then one short audited unit per row, with RPC outside the transactions and dispatch after commit.
 
-### s3b-2 Stale JSONB write-back
+### s3b-2 Stale JSONB write-back (closed in core)
 
-- Where: `finalizeReceipt`, `reconcileOutcomeUnknownAsBroadcast` and `markStillPending` write the entire `action_payload` captured before the RPC call. A concurrent writer that updates other payload keys while the RPC is outstanding is overwritten. The reservation settle inherits this shape, but it does not widen it: it only changes `protectedSpendReservation.state` on the same snapshot.
-- Review: `966-s3-fixA-r1-astra.md` P2.
-- s3b fix: merge only the polling and reservation fields into the live column inside the guarded UPDATE.
+- Was: `finalizeReceipt`, `reconcileOutcomeUnknownAsBroadcast` and `markStillPending` wrote the entire `action_payload` captured at batch selection. A protected accounting completion (`recoveryEffectsState=complete`) committed between selection and that row's UPDATE was reverted to `pending`, and the protected aggregation gate (`PROTECTED_ACCOUNTING_PENDING`) then refused every later protected proposal on the agent with no time bound. A same-proposal officer retry could not repair it, because the claim conflicted on a null `signedAt` before the recorded branch.
+- Reviews: `966-s3-fixA-r1-astra.md` P2, `966-s3-core-r1-astra.md` P2 (blocking).
+- Closed in core in two parts:
+  - Live merge: the archive fix `90b679e4` is carried forward unchanged. Each guarded UPDATE merges only `lifecyclePolling` into the live column with `jsonb_set`, and the held-to-settled reservation flip is a second `jsonb_set` predicated on the live `state = 'held'`. PostgreSQL re-evaluates both against the current row version under the row lock, so a concurrent accounting completion survives. The audited unit defers the class 10 chain lock until the first append, after the class 8 row UPDATE. On core's single tenant batch transaction, this is the order each row already used (the row UPDATE precedes its append). It adds no edge, and s3b-1 is neither fixed nor worsened.
+  - Idempotent recovery: the recorded branch of the claim (`protected-claim.ts`, `receiptVerifiedOutcome`) also accepts a broadcast or confirmed row with a null `signedAt` when the poller verified it, meaning an exact-hash `success` receipt with a block number and a settled reservation. This is the existing repair path made reachable, not a new one. It runs after the canonical claim lock order (lifecycle, fence, tenant, membership, spend, authority, agent, linked tx, queue) and after the full consumed-claim identity match (queue PK, tx, tenant, agent, consumed nonce, digest, backend). It returns before any permit, nonce or signer call and never clears `consumed_at`. `finishAccounting` then completes the staged effect once by its claim token. It covers a same-proposal retry after a dead worker, after a reverted write, or after poller reconciliation. A row without verified receipt evidence still conflicts.
 
 ### s3b-3 Unclassified receipts (closed in core)
 
@@ -187,6 +189,7 @@ The slice 3 core branch carries the protected quorum claim and one minimal polle
 
 ### s3b-4 Webhook writer order
 
-- Where: config PATCH and DELETE (`routes/webhooks.ts`) append under the tenant audit advisory and then take the config row, while poller and dispatch paths can hold a config or delivery lock and then wait for the advisory. Lifecycle delivery intent is also not durable between the receipt commit and enqueue.
-- Reviews: `966-s3-fixC-r3-astra.md` P2 (delivery durability, duplicate reminders), `966-s3-fixD-r4-astra.md` P2 x3 (config vs poller order, transient enqueue loss, opposing CAS), `966-s3-fixE-r5-astra.md` P2 (PUT/DELETE vs test-send and audit-first fan-out), and `966-s3-fixF-r6-astra.md` P2 (cross-config DELETE / worker / manual retry deadlock).
+- Where on develop: config PUT and DELETE (`routes/webhooks.ts`) enter the eager `withTenantAuditedTransaction` (class 10 taken first) and then `SELECT ... FOR UPDATE` the config row, although their explicit append follows that SELECT. A concrete reverse edge on develop is the intent success path (`routes/intents.ts:2706-2713`): `enqueueIntentSuccessWebhooksWithinTx` inserts a delivery row, holding a FK key-share lock on the config before the final audit append. A DELETE that owns the audit chain then waits for that config, while the intent unit waits for the chain. Develop's receipt poller dispatches after its audit commits, so it is not a demonstrated config-before-audit writer on develop. Detached lifecycle dispatch is also not a durable intent between the receipt commit and enqueue.
+- Later schedules: the reviews below also describe writer schedules from the s3b and archive branches (outbox worker, test-send, manual retry, cross-config DELETE). They are recorded as s3b design obligations, not develop reproductions.
+- Reviews: `966-s3-fixC-r3-astra.md` P2 (delivery durability, duplicate reminders), `966-s3-fixD-r4-astra.md` P2 x3 (config vs poller order, transient enqueue loss, opposing CAS), `966-s3-fixE-r5-astra.md` P2 (PUT/DELETE vs test-send and audit-first fan-out), `966-s3-fixF-r6-astra.md` P2 (cross-config DELETE / worker / manual retry deadlock), and `966-s3-core-r1-astra.md` nit (this entry).
 - s3b fix: config row before the audit chain on every writer, a deferred outbox, and the open r6 items tracked in the steward status file.
