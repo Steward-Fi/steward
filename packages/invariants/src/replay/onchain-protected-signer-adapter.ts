@@ -10,6 +10,7 @@ import {
   DispatchBoundary,
   decidingVoteAllowed,
   expiredProposal,
+  nonClaimWriteRefused,
   OneShotDispatchRegistry,
   openVote,
   protectedVoteWrite,
@@ -45,6 +46,7 @@ export const SIGNER_COORDINATOR_MUTANTS = [
   "signer_retry_unknown",
   "signer_expire_consumed",
   "signer_direct_without_permit",
+  "signer_generic_write_consumed",
 ] as const;
 export const SIGNER_MUTANTS = [...SIGNER_CORE_MUTANTS, ...SIGNER_COORDINATOR_MUTANTS] as const;
 export type SignerMutant = "none" | (typeof SIGNER_MUTANTS)[number];
@@ -215,6 +217,13 @@ class ClaimAttempt {
         return "worker_gone";
       case "rollbackRequest":
         return "request_rolled_back";
+      case "genericWrite":
+        // Fault: the non-claim writer skips the durable consumed identity.
+        if (nonClaimWriteRefused(this.mutant !== "signer_generic_write_consumed" && this.consumed))
+          return "claim_owned";
+        if (this.tx !== "pending" && !this.consumed) return "generic_permitted";
+        this.tx = "failed";
+        return "generic_written";
       case "recoverById":
       case "directTx":
       case "typedData":

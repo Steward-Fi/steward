@@ -1,5 +1,5 @@
 import { approvalQueue, LockClass, noteRowLock, type OrderedTx, transactions } from "@stwd/db";
-import { CLAIM_CONSUMER } from "@stwd/vault/src/protected-claim-core";
+import { CLAIM_CONSUMER, nonClaimWriteRefused } from "@stwd/vault/src/protected-claim-core";
 import { and, eq, isNotNull, or } from "drizzle-orm";
 
 /** Stable refusal code for a non-claim writer that reached a claimed row. */
@@ -67,5 +67,8 @@ export async function lockRowForNonClaimWrite(
     .where(and(eq(transactions.id, txId), eq(transactions.agentId, agentId)))
     .for("update");
   if (!row) return { row: undefined, claimOwned: false };
-  return { row, claimOwned: await isConsumedProtectedProposal(tx, agentId, txId) };
+  return {
+    row,
+    claimOwned: nonClaimWriteRefused(await isConsumedProtectedProposal(tx, agentId, txId)),
+  };
 }

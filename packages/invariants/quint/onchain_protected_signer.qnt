@@ -27,6 +27,8 @@ module onchain_protected_signer {
   var calls: int
   var priorCalls: int
   var priorPrepared: int
+  // Linked transaction status before the last event (non-claim writer check).
+  var priorTx: str
   var sealedVotes: List[Vote]
   var unknownCalls: int
   // Action inputs (also present on deterministic witness ITFs without MBT metadata).
@@ -47,7 +49,7 @@ module onchain_protected_signer {
       votes: if (legacy) [ballot(2, 1), ballot(3, 1)]
         else if (stale and m == 3) [ballot(3, 1), ballot(3, 1), ballot(0, 2)]
         else if (stale) [ballot(3, 2)] else [], consumed: false },
-    permit' = -1, prepared' = -1, inFlight' = -1, claims' = 0, uses' = 0, calls' = 0, priorCalls' = 0, priorPrepared' = -1,
+    permit' = -1, prepared' = -1, inFlight' = -1, claims' = 0, uses' = 0, calls' = 0, priorCalls' = 0, priorPrepared' = -1, priorTx' = "pending",
     sealedVotes' = [], unknownCalls' = -1, event' = cmd("init", -1, 0),
   }
   action start(m: int, chain: int, admin: int, separated: bool, legacy: bool): bool =
@@ -85,7 +87,7 @@ module onchain_protected_signer {
     val won = result == "claimed" or result == "committed_without_ack"
     val valid = won or result == "below_threshold"
     all {
-      priorCalls' = calls, priorPrepared' = prepared, maker' = maker, verdict' = result,
+      priorCalls' = calls, priorPrepared' = prepared, priorTx' = row.tx, maker' = maker, verdict' = result,
       row' = if (won) { ...row, votes: votes, queue: "approved", consumed: true }
         else if (valid) { ...row, votes: votes } else row,
       claims' = if (won) claims + 1 else claims,
@@ -108,9 +110,17 @@ module onchain_protected_signer {
       and (permit == -1 or permit == actor) and (inFlight == -1 or inFlight == actor)
     val success = live and calls == 1 and op == "success" and (inFlight == -1 or inFlight == actor)
     val expire = not(row.consumed) and row.tx == "pending" and row.queue == "pending" and op == "expire"
+    // A writer outside the claim family (generic lifecycle, replacement). It
+    // takes the linked row lock and re-reads the durable consumed identity, so
+    // it linearizes wholly before the claim or is refused after it. Only its
+    // write to a still-pending proposal is modeled; the later lifecycle of an
+    // ordinary (never consumed) row is outside this model.
+    val generic = op == "genericWrite"
+    val foreign = generic and not(row.consumed) and row.tx == "pending"
     all {
-      priorCalls' = calls, priorPrepared' = prepared, maker' = maker,
-      verdict' = if (take) "taken" else if (send) "dispatched" else if (refuse) "failed"
+      priorCalls' = calls, priorPrepared' = prepared, priorTx' = row.tx, maker' = maker,
+      verdict' = if (generic and row.consumed) "claim_owned" else if (foreign) "generic_written"
+        else if (generic) "generic_permitted" else if (take) "taken" else if (send) "dispatched" else if (refuse) "failed"
         else if (success) "signed" else if (unknown) "outcome_unknown" else if (expire) "expired"
         else if (crash) "worker_gone" else if (op == "rollbackRequest") "request_rolled_back"
         else if (op == "expire") "expiry_denied" else if (op == "take") "permit_denied"
@@ -118,7 +128,7 @@ module onchain_protected_signer {
         else if (Set("success", "unknown").contains(op)) "completion_denied" else "direct_denied",
       row' = if (unknown) { ...row, tx: "outcome_unknown" }
         else if (success) { ...row, tx: "signed" }
-        else if (refuse) { ...row, tx: "failed" }
+        else if (refuse or foreign) { ...row, tx: "failed" }
         else if (expire) { ...row, tx: "rejected", queue: "expired" } else row,
       // An owner can surrender its own handle; reconciliation cannot revoke another worker.
       permit' = if (take or ((unknown or crash) and permit == actor)) -1 else permit,
@@ -133,7 +143,7 @@ module onchain_protected_signer {
   action step = {
     nondet actor = 0.to(9).oneOf()
     nondet digest = Set(1, 2).oneOf()
-    nondet op = Set("take", "dispatch", "refuse", "unknown", "success", "expire", "directTx", "typedData", "message", "recoverById", "changedBinding", "crash", "rollbackRequest").oneOf()
+    nondet op = Set("take", "dispatch", "refuse", "unknown", "success", "expire", "directTx", "typedData", "message", "recoverById", "changedBinding", "crash", "rollbackRequest", "genericWrite").oneOf()
     any {
       vote("vote", actor, digest), vote("abortVote", actor, digest), vote("changedPayload", actor, digest),
       vote("foreignTenant", actor, digest), vote("lostAck", actor, digest), effect(op, actor),
@@ -153,9 +163,13 @@ module onchain_protected_signer {
   val durableBoundary = not(cfg.separated) implies (claims == 0 and calls == 0)
   val expiryExcludesClaim = row.queue == "expired" implies (row.tx == "rejected" and not(row.consumed))
   val refusalBeforeDispatch = row.tx == "failed" implies calls == 0
+  // A consumed claim has one family of writers: a non-claim writer changes nothing.
+  val nonClaimWriterInert = (event.op == "genericWrite" and row.consumed) implies
+    (verdict == "claim_owned" and row.tx == priorTx)
   val signedAfterDispatch = row.tx == "signed" implies calls == 1
   val inv = expiryExcludesClaim and refusalBeforeDispatch and signedAfterDispatch and
-    soleWinner and spentQuorum and authorizedDispatch and noDirectSigning and unknownTerminal and durableBoundary
+    soleWinner and spentQuorum and authorizedDispatch and noDirectSigning and unknownTerminal and durableBoundary and
+    nonClaimWriterInert
 
   action fresh = start(2, 1, 11, true, false)
   action first = vote("vote", 2, 1)
@@ -205,6 +219,17 @@ module onchain_protected_signer {
     .expect(binding(row.votes).size() == 2 and row.queue == "approved" and not(row.consumed) and calls == 0 and inv)
   run embeddedRejectTest = start(2, 1, 11, false, false).then(first).then(decide).then(effect("directTx", 4))
     .expect(row.votes == [ballot(1, 1)] and permit == -1 and calls == 0 and inv)
+  run genericWriterClaimOwnedRejectTest = fresh.then(first).then(decide).then(effect("genericWrite", 6))
+    .expect(verdict == "claim_owned" and row.tx == "pending" and row.consumed and permit == 4 and inv)
+    .then(effect("take", 4)).then(effect("dispatch", 4)).then(effect("unknown", 4)).then(effect("genericWrite", 6))
+    .expect(verdict == "claim_owned" and row.tx == "outcome_unknown" and calls == 1 and inv)
+  run genericWriterSignedRejectTest = fresh.then(first).then(decide).then(effect("take", 4)).then(effect("dispatch", 4))
+    .then(effect("success", 4)).then(effect("genericWrite", 6))
+    .expect(verdict == "claim_owned" and row.tx == "signed" and inv)
+  run genericWriterFirstReachableTest = fresh.then(first).then(effect("genericWrite", 6))
+    .expect(verdict == "generic_written" and row.tx == "failed" and not(row.consumed) and inv)
+    .then(decide).expect(verdict == "closed" and not(row.consumed) and claims == 0 and permit == -1 and inv)
+    .then(effect("genericWrite", 6)).expect(verdict == "generic_permitted" and row.tx == "failed" and inv)
   run pinRejectTest = start(1, 2, 11, true, false).then(decide).expect(row.votes == [] and inv)
   run staleVotesReachableTest = beginRow(2, 1, 11, true, false, true, 0).then(first)
     .expect(row.votes.length() == 2 and not(row.consumed) and inv).then(decide)

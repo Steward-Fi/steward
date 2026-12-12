@@ -45,6 +45,12 @@ export function canRecordClaimOutcome(
 ): boolean {
   return consumed && txStatus === "pending" && !otherWorker;
 }
+/** A consumed protected claim has one family of writers. Every writer
+ * outside it (generic lifecycle, replacement) asks this after locking the
+ * linked row and re-reading the durable consumed identity. */
+export function nonClaimWriteRefused(consumedProtectedProposal: boolean): boolean {
+  return consumedProtectedProposal;
+}
 export function custodySnapshotAuthorized(
   protectedRow: boolean,
   generation: number,
