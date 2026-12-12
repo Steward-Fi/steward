@@ -829,6 +829,85 @@ describe("request-scoped database context", () => {
     });
   });
 
+  test("a retained writable non-configurable guarded member is revoked with the request lease", async () => {
+    // getOwnPropertyDescriptor reports a guarded substitute for a writable
+    // non-configurable data slot (a function's `prototype`, Array `length`).
+    // Retaining that substitute, or the descriptor carrying it, must not
+    // outlive the request lease.
+    const rawClient = { end: () => "raw-client" };
+    function Legacy(this: { kind: string }) {
+      this.kind = "legacy";
+    }
+    (Legacy.prototype as { client?: unknown }).client = rawClient;
+    const source = {
+      legacy: new (Legacy as unknown as new () => { kind: string })(),
+      rows: () => [1, 2, 3],
+    };
+    Object.defineProperty(source, "pinnedWritableClient", {
+      value: rawClient,
+      configurable: false,
+      writable: true,
+    });
+    Object.defineProperty(source, "pinnedWritableCallable", {
+      value: () => rawClient,
+      configurable: false,
+      writable: true,
+    });
+    const requestDb = source as unknown as ReturnType<typeof getDb>;
+    type Retained = {
+      prototype: { client: { end(): string } };
+      prototypeDescriptor: PropertyDescriptor;
+      rows: number[];
+      lengthDescriptor: PropertyDescriptor;
+      writableClient: { end(): string };
+      writableCallable: () => unknown;
+    };
+    let retained!: Retained;
+    await withRequestDatabase(requestDb, async () => {
+      const db = getDb() as unknown as typeof source & Record<string, unknown>;
+      const legacyConstructor = db.legacy.constructor as unknown as typeof Legacy;
+      const prototypeDescriptor = Object.getOwnPropertyDescriptor(legacyConstructor, "prototype")!;
+      expect(prototypeDescriptor.configurable).toBe(false);
+      expect(prototypeDescriptor.writable).toBe(true);
+      expect(prototypeDescriptor.value).not.toBe(Legacy.prototype);
+      const rows = db.rows();
+      const lengthDescriptor = Object.getOwnPropertyDescriptor(rows, "length")!;
+      expect(lengthDescriptor.configurable).toBe(false);
+      expect(lengthDescriptor.value).toBe(3);
+      const clientDescriptor = Object.getOwnPropertyDescriptor(db, "pinnedWritableClient")!;
+      const callableDescriptor = Object.getOwnPropertyDescriptor(db, "pinnedWritableCallable")!;
+      expect(clientDescriptor.configurable).toBe(false);
+      expect(clientDescriptor.value).not.toBe(rawClient);
+      expect((clientDescriptor.value as { end(): string }).end()).toBe("raw-client");
+      retained = {
+        prototype: legacyConstructor.prototype as Retained["prototype"],
+        prototypeDescriptor,
+        rows,
+        lengthDescriptor,
+        writableClient: clientDescriptor.value,
+        writableCallable: callableDescriptor.value,
+      };
+      expect(retained.prototype.client.end()).toBe("raw-client");
+    });
+
+    const closed = "REQUEST_DATABASE_CONTEXT_CLOSED";
+    // Reflection and invocation through every retained member fail closed.
+    expect(() => retained.prototype.client).toThrow(closed);
+    expect(() => Object.getPrototypeOf(retained.prototype)).toThrow(closed);
+    expect(() => Object.keys(retained.prototype)).toThrow(closed);
+    expect(() => Object.getOwnPropertyDescriptor(retained.prototype, "client")).toThrow(closed);
+    const descriptorValue = retained.prototypeDescriptor.value as Retained["prototype"];
+    expect(() => descriptorValue.client).toThrow(closed);
+    expect(() => Reflect.ownKeys(descriptorValue)).toThrow(closed);
+    expect(() => retained.rows.length).toThrow(closed);
+    expect(() => Object.getOwnPropertyDescriptor(retained.rows, "length")).toThrow(closed);
+    // The descriptor captured during the lease carries only the primitive.
+    expect(retained.lengthDescriptor.value).toBe(3);
+    expect(() => retained.writableClient.end()).toThrow(closed);
+    expect(() => Object.keys(retained.writableClient)).toThrow(closed);
+    expect(() => retained.writableCallable()).toThrow(closed);
+  });
+
   test("drains registered detached work before revoking its database capability", async () => {
     const requestDb = { marker: "request" } as unknown as ReturnType<typeof getDb>;
     const release = deferred();
