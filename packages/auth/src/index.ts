@@ -31,6 +31,7 @@ export * from "./siwe-guard";
 export * from "./sms-provider";
 export * from "./store-backends";
 export * from "./telegram";
+export * from "./tenant-switch";
 export * from "./token-store";
 export * from "./totp";
 export * from "./types";

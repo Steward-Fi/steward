@@ -1,13 +1,8 @@
-# Open model drift at 42c535d0
+# Open model drift at 9dddb4f3
 
 The following models still have their old freshness headers intentionally. Passing
 Quint simulations or replaying the existing adapters does not resolve these differences.
 
-- **Tenant switch:** `packages/api/src/routes/auth.ts` checks recent MFA and the
-  destination login policy before cross-tenant refresh rotation, then strips
-  tenant-scoped claims. The model uses the same `stepUp` bit for admission and
-  for authority after the switch. Separate admission evidence, destination
-  claims and token generations before certifying the passkey and reuse witnesses.
 - **Protected signing:** `packages/vault/src/protected-signer.ts` checks officer
   eligibility and each vote's digest against the current configuration, with a
   configured threshold and pinned admin per chain. A proposer read-back followed
@@ -45,24 +40,103 @@ covered files have no diff in that range. `last_checked_sha` moves from
 42c535d0 to 4134f2e1. `onchain_protected_signer` is not bumped: its remodel is
 slice 3, and it stays listed as known drift.
 
-## Interpreting the checker in a shallow checkout
+## Tenant switch re-verification at ee73954d
 
-The seven remaining file-level warnings here are not seven source changes.
-Three name shallow boundary `5d5f5349`: `auth/src/session.ts`,
-`trade-sessions/src/index.ts` and `vault/src/local-evm-broadcast.ts` have
-identical contents at the old and new review points. The remaining four
-warnings still span all three models listed above.
+After rebasing onto `2eb34e09`, all six covered files were compared with
+the previously reviewed tree at `079dff4a`. They are byte-identical at
+`ee73954d`, the corresponding commit in the rebased history.
+
+Reviewed `9dddb4f3..ee73954d` for every covered file, including `user.ts`
+(new coverage; also compared with `9172115c`). A = outside the protocol,
+B = modeled behavior. The implementation is `ed59e00e`; `ee73954d` adds
+first-factor replay without changing any covered source.
+
+| Covered file | Class | Evidence and scope at ee73954d |
+| --- | --- | --- |
+| `packages/api/src/routes/user.ts` | B | `user.ts:1134-1138,1956-1972,7150-7226`: personal exchange requires own recent MFA and destination membership. It now applies the refresh login policy, using account email, not an optional JWT field. Destination SAML trust is read before entering the personal transaction and bound to the requested tenant. Refusals precede claim stripping and minting. The destination JWT inherits no source client or step-up and cannot renew the source expiry. Unlike refresh, exchange does not spend a generation. No S2 lock or ordered-audit changes. |
+| `packages/api/src/routes/auth.ts` | B | `auth.ts:1047-1089,1134,1256,4906-4909` share the destination decision and SAML issuer lookup. Refresh retains its original ordering. Direct methods are replayed; account email, SSO domains, issuer trust and transaction boundaries are route concerns, not simulated database reads. |
+| `packages/auth/src/tenant-switch.ts` | B | `tenant-switch.ts:22-23,70-86,231-235` share the age limit and strip all three client spellings read at `user.ts:1256` before rebinding the destination. |
+| `packages/auth/src/session.ts`, `packages/auth/src/jwt.ts`, `packages/auth/src/store-backends.ts` | A | No diff from `9dddb4f3`. |
+
+`personalSwitchTest` and `personalSwitchRejectTest` distinguish a non-consuming
+exchange from rotation. Replay calls the shared decision and stripping helpers,
+not HTTP. Mounted regressions in `user-tenant-admin-users.test.ts:332-433`
+cover missing trust, a trusted SAML issuer and destination rebinding.
+`revokedLineageTest` checks the live tenant disappears on reuse; `tenant`
+remains history. A focused subset of `step` exercises enrollment after rotation.
+The replay probes the production guard with no durable factor on each live
+snapshot, separately from the existing-factor subject and simulated grant rows.
+
+Auth mutants are adapter-side substitutions for a guard or store operation,
+not edits to the production module. The clean run calls the real helpers;
+mutant runs must diverge from the same ITF expectations.
+
+## Tenant switch re-verification at 9dddb4f3
+
+Reviewed both the develop pin (`0c85efa0..9172115c`) and the draft pin
+(`572bef54..2f331165`), then the extraction through `9dddb4f3`. The draft pin
+precedes the enrollment guard change and is not an ancestor after rebase.
+The rebased history also reports `f1442a03` for both route and policy. The
+only net change from the draft pin to `9dddb4f3` in the five covered files
+is the enrollment check and its move into the shared policy. Line numbers
+below refer to `9dddb4f3`. A = outside this protocol, B = modeled behavior.
+
+| Covered file | Class | Evidence and scope |
+| --- | --- | --- |
+| `packages/api/src/routes/auth.ts` | B | `c82b87c4` and #976: `auth.ts:1033-1089,1130-1145,1213-1275,8835` refuse non-members, missing or stale own MFA, unverifiable provenance and disabled destination methods before rotation. A switch clears source bindings and both proof timestamps. `auth.ts:3765-3770,3819,7799-7817,8245-8266,8503-8508` carry login provenance and distinguish sign-in from MFA. |
+| `packages/api/src/routes/auth.ts` | B | First enrollment (`auth.ts:1739-1827,8991-9142,9207-9419`) consumes one grant for a new or eligible bare account at the fixed RP. For a subject with a durable factor, `auth.ts:3384-3389,9142,9284` now delegate to the same own-claim guard exercised in replay. Locks, credential conflicts, and grant issuance are not simulated. |
+| `packages/api/src/routes/auth.ts` | A | `eb277107` exports existing helpers (`auth.ts:195,905`) and scopes audit writes to the verified subject or pre-auth fallback (`auth.ts:3006,6329-6365,7349,7650-7668,7933-7949,8102-8119,8584-8667,8720-8764,8904-8966,10337-10558`). No change to membership, proof, consumption or destination claims. Audit and webhook method reads (`auth.ts:3034,3882,7820,8269`) do not grant authority. |
+| `packages/api/src/routes/auth.ts` | A | `949f55de` and `c82b87c4`: callback validation, origin selection and caching (`auth.ts:2353-2657,9746`), durable store initialization and test seeding (`auth.ts:1420-1692,1844-1950`) are outside an initialized lineage. Provider discovery, upstream login and domain SSO (`auth.ts:755-772,1058-1089,1354-1380,3334-3340,4301,4474,5261-5270,11656`) are outside the direct-method fixture. |
+| `packages/auth/src/tenant-switch.ts` | B | #976: `tenant-switch.ts:4-85,109-151,163-171,195-277` check finite, nonfuture own timestamps, strip scoped claims and resolve recognized methods without prototype lookup. Provider-specific branches (`tenant-switch.ts:154,173-183,245-265`) are route/unit-tested, not modeled. |
+| `packages/auth/src/session.ts`, `packages/auth/src/store-backends.ts` | A | Empty diffs from both pins. Retain the original session coverage and the draft's live store coverage. |
+| `packages/auth/src/jwt.ts` | A | `ea842a3e` adds previous public identity keys and JWKS handling (`jwt.ts:82-101,421-552,694-725`), not the assertion signer or verifier (`jwt.ts:731,778`). Empty diff since the draft pin. |
+
+`passkeyEnrollmentTest` shows a fresh passkey can authorize enrollment but
+not a tenant switch, and that neither stale nor stripped evidence suffices.
+`enrollmentRejectTest` denies an absent method despite a fresh timestamp.
+The adapter supplies inherited fields locally and exercises the production
+`sessionHasRecentFactorEnrollmentStepUp` function. Separate mutants accept
+inherited MFA, passkey method or enrollment time. Both session and grant
+enrollment must be reached in clean replay.
+
+
+The remodeled refresh lineage checks destination membership, recent source MFA,
+the session's login provenance and the destination's direct login-method policy
+before consuming a generation. Provenance is explicit model state: a verified
+`email` or `passkey` claim, a missing claim, or an `Object.prototype` member name
+(`constructor`). The admission timestamp remains a historical fact, not a
+destination MFA claim. The witnesses distinguish denial without rotation, reuse
+of a spent token, new destination step-up, first-passkey enrollment by
+verified-email grant, and refusal of missing or prototype-named provenance with
+fresh MFA, membership and an email-enabled destination
+(`missingProvenanceTest`, `inheritedProvenanceTest`).
+
+Replay uses the production JWT issuer verifier, freshness check,
+`evaluateTenantSwitchLoginPolicy` (provenance resolution and direct-method
+policy, the helper the refresh route calls), tenant claim stripping, and
+in-memory store operations. `provenance_unverified` is a required clean-replay
+outcome, and the `auth_prototype_provenance_lookup` mutant reinstates the old
+plain-object lookup to prove the replay detects it. Membership, refresh
+transaction ordering and passkey rows are modeled, not HTTP or SQL integration
+tests. The direct-method policy fixture does not exercise provider allowlists, SSO
+domains, WebAuthn ceremonies, or concurrent database locks.
+
+Reuse after a cross-tenant switch is simulated in the adapter. Production stores
+the source tenant on the spent marker and relies on user-wide revocation to kill
+the destination successor; that route wiring is covered by the regression in
+`packages/api/src/__tests__/auth-refresh-tenant-switch.test.ts`, not by replay.
 
 ## Re-verification at 20cc840e (2026-12-11)
 
-Each covered file was diffed `0c85efa0..20cc840e`. No header was bumped: all
-three models still carry the deep divergence above, so a bump would certify a
+Each covered file was diffed `0c85efa0..20cc840e`. No header was bumped at that point: all
+three models then carried the deep divergence above (historical; the
+tenant-switch model was since remodeled, see the 9dddb4f3 section), so a bump would certify a
 model that does not match the code. Classification: (A) no change relevant to
 the model, (B) real divergence.
 
 | Model | Covered file | Class | Evidence at 20cc840e |
 | --- | --- | --- | --- |
-| auth_session_tenant_switch | `packages/api/src/routes/auth.ts` (eb277107, 949f55de, c82b87c4) | B | Cross-tenant refresh checks recent MFA with a 5 minute window (`auth.ts:1050`, `auth.ts:1355`) and the destination login policy (`auth.ts:1113`, `auth.ts:1365`), then strips tenant-scoped claims (`auth.ts:1066`, `auth.ts:1382`). In the model, `switchTenant` reuses the same `stepUp` bit for admission and keeps it after the switch (`auth_session_tenant_switch.qnt:86-94`). |
+| auth_session_tenant_switch | `packages/api/src/routes/auth.ts` (eb277107, 949f55de, c82b87c4) | B | Cross-tenant refresh checks recent MFA with a 5 minute window (`auth.ts:1050`, `auth.ts:1355`) and the destination login policy (`auth.ts:1113`, `auth.ts:1365`), then strips tenant-scoped claims (`auth.ts:1066`, `auth.ts:1382`). In the model, `switchTenant` reuses the same `stepUp` bit for admission and keeps it after the switch (`auth_session_tenant_switch.qnt:86-94`). Superseded by the remodel at 9dddb4f3. |
 | auth_session_tenant_switch | `packages/auth/src/session.ts` (5d5f5349) | A | `git diff 0c85efa0 20cc840e` is empty. Shallow-boundary artifact. |
 | onchain_protected_signer | `packages/vault/src/governed-vault.ts` (497320a6 and others) | B | New governed signing surfaces `wallet.sign_typed_data` and `wallet.sign_message` with their own payload digests (`governed-vault.ts:21`, `governed-vault.ts:220`, `governed-vault.ts:226`). The model has one transaction path and a single `directSign` denial (`onchain_protected_signer.qnt:177`). |
 | onchain_protected_signer | `packages/vault/src/local-evm-broadcast.ts` (5d5f5349) | A | Empty diff. Shallow-boundary artifact. |
@@ -70,8 +144,8 @@ the model, (B) real divergence.
 | trading_session_policy | `packages/trade-sessions/src/index.ts` (5d5f5349) | A | Empty diff. Shallow-boundary artifact. `reserveSpend` (`index.ts:476`) and `withActiveSubmissionFence` (`index.ts:502`) match the "Trade settlement" note above. |
 | trading_session_policy | `packages/policy-engine/src/evaluators.ts` (e0525dab, 44da9910, 5d5f5349) | A for this diff (model still blocked) | The spending limit now prices Solana per-mint rolling day and week history (`evaluators.ts:775`, `evaluators.ts:811`), and there is an ERC-20 approval guard (`evaluators.ts:1365`). The model's single `DAILY_CAP` over `reserved` (`trading_session_policy.qnt:19`, `trading_session_policy.qnt:52`) abstracts USD pricing, so this alone is not a new model divergence. The model is still blocked by the settlement gap: `settle` releases every pending order after revoke (`trading_session_policy.qnt:72-88`), but `plugin-trading/src/routes/trade.ts:1663` audits a submission observed after revoke, and `trade.ts:2754-2766` keeps the spend reservation when the venue outcome is unknown. `trade.ts` is not in this model's `covered_files`, so the checker would accept a bump; the pin is held by review until the settlement remodel adds `trade.ts` to coverage. |
 
-Status: all three models are BLOCKED on the remodels listed under "Open model
-drift". Each `last_checked_sha` stays at `0c85efa0` until its remodel lands.
+At that historical baseline all three models were blocked on the remodels listed under "Open model
+drift". Each `last_checked_sha` stayed at `0c85efa0` until its remodel lands.
 
 ### Formal gate baseline (`bun run scripts/gate.ts --strict-tools --no-cache`)
 

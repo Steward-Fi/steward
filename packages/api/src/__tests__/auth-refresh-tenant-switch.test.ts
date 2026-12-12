@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bu
 import { randomUUID } from "node:crypto";
 import { generateTotp, hashSha256Hex } from "@stwd/auth";
 import {
+  auditEvents,
   closeDb,
   getDb,
   refreshTokens,
@@ -13,7 +14,7 @@ import {
   userTenants,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 
 process.env.NODE_ENV = "test";
 process.env.STEWARD_MASTER_PASSWORD ??= "refresh-tenant-switch-master-password";
@@ -241,6 +242,104 @@ describe("POST /auth/refresh cross-tenant switch", () => {
       code: "login_method_not_allowed",
     });
     await expectTokenUnspent(unknown);
+  });
+
+  it("fails closed on empty and prototype-inherited authMethod claims", async () => {
+    // A plain-object lookup would resolve these names through Object.prototype.
+    for (const authMethod of ["constructor", "toString", "__proto__", "hasOwnProperty", ""]) {
+      const s = await seed("protomethod", {
+        authMethod,
+        mfaVerifiedAt: Date.now(),
+        mfaMethod: "totp",
+      });
+      await getDb()
+        .insert(tenantConfigs)
+        .values({ tenantId: s.targetTenantId, authAbuseConfig: { loginMethods: { email: true } } });
+      const res = await refresh(s.rawRefreshToken, s.targetTenantId);
+      expect({ authMethod, status: res.status }).toEqual({ authMethod, status: 403 });
+      expect(await res.json()).toMatchObject({
+        ok: false,
+        code: "login_method_not_allowed",
+        error: "Session authentication method cannot be verified for tenant switching",
+      });
+      await expectTokenUnspent(s);
+    }
+  });
+
+  it("revokes the destination successor when the spent source token is replayed", async () => {
+    const now = Date.now();
+    const s = await seed("crossreuse", {
+      authMethod: "email",
+      mfaVerifiedAt: now,
+      mfaMethod: "totp",
+      factorEnrollmentVerifiedAt: now,
+    });
+
+    // 1. Switch A -> B. The successor row belongs to the destination tenant.
+    const switched = await refresh(s.rawRefreshToken, s.targetTenantId);
+    expect(switched.status).toBe(200);
+    const { refreshToken: successor } = (await switched.json()) as { refreshToken: string };
+    const afterSwitch = await liveRefreshRows(s.userId);
+    expect(afterSwitch).toHaveLength(1);
+    expect(afterSwitch[0]).toMatchObject({
+      tenantId: s.targetTenantId,
+      tokenHash: hashSha256Hex(successor),
+    });
+
+    // Seed an independent same-user refresh row in a third tenant C so user-wide
+    // revocation is proven independently of the B successor row.
+    const db = getDb();
+    const thirdTenantId = `rts-third-${randomUUID().slice(0, 8)}`;
+    const thirdRefreshToken = `refresh-third-${randomUUID()}`;
+    await db
+      .insert(tenants)
+      .values({ id: thirdTenantId, name: thirdTenantId, apiKeyHash: `hash-${thirdTenantId}` });
+    await db
+      .insert(userTenants)
+      .values({ userId: s.userId, tenantId: thirdTenantId, role: "member" });
+    await db.insert(refreshTokens).values({
+      id: randomUUID(),
+      userId: s.userId,
+      tenantId: thirdTenantId,
+      tokenHash: hashSha256Hex(thirdRefreshToken),
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+    });
+    expect(await liveRefreshRows(s.userId)).toHaveLength(2);
+
+    // 2. Replay the spent source token. Its spent marker names tenant A, so a
+    // tenant-scoped delete alone would miss B and C; the route must revoke user-wide.
+    const replay = await refresh(s.rawRefreshToken);
+    expect(replay.status).toBe(401);
+    expect(await replay.json()).toMatchObject({
+      ok: false,
+      error: "Refresh token reuse detected. Please sign in again.",
+    });
+    expect(await liveRefreshRows(s.userId)).toHaveLength(0);
+
+    // Confirm the reuse audit event attributes the spent marker to source tenant A.
+    const reuseAudit = await db
+      .select({ tenantId: auditEvents.tenantId, action: auditEvents.action })
+      .from(auditEvents)
+      .where(
+        and(
+          eq(auditEvents.actorId, s.userId),
+          eq(auditEvents.action, "auth.refresh.reuse_detected"),
+        ),
+      );
+    expect(reuseAudit).toHaveLength(1);
+    expect(reuseAudit[0]?.tenantId).toBe(s.sourceTenantId);
+
+    // 3. Both the B destination successor and the C sibling row are dead.
+    for (const [token, tenantId] of [
+      [successor, undefined],
+      [successor, s.targetTenantId],
+      [successor, s.sourceTenantId],
+      [thirdRefreshToken, thirdTenantId],
+    ] as const) {
+      const res = await refresh(token, tenantId);
+      expect({ tenantId, status: res.status }).toEqual({ tenantId, status: 401 });
+    }
+    expect(await liveRefreshRows(s.userId)).toHaveLength(0);
   });
 
   it("carries original OAuth provenance through real TOTP step-up and enforces target OAuth policy", async () => {

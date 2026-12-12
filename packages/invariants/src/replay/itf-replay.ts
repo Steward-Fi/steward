@@ -5,6 +5,7 @@
  * records the action taken and every nondeterministic pick per state) and
  * replays every concrete step against real Steward workspace code:
  *
+ * - `auth_session_tenant_switch.qnt` -> `@stwd/auth` (JWT, claims, policy, memory store)
  * - `policy_approval_lifecycle.qnt`  -> `@stwd/policy-engine` (`PolicyEngine`)
  * - `trading_session_policy.qnt`     -> `@stwd/trade-sessions` (`checkOrderAllowed`)
  * - `credential_proxy_capability.qnt` -> `@stwd/proxy` + `@stwd/plugin-capabilities` (in-memory PGLite)
@@ -19,6 +20,7 @@
  *
  * The gate's `itf-mutant` target inverts the exit code: the mutant run must FAIL.
  */
+import { AUTH_MUTANTS, type AuthMutant, replayAuth } from "./auth-session-tenant-switch-adapter";
 import {
   CREDENTIAL_PROXY_MUTANTS,
   type CredentialProxyMutant,
@@ -32,19 +34,21 @@ import {
   type TradingMutant,
 } from "./trading-session-adapter";
 
-export type ReplayMutant = PolicyMutant | TradingMutant | CredentialProxyMutant;
+export type ReplayMutant = PolicyMutant | TradingMutant | CredentialProxyMutant | AuthMutant;
 
 export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...POLICY_MUTANTS,
   ...TRADING_MUTANTS,
   ...CREDENTIAL_PROXY_MUTANTS,
+  ...AUTH_MUTANTS,
 ];
 
 export interface ReplaySummary {
   readonly protocol:
     | "policy_approval_lifecycle"
     | "trading_session_policy"
-    | "credential_proxy_capability";
+    | "credential_proxy_capability"
+    | "auth_session_tenant_switch";
   readonly seed: string;
   readonly traces: number;
   readonly stepsReplayed: number;
@@ -83,6 +87,26 @@ const REQUIRED_TRADING_OUTCOMES = [
   "settle:filled",
   "settle:released",
 ];
+const REQUIRED_AUTH_OUTCOMES = [
+  "verified",
+  "factor_denied",
+  "rotated",
+  "switched",
+  "invalid",
+  "reuse",
+  "step_up_required",
+  "login_method_not_allowed",
+  // Fresh MFA and a member destination, but missing or prototype-named provenance.
+  "provenance_unverified",
+  "not_member",
+  "enrolled",
+  "personal_issued",
+  "personal_unverified",
+  "personal_disabled",
+  "session_enrolled",
+  "enrollment_denied",
+  "already_registered",
+];
 const REQUIRED_CREDENTIAL_PROXY_OUTCOMES = [
   "invoke:signature_rejected",
   "invoke:grant_rejected",
@@ -93,6 +117,7 @@ const REQUIRED_CREDENTIAL_PROXY_OUTCOMES = [
 ];
 
 interface TraceCorpus {
+  readonly auth: readonly ItfTrace[];
   readonly policy: readonly ItfTrace[];
   readonly trading: readonly ItfTrace[];
   readonly credentialProxy: readonly ItfTrace[];
@@ -105,6 +130,21 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
   const tradingTraces = opts.tradingTraces ?? 600;
   const credentialProxyTraces = opts.credentialProxyTraces ?? 40;
   return {
+    auth: [
+      ...generateMbtTraces({
+        spec: "auth_session_tenant_switch.qnt",
+        seed,
+        traces: 200,
+        maxSteps,
+      }),
+      ...generateMbtTraces({
+        spec: "auth_session_tenant_switch.qnt",
+        seed,
+        traces: 64,
+        maxSteps: 9,
+        step: "enrollmentStep",
+      }),
+    ],
     policy: generateMbtTraces({
       spec: "policy_approval_lifecycle.qnt",
       seed,
@@ -146,6 +186,10 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
       }),
     ],
   };
+}
+
+function isAuthMutant(m: ReplayMutant): m is AuthMutant | "none" {
+  return m === "none" || (AUTH_MUTANTS as readonly string[]).includes(m);
 }
 
 function isPolicyMutant(m: ReplayMutant): m is PolicyMutant {
@@ -217,6 +261,19 @@ export async function replayCorpus(
       protocol: "credential_proxy_capability",
       seed,
       traces: corpus.credentialProxy.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
+  if (isAuthMutant(mutant)) {
+    const res = await replayAuth(corpus.auth, mutant);
+    if (mutant === "none")
+      assertCoverage("auth_session_tenant_switch", res.outcomes, REQUIRED_AUTH_OUTCOMES);
+    summaries.push({
+      protocol: "auth_session_tenant_switch",
+      seed,
+      traces: corpus.auth.length,
       stepsReplayed: res.steps,
       mutant,
       outcomes: res.outcomes,

@@ -232,16 +232,26 @@ describe("auth and audit hardening", () => {
     expect(authSource).toContain("const existingDurableFactor = await hasAnyDurableFactor");
     expect(authSource).toContain("factorEnrollmentVerifiedAt");
 
-    const factorStepUpStart = authSource.indexOf("function sessionHasRecentFactorEnrollmentStepUp");
-    const factorStepUpSource = authSource.slice(
+    expect(authSource).toContain(
+      "sessionHasRecentFactorEnrollmentStepUp(session.payload, existingDurableFactor)",
+    );
+    const policy = readFileSync(
+      join(apiRoot, "..", "..", "auth", "src", "tenant-switch.ts"),
+      "utf8",
+    );
+    const factorStepUpStart = policy.indexOf("function sessionHasRecentFactorEnrollmentStepUp");
+    expect(factorStepUpStart).toBeGreaterThanOrEqual(0);
+    const factorStepUpSource = policy.slice(
       factorStepUpStart,
-      authSource.indexOf("async function requireRecentFactorEnrollmentStepUp", factorStepUpStart),
+      policy.indexOf("\n}", factorStepUpStart),
     );
     expect(factorStepUpSource).toContain("existingDurableFactor");
-    expect(factorStepUpSource).toContain("session.payload.factorEnrollmentVerifiedAt");
-    expect(factorStepUpSource).toContain("session.payload.mfaVerifiedAt");
-    expect(factorStepUpSource).toContain('session.payload.authMethod !== "passkey"');
+    expect(factorStepUpSource).toContain('Object.hasOwn(payload, "factorEnrollmentVerifiedAt")');
+    expect(factorStepUpSource).toContain("payload.factorEnrollmentVerifiedAt");
+    expect(factorStepUpSource).toContain("hasRecentOwnMfaStepUp(payload");
+    expect(factorStepUpSource).toContain('readOwnStringClaim(payload, "authMethod") !== "passkey"');
     expect(factorStepUpSource).not.toContain("session.payload.iat");
+    expect(factorStepUpSource).not.toContain("payload.iat");
 
     for (const route of [
       'auth.post("/mfa/totp/enroll"',

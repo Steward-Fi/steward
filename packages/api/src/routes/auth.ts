@@ -60,11 +60,15 @@ import {
   buildSamlAuthorizeUrl,
   ChallengeStore,
   createPublicInternetLookup,
+  type DirectLoginMethodName,
+  directLoginMethodDisabled,
   EmailAuth,
   type EmailAuthConfig,
   EmailDeliveryError,
   EmailDeliveryNotConfiguredError,
   evaluateSiwePolicy,
+  evaluateTenantSwitchLoginPolicy,
+  extractSessionProvenanceClaims,
   type FarcasterLoginPayload,
   findUnusedRecoveryCode,
   generateApiKey,
@@ -74,10 +78,12 @@ import {
   getIdentityJwtIssuer,
   getProviderConfig,
   hashSha256Hex,
+  hasRecentOwnMfaStepUp,
   IdentityJwtConfigurationError,
   InMemoryRecoveryCodeStore,
   isBuiltInProvider,
   isValidE164,
+  type LoginMethodName,
   type MagicLinkTemplateData,
   type ManagedSmsOtpProvider,
   MockEmailInbox,
@@ -90,8 +96,11 @@ import {
   otpTemplateValues,
   PasskeyAuth,
   PhoneAuth,
+  providerLoginMethodDisabled,
+  REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
   type RecoveryCodeStore,
   ResendProvider,
+  readOwnStringClaim,
   renderCustomTemplate,
   revocationStore,
   SmsChallengeInProgressError,
@@ -99,8 +108,10 @@ import {
   SmsVerificationNotAttemptedError,
   type StoreBackend,
   type StoredRecoveryCode,
+  sessionHasRecentFactorEnrollmentStepUp,
   signAccessToken,
   signIdentityJwtPayload,
+  stripTenantScopedSessionClaims,
   type TelegramLoginPayload,
   TokenStore,
   TwilioSmsProvider,
@@ -168,7 +179,6 @@ import {
   normalizeOidcProviders,
 } from "../services/oidc-provider-config";
 import { withPlatformAuthorityDatabase } from "../services/platform-authority-database";
-import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { socketPeerFromEnv } from "../services/runtime-gate";
 import { buildSamlServiceProviderUrls } from "../services/saml-sso-config";
 import { lockUserSession } from "../services/session-lock";
@@ -595,7 +605,6 @@ export const SMS_VERIFY_MAX_FAILED_ATTEMPTS = 5;
 const SMS_VERIFY_FAILED_ATTEMPT_TTL_MS = 10 * 60 * 1000;
 const TOTP_VERIFY_MAX_FAILED_ATTEMPTS = 5;
 const TOTP_VERIFY_FAILED_ATTEMPT_TTL_MS = 10 * 60 * 1000;
-const FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS = 5 * 60 * 1000;
 
 function smsVerifyAttemptKey(phone: string, purpose: string): string {
   return `sms-verify-attempts:${hashSha256Hex(`${purpose}:${phone}`)}`;
@@ -735,23 +744,6 @@ async function getTenantAppClientLoginMethods(
   return (row?.login_methods as TenantAuthAbuseConfig["loginMethods"] | undefined) ?? undefined;
 }
 
-type LoginMethodName =
-  | "passkey"
-  | "email"
-  | "sms"
-  | "whatsapp"
-  | "totp"
-  | "siwe"
-  | "siws"
-  | "telegram"
-  | "farcaster"
-  | "oauth"
-  | "oidc";
-
-function loginMethodProviderKey(providerId: string | undefined): string {
-  return providerId?.trim().toLowerCase() ?? "";
-}
-
 async function requireTenantLoginMethodAllowed(
   c: Context,
   tenantId: string | undefined,
@@ -764,20 +756,19 @@ async function requireTenantLoginMethodAllowed(
     (await getTenantAppClientLoginMethods(tenantId, clientId)) ??
     (await getTenantAuthAbuseConfig(tenantId)).loginMethods;
   if (!loginMethods) return null;
-  if (method !== "oauth" && method !== "oidc" && loginMethods[method] === false) {
+  if (method !== "oauth" && method !== "oidc" && directLoginMethodDisabled(loginMethods, method)) {
     return c.json<ApiResponse>(
       { ok: false, error: `${method} login is disabled for this tenant` },
       403,
     );
   }
-  const normalizedProviderId = loginMethodProviderKey(providerId);
-  if (method === "oauth" && loginMethods.oauth?.[normalizedProviderId] === false) {
+  if (method === "oauth" && providerLoginMethodDisabled(loginMethods, "oauth", providerId)) {
     return c.json<ApiResponse>(
       { ok: false, error: "OAuth login is disabled for this tenant" },
       403,
     );
   }
-  if (method === "oidc" && loginMethods.oidc?.[normalizedProviderId] === false) {
+  if (method === "oidc" && providerLoginMethodDisabled(loginMethods, "oidc", providerId)) {
     return c.json<ApiResponse>({ ok: false, error: "OIDC login is disabled for this tenant" }, 403);
   }
   return null;
@@ -1046,63 +1037,6 @@ type RefreshRotationResult =
       error: string;
     };
 
-/** MFA step-up age accepted for a cross-tenant switch (matches /user/me/tenants/switch). */
-const REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS = 5 * 60_000;
-
-/**
- * Session claims that are scoped to the tenant where they were earned. They are
- * never carried into another tenant's token: MFA freshness must be re-proven
- * there, and tenant/app-client bindings belong to the source tenant.
- */
-const TENANT_SCOPED_SESSION_CLAIMS = [
-  "mfaVerifiedAt",
-  "mfaMethod",
-  "factorEnrollmentVerifiedAt",
-  "tenantId",
-  "activeTenantId",
-  "appClientId",
-] as const;
-
-function stripTenantScopedSessionClaims(claims: Record<string, unknown>): Record<string, unknown> {
-  const next = { ...claims };
-  for (const key of TENANT_SCOPED_SESSION_CLAIMS) delete next[key];
-  return next;
-}
-
-const SESSION_PROVENANCE_CLAIM_KEYS = [
-  "authMethod",
-  "oauthProvider",
-  "oidcProviderId",
-  "oidcIssuer",
-  "samlIdpEntityId",
-] as const;
-
-function extractSessionProvenanceClaims(
-  source: Record<string, unknown> | undefined,
-): Record<string, unknown> {
-  if (!source) return {};
-  const provenance: Record<string, unknown> = {};
-  for (const key of SESSION_PROVENANCE_CLAIM_KEYS) {
-    if (typeof source[key] === "string" && source[key].length > 0) {
-      provenance[key] = source[key];
-    }
-  }
-  return provenance;
-}
-
-const SESSION_AUTH_METHOD_TO_LOGIN_METHOD: Record<string, LoginMethodName> = {
-  passkey: "passkey",
-  email: "email",
-  sms: "sms",
-  whatsapp: "whatsapp",
-  siwe: "siwe",
-  siws: "siws",
-  telegram: "telegram",
-  farcaster: "farcaster",
-  oauth: "oauth",
-  oidc: "oidc",
-};
-
 /**
  * Re-run the target tenant's login policy for the method that created the
  * session. A cross-tenant refresh must fail closed if provenance is missing or
@@ -1110,58 +1044,20 @@ const SESSION_AUTH_METHOD_TO_LOGIN_METHOD: Record<string, LoginMethodName> = {
  * that tenant has disabled, and must require a target-trusted SSO issuer on
  * SSO-required email domains.
  */
-async function refreshTenantSwitchLoginPolicyError(
+export async function tenantSwitchLoginPolicyError(
   targetTenantId: string,
   claims: Record<string, unknown>,
   email: string | undefined,
   targetActiveSamlIdpEntityId?: string | null,
 ): Promise<string | null> {
-  const authMethod =
-    typeof claims.authMethod === "string" && claims.authMethod.length > 0
-      ? claims.authMethod
-      : undefined;
-  const method = authMethod ? SESSION_AUTH_METHOD_TO_LOGIN_METHOD[authMethod] : undefined;
-  if (!authMethod || (authMethod !== "saml" && !method)) {
-    return "Session authentication method cannot be verified for tenant switching";
-  }
-
   const loginMethods = (await getTenantAuthAbuseConfig(targetTenantId)).loginMethods;
-  if (method && loginMethods) {
-    if (method !== "oauth" && method !== "oidc" && loginMethods[method] === false) {
-      return `${method} login is disabled for this tenant`;
-    }
-    if (method === "oauth" && loginMethods.oauth) {
-      const oauthProvider =
-        typeof claims.oauthProvider === "string" && claims.oauthProvider.trim().length > 0
-          ? claims.oauthProvider
-          : undefined;
-      if (!oauthProvider) {
-        return "OAuth provider provenance is required for tenant switching";
-      }
-      if (loginMethods.oauth[loginMethodProviderKey(oauthProvider)] === false) {
-        return "OAuth login is disabled for this tenant";
-      }
-    }
-    if (method === "oidc" && loginMethods.oidc) {
-      const providerId =
-        typeof claims.oidcProviderId === "string" && claims.oidcProviderId.trim().length > 0
-          ? claims.oidcProviderId
-          : undefined;
-      if (!providerId) {
-        return "OIDC provider provenance is required for tenant switching";
-      }
-      if (loginMethods.oidc[loginMethodProviderKey(providerId)] === false) {
-        return "OIDC login is disabled for this tenant";
-      }
-    }
-  }
+  const decision = evaluateTenantSwitchLoginPolicy(claims, loginMethods);
+  if (!decision.ok) return decision.error;
+  const authMethod = decision.method;
 
   if (email && (await isSsoRequiredForEmailDomain(targetTenantId, email))) {
     if (authMethod === "saml") {
-      const samlIdpEntityId =
-        typeof claims.samlIdpEntityId === "string" && claims.samlIdpEntityId.trim().length > 0
-          ? claims.samlIdpEntityId
-          : undefined;
+      const samlIdpEntityId = readOwnStringClaim(claims, "samlIdpEntityId");
       if (
         !samlIdpEntityId ||
         !targetActiveSamlIdpEntityId ||
@@ -1170,10 +1066,7 @@ async function refreshTenantSwitchLoginPolicyError(
         return "This email domain requires SSO through an identity provider trusted by this tenant";
       }
     } else if (authMethod === "oidc") {
-      const oidcIssuer =
-        typeof claims.oidcIssuer === "string" && claims.oidcIssuer.trim().length > 0
-          ? claims.oidcIssuer
-          : undefined;
+      const oidcIssuer = readOwnStringClaim(claims, "oidcIssuer");
       if (!oidcIssuer) {
         return "This email domain requires SSO through an identity provider trusted by this tenant";
       }
@@ -1182,7 +1075,7 @@ async function refreshTenantSwitchLoginPolicyError(
         (provider) =>
           provider.enabled !== false &&
           provider.issuer === oidcIssuer &&
-          loginMethods?.oidc?.[loginMethodProviderKey(provider.id)] !== false,
+          !providerLoginMethodDisabled(loginMethods, "oidc", provider.id),
       );
       if (!trustedMatch) {
         return "This email domain requires SSO through an identity provider trusted by this tenant";
@@ -1238,7 +1131,7 @@ async function rotateRefreshTokenForUserSession(
   // RLS transaction so cross-tenant policy checks never nest tenant contexts.
   const targetActiveSamlIdpEntityId =
     requestedTenantId && requestedTenantId !== tenantId
-      ? ((await getActiveSamlSsoConfig(requestedTenantId))?.idpEntityId ?? null)
+      ? await tenantSwitchSamlIssuer(requestedTenantId)
       : null;
   return withVerifiedAuthTenant(tenantId, userId, () =>
     rotateRefreshTokenInsideTenant(raw, requestedTenantId, targetActiveSamlIdpEntityId),
@@ -1351,9 +1244,7 @@ async function rotateRefreshTokenInsideTenant(
     // Cross-tenant switch: same bar as /user/me/tenants/switch. Refuse before
     // any mutation so the presented token stays usable in its own tenant.
     if (switchingTenant) {
-      if (
-        !isRecentMfaTimestamp(storedClaims.mfaVerifiedAt, REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS)
-      ) {
+      if (!hasRecentOwnMfaStepUp(storedClaims, REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS)) {
         return {
           status: "switch_refused",
           userId: record.userId,
@@ -1362,7 +1253,7 @@ async function rotateRefreshTokenInsideTenant(
           error: "Tenant switching requires a recent MFA step-up session",
         };
       }
-      const policyError = await refreshTenantSwitchLoginPolicyError(
+      const policyError = await tenantSwitchLoginPolicyError(
         targetTenantId,
         storedClaims,
         email,
@@ -3140,7 +3031,7 @@ async function writeAuthLoginAudit(
       action: "auth.login",
       resourceType: "session",
       metadata: {
-        method: typeof claims?.authMethod === "string" ? claims.authMethod : "unknown",
+        method: readOwnStringClaim(claims, "authMethod") ?? "unknown",
         ...metadata,
       },
       ipAddress: c.req.header("x-forwarded-for") ?? null,
@@ -3490,38 +3381,12 @@ async function hasAnyDurableFactor(userId: string): Promise<boolean> {
   return Boolean(passkey);
 }
 
-function sessionHasRecentFactorEnrollmentStepUp(
-  session: Extract<Awaited<ReturnType<typeof requireSession>>, { ok: true }>,
-  existingDurableFactor: boolean,
-): boolean {
-  const now = Date.now();
-  if (
-    typeof session.payload.mfaVerifiedAt === "number" &&
-    now - session.payload.mfaVerifiedAt >= 0 &&
-    now - session.payload.mfaVerifiedAt <= FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS
-  ) {
-    return true;
-  }
-  if (existingDurableFactor && session.payload.authMethod !== "passkey") {
-    return false;
-  }
-  if (
-    typeof session.payload.factorEnrollmentVerifiedAt === "number" &&
-    Number.isFinite(session.payload.factorEnrollmentVerifiedAt) &&
-    now - session.payload.factorEnrollmentVerifiedAt >= 0 &&
-    now - session.payload.factorEnrollmentVerifiedAt <= FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS
-  ) {
-    return true;
-  }
-  return false;
-}
-
 async function requireRecentFactorEnrollmentStepUp(
   c: Context,
   session: Extract<Awaited<ReturnType<typeof requireSession>>, { ok: true }>,
 ): Promise<Response | null> {
   const existingDurableFactor = await hasAnyDurableFactor(session.payload.userId);
-  if (sessionHasRecentFactorEnrollmentStepUp(session, existingDurableFactor)) return null;
+  if (sessionHasRecentFactorEnrollmentStepUp(session.payload, existingDurableFactor)) return null;
   return c.json<ApiResponse>(
     { ok: false, error: "Recent sign-in, MFA, or passkey re-authentication is required" },
     403,
@@ -4014,11 +3879,7 @@ async function buildAuthOrMfaResponse(
   }
   const token = await createSessionToken(address, tenantId, sessionClaims);
   const refreshToken = await createRefreshToken(userId, tenantId, sessionClaims);
-  dispatchUserAuthenticated(
-    tenantId,
-    userId,
-    typeof claims.authMethod === "string" ? claims.authMethod : undefined,
-  );
+  dispatchUserAuthenticated(tenantId, userId, readOwnStringClaim(claims, "authMethod"));
   return buildAuthResponse(token, refreshToken, user);
 }
 
@@ -5042,6 +4903,11 @@ function samlMetadataXml(config: TenantSamlSsoConfig): string {
 </EntityDescriptor>`;
 }
 
+/** Resolve the destination issuer before entering the source tenant transaction. */
+export async function tenantSwitchSamlIssuer(tenantId: string): Promise<string | null> {
+  return (await getActiveSamlSsoConfig(tenantId))?.idpEntityId ?? null;
+}
+
 async function getActiveSamlSsoConfig(tenantId: string): Promise<TenantSamlSsoConfig | null> {
   const row = await withPreAuthTenant(tenantId, "saml-config-read", async () => {
     const [candidate] = await getDb()
@@ -5398,13 +5264,15 @@ auth.get("/providers", async (c) => {
   const tenantId = c.req.query("tenantId")?.trim() || c.req.header("X-Steward-Tenant")?.trim();
   const authAbuseConfig = tenantId ? await getTenantAuthAbuseConfig(tenantId) : {};
   const loginMethods = authAbuseConfig.loginMethods ?? {};
-  const methodEnabled = (method: keyof NonNullable<typeof authAbuseConfig.loginMethods>) =>
-    loginMethods[method] !== false;
-  const enabledOauth = oauth.filter((provider) => loginMethods.oauth?.[provider] !== false);
+  const methodEnabled = (method: DirectLoginMethodName) =>
+    !directLoginMethodDisabled(loginMethods, method);
+  const enabledOauth = oauth.filter(
+    (provider) => !providerLoginMethodDisabled(loginMethods, "oauth", provider),
+  );
   const oidc = tenantId
     ? (await getTenantOidcProviders(tenantId))
         .filter((provider) => provider.enabled !== false)
-        .filter((provider) => loginMethods.oidc?.[loginMethodProviderKey(provider.id)] !== false)
+        .filter((provider) => !providerLoginMethodDisabled(loginMethods, "oidc", provider.id))
         .map((provider) => provider.id)
     : [];
 
@@ -7954,7 +7822,7 @@ auth.post("/mfa/totp/complete", async (c) => {
   dispatchUserAuthenticated(
     challenge.tenantId,
     challenge.userId,
-    typeof challenge.claims?.authMethod === "string" ? challenge.claims.authMethod : undefined,
+    readOwnStringClaim(challenge.claims, "authMethod"),
   );
   return c.json(buildAuthResponse(token, refreshToken, challenge.user));
 });
@@ -8403,7 +8271,7 @@ auth.post("/mfa/sms/complete", async (c) => {
   dispatchUserAuthenticated(
     challenge.tenantId,
     challenge.userId,
-    typeof challenge.claims?.authMethod === "string" ? challenge.claims.authMethod : undefined,
+    readOwnStringClaim(challenge.claims, "authMethod"),
   );
   return c.json(buildAuthResponse(token, refreshToken, challenge.user));
 });

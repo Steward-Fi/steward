@@ -179,6 +179,7 @@ const INVARIANTS_INPUTS = [
   "packages/invariants/src/**/*.ts",
 ];
 const REPLAYED_SOURCES = [
+  "packages/auth/src/**/*.ts",
   "packages/policy-engine/src/**/*.ts",
   "packages/shared/src/**/*.ts",
   "packages/trade-sessions/src/**/*.ts",

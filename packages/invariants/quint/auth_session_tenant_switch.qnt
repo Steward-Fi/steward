@@ -1,207 +1,169 @@
-// covered_files: packages/api/src/routes/auth.ts, packages/auth/src/session.ts
-// last_checked_sha: 0c85efa0
-//
-// Protocol: user sessions, step-up MFA, tenant switching, refresh rotation, and
-// first passkey enrollment.
-//
-// - Step-up is recorded only for a factor method the user actually enrolled and
-//   only when the assertion was issued by this deployment (method + issuer provenance).
-// - A session may switch only into a tenant the user is a member of, and only when
-//   that tenant's policy (MFA required) is satisfied by the session's step-up.
-// - Refresh tokens rotate one-time. Two concurrent refreshes of the same token:
-//   the first rotates, the second is reuse and revokes the whole token family.
-// - The verified-email grant may only establish the FIRST passkey for the relying
-//   party; it can never add a passkey next to an existing one (anti-squatting).
+// covered_files: packages/api/src/routes/auth.ts, packages/api/src/routes/user.ts, packages/auth/src/session.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/jwt.ts, packages/auth/src/store-backends.ts
+// last_checked_sha: ee73954d
+// One user's refresh lineage, starting with a session in tenant 0.
+// provenance is the session's stored authMethod claim: "email" or "passkey" (verified),
+// "missing" (no claim) or "constructor" (an Object.prototype member name).
+// Only verified provenance can pass the destination login policy.
+// Tenants 1 and 4 admit both methods, 2 disables both, 3 has no membership.
+// Step-up selects the newly issued MFA session. Older parallel sign-ins are
+// outside this lineage. A tick advances past the five-minute window.
 module auth_session_tenant_switch {
-  pure val USERS = 0.to(1)
-  pure val TENANTS = 0.to(1)
-  pure val METHODS = Set("totp", "sms", "passkey")
-  pure val ISSUERS = Set("local", "foreign")
-  pure val NO_TENANT = -1
-
-  // Fixed membership and tenant policy: tenant 1 requires MFA.
-  pure val MEMBERS: Set[(int, int)] = Set((0, 0), (0, 1), (1, 0))
-  pure def tenantRequiresMfa(t: int): bool = t == 1
-  pure def enrolledMethods(u: int): Set[str] = if (u == 0) Set("totp") else Set()
-
-  var sessionTenant: int -> int
-  var stepUp: int -> bool
-  var stepUpProvenanceOk: int -> bool
-  var refreshGen: int -> int
-  var usedGens: int -> Set[int]
-  var familyRevoked: int -> bool
-  var staleIssued: int
-  var passkeys: int -> int
-  var emailGrantPasskeys: int -> int
-  var lastOutcome: str
-
-  action init = all {
-    sessionTenant' = USERS.mapBy(_ => NO_TENANT),
-    stepUp' = USERS.mapBy(_ => false),
-    stepUpProvenanceOk' = USERS.mapBy(_ => false),
-    refreshGen' = USERS.mapBy(_ => 0),
-    usedGens' = USERS.mapBy(_ => Set()),
-    familyRevoked' = USERS.mapBy(_ => false),
-    staleIssued' = 0,
-    passkeys' = USERS.mapBy(_ => 0),
-    emailGrantPasskeys' = USERS.mapBy(_ => 0),
-    lastOutcome' = "init",
+  // tenant records the last binding for history; liveTenant tracks the usable row.
+  val NO_TENANT = -1
+  type Session = { tenant: int, liveTenant: int, issuedTo: int, gen: int, spent: Set[int], revoked: bool,
+    clock: int, proofAt: int, proofTenant: int, enrollmentAt: int, admittedAt: int,
+    sourceClient: bool, keys: int, grantKeys: int, provenance: str }
+  var s: Session
+  var outcome: str
+  val PROVENANCE = Set("email", "passkey", "missing", "constructor")
+  val verifiedMethod = Set("email", "passkey").contains(s.provenance)
+  action initWith(provenance: str): bool = all {
+    s' = { tenant: 0, liveTenant: 0, issuedTo: NO_TENANT, gen: 0, spent: Set(), revoked: false, clock: 0,
+      proofAt: -1, proofTenant: -1, enrollmentAt: 0, admittedAt: -1, sourceClient: true, keys: 0, grantKeys: 0,
+      provenance: provenance },
+    outcome' = "init",
   }
-
-  action login(u: int, t: int): bool = {
-    val ok = MEMBERS.contains((u, t)) and not(tenantRequiresMfa(t))
+  action init = {
+    nondet provenance = PROVENANCE.oneOf()
+    initWith(provenance)
+  }
+  val recent = s.proofTenant == s.tenant and s.proofAt == s.clock
+  action factor(enrolled: bool, local: bool): bool = {
+    val ok = not(s.revoked) and enrolled and local
     all {
-      sessionTenant' = if (ok) sessionTenant.set(u, t) else sessionTenant,
-      stepUp' = if (ok) stepUp.set(u, false) else stepUp,
-      stepUpProvenanceOk' = if (ok) stepUpProvenanceOk.set(u, false) else stepUpProvenanceOk,
-      refreshGen' = if (ok) refreshGen.setBy(u, g => g + 1) else refreshGen,
-      usedGens' = usedGens,
-      familyRevoked' = if (ok) familyRevoked.set(u, false) else familyRevoked,
-      staleIssued' = staleIssued,
-      passkeys' = passkeys,
-      emailGrantPasskeys' = emailGrantPasskeys,
-      lastOutcome' = if (ok) "logged_in" else "login_denied",
+      s' = if (ok) { ...s, proofAt: s.clock, proofTenant: s.tenant, enrollmentAt: s.clock } else s,
+      outcome' = if (ok) "verified" else "factor_denied",
     }
   }
-
-  action stepUpMfa(u: int, method: str, issuer: str): bool = {
-    val hasSession = sessionTenant.get(u) != NO_TENANT
-    val ok = hasSession and enrolledMethods(u).contains(method) and issuer == "local"
+  action tick = all { s' = { ...s, clock: s.clock + 1 }, outcome' = "tick" }
+  // delta selects the current token, its predecessor or an unknown token.
+  action rotate(target: int, delta: int): bool = {
+    val presented = s.gen + delta
+    val switching = target != s.tenant
+    val result = if (s.spent.contains(presented)) "reuse"
+      else if (s.revoked or delta != 0) "invalid"
+      else if (not(Set(0, 1, 2, 4).contains(target))) "not_member"
+      else if (switching and not(recent)) "step_up_required"
+      else if (switching and not(verifiedMethod)) "provenance_unverified"
+      else if (switching and target == 2) "login_method_not_allowed"
+      else if (switching) "switched" else "rotated"
+    val successor = { ...s, gen: s.gen + 1, spent: s.spent.union(Set(presented)) }
     all {
-      sessionTenant' = sessionTenant,
-      stepUp' = if (ok) stepUp.set(u, true) else stepUp,
-      stepUpProvenanceOk' =
-        if (ok) stepUpProvenanceOk.set(u, enrolledMethods(u).contains(method) and issuer == "local")
-        else stepUpProvenanceOk,
-      refreshGen' = refreshGen,
-      usedGens' = usedGens,
-      familyRevoked' = familyRevoked,
-      staleIssued' = staleIssued,
-      passkeys' = passkeys,
-      emailGrantPasskeys' = emailGrantPasskeys,
-      lastOutcome' = if (ok) "stepped_up" else "step_up_denied",
+      s' = if (result == "reuse") { ...s, revoked: true, liveTenant: NO_TENANT }
+        else if (result == "rotated") successor
+        else if (result == "switched") { ...successor, tenant: target, liveTenant: target,
+          admittedAt: s.proofAt, sourceClient: false, proofAt: -1, proofTenant: -1, enrollmentAt: -1 }
+        else s,
+      outcome' = result,
     }
   }
-
-  action switchTenant(u: int, t: int): bool = {
-    val hasSession = sessionTenant.get(u) != NO_TENANT
-    val member = MEMBERS.contains((u, t))
-    val policyOk = not(tenantRequiresMfa(t)) or stepUp.get(u)
-    val ok = hasSession and member and policyOk
+  // Personal access-token exchange does not consume the source refresh row.
+  // issuedTo is the last successful exchange, not a second refresh lineage.
+  action personalSwitch(target: int): bool = {
+    val result = if (s.revoked or s.tenant != 0) "personal_denied"
+      else if (not(recent)) "step_up_required"
+      else if (target == 3) "not_member"
+      else if (not(verifiedMethod)) "personal_unverified"
+      else if (target == 2) "personal_disabled"
+      else "personal_issued"
     all {
-      sessionTenant' = if (ok) sessionTenant.set(u, t) else sessionTenant,
-      stepUp' = stepUp,
-      stepUpProvenanceOk' = stepUpProvenanceOk,
-      refreshGen' = refreshGen,
-      usedGens' = usedGens,
-      familyRevoked' = familyRevoked,
-      staleIssued' = staleIssued,
-      passkeys' = passkeys,
-      emailGrantPasskeys' = emailGrantPasskeys,
-      lastOutcome' =
-        if (not(hasSession)) "switch_no_session"
-        else if (not(member)) "switch_not_member"
-        else if (not(policyOk)) "switch_policy_denied"
-        else "switched",
+      s' = if (result == "personal_issued") { ...s, issuedTo: target } else s,
+      outcome' = result,
     }
   }
-
-  // Present refresh generation `g`. Current and unused rotates; anything already
-  // used is reuse and revokes the family (the session is dropped).
-  action refresh(u: int, g: int): bool = {
-    val live = not(familyRevoked.get(u)) and sessionTenant.get(u) != NO_TENANT
-    val current = g == refreshGen.get(u) and not(usedGens.get(u).contains(g))
-    val reuse = usedGens.get(u).contains(g)
-    val ok = live and current
+  // The grant subject is a separate otherwise eligible new/bare account at
+  // one fixed RP. The authenticated subject already has an enrolled factor.
+  // keys counts additional session-authorized credentials for that subject.
+  // Own passkey reauthentication can authorize enrollment, never a switch.
+  // Inherited fields are not claims, even if a prototype supplies fresh values.
+  val passkeyRecent = s.provenance == "passkey" and s.enrollmentAt == s.clock
+  action enroll(grant: bool): bool = {
+    val ok = if (grant) s.grantKeys == 0 else not(s.revoked) and (recent or passkeyRecent)
     all {
-      sessionTenant' = if (reuse) sessionTenant.set(u, NO_TENANT) else sessionTenant,
-      stepUp' = if (reuse) stepUp.set(u, false) else stepUp,
-      stepUpProvenanceOk' = stepUpProvenanceOk,
-      refreshGen' = if (ok) refreshGen.setBy(u, x => x + 1) else refreshGen,
-      usedGens' = if (ok or reuse) usedGens.setBy(u, s => s.union(Set(g))) else usedGens,
-      familyRevoked' = if (reuse) familyRevoked.set(u, true) else familyRevoked,
-      staleIssued' = if (ok and reuse) staleIssued + 1 else staleIssued,
-      passkeys' = passkeys,
-      emailGrantPasskeys' = emailGrantPasskeys,
-      lastOutcome' = if (reuse) "reuse_detected" else if (ok) "rotated" else "refresh_invalid",
+      s' = if (ok) { ...s, keys: s.keys + (if (grant) 0 else 1), grantKeys: s.grantKeys + (if (grant) 1 else 0) } else s,
+      outcome' = if (ok) (if (grant) "enrolled" else "session_enrolled") else if (grant) "already_registered" else "enrollment_denied",
     }
   }
-
-  // First passkey via the verified-email grant (only when none exists for this RP),
-  // or an additional passkey from an authenticated, stepped-up session.
-  action enrollPasskey(u: int, viaEmailGrant: bool): bool = {
-    val emailOk = viaEmailGrant and passkeys.get(u) == 0
-    val sessionOk = not(viaEmailGrant) and sessionTenant.get(u) != NO_TENANT and stepUp.get(u)
-    val ok = emailOk or sessionOk
-    all {
-      sessionTenant' = sessionTenant,
-      stepUp' = stepUp,
-      stepUpProvenanceOk' = stepUpProvenanceOk,
-      refreshGen' = refreshGen,
-      usedGens' = usedGens,
-      familyRevoked' = familyRevoked,
-      staleIssued' = staleIssued,
-      passkeys' = if (ok) passkeys.setBy(u, n => n + 1) else passkeys,
-      emailGrantPasskeys' = if (emailOk) emailGrantPasskeys.setBy(u, n => n + 1) else emailGrantPasskeys,
-      lastOutcome' =
-        if (ok) "passkey_enrolled"
-        else if (viaEmailGrant) "passkey_already_registered"
-        else "passkey_step_up_required",
-    }
-  }
-
   action step = {
-    nondet u = USERS.oneOf()
-    nondet t = TENANTS.oneOf()
-    nondet m = METHODS.oneOf()
-    nondet i = ISSUERS.oneOf()
-    nondet g = 0.to(4).oneOf()
-    nondet viaEmail = Set(true, false).oneOf()
-    any {
-      login(u, t),
-      stepUpMfa(u, m, i),
-      switchTenant(u, t),
-      refresh(u, g),
-      enrollPasskey(u, viaEmail),
-    }
+    nondet enrolled = Set(true, false).oneOf()
+    nondet local = Set(true, false).oneOf()
+    nondet target = 0.to(4).oneOf()
+    nondet delta = Set(-1, 0, 1).oneOf()
+    nondet grant = Set(true, false).oneOf()
+    any { factor(enrolled, local), tick, rotate(target, delta), personalSwitch(target), enroll(grant) }
   }
+  // A subset of step that exercises enrollment immediately after a switch.
+  // Broad sampling alone rarely selects that sequence for passkey sessions.
+  action enrollmentStep = {
+    nondet enrolled = Set(true).oneOf()
+    nondet local = Set(true).oneOf()
+    nondet target = Set(1).oneOf()
+    nondet delta = Set(0).oneOf()
+    nondet grant = Set(false).oneOf()
+    any { factor(enrolled, local), rotate(target, delta), enroll(grant) }
+  }
+  val inv = Set(0, 1, 4).contains(s.tenant) and s.spent.size() == s.gen
+    and not(s.spent.contains(s.gen)) and s.spent.forall(g => g >= 0 and g < s.gen)
+    and (s.tenant != 0 implies s.admittedAt >= 0 and not(s.sourceClient))
+    and (s.proofAt >= 0 implies s.proofTenant == s.tenant)
+    and (outcome == "switched" implies s.admittedAt == s.clock and s.proofAt == -1 and not(s.sourceClient))
+    and (outcome == "reuse" implies s.revoked)
+    and (s.revoked implies s.liveTenant == NO_TENANT)
+    and (not(s.revoked) implies s.liveTenant == s.tenant)
+    and (s.revoked implies not(Set("rotated", "switched", "verified", "session_enrolled", "personal_issued").contains(outcome)))
+    and (outcome == "personal_issued" implies recent and verifiedMethod and s.tenant == 0
+      and Set(0, 1, 4).contains(s.issuedTo))
+    and PROVENANCE.contains(s.provenance)
+    and (s.tenant != 0 implies verifiedMethod)
+    and (outcome == "switched" implies verifiedMethod and s.enrollmentAt == -1)
+    and (s.proofAt >= 0 implies s.proofAt == s.enrollmentAt)
+    and (outcome == "session_enrolled" implies not(s.revoked) and (recent or passkeyRecent) and s.keys > 0)
+    and (outcome == "enrolled" implies s.grantKeys == 1)
+    and s.grantKeys <= 1 and s.keys >= 0
 
-  // Safety: sessions only sit in member tenants whose MFA policy is satisfied,
-  // step-up provenance is always valid, a revoked family holds no session, no
-  // token is ever issued from a reused one, and the email grant enrolls at most
-  // the first passkey.
-  val inv = staleIssued == 0 and USERS.forall(u =>
-    (sessionTenant.get(u) != NO_TENANT implies MEMBERS.contains((u, sessionTenant.get(u))))
-    and (sessionTenant.get(u) != NO_TENANT and tenantRequiresMfa(sessionTenant.get(u)) implies stepUp.get(u))
-    and (stepUp.get(u) implies stepUpProvenanceOk.get(u))
-    and (familyRevoked.get(u) implies sessionTenant.get(u) == NO_TENANT)
-    and emailGrantPasskeys.get(u) <= 1
-    and (emailGrantPasskeys.get(u) == 1 implies passkeys.get(u) >= 1)
-  )
-
-  // Reachability: login, step-up with an enrolled local factor, switch into the
-  // MFA tenant, rotate, and add a second passkey from the stepped-up session.
-  run authTenantSwitchReachableTest = init
-    .then(login(0, 0)).expect(sessionTenant.get(0) == 0 and refreshGen.get(0) == 1 and inv)
-    .then(enrollPasskey(0, true)).expect(passkeys.get(0) == 1 and inv)
-    .then(stepUpMfa(0, "totp", "local")).expect(stepUp.get(0) and inv)
-    .then(switchTenant(0, 1)).expect(sessionTenant.get(0) == 1 and inv)
-    .then(refresh(0, 1)).expect(refreshGen.get(0) == 2 and lastOutcome == "rotated" and inv)
-    .then(enrollPasskey(0, false)).expect(passkeys.get(0) == 2 and inv)
-
-  // Adversarial rejection: unenrolled method, foreign issuer, MFA-tenant switch
-  // without step-up, non-member switch, concurrent refresh reuse, and a second
-  // email-grant passkey (squatting) are all rejected.
-  run authTenantSwitchRejectTest = init
-    .then(login(0, 0))
-    .then(stepUpMfa(0, "sms", "local")).expect(not(stepUp.get(0)) and lastOutcome == "step_up_denied" and inv)
-    .then(stepUpMfa(0, "totp", "foreign")).expect(not(stepUp.get(0)) and lastOutcome == "step_up_denied" and inv)
-    .then(switchTenant(0, 1)).expect(sessionTenant.get(0) == 0 and lastOutcome == "switch_policy_denied" and inv)
-    .then(login(1, 0))
-    .then(switchTenant(1, 1)).expect(sessionTenant.get(1) == 0 and lastOutcome == "switch_not_member" and inv)
-    .then(refresh(0, 1)).expect(lastOutcome == "rotated" and inv)
-    .then(refresh(0, 1)).expect(lastOutcome == "reuse_detected" and familyRevoked.get(0) and sessionTenant.get(0) == NO_TENANT and inv)
-    .then(refresh(0, 2)).expect(lastOutcome == "refresh_invalid" and refreshGen.get(0) == 2 and inv)
-    .then(enrollPasskey(1, true)).expect(passkeys.get(1) == 1 and inv)
-    .then(enrollPasskey(1, true)).expect(passkeys.get(1) == 1 and lastOutcome == "passkey_already_registered" and inv)
+  run personalSwitchTest = initWith("email").then(factor(true, true)).then(personalSwitch(1))
+    .expect(outcome == "personal_issued" and s.issuedTo == 1 and s.gen == 0 and recent and inv)
+    .then(personalSwitch(2)).expect(outcome == "personal_disabled" and s.issuedTo == 1 and inv)
+    .then(rotate(1, 0)).expect(outcome == "switched" and s.gen == 1 and inv)
+  run personalSwitchRejectTest = initWith("constructor").then(factor(true, true)).then(personalSwitch(1))
+    .expect(outcome == "personal_unverified" and s.issuedTo == NO_TENANT and s.gen == 0 and inv)
+  run revokedLineageTest = initWith("email").then(factor(true, true)).then(rotate(1, 0))
+    .expect(s.liveTenant == 1 and inv)
+    .then(rotate(0, -1)).expect(outcome == "reuse" and s.liveTenant == NO_TENANT and inv)
+    .then(rotate(1, 0)).expect(outcome == "invalid" and s.gen == 1 and inv)
+    .then(factor(true, true)).expect(outcome == "factor_denied" and inv)
+    .then(enroll(false)).expect(outcome == "enrollment_denied" and s.keys == 0 and inv)
+  run passkeyEnrollmentTest = initWith("passkey").then(enroll(false))
+    .expect(outcome == "session_enrolled" and s.keys == 1 and not(recent) and inv)
+    .then(rotate(1, 0)).expect(outcome == "step_up_required" and s.gen == 0 and inv)
+    .then(tick).then(enroll(false)).expect(outcome == "enrollment_denied" and s.keys == 1 and inv)
+    .then(factor(true, true)).then(rotate(1, 0)).expect(outcome == "switched" and inv)
+    .then(enroll(false)).expect(outcome == "enrollment_denied" and s.keys == 1 and inv)
+  run enrollmentRejectTest = initWith("missing").then(enroll(false))
+    .expect(outcome == "enrollment_denied" and s.keys == 0 and s.enrollmentAt == s.clock and inv)
+  run switchReachableTest = initWith("email").then(enroll(true)).then(factor(true, true))
+    .then(rotate(1, 0)).expect(s.gen == 1 and s.tenant == 1 and not(recent) and inv)
+    .then(rotate(4, 0)).expect(outcome == "step_up_required" and s.tenant == 1 and s.gen == 1 and inv)
+    .then(enroll(false)).expect(outcome == "enrollment_denied" and s.keys == 0 and inv)
+    .then(factor(true, true)).then(enroll(false)).expect(s.keys == 1 and inv)
+    .then(rotate(1, 0)).expect(s.gen == 2 and recent and inv)
+    .then(rotate(4, 0)).expect(outcome == "switched" and s.tenant == 4 and not(recent) and inv)
+  run switchRejectTest = initWith("email").then(factor(false, true)).expect(not(recent) and inv)
+    .then(factor(true, false)).expect(not(recent) and inv)
+    .then(factor(true, true)).then(rotate(2, 0)).expect(outcome == "login_method_not_allowed" and s.gen == 0 and inv)
+    .then(rotate(3, 0)).expect(outcome == "not_member" and s.gen == 0 and inv)
+    .then(tick).then(rotate(1, 0)).expect(outcome == "step_up_required" and s.gen == 0 and inv)
+    .then(rotate(0, 0)).expect(outcome == "rotated" and inv)
+    .then(rotate(0, -1)).expect(s.revoked and outcome == "reuse" and inv)
+    .then(rotate(0, 0)).expect(outcome == "invalid" and s.gen == 1 and inv)
+    .then(enroll(true)).then(enroll(true)).expect(outcome == "already_registered" and s.grantKeys == 1 and inv)
+  // Fresh MFA, destination membership and an email-enabled destination, but
+  // no verifiable session provenance: refused without consuming a generation.
+  run missingProvenanceTest = initWith("missing").then(factor(true, true)).expect(recent and inv)
+    .then(rotate(1, 0)).expect(outcome == "provenance_unverified" and s.gen == 0
+      and s.spent.size() == 0 and s.tenant == 0 and not(s.revoked) and recent and inv)
+    .then(rotate(4, 0)).expect(outcome == "provenance_unverified" and s.gen == 0 and inv)
+    .then(rotate(0, 0)).expect(outcome == "rotated" and s.gen == 1 and s.tenant == 0 and inv)
+  run inheritedProvenanceTest = initWith("constructor").then(factor(true, true))
+    .then(rotate(1, 0)).expect(outcome == "provenance_unverified" and s.gen == 0 and inv)
 }
