@@ -5,6 +5,7 @@ import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { and, eq } from "drizzle-orm";
 import {
   createLocalJWKSet,
+  decodeJwt,
   decodeProtectedHeader,
   exportPKCS8,
   exportSPKI,
@@ -165,6 +166,31 @@ describe("downstream OIDC provider: authorization code + S256 PKCE", () => {
     expect(config.response_types_supported).toContain("code");
     expect(config.response_types_supported).toContain("id_token");
     expect(config.code_challenge_methods_supported).not.toContain("plain");
+  });
+
+  it("keeps prototype-named methods as strings and records only explicit MFA", async () => {
+    const { createSessionToken } = await import("../routes/auth");
+    for (const withMfa of [false, true]) {
+      const session = await createSessionToken("0xoidc", TENANT_ID, {
+        userId,
+        authMethod: "constructor",
+        ...(withMfa ? { mfaVerifiedAt: Date.now() } : {}),
+      });
+      const verifier = newVerifier();
+      const auth = await authorize(authorizeParams(s256(verifier)), { token: session });
+      expect(auth.status).toBe(200);
+      const { code } = (await auth.json()) as { code: string };
+      const response = await token({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: REDIRECT_URI,
+        client_id: CLIENT_ID,
+        code_verifier: verifier,
+      });
+      expect(response.status).toBe(200);
+      const { id_token } = (await response.json()) as { id_token: string };
+      expect(decodeJwt(id_token).amr).toEqual(withMfa ? ["constructor", "mfa"] : ["constructor"]);
+    }
   });
 
   it("runs the full authorize -> token -> JWKS verification flow", async () => {

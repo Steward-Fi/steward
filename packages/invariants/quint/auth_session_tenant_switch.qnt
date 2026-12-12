@@ -1,22 +1,23 @@
-// covered_files: packages/api/src/routes/auth.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/jwt.ts, packages/auth/src/store-backends.ts
+// covered_files: packages/api/src/routes/auth.ts, packages/auth/src/session.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/jwt.ts, packages/auth/src/store-backends.ts
 // last_checked_sha: 572bef54
 // One user's refresh lineage, starting with a session in tenant 0.
-// provenance is the session's stored authMethod claim: "email" (verified),
+// provenance is the session's stored authMethod claim: "email" or "passkey" (verified),
 // "missing" (no claim) or "constructor" (an Object.prototype member name).
 // Only verified provenance can pass the destination login policy.
-// Tenant 1 admits email, tenant 2 disables it, tenant 3 has no membership, tenant 4 admits email.
+// Tenants 1 and 4 admit both methods, 2 disables both, 3 has no membership.
 // Step-up selects the newly issued MFA session. Older parallel sign-ins are
 // outside this lineage. A tick advances past the five-minute window.
 module auth_session_tenant_switch {
   type Session = { tenant: int, gen: int, spent: Set[int], revoked: bool,
-    clock: int, proofAt: int, proofTenant: int, admittedAt: int,
+    clock: int, proofAt: int, proofTenant: int, enrollmentAt: int, admittedAt: int,
     sourceClient: bool, keys: int, grantKeys: int, provenance: str }
   var s: Session
   var outcome: str
-  val PROVENANCE = Set("email", "missing", "constructor")
+  val PROVENANCE = Set("email", "passkey", "missing", "constructor")
+  val verifiedMethod = Set("email", "passkey").contains(s.provenance)
   action initWith(provenance: str): bool = all {
     s' = { tenant: 0, gen: 0, spent: Set(), revoked: false, clock: 0,
-      proofAt: -1, proofTenant: -1, admittedAt: -1, sourceClient: true, keys: 0, grantKeys: 0,
+      proofAt: -1, proofTenant: -1, enrollmentAt: 0, admittedAt: -1, sourceClient: true, keys: 0, grantKeys: 0,
       provenance: provenance },
     outcome' = "init",
   }
@@ -28,7 +29,7 @@ module auth_session_tenant_switch {
   action factor(enrolled: bool, local: bool): bool = {
     val ok = not(s.revoked) and enrolled and local
     all {
-      s' = if (ok) { ...s, proofAt: s.clock, proofTenant: s.tenant } else s,
+      s' = if (ok) { ...s, proofAt: s.clock, proofTenant: s.tenant, enrollmentAt: s.clock } else s,
       outcome' = if (ok) "verified" else "factor_denied",
     }
   }
@@ -41,7 +42,7 @@ module auth_session_tenant_switch {
       else if (s.revoked or delta != 0) "invalid"
       else if (not(Set(0, 1, 2, 4).contains(target))) "not_member"
       else if (switching and not(recent)) "step_up_required"
-      else if (switching and s.provenance != "email") "provenance_unverified"
+      else if (switching and not(verifiedMethod)) "provenance_unverified"
       else if (switching and target == 2) "login_method_not_allowed"
       else if (switching) "switched" else "rotated"
     val successor = { ...s, gen: s.gen + 1, spent: s.spent.union(Set(presented)) }
@@ -49,7 +50,7 @@ module auth_session_tenant_switch {
       s' = if (result == "reuse") { ...s, revoked: true }
         else if (result == "rotated") successor
         else if (result == "switched") { ...successor, tenant: target,
-          admittedAt: s.proofAt, sourceClient: false, proofAt: -1, proofTenant: -1 }
+          admittedAt: s.proofAt, sourceClient: false, proofAt: -1, proofTenant: -1, enrollmentAt: -1 }
         else s,
       outcome' = result,
     }
@@ -57,11 +58,14 @@ module auth_session_tenant_switch {
   // The grant subject is a separate otherwise eligible new/bare account at
   // one fixed RP. The authenticated subject already has an enrolled factor.
   // keys counts additional session-authorized credentials for that subject.
+  // Own passkey reauthentication can authorize enrollment, never a switch.
+  // Inherited fields are not claims, even if a prototype supplies fresh values.
+  val passkeyRecent = s.provenance == "passkey" and s.enrollmentAt == s.clock
   action enroll(grant: bool): bool = {
-    val ok = if (grant) s.grantKeys == 0 else not(s.revoked) and recent
+    val ok = if (grant) s.grantKeys == 0 else not(s.revoked) and (recent or passkeyRecent)
     all {
       s' = if (ok) { ...s, keys: s.keys + (if (grant) 0 else 1), grantKeys: s.grantKeys + (if (grant) 1 else 0) } else s,
-      outcome' = if (ok) "enrolled" else if (grant) "already_registered" else "enrollment_denied",
+      outcome' = if (ok) (if (grant) "enrolled" else "session_enrolled") else if (grant) "already_registered" else "enrollment_denied",
     }
   }
   action step = {
@@ -79,9 +83,21 @@ module auth_session_tenant_switch {
     and (outcome == "switched" implies s.admittedAt == s.clock and s.proofAt == -1 and not(s.sourceClient))
     and (outcome == "reuse" implies s.revoked)
     and PROVENANCE.contains(s.provenance)
-    and (s.tenant != 0 implies s.provenance == "email")
+    and (s.tenant != 0 implies verifiedMethod)
+    and (outcome == "switched" implies verifiedMethod and s.enrollmentAt == -1)
+    and (s.proofAt >= 0 implies s.proofAt == s.enrollmentAt)
+    and (outcome == "session_enrolled" implies not(s.revoked) and (recent or passkeyRecent) and s.keys > 0)
+    and (outcome == "enrolled" implies s.grantKeys == 1)
     and s.grantKeys <= 1 and s.keys >= 0
 
+  run passkeyEnrollmentTest = initWith("passkey").then(enroll(false))
+    .expect(outcome == "session_enrolled" and s.keys == 1 and not(recent) and inv)
+    .then(rotate(1, 0)).expect(outcome == "step_up_required" and s.gen == 0 and inv)
+    .then(tick).then(enroll(false)).expect(outcome == "enrollment_denied" and s.keys == 1 and inv)
+    .then(factor(true, true)).then(rotate(1, 0)).expect(outcome == "switched" and inv)
+    .then(enroll(false)).expect(outcome == "enrollment_denied" and s.keys == 1 and inv)
+  run enrollmentRejectTest = initWith("missing").then(enroll(false))
+    .expect(outcome == "enrollment_denied" and s.keys == 0 and s.enrollmentAt == s.clock and inv)
   run switchReachableTest = initWith("email").then(enroll(true)).then(factor(true, true))
     .then(rotate(1, 0)).expect(s.gen == 1 and s.tenant == 1 and not(recent) and inv)
     .then(rotate(4, 0)).expect(outcome == "step_up_required" and s.tenant == 1 and s.gen == 1 and inv)

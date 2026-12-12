@@ -82,7 +82,6 @@ import {
   IdentityJwtConfigurationError,
   InMemoryRecoveryCodeStore,
   isBuiltInProvider,
-  isRecentMfaTimestamp,
   isValidE164,
   type LoginMethodName,
   type MagicLinkTemplateData,
@@ -109,6 +108,7 @@ import {
   SmsVerificationNotAttemptedError,
   type StoreBackend,
   type StoredRecoveryCode,
+  sessionHasRecentFactorEnrollmentStepUp,
   signAccessToken,
   signIdentityJwtPayload,
   stripTenantScopedSessionClaims,
@@ -605,7 +605,6 @@ export const SMS_VERIFY_MAX_FAILED_ATTEMPTS = 5;
 const SMS_VERIFY_FAILED_ATTEMPT_TTL_MS = 10 * 60 * 1000;
 const TOTP_VERIFY_MAX_FAILED_ATTEMPTS = 5;
 const TOTP_VERIFY_FAILED_ATTEMPT_TTL_MS = 10 * 60 * 1000;
-const FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS = 5 * 60 * 1000;
 
 function smsVerifyAttemptKey(phone: string, purpose: string): string {
   return `sms-verify-attempts:${hashSha256Hex(`${purpose}:${phone}`)}`;
@@ -3382,37 +3381,12 @@ async function hasAnyDurableFactor(userId: string): Promise<boolean> {
   return Boolean(passkey);
 }
 
-function sessionHasRecentFactorEnrollmentStepUp(
-  session: Extract<Awaited<ReturnType<typeof requireSession>>, { ok: true }>,
-  existingDurableFactor: boolean,
-): boolean {
-  const now = Date.now();
-  const payload = session.payload as Record<string, unknown>;
-  if (hasRecentOwnMfaStepUp(payload, FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS, now)) {
-    return true;
-  }
-  if (existingDurableFactor && readOwnStringClaim(payload, "authMethod") !== "passkey") {
-    return false;
-  }
-  if (
-    Object.hasOwn(payload, "factorEnrollmentVerifiedAt") &&
-    isRecentMfaTimestamp(
-      payload.factorEnrollmentVerifiedAt,
-      FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS,
-      now,
-    )
-  ) {
-    return true;
-  }
-  return false;
-}
-
 async function requireRecentFactorEnrollmentStepUp(
   c: Context,
   session: Extract<Awaited<ReturnType<typeof requireSession>>, { ok: true }>,
 ): Promise<Response | null> {
   const existingDurableFactor = await hasAnyDurableFactor(session.payload.userId);
-  if (sessionHasRecentFactorEnrollmentStepUp(session, existingDurableFactor)) return null;
+  if (sessionHasRecentFactorEnrollmentStepUp(session.payload, existingDurableFactor)) return null;
   return c.json<ApiResponse>(
     { ok: false, error: "Recent sign-in, MFA, or passkey re-authentication is required" },
     403,

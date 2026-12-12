@@ -100,6 +100,7 @@ const REQUIRED_AUTH_OUTCOMES = [
   "provenance_unverified",
   "not_member",
   "enrolled",
+  "session_enrolled",
   "enrollment_denied",
   "already_registered",
 ];

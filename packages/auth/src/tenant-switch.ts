@@ -35,6 +35,33 @@ export function hasRecentOwnMfaStepUp(
   return isRecentMfaTimestamp(claims.mfaVerifiedAt, maxAgeMs, nowMs);
 }
 
+const FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS = 5 * 60_000;
+
+/** Existing factors require MFA or fresh passkey authentication, not just sign-in. */
+export function sessionHasRecentFactorEnrollmentStepUp(
+  payload: Record<string, unknown>,
+  existingDurableFactor: boolean,
+  now = Date.now(),
+): boolean {
+  if (hasRecentOwnMfaStepUp(payload, FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS, now)) {
+    return true;
+  }
+  if (existingDurableFactor && readOwnStringClaim(payload, "authMethod") !== "passkey") {
+    return false;
+  }
+  if (
+    Object.hasOwn(payload, "factorEnrollmentVerifiedAt") &&
+    isRecentMfaTimestamp(
+      payload.factorEnrollmentVerifiedAt,
+      FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS,
+      now,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Session claims that are scoped to the tenant where they were earned. They are
  * never carried into another tenant's token: MFA freshness must be re-proven

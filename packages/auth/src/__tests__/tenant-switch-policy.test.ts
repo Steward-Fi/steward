@@ -7,6 +7,7 @@ import {
   providerLoginMethodDisabled,
   readOwnStringClaim,
   resolveSessionLoginMethod,
+  sessionHasRecentFactorEnrollmentStepUp,
 } from "../tenant-switch";
 
 const PROTOTYPE_NAMES = [
@@ -155,5 +156,28 @@ describe("hasRecentOwnMfaStepUp", () => {
     expect(hasRecentOwnMfaStepUp(undefined, 60_000, now)).toBe(false);
     const inherited = Object.create({ mfaVerifiedAt: now }) as Record<string, unknown>;
     expect(hasRecentOwnMfaStepUp(inherited, 60_000, now)).toBe(false);
+  });
+});
+
+describe("factor enrollment claims", () => {
+  const now = 1_000_000;
+  const fresh = { authMethod: "passkey", factorEnrollmentVerifiedAt: now };
+  it("distinguishes sign-in from reauthentication when a factor already exists", () => {
+    const email = { ...fresh, authMethod: "email" };
+    expect(sessionHasRecentFactorEnrollmentStepUp(email, false, now)).toBe(true);
+    expect(sessionHasRecentFactorEnrollmentStepUp(email, true, now)).toBe(false);
+    expect(
+      sessionHasRecentFactorEnrollmentStepUp({ ...email, mfaVerifiedAt: now }, true, now),
+    ).toBe(true);
+    expect(sessionHasRecentFactorEnrollmentStepUp(fresh, true, now + 300_000)).toBe(true);
+    expect(sessionHasRecentFactorEnrollmentStepUp(fresh, true, now + 300_001)).toBe(false);
+    expect(sessionHasRecentFactorEnrollmentStepUp(fresh, true, now - 1)).toBe(false);
+  });
+  it("requires own method and timestamp even with fresh inherited fields", () => {
+    const inherited = { ...fresh, mfaVerifiedAt: now };
+    for (const own of [{}, { authMethod: "passkey" }, { factorEnrollmentVerifiedAt: now }]) {
+      const payload = Object.assign(Object.create(inherited), own);
+      expect(sessionHasRecentFactorEnrollmentStepUp(payload, true, now)).toBe(false);
+    }
   });
 });

@@ -18,6 +18,8 @@ import {
   isRecentMfaTimestamp,
   MemoryBackend,
   REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
+  readOwnStringClaim,
+  sessionHasRecentFactorEnrollmentStepUp,
   signJwtPayload,
   stripTenantScopedSessionClaims,
   verifyJwtPayload,
@@ -40,30 +42,36 @@ export const AUTH_MUTANTS = [
   // The pre-fix provenance lookup: a plain object indexed by the claim, so an
   // Object.prototype member name such as "constructor" resolves as a method.
   "auth_prototype_provenance_lookup",
+  "auth_inherited_mfa",
+  "auth_inherited_passkey",
+  "auth_inherited_enrollment_time",
 ] as const;
 export type AuthMutant = (typeof AUTH_MUTANTS)[number];
 
 /** Model provenance value -> stored authMethod claim (undefined = claim absent). */
 const PROVENANCE_CLAIM: Record<string, string | undefined> = {
   email: "email",
+  passkey: "passkey",
   missing: undefined,
   constructor: "constructor",
 };
 
-const LEGACY_METHOD_TABLE: Record<string, string> = { email: "email" };
+const LEGACY_METHOD_TABLE: Record<string, string> = { email: "email", passkey: "passkey" };
 
 function switchPolicyOutcome(
   stored: Claims,
   target: number,
   mutant: AuthMutant | "none",
 ): "provenance_unverified" | "login_method_not_allowed" | null {
-  // Tenant 2 disables email, every other member tenant admits it.
-  const loginMethods = { email: target !== 2 };
+  // Tenant 2 disables both methods, every other member tenant admits it.
+  const loginMethods = { email: target !== 2, passkey: target !== 2 };
   if (mutant === "auth_prototype_provenance_lookup") {
     const raw = stored.authMethod;
     if (typeof raw !== "string" || raw.length === 0 || !LEGACY_METHOD_TABLE[raw])
       return "provenance_unverified";
-    return raw === "email" && !loginMethods.email ? "login_method_not_allowed" : null;
+    return (raw === "email" || raw === "passkey") && target === 2
+      ? "login_method_not_allowed"
+      : null;
   }
   const decision = evaluateTenantSwitchLoginPolicy(stored, loginMethods);
   if (decision.ok) return null;
@@ -93,6 +101,7 @@ class Lineage {
   constructor(readonly authMethod: string | undefined) {
     this.claims = {
       ...(authMethod === undefined ? {} : { authMethod }),
+      factorEnrollmentVerifiedAt: this.now,
       appClientId: "source-client",
       tenantId: 0,
       activeTenantId: 0,
@@ -101,12 +110,29 @@ class Lineage {
   get now() {
     return origin + this.clock * interval;
   }
-  recent() {
-    return isRecentMfaTimestamp(
-      this.claims.mfaVerifiedAt,
-      REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
-      this.now,
+  canEnroll(mutant: AuthMutant | "none") {
+    // Supply inherited values without modifying any global prototype. The two
+    // mutants restore ordinary property reads for just one guard at a time.
+    const payload: Claims = Object.assign(
+      Object.create({ authMethod: "passkey", factorEnrollmentVerifiedAt: this.now }),
+      this.claims,
     );
+    if (mutant === "auth_inherited_passkey" || mutant === "auth_inherited_enrollment_time") {
+      const method =
+        mutant === "auth_inherited_passkey"
+          ? payload.authMethod
+          : readOwnStringClaim(payload, "authMethod");
+      const timestampAllowed =
+        mutant === "auth_inherited_enrollment_time" ||
+        Object.hasOwn(payload, "factorEnrollmentVerifiedAt");
+      return (
+        hasRecentOwnMfaStepUp(payload, 300_000, this.now) ||
+        (method === "passkey" &&
+          timestampAllowed &&
+          isRecentMfaTimestamp(payload.factorEnrollmentVerifiedAt, 300_000, this.now))
+      );
+    }
+    return sessionHasRecentFactorEnrollmentStepUp(payload, true, this.now);
   }
   async save() {
     await this.rows.set(String(this.gen), JSON.stringify(this.claims), ttl);
@@ -152,8 +178,16 @@ class Lineage {
     if (!members.has(target)) return "not_member";
     const switching = target !== this.tenant;
     if (switching) {
-      if (!hasRecentOwnMfaStepUp(stored, REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS, this.now))
-        return "step_up_required";
+      const payload = Object.assign(Object.create({ mfaVerifiedAt: this.now }), stored);
+      const recent =
+        mutant === "auth_inherited_mfa"
+          ? isRecentMfaTimestamp(
+              payload.mfaVerifiedAt,
+              REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
+              this.now,
+            )
+          : hasRecentOwnMfaStepUp(payload, REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS, this.now);
+      if (!recent) return "step_up_required";
       const denied = switchPolicyOutcome(stored, target, mutant);
       if (denied) return denied;
     }
@@ -190,9 +224,9 @@ class Lineage {
         if (bool("grant")) {
           this.outcome = this.grantCredentials.has("signup-rp") ? "already_registered" : "enrolled";
           this.grantCredentials.add("signup-rp");
-        } else if (!this.revoked && this.recent()) {
+        } else if (!this.revoked && this.canEnroll(mutant)) {
           this.keys++;
-          this.outcome = "enrolled";
+          this.outcome = "session_enrolled";
         } else this.outcome = "enrollment_denied";
         break;
       default:
@@ -240,9 +274,10 @@ export async function replayAuth(traces: readonly ItfTrace[], mutant: AuthMutant
           at === -1 ? undefined : origin + at * interval,
           sut.claims.mfaVerifiedAt,
         );
+        const enrollmentAt = asInt(model.enrollmentAt, "enrollmentAt");
         eq(
           "factorEnrollmentVerifiedAt",
-          sut.claims.mfaVerifiedAt,
+          enrollmentAt === -1 ? undefined : origin + enrollmentAt * interval,
           sut.claims.factorEnrollmentVerifiedAt,
         );
         eq("mfaMethod", at === -1 ? undefined : "totp", sut.claims.mfaMethod);
