@@ -108,7 +108,7 @@ dominance, the allowlist, the per-order cap and expiry.
 | --- | --- | --- | --- | --- |
 | 5d5f5349 (#848) | `packages/trade-sessions/src/index.ts` | None | a | `git diff 0c85efa0 9172115c` is empty, and the blob is `481fe06e` at both ends. 5d5f5349 is the parentless shallow boundary, not a change. `checkOrderAllowed` (`index.ts:117-148`), `reserveSpend` (`index.ts:476-500`), `withActiveSubmissionFence` (`index.ts:502-535`) and `releaseSpend` (`index.ts:537-553`) are byte-identical to the pinned tree. |
 | 5d5f5349 (#848) | `packages/policy-engine/src/evaluators.ts` | None of its own | a | Shallow-boundary artifact. All content changes in the range come from 44da9910 and e0525dab, listed below. |
-| 44da9910 (#938) | `packages/policy-engine/src/evaluators.ts` | Solana per-mint USD pricing: `solanaAssets` and `solanaUsdHistory` context (`evaluators.ts:302-304`), per-mint request valuation in `spending-limit` and `auto-approve-threshold` (`evaluators.ts:751-756`, `evaluators.ts:995-1000`), and day and week history priced per mint that fails closed on unknown or non-integer amounts (`evaluators.ts:775-789`, `evaluators.ts:791`, `evaluators.ts:813`) | a | These are the generic signing-policy `spending-limit` and `auto-approve-threshold` evaluators over `EvaluatorContext`. They do not read or write the trade session row. The trade-order routes gate orders through `evaluateTradeOrder` from `policy-engine/src/trade-order.ts` (`plugin-trading/src/routes/trade.ts:25-30`), and `trade-order.ts` imports nothing from `evaluators.ts`. The callers of `policyEngine.evaluate` in plugin-trading (`evm-swap.ts:538`, `operator-recovery.ts:565`, `operator-recovery.ts:590`) never call `TradeSessionManager`. The session's rolling USD cap is still `checkOrderAllowed` plus the conditional `UPDATE` in `reserveSpend`, which are unchanged. |
+| 44da9910 (#938) | `packages/policy-engine/src/evaluators.ts` | Solana per-mint USD pricing: `solanaAssets` and `solanaUsdHistory` context (`evaluators.ts:302-304`), per-mint request valuation in `spending-limit` and `auto-approve-threshold` (`evaluators.ts:751-756`, `evaluators.ts:995-1000`), and day and week history priced per mint that fails closed on unknown or non-integer amounts (`evaluators.ts:775-789`, `evaluators.ts:791`, `evaluators.ts:813`) | a | These are the generic signing-policy `spending-limit` and `auto-approve-threshold` evaluators over `EvaluatorContext`. They do not read or write the trade session row. The two order routes admit orders on separate paths, and neither path reaches `evaluators.ts`. Hyperliquid uses `evaluateTradeOrder` from `policy-engine/src/trade-order.ts` with notional `size * sizingPx` (`trade.ts:1308`, `trade.ts:1356`, `trade.ts:1380`), and `trade-order.ts` imports nothing. Polymarket uses its own venue notional (`trade.ts:2211`, `trade.ts:2231`) and `checkActiveOrder`, which calls `checkOrderAllowed` (`trade.ts:2238`, `trade.ts:2324`, `index.ts:429`). There is no shared pre-check. Both converge on the atomic `reserveSpend`: Hyperliquid calls it through its alias `incrementSpend` (`trade.ts:1429`, `index.ts:472-474`), and Polymarket calls it directly (`trade.ts:2552`). Neither venue notional uses the new per-mint pricing. The callers of `policyEngine.evaluate` in plugin-trading (`evm-swap.ts:538`, `operator-recovery.ts:565`, `operator-recovery.ts:590`) never call `TradeSessionManager`. The session's rolling USD cap is still the conditional `UPDATE` in `reserveSpend`, which is unchanged. |
 | 44da9910 (#938) | `packages/policy-engine/src/evaluators.ts` | `contract-allowlist` entries are bound to `config.chainIds` and the entry's `chainId` (`evaluators.ts:1327-1333`) | a | The EVM contract allowlist for signing requests. This is not the session asset allowlist, which is `session.allowedAssets` in `checkOrderAllowed` (`index.ts:130-132`). |
 | e0525dab (#951) | `packages/policy-engine/src/evaluators.ts` | ERC-20 and ERC-721 approval guard (`blockUnlimitedApprovals`, `maxApprovalAmount`), which fails closed on malformed calldata (`evaluators.ts:26-31`, `evaluators.ts:1351-1354`, `evaluators.ts:1365-1417`); `increaseAllowance` and EIP-2612 `permit` selector constraints (`evaluators.ts:1628-1629`, `evaluators.ts:1643-1665`) | a | Calldata constraints inside `contract-allowlist` for EVM signing. They have no effect on session status, reservations, the daily or per-order caps, or settlement. The other #951 surfaces named in the subject (hosted wallet tiers, WebAuthn step-up, nonce reconciliation, tenant export) are not in this file. |
 
@@ -133,11 +133,30 @@ remodel item, listed below.
 - Add `packages/plugin-trading/src/routes/trade.ts` to `covered_files`, with the
   Hyperliquid and Polymarket order routes.
 - Split `settle` into `submit`, which runs through the fence and requires an
-  active, unexpired session at fence time, and a separate venue outcome. That
-  outcome can be `filled` (commit), `rejected` before submission (release),
-  `unknown` (retain the reservation; a bare `{status:"err"}` with no `statuses`
-  counts as unknown), or `aborted` after the D6 journal-first
-  `prepared -> submitting` CAS.
+  active, unexpired session at fence time, and a separate venue outcome. Current
+  code at 9172115c, which replay parity must match:
+  - Pre-dispatch failure (release): the release branches before the venue
+    call (`trade.ts:1476-1577`, `trade.ts:2584-2673`), and a Polymarket submit
+    that throws before any POST is attempted (`trade.ts:2721-2726`).
+  - Definitive venue rejection after dispatch (release): Hyperliquid
+    `status === "rejected"` (`trade.ts:1620-1625`) and Polymarket
+    `success === false`, `errorMsg` or a non-positive `actualAmount`
+    (`trade.ts:2777-2788`).
+  - Thrown submit after the POST may have been attempted (retain spend,
+    `ambiguous` checkpoint): Hyperliquid `trade.ts:1603-1617` and Polymarket
+    `trade.ts:2764-2771`.
+  - Any other returned result, including `filled` and `resting` (retain spend,
+    `submitted` checkpoint): `trade.ts:1682-1690`, `trade-recovery.ts:133`.
+    This includes an HTTP 200 bare `{status:"err"}` with no `statuses`. It
+    passes `postExchange` (`venue-hyperliquid/src/index.ts:1178-1189`) and
+    `normalizeOrderResult` keeps it as the status string `err`
+    (`venue-hyperliquid/src/index.ts:1653-1671`). It is not `rejected`, so it
+    keeps its spend and is checkpointed as submitted, not ambiguous.
+  - Target, not current parity: reclassify a bare `err` as `unknown`, as
+    locked for #968 (`docs/design/765-trade-settlement-state-machine.md`),
+    and add `aborted` after the D6 journal-first `prepared -> submitting` CAS.
+    The model must label both as target transitions. The replay can only
+    assert them once the implementation lands, in the same PR.
 - Allow `revoke` and `expire` while an order is in flight. Replace
   `fillsAfterRevoke == 0` with two invariants: no submission starts after
   revoke, and every fill observed after revoke has a matching
@@ -148,10 +167,18 @@ remodel item, listed below.
   atomic reconcile CAS resolves them, so the ledger never reopens capacity
   without proof of non-dispatch. `releaseSpend` clamps at zero
   (`index.ts:545`), and the remodel should model and replay that clamp.
-- Witnesses: reachability for an unknown outcome followed by reconcile to filled
-  or released, and for revoke during an in-flight order. Adversarial rejections
-  for submit after revoke, release of an unknown outcome without proof, and a
-  double reconcile.
+- Witnesses: reachability for an unknown outcome reconciled to submitted, and
+  for revoke during an in-flight order. Adversarial rejections for submit after
+  revoke, release of an unknown outcome without proof, and a double reconcile.
+  Current reconciliation only claims stale `submitting` or `ambiguous` rows
+  and writes `submitted` (`trade-recovery.ts:172-206`). Neither caller
+  releases spend on reconciliation (`trade.ts:1171-1203`,
+  `trade.ts:2435-2473`). The unknown-to-released witness therefore has an
+  implementation prerequisite in #968: a proof-of-non-dispatch release CAS,
+  separate from today's submitted-only reconcile. Until that CAS lands, the
+  witness is model-only. It must not be wired into the live replay, and the
+  replay corpus must not reach it. The double-reconcile rejection can be
+  replayed today against the stale-claim CAS.
 - Replay: drive `TradeSessionManager` (`reserveSpend`, `withActiveSubmissionFence`
   and `releaseSpend`) on PGlite instead of only `checkOrderAllowed`. Add
   mutants for an unknown outcome that releases spend, a missing post-submit
