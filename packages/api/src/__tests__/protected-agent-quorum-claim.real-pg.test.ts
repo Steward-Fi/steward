@@ -13,7 +13,7 @@ import {
 import { sql } from "drizzle-orm";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { fixtureSecrets, redactedTail, runSecretStatement } from "./pg-output-redaction";
-import { protectedQuorumPgClient } from "./protected-quorum-pg-client";
+import { ERROR_CODE_HEADER, protectedQuorumPgClient } from "./protected-quorum-pg-client";
 
 setDefaultTimeout(30000);
 const source = process.env.DATABASE_URL;
@@ -355,7 +355,12 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       ...(venue ? { venue, walletAddress: account.address } : {}),
     };
     const response = await client.request(`/vault/${agentId}/sign`, tokens[0]!, tenantId, request);
-    expect(response.status).toBe(202);
+    // Report the handler's error code alongside the status so a fixture
+    // failure names its cause instead of a bare 500.
+    expect({ status: response.status, code: response.headers.get(ERROR_CODE_HEADER) }).toEqual({
+      status: 202,
+      code: null,
+    });
     const { data } = (await response.json()) as { data: { txId: string; reviewDigest: string } };
     const path = `/vault/${agentId}/approve/${data.txId}`;
     const vote = (n: number, digest = data.reviewDigest, rollback = false) =>

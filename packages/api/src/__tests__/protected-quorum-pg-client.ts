@@ -6,6 +6,16 @@ import { privateKeyToAccount } from "viem/accounts";
 import { correlationId } from "../middleware/correlation";
 import type { AppVariables } from "../services/context";
 
+export const ERROR_CODE_HEADER = "x-test-error-code";
+
+/** Safe error identifier: a leading UPPER_SNAKE code, else the class name. */
+export function errorCode(error: unknown): string {
+  const message = error instanceof Error ? error.message : "";
+  const code = /^[A-Z][A-Z0-9_]{2,63}(?=$|:)/.exec(message)?.[0];
+  if (code) return code;
+  return error instanceof Error ? error.constructor.name.slice(0, 64) : typeof error;
+}
+
 /** Only external custody is replaced. The route authenticates a real bearer,
  * the governed gateway consumes a real permit and raw vault checks lineage. */
 export async function protectedQuorumPgClient(
@@ -58,7 +68,13 @@ export async function protectedQuorumPgClient(
   });
   const mounted = new Hono<{ Variables: AppVariables }>();
   mounted.use("*", correlationId);
-  mounted.onError(() => new Response(null, { status: 500 }));
+  // Keep the 500 the production handler returns, but surface a diagnosable
+  // code to the test. Only an UPPER_SNAKE code prefix or the error class name
+  // crosses; never the message body, which may carry SQL or secrets.
+  mounted.onError(
+    (error) =>
+      new Response(null, { status: 500, headers: { [ERROR_CODE_HEADER]: errorCode(error) } }),
+  );
   mounted.use("*", (c, next) =>
     tenantAuth(c, async () => {
       await next();
@@ -68,7 +84,9 @@ export async function protectedQuorumPgClient(
   mounted.route("/vault", vaultRoutes);
   mounted.route("/agents", agentRoutes);
   const run = <T>(fn: () => Promise<T>) =>
-    withRequestDatabase(new Proxy(db, {}), () => _withVaultOverrideForTests(raw, fn));
+    // Production (withWorkerRequestDatabase) binds the driver's Drizzle handle
+    // itself; tenantAuth then opens the RLS transaction on that membrane.
+    withRequestDatabase(db, () => _withVaultOverrideForTests(raw, fn));
   return {
     raw,
     run,
