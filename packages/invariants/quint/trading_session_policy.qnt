@@ -1,5 +1,5 @@
 // covered_files: packages/trade-sessions/src/index.ts, packages/policy-engine/src/evaluators.ts
-// last_checked_sha: 0c85efa0
+// last_checked_sha: 9172115c
 //
 // Protocol: auto-trading session authority with a rolling multi-asset USD cap.
 //
