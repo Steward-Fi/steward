@@ -60,6 +60,7 @@ import {
   buildSamlAuthorizeUrl,
   ChallengeStore,
   createPublicInternetLookup,
+  directLoginMethodDisabled,
   EmailAuth,
   type EmailAuthConfig,
   EmailDeliveryError,
@@ -90,6 +91,7 @@ import {
   otpTemplateValues,
   PasskeyAuth,
   PhoneAuth,
+  REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
   type RecoveryCodeStore,
   ResendProvider,
   renderCustomTemplate,
@@ -101,6 +103,7 @@ import {
   type StoredRecoveryCode,
   signAccessToken,
   signIdentityJwtPayload,
+  stripTenantScopedSessionClaims,
   type TelegramLoginPayload,
   TokenStore,
   TwilioSmsProvider,
@@ -764,7 +767,7 @@ async function requireTenantLoginMethodAllowed(
     (await getTenantAppClientLoginMethods(tenantId, clientId)) ??
     (await getTenantAuthAbuseConfig(tenantId)).loginMethods;
   if (!loginMethods) return null;
-  if (method !== "oauth" && method !== "oidc" && loginMethods[method] === false) {
+  if (method !== "oauth" && method !== "oidc" && directLoginMethodDisabled(loginMethods, method)) {
     return c.json<ApiResponse>(
       { ok: false, error: `${method} login is disabled for this tenant` },
       403,
@@ -1046,29 +1049,6 @@ type RefreshRotationResult =
       error: string;
     };
 
-/** MFA step-up age accepted for a cross-tenant switch (matches /user/me/tenants/switch). */
-const REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS = 5 * 60_000;
-
-/**
- * Session claims that are scoped to the tenant where they were earned. They are
- * never carried into another tenant's token: MFA freshness must be re-proven
- * there, and tenant/app-client bindings belong to the source tenant.
- */
-const TENANT_SCOPED_SESSION_CLAIMS = [
-  "mfaVerifiedAt",
-  "mfaMethod",
-  "factorEnrollmentVerifiedAt",
-  "tenantId",
-  "activeTenantId",
-  "appClientId",
-] as const;
-
-function stripTenantScopedSessionClaims(claims: Record<string, unknown>): Record<string, unknown> {
-  const next = { ...claims };
-  for (const key of TENANT_SCOPED_SESSION_CLAIMS) delete next[key];
-  return next;
-}
-
 const SESSION_PROVENANCE_CLAIM_KEYS = [
   "authMethod",
   "oauthProvider",
@@ -1127,7 +1107,11 @@ async function refreshTenantSwitchLoginPolicyError(
 
   const loginMethods = (await getTenantAuthAbuseConfig(targetTenantId)).loginMethods;
   if (method && loginMethods) {
-    if (method !== "oauth" && method !== "oidc" && loginMethods[method] === false) {
+    if (
+      method !== "oauth" &&
+      method !== "oidc" &&
+      directLoginMethodDisabled(loginMethods, method)
+    ) {
       return `${method} login is disabled for this tenant`;
     }
     if (method === "oauth" && loginMethods.oauth) {

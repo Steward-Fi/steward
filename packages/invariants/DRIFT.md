@@ -1,13 +1,8 @@
-# Open model drift at 42c535d0
+# Open model drift at 0af70d3a
 
 The following models still have their old freshness headers intentionally. Passing
 Quint simulations or replaying the existing adapters does not resolve these differences.
 
-- **Tenant switch:** `packages/api/src/routes/auth.ts` checks recent MFA and the
-  destination login policy before cross-tenant refresh rotation, then strips
-  tenant-scoped claims. The model uses the same `stepUp` bit for admission and
-  for authority after the switch. Separate admission evidence, destination
-  claims and token generations before certifying the passkey and reuse witnesses.
 - **Protected signing:** `packages/vault/src/protected-signer.ts` checks officer
   eligibility and each vote's digest against the current configuration, with a
   configured threshold and pinned admin per chain. A proposer read-back followed
@@ -45,13 +40,19 @@ covered files have no diff in that range. `last_checked_sha` moves from
 42c535d0 to 4134f2e1. `onchain_protected_signer` is not bumped: its remodel is
 slice 3, and it stays listed as known drift.
 
-## Interpreting the checker in a shallow checkout
+## Tenant switch coverage at 0af70d3a
 
-The seven remaining file-level warnings here are not seven source changes.
-Three name shallow boundary `5d5f5349`: `auth/src/session.ts`,
-`trade-sessions/src/index.ts` and `vault/src/local-evm-broadcast.ts` have
-identical contents at the old and new review points. The remaining four
-warnings still span all three models listed above.
+The remodeled refresh lineage checks destination membership, recent source MFA
+and the destination's direct login-method policy before consuming a generation.
+The admission timestamp remains a historical fact, not a destination MFA claim.
+The witnesses distinguish denial without rotation, reuse of a spent token,
+new destination step-up, and first-passkey enrollment by verified-email grant.
+
+Replay uses the production JWT issuer verifier, freshness and direct-method
+checks, tenant claim stripping, and in-memory store operations. Membership,
+refresh transaction ordering and passkey rows are modeled, not HTTP or SQL
+integration tests. The fixed email login fixture does not exercise provider
+allowlists, SSO domains, WebAuthn ceremonies, or concurrent database locks.
 
 ## Re-verification at 20cc840e (2026-12-11)
 
@@ -70,8 +71,8 @@ the model, (B) real divergence.
 | trading_session_policy | `packages/trade-sessions/src/index.ts` (5d5f5349) | A | Empty diff. Shallow-boundary artifact. `reserveSpend` (`index.ts:476`) and `withActiveSubmissionFence` (`index.ts:502`) match the "Trade settlement" note above. |
 | trading_session_policy | `packages/policy-engine/src/evaluators.ts` (e0525dab, 44da9910, 5d5f5349) | A for this diff (model still blocked) | The spending limit now prices Solana per-mint rolling day and week history (`evaluators.ts:775`, `evaluators.ts:811`), and there is an ERC-20 approval guard (`evaluators.ts:1365`). The model's single `DAILY_CAP` over `reserved` (`trading_session_policy.qnt:19`, `trading_session_policy.qnt:52`) abstracts USD pricing, so this alone is not a new model divergence. The model is still blocked by the settlement gap: `settle` releases every pending order after revoke (`trading_session_policy.qnt:72-88`), but `plugin-trading/src/routes/trade.ts:1663` audits a submission observed after revoke, and `trade.ts:2754-2766` keeps the spend reservation when the venue outcome is unknown. `trade.ts` is not in this model's `covered_files`, so the checker would accept a bump; the pin is held by review until the settlement remodel adds `trade.ts` to coverage. |
 
-Status: all three models are BLOCKED on the remodels listed under "Open model
-drift". Each `last_checked_sha` stays at `0c85efa0` until its remodel lands.
+At that historical baseline all three models were blocked on the remodels listed under "Open model
+drift". Each `last_checked_sha` stayed at `0c85efa0` until its remodel lands.
 
 ### Formal gate baseline (`bun run scripts/gate.ts --strict-tools --no-cache`)
 
