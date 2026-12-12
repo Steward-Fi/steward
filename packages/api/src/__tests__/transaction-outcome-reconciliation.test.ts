@@ -12,6 +12,14 @@ import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { eq } from "drizzle-orm";
 import type { TransactionReceipt } from "viem";
 import type { TransactionReceiptClient } from "../services/transaction-receipt-poller";
+import {
+  clearAgentAccounting,
+  connectConfiguredRedis,
+  disconnectConfiguredRedis,
+  expectAccountingRecordedOnce,
+  readAgentAccounting,
+  redisConfiguredForRun,
+} from "./configured-redis-accounting";
 
 const TENANT_ID = "receipt-reconcile-tenant";
 const AGENT_ID = "receipt-reconcile-agent";
@@ -181,13 +189,20 @@ describe("outcome_unknown receipt reconciliation", () => {
       name: "Receipt Reconciliation Agent",
       walletAddress: "0x0000000000000000000000000000000000000001",
     });
+    // Integration configures REDIS_URL. Accounting then writes the real
+    // backend, as the deployable server does after its startup connect.
+    await connectConfiguredRedis();
+    await clearAgentAccounting(AGENT_ID);
   });
 
   afterAll(async () => {
+    await clearAgentAccounting(AGENT_ID);
+    if (redisConfiguredForRun()) await disconnectConfiguredRedis();
     await closeDb();
   });
 
   afterEach(async () => {
+    await clearAgentAccounting(AGENT_ID);
     await getDb().delete(approvalQueue).where(eq(approvalQueue.agentId, AGENT_ID));
     await getDb().delete(auditEvents).where(eq(auditEvents.tenantId, TENANT_ID));
     await getDb().delete(transactions).where(eq(transactions.agentId, AGENT_ID));
@@ -529,6 +544,24 @@ describe("outcome_unknown receipt reconciliation", () => {
           .from(auditEvents)
           .where(eq(auditEvents.resourceId, id));
         expect(event?.metadata).toMatchObject({ protectedSpendReservation: "settled" });
+        // One debit and one aggregation event under the persisted identity,
+        // and a repeat completion is deduplicated by that event id. A reverted
+        // row is terminal-failed; the completer answers false and writes none.
+        await expectAccountingRecordedOnce(AGENT_ID, id, {
+          spend: true,
+          occurredAt: EIGHT_DAYS_AGO,
+        });
+        expect(
+          await completeNonSolanaAccountingEffects({
+            tenantId: TENANT_ID,
+            agentId: AGENT_ID,
+            txId: id,
+          }),
+        ).toBe(status !== "failed");
+        await expectAccountingRecordedOnce(AGENT_ID, id, {
+          spend: true,
+          occurredAt: EIGHT_DAYS_AGO,
+        });
       });
     }
   });
@@ -566,6 +599,7 @@ describe("outcome_unknown receipt reconciliation", () => {
         expect(await reservationState(id)).toEqual({ status, reservation: "settled" });
         expect(await accountingState(id)).toBe("complete");
         expect(await findUnsettledProtectedSpend(getDb(), AGENT_ID)).toBeUndefined();
+        await expectAccountingRecordedOnce(AGENT_ID, id, { spend: true });
       });
     }
 
@@ -580,6 +614,13 @@ describe("outcome_unknown receipt reconciliation", () => {
       expect(await findUnsettledProtectedSpend(getDb(), AGENT_ID)).toEqual({
         id: "gate-worker-died",
       });
+      if (redisConfiguredForRun())
+        expect(await readAgentAccounting(AGENT_ID, "gate-worker-died")).toEqual({
+          aggregationRecorded: false,
+          spendRecorded: false,
+          txCount: 0,
+          spendUnits: 0,
+        });
     });
   });
 });
