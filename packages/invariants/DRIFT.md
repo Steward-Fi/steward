@@ -1,4 +1,4 @@
-# Open model drift at a0cece0a
+# Open model drift at 25ee1f00
 
 The following models still have their old freshness headers intentionally. Passing
 Quint simulations or replaying the existing adapters does not resolve these differences.
@@ -40,19 +40,23 @@ covered files have no diff in that range. `last_checked_sha` moves from
 42c535d0 to 4134f2e1. `onchain_protected_signer` is not bumped: its remodel is
 slice 3, and it stays listed as known drift.
 
-## Tenant switch re-verification at 079dff4a
+## Tenant switch re-verification at 5b990046
 
-Reviewed `a0cece0a..079dff4a` for every covered file, including `user.ts`
+After rebasing onto `2eb34e09`, all six covered files were compared with
+the previously reviewed tree at `079dff4a`. They are byte-identical at
+`5b990046`, the corresponding commit in the rebased history.
+
+Reviewed `25ee1f00..5b990046` for every covered file, including `user.ts`
 (new coverage; also compared with `9172115c`). A = outside the protocol,
-B = modeled behavior. The implementation is `f4c8daf6`; `079dff4a` adds
+B = modeled behavior. The implementation is `429195a3`; `5b990046` adds
 first-factor replay without changing any covered source.
 
-| Covered file | Class | Evidence and scope at 079dff4a |
+| Covered file | Class | Evidence and scope at 5b990046 |
 | --- | --- | --- |
 | `packages/api/src/routes/user.ts` | B | `user.ts:1134-1138,1956-1972,7150-7226`: personal exchange requires own recent MFA and destination membership. It now applies the refresh login policy, using account email, not an optional JWT field. Destination SAML trust is read before entering the personal transaction and bound to the requested tenant. Refusals precede claim stripping and minting. The destination JWT inherits no source client or step-up and cannot renew the source expiry. Unlike refresh, exchange does not spend a generation. No S2 lock or ordered-audit changes. |
 | `packages/api/src/routes/auth.ts` | B | `auth.ts:1047-1089,1134,1256,4906-4909` share the destination decision and SAML issuer lookup. Refresh retains its original ordering. Direct methods are replayed; account email, SSO domains, issuer trust and transaction boundaries are route concerns, not simulated database reads. |
 | `packages/auth/src/tenant-switch.ts` | B | `tenant-switch.ts:22-23,70-86,231-235` share the age limit and strip all three client spellings read at `user.ts:1256` before rebinding the destination. |
-| `packages/auth/src/session.ts`, `packages/auth/src/jwt.ts`, `packages/auth/src/store-backends.ts` | A | No diff from `a0cece0a`. |
+| `packages/auth/src/session.ts`, `packages/auth/src/jwt.ts`, `packages/auth/src/store-backends.ts` | A | No diff from `25ee1f00`. |
 
 `personalSwitchTest` and `personalSwitchRejectTest` distinguish a non-consuming
 exchange from rotation. Replay calls the shared decision and stripping helpers,
@@ -67,15 +71,15 @@ Auth mutants are adapter-side substitutions for a guard or store operation,
 not edits to the production module. The clean run calls the real helpers;
 mutant runs must diverge from the same ITF expectations.
 
-## Tenant switch re-verification at a0cece0a
+## Tenant switch re-verification at 25ee1f00
 
 Reviewed both the develop pin (`0c85efa0..9172115c`) and the draft pin
-(`572bef54..6f2a35ff`), then the extraction through `a0cece0a`. The draft pin
+(`572bef54..a7494725`), then the extraction through `25ee1f00`. The draft pin
 precedes the enrollment guard change and is not an ancestor after rebase.
-The rebased history also reports `b13140aa` for both route and policy. The
-only net change from the draft pin to `a0cece0a` in the five covered files
+The rebased history also reports `35770e36` for both route and policy. The
+only net change from the draft pin to `25ee1f00` in the five covered files
 is the enrollment check and its move into the shared policy. Line numbers
-below refer to `a0cece0a`. A = outside this protocol, B = modeled behavior.
+below refer to `25ee1f00`. A = outside this protocol, B = modeled behavior.
 
 | Covered file | Class | Evidence and scope |
 | --- | --- | --- |
@@ -126,13 +130,13 @@ the destination successor; that route wiring is covered by the regression in
 
 Each covered file was diffed `0c85efa0..20cc840e`. No header was bumped at that point: all
 three models then carried the deep divergence above (historical; the
-tenant-switch model was since remodeled, see the a0cece0a section), so a bump would certify a
+tenant-switch model was since remodeled, see the 25ee1f00 section), so a bump would certify a
 model that does not match the code. Classification: (A) no change relevant to
 the model, (B) real divergence.
 
 | Model | Covered file | Class | Evidence at 20cc840e |
 | --- | --- | --- | --- |
-| auth_session_tenant_switch | `packages/api/src/routes/auth.ts` (eb277107, 949f55de, c82b87c4) | B | Cross-tenant refresh checks recent MFA with a 5 minute window (`auth.ts:1050`, `auth.ts:1355`) and the destination login policy (`auth.ts:1113`, `auth.ts:1365`), then strips tenant-scoped claims (`auth.ts:1066`, `auth.ts:1382`). In the model, `switchTenant` reuses the same `stepUp` bit for admission and keeps it after the switch (`auth_session_tenant_switch.qnt:86-94`). Superseded by the remodel at a0cece0a. |
+| auth_session_tenant_switch | `packages/api/src/routes/auth.ts` (eb277107, 949f55de, c82b87c4) | B | Cross-tenant refresh checks recent MFA with a 5 minute window (`auth.ts:1050`, `auth.ts:1355`) and the destination login policy (`auth.ts:1113`, `auth.ts:1365`), then strips tenant-scoped claims (`auth.ts:1066`, `auth.ts:1382`). In the model, `switchTenant` reuses the same `stepUp` bit for admission and keeps it after the switch (`auth_session_tenant_switch.qnt:86-94`). Superseded by the remodel at 25ee1f00. |
 | auth_session_tenant_switch | `packages/auth/src/session.ts` (5d5f5349) | A | `git diff 0c85efa0 20cc840e` is empty. Shallow-boundary artifact. |
 | onchain_protected_signer | `packages/vault/src/governed-vault.ts` (497320a6 and others) | B | New governed signing surfaces `wallet.sign_typed_data` and `wallet.sign_message` with their own payload digests (`governed-vault.ts:21`, `governed-vault.ts:220`, `governed-vault.ts:226`). The model has one transaction path and a single `directSign` denial (`onchain_protected_signer.qnt:177`). |
 | onchain_protected_signer | `packages/vault/src/local-evm-broadcast.ts` (5d5f5349) | A | Empty diff. Shallow-boundary artifact. |
