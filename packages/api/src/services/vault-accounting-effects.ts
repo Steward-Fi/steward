@@ -1,4 +1,4 @@
-import { getDb, transactions } from "@stwd/db";
+import { approvalQueue, getDb, transactions } from "@stwd/db";
 import { recordAggregationEvent } from "@stwd/redis";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { and, eq, sql } from "drizzle-orm";
@@ -203,4 +203,34 @@ export async function completeNonSolanaAccountingEffects(input: {
     );
     return false;
   }
+}
+
+/**
+ * The protected aggregation gate: an earlier consumed protected claim whose
+ * outcome is open, or whose durable accounting has not completed. Redis
+ * aggregates cannot include such a debit yet, so the next protected proposal
+ * under an aggregation rule waits for it. Every live writer merges into the
+ * row, so a completed effect is never reverted to pending here.
+ */
+export async function findUnsettledProtectedSpend(
+  tx: Pick<ReturnType<typeof getDb>, "select">,
+  agentId: string,
+): Promise<{ id: string } | undefined> {
+  const [unsettled] = await tx
+    .select({ id: transactions.id })
+    .from(transactions)
+    .innerJoin(
+      approvalQueue,
+      and(eq(approvalQueue.txId, transactions.id), eq(approvalQueue.agentId, transactions.agentId)),
+    )
+    .where(
+      and(
+        eq(transactions.agentId, agentId),
+        eq(approvalQueue.consumedBy, "steward-protected-signer"),
+        sql`${approvalQueue.consumedAt} is not null`,
+        sql`(${transactions.status} in ('pending','outcome_unknown') or (${transactions.status} in ('broadcast','confirmed') and coalesce(${transactions.actionPayload}->>'recoveryEffectsState','') <> 'complete'))`,
+      ),
+    )
+    .limit(1);
+  return unsettled;
 }

@@ -21,6 +21,7 @@ let getTransactionStats: typeof import("../services/context")["getTransactionSta
 let classifyReceiptLifecycle: typeof import("../services/transaction-receipt-poller")["classifyReceiptLifecycle"];
 let completeNonSolanaAccountingEffects: typeof import("../services/vault-accounting-effects")["completeNonSolanaAccountingEffects"];
 let stageNonSolanaAccountingEffects: typeof import("../services/vault-accounting-effects")["stageNonSolanaAccountingEffects"];
+let findUnsettledProtectedSpend: typeof import("../services/vault-accounting-effects")["findUnsettledProtectedSpend"];
 
 setDefaultTimeout(120_000);
 
@@ -164,9 +165,11 @@ describe("outcome_unknown receipt reconciliation", () => {
     ({ pollBroadcastTransactionReceipts } = await import("../services/transaction-receipt-poller"));
     ({ getTransactionStats } = await import("../services/context"));
     ({ classifyReceiptLifecycle } = await import("../services/transaction-receipt-poller"));
-    ({ completeNonSolanaAccountingEffects, stageNonSolanaAccountingEffects } = await import(
-      "../services/vault-accounting-effects"
-    ));
+    ({
+      completeNonSolanaAccountingEffects,
+      findUnsettledProtectedSpend,
+      stageNonSolanaAccountingEffects,
+    } = await import("../services/vault-accounting-effects"));
     await getDb().insert(tenants).values({
       id: TENANT_ID,
       name: "Receipt Reconciliation",
@@ -528,5 +531,55 @@ describe("outcome_unknown receipt reconciliation", () => {
         expect(event?.metadata).toMatchObject({ protectedSpendReservation: "settled" });
       });
     }
+  });
+
+  describe("the protected aggregation gate after a reconciled claim", () => {
+    // Selection captures the pending payload; accounting then commits on its
+    // own unit; the receipt lands. The next protected proposal under an
+    // aggregation rule consults this gate and must not be stranded.
+    for (const [label, minConfirmations, status] of [
+      ["direct confirmation", 1, "confirmed"],
+      ["under-confirmed promotion", 2, "broadcast"],
+    ] as const) {
+      it(`clears after ${label} when accounting committed mid-poll`, async () => {
+        const id = `gate-${status}`;
+        await seedProtectedUnknown(id, { claimedAt: new Date() });
+        expect(await findUnsettledProtectedSpend(getDb(), AGENT_ID)).toEqual({ id });
+        await pollBroadcastTransactionReceipts({
+          clientFactory: () => ({
+            async getTransactionReceipt() {
+              expect(
+                await completeNonSolanaAccountingEffects({
+                  tenantId: TENANT_ID,
+                  agentId: AGENT_ID,
+                  txId: id,
+                }),
+              ).toBe(true);
+              return receipt("success");
+            },
+            async getBlockNumber() {
+              return 100n;
+            },
+          }),
+          minConfirmations,
+        });
+        expect(await reservationState(id)).toEqual({ status, reservation: "settled" });
+        expect(await accountingState(id)).toBe("complete");
+        expect(await findUnsettledProtectedSpend(getDb(), AGENT_ID)).toBeUndefined();
+      });
+    }
+
+    it("still gates a reconciled claim whose accounting never ran", async () => {
+      await seedProtectedUnknown("gate-worker-died", { claimedAt: new Date() });
+      await pollBroadcastTransactionReceipts({ clientFactory: () => receiptClient("success") });
+      expect(await reservationState("gate-worker-died")).toEqual({
+        status: "confirmed",
+        reservation: "settled",
+      });
+      expect(await accountingState("gate-worker-died")).toBe("pending");
+      expect(await findUnsettledProtectedSpend(getDb(), AGENT_ID)).toEqual({
+        id: "gate-worker-died",
+      });
+    });
   });
 });

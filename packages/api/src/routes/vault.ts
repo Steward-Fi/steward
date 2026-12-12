@@ -162,6 +162,7 @@ import { verifySignerCredential } from "../services/signer-credentials";
 import { lockUnclaimedProposal } from "../services/unclaimed-proposal";
 import {
   completeNonSolanaAccountingEffects,
+  findUnsettledProtectedSpend,
   stageNonSolanaAccountingEffects,
 } from "../services/vault-accounting-effects";
 import { dispatchWebhook, dispatchWebhookDurably } from "../services/webhook-dispatch";
@@ -5174,25 +5175,7 @@ async function protectedVoteResponse(
           // Redis aggregates cannot include a claim still in flight. Serialize
           // this policy family conservatively until the prior debit is settled.
           if (policies.some((rule) => rule.enabled && rule.type === "aggregation")) {
-            const [unsettled] = await tx
-              .select({ id: transactions.id })
-              .from(transactions)
-              .innerJoin(
-                approvalQueue,
-                and(
-                  eq(approvalQueue.txId, transactions.id),
-                  eq(approvalQueue.agentId, transactions.agentId),
-                ),
-              )
-              .where(
-                and(
-                  eq(transactions.agentId, agentId),
-                  eq(approvalQueue.consumedBy, "steward-protected-signer"),
-                  sql`${approvalQueue.consumedAt} is not null`,
-                  sql`(${transactions.status} in ('pending','outcome_unknown') or (${transactions.status} in ('broadcast','confirmed') and coalesce(${transactions.actionPayload}->>'recoveryEffectsState','') <> 'complete'))`,
-                ),
-              )
-              .limit(1);
+            const unsettled = await findUnsettledProtectedSpend(tx, agentId);
             if (unsettled)
               throw new ClaimRefusal(
                 "PROTECTED_ACCOUNTING_PENDING",
