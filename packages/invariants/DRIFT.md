@@ -154,7 +154,8 @@ remodel item, listed below.
     keeps its spend and is checkpointed as submitted, not ambiguous.
   - Target, not current parity: reclassify a bare `err` as `unknown`, as
     locked for #968 (`docs/design/765-trade-settlement-state-machine.md`),
-    and add `aborted` after the D6 journal-first `prepared -> submitting` CAS.
+    and add D6's `prepared -> aborted` as the competing alternative to the
+    journal-first `prepared -> submitting` CAS (never after submission wins).
     The model must label both as target transitions. The replay can only
     assert them once the implementation lands, in the same PR.
 - Allow `revoke` and `expire` while an order is in flight. Replace
