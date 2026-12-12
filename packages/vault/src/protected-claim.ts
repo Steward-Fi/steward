@@ -763,8 +763,9 @@ export async function liveClaimForSnapshot(
  * That is a verified chain outcome, so the recorded branch may repair its
  * idempotent accounting. The poller records the exact hash it verified, and
  * the row's current hash must equal it, so a hash changed by any other writer
- * is never attributed a receipt it did not have. It grants no signing authority: the branch returns
- * before any permit, nonce or signer call, and never clears consumed_at.
+ * is never attributed a receipt it did not have. It grants no signing
+ * authority: the branch returns before any permit, nonce or signer call, and
+ * never clears consumed_at.
  */
 export function receiptVerifiedOutcome(row: {
   status: string;
