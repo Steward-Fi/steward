@@ -188,6 +188,8 @@ This endpoint is intentionally narrower than the generic transaction lifecycle. 
 
 Retirement first checks the exact artifact. A landed artifact is reconciled to its chain state. An absent recent-blockhash Solana artifact can retire only beyond its recorded last-valid height; an absent durable-nonce artifact only after the exact nonce account advances; and an absent EVM artifact only after the signer’s finalized nonce is greater than the recorded nonce. Live artifacts, malformed evidence, and any RPC uncertainty remain signed and continue to block deletion. The evidence digest is part of the retirement CAS and the state transition plus required audit commit atomically.
 
+A transaction that belongs to a consumed protected proposal has one family of writers. The generic lifecycle and replacement endpoints refuse it with `409` and code `PROTECTED_CLAIM_OWNED`, and change nothing. This endpoint remains available for it because it inspects the exact artifact on chain; when a protected signed-only artifact is found landed, the reconciliation stages its spend debit in the same transaction.
+
 ---
 
 ## Sign Typed Data (EIP-712)

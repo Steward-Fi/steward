@@ -209,8 +209,11 @@ export async function completeNonSolanaAccountingEffects(input: {
  * The protected aggregation gate: an earlier consumed protected claim whose
  * outcome is open, or whose durable accounting has not completed. Redis
  * aggregates cannot include such a debit yet, so the next protected proposal
- * under an aggregation rule waits for it. Every live writer merges into the
- * row, so a completed effect is never reverted to pending here.
+ * under an aggregation rule waits for it. A consumed claim has one family of
+ * writers (the claim finalizer, the receipt poller, this module and the
+ * chain-authoritative signed-artifact reconciliation); every other writer is
+ * refused by lockRowForNonClaimWrite, and each permitted writer merges into
+ * the live row, so a completed effect is never reverted to pending here.
  */
 export async function findUnsettledProtectedSpend(
   tx: Pick<ReturnType<typeof getDb>, "select">,
