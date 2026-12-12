@@ -526,6 +526,12 @@ describe("generated OpenAPI contract", () => {
     expect(
       approvalApprove.requestBody.content["application/json"].schema.properties.comment.maxLength,
     ).toBe(1000);
+    const vote = spec.paths["/vault/{agentId}/approve/{txId}"].post;
+    expect(vote.security).toEqual([{ bearerAuth: [] }]);
+    expect(
+      vote.responses["409"].content["application/json"].schema.anyOf[0].properties.code.const,
+    ).toBe("outcome_unknown");
+    expect(vote.responses["503"].description).toContain("PGlite refuses");
     const approvalDeny = spec.paths["/approvals/{txId}/deny"].post;
     expect(approvalDeny.requestBody.content["application/json"].schema.required).toEqual([
       "reason",

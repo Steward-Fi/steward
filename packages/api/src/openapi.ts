@@ -7119,6 +7119,125 @@ export function getOpenApiSpec() {
           },
         },
       },
+      "/vault/{agentId}/approve/{txId}": {
+        parameters: [parameter("agentId", "path"), parameter("txId", "path")],
+        post: {
+          tags: ["Vault"],
+          summary: "Approve a pending transaction or record an officer vote",
+          security: [{ bearerAuth: [] }],
+          description:
+            "Requires a current owner/admin session and recent MFA. For protected primary EVM proposals, supply the review digest: a below-threshold vote returns pending. The deciding vote is consumed before a single dispatch. An approved legacy proposal cannot be resumed. A spent attempt with an unknown result requires reconciliation, not another signature.",
+          requestBody: jsonRequestBody(
+            {
+              type: "object",
+              properties: {
+                reviewDigest: {
+                  type: "string",
+                  pattern: "^sha256:[0-9a-f]{64}$",
+                  description: "Required for protected officer votes",
+                },
+              },
+            },
+            false,
+          ),
+          responses: {
+            ...errorResponses(),
+            "200": jsonResponse(
+              apiResponse({
+                oneOf: [
+                  vaultSignSuccessSchema,
+                  {
+                    type: "object",
+                    required: ["txId", "status", "remaining", "reviewDigest"],
+                    properties: {
+                      txId: stringSchema,
+                      status: { type: "string", const: "pending" },
+                      remaining: { type: "integer", minimum: 1 },
+                      reviewDigest: stringSchema,
+                      requiredApprovals: { type: "integer" },
+                      approvalsRecorded: { type: "integer" },
+                      officerApprovals: {
+                        type: "array",
+                        items: {
+                          type: "object",
+                          required: ["userId", "approvedAt", "reviewDigest"],
+                          properties: {
+                            userId: stringSchema,
+                            approvedAt: { type: "string", format: "date-time" },
+                            reviewDigest: stringSchema,
+                          },
+                        },
+                      },
+                    },
+                  },
+                ],
+              }),
+            ),
+            "202": jsonResponse(vaultSignOutcomeUnknownSchema),
+            "409": {
+              description:
+                "Vote conflict, legacy proposal requiring fresh submission, or a spent claim. Never auto-sign on outcome_unknown.",
+              content: {
+                "application/json": {
+                  schema: {
+                    anyOf: [
+                      {
+                        type: "object",
+                        required: ["ok", "error", "code", "data"],
+                        properties: {
+                          ok: { type: "boolean", const: false },
+                          error: stringSchema,
+                          code: { type: "string", const: "outcome_unknown" },
+                          data: {
+                            type: "object",
+                            required: ["txId", "status"],
+                            properties: {
+                              txId: stringSchema,
+                              status: { type: "string", const: "outcome_unknown" },
+                            },
+                          },
+                        },
+                      },
+                      {
+                        type: "object",
+                        required: ["ok", "error"],
+                        not: {
+                          required: ["code"],
+                          properties: { code: { const: "outcome_unknown" } },
+                        },
+                        properties: {
+                          ok: { type: "boolean", const: false },
+                          error: stringSchema,
+                          code: stringSchema,
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            "423": jsonResponse(errorResponse()),
+            "429": jsonResponse(errorResponse()),
+            "503": {
+              description:
+                "Execution capacity or an independent commit boundary is unavailable, or durable accounting remains pending. PGlite refuses a deciding protected vote.",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    required: ["ok", "error"],
+                    properties: {
+                      ok: { type: "boolean", const: false },
+                      error: stringSchema,
+                      code: stringSchema,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
       "/vault/{agentId}/actions/transfer/quote": {
         parameters: [parameter("agentId", "path")],
         post: {
