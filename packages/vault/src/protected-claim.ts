@@ -1,4 +1,5 @@
 /** Internal to the officer decision and governed/raw EVM signing boundaries. */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import {
   type AppendRequiredAudit,
@@ -21,7 +22,7 @@ import {
 } from "@stwd/db";
 import type { ExecutionAuthorization, PolicyResult, SignRequest } from "@stwd/shared";
 import { canonicalJsonStringify, type SignedArtifactEvidence } from "@stwd/shared";
-import { and, asc, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { ProtectedUnitAdmission } from "./protected-admission";
 import {
   assertPinnedAdminForChain,
@@ -32,6 +33,16 @@ import {
   validateProtectedSignerConfig,
 } from "./protected-signer";
 
+type ClaimPhase = "locked" | "committed" | "recording";
+const observers = new AsyncLocalStorage<(phase: ClaimPhase) => Promise<void>>();
+/** Pauses only the installing test's async chain. No decision data or signing capability crosses this hook. */
+export function observeProtectedVoteForTests<T>(
+  observer: (phase: ClaimPhase) => Promise<void>,
+  op: () => Promise<T>,
+) {
+  if (process.env.NODE_ENV !== "test") throw new Error("Test-only protected vote observer");
+  return observers.run(observer, op);
+}
 const admission = new ProtectedUnitAdmission(4, 1000);
 export const CLAIM_CONSUMER = "steward-protected-signer";
 export class ClaimRefusal extends Error {
@@ -149,6 +160,76 @@ export function proposalQueueWhere(tenantId: string, agentId: string, txId: stri
     eq(approvalQueue.approvalKind, "transaction"),
     or(eq(approvalQueue.tenantId, tenantId), isNull(approvalQueue.tenantId)),
   );
+}
+/** Transaction-arm expiry for the vote path and maintenance callers. The
+ * cutoff is internal, never an HTTP field. Recheck in a second statement
+ * after the linked-row lock so a previously invisible claim excludes expiry. */
+export async function expireDueProtectedProposal(
+  tx: OrderedTx,
+  audit: AppendRequiredAudit,
+  ids: Pick<Input, "tenantId" | "agentId" | "txId" | "userId">,
+  cutoff = new Date(),
+): Promise<boolean> {
+  const { tenantId, agentId, txId, userId } = ids;
+  noteRowLock(tx, LockClass.linkedTransaction, `transaction:${txId}`);
+  const [row] = await tx
+    .select({ status: transactions.status })
+    .from(transactions)
+    .innerJoin(agents, eq(agents.id, transactions.agentId))
+    .where(
+      and(
+        eq(agents.tenantId, tenantId),
+        eq(transactions.id, txId),
+        eq(transactions.agentId, agentId),
+      ),
+    )
+    .for("update", { of: transactions });
+  if (row?.status !== "pending") return false;
+  noteRowLock(tx, LockClass.childRows);
+  const scope = proposalQueueWhere(tenantId, agentId, txId);
+  const rows = await tx
+    .select({ id: approvalQueue.id, reviewDigest: approvalQueue.reviewDigest })
+    .from(approvalQueue)
+    .where(scope)
+    .orderBy(asc(approvalQueue.id))
+    .for("update");
+  if (rows.length !== 1 || !rows[0]?.reviewDigest) return false;
+  const [expired] = await tx
+    .update(approvalQueue)
+    .set({ status: "expired" })
+    .where(
+      and(
+        scope,
+        eq(approvalQueue.id, rows[0].id),
+        eq(approvalQueue.status, "pending"),
+        isNull(approvalQueue.consumedAt),
+        lte(approvalQueue.expiresAt, cutoff),
+      ),
+    )
+    .returning({ id: approvalQueue.id });
+  if (!expired) return false;
+  const [closed] = await tx
+    .update(transactions)
+    .set({ status: "rejected" })
+    .where(
+      and(
+        eq(transactions.id, txId),
+        eq(transactions.agentId, agentId),
+        eq(transactions.status, "pending"),
+      ),
+    )
+    .returning({ id: transactions.id });
+  if (!closed) throw conflict();
+  await audit({
+    tenantId,
+    actorType: "user",
+    actorId: userId,
+    action: "vault.protected.expired",
+    resourceType: "transaction",
+    resourceId: txId,
+    metadata: { agentId, queueId: expired.id },
+  });
+  return true;
 }
 export function evaluateProtectedVote(
   input: Input,
@@ -304,6 +385,7 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
       .for("update");
     const queue = rows[0];
     if (!proposal || rows.length !== 1 || !queue) throw conflict();
+    await observers.getStore()?.("locked");
     if (
       proposal.chainId === 101 ||
       proposal.chainId === 102 ||
@@ -380,48 +462,11 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
     }
     const now = new Date();
     if (
-      proposal.status === "pending" &&
-      queue.status === "pending" &&
-      queue.consumedAt === null &&
       queue.expiresAt &&
-      queue.expiresAt <= now
-    ) {
-      const [expired] = await tx
-        .update(approvalQueue)
-        .set({ status: "expired" })
-        .where(
-          and(
-            scope,
-            eq(approvalQueue.id, queue.id),
-            eq(approvalQueue.status, "pending"),
-            isNull(approvalQueue.consumedAt),
-          ),
-        )
-        .returning({ id: approvalQueue.id });
-      if (!expired) throw conflict();
-      const [closed] = await tx
-        .update(transactions)
-        .set({ status: "rejected" })
-        .where(
-          and(
-            eq(transactions.id, txId),
-            eq(transactions.agentId, agentId),
-            eq(transactions.status, "pending"),
-          ),
-        )
-        .returning({ id: transactions.id });
-      if (!closed) throw conflict();
-      await audit({
-        tenantId,
-        actorType: "user",
-        actorId: userId,
-        action: "vault.protected.expired",
-        resourceType: "transaction",
-        resourceId: txId,
-        metadata: { agentId, queueId: queue.id },
-      });
+      queue.expiresAt <= now &&
+      (await expireDueProtectedProposal(tx, audit, { tenantId, agentId, txId, userId }, now))
+    )
       return { kind: "expired" as const };
-    }
     const { config, step, reviewDigest } = evaluateProtectedVote(
       input,
       proposal,
@@ -544,6 +589,7 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
     throw error;
   });
   if (result.kind !== "claimed") return result;
+  await observers.getStore()?.("committed");
   const permit = Object.freeze(new DispatchPermit());
   const binding = Object.freeze(result.binding);
   permits.set(permit, binding);
@@ -615,6 +661,7 @@ async function finalizeConsumedClaim(
   if (row.status !== "pending") return row.status;
   if (row.hash && details.hash && row.hash !== details.hash) throw conflict();
   const evidence = details.evidence;
+  await observers.getStore()?.("recording");
   const [changed] = await tx
     .update(transactions)
     .set({
