@@ -115,6 +115,7 @@ export interface ClaimBinding {
   backendIdentityDigest?: string;
 }
 // Neither a serialized token nor an object with the right properties carries authority.
+const ownerScopes = new WeakMap<Readonly<ClaimBinding>, object>();
 const permits = new OneShotDispatchRegistry<Readonly<ClaimBinding>>();
 const handoffs = new WeakMap<object, Readonly<ClaimBinding>>();
 export function takeProtectedPermit(
@@ -128,6 +129,7 @@ export function takeProtectedPermit(
   const claim = permits.take(permit);
   if (!claim) throw conflict();
   if (
+    currentTenantTransactionScope() !== ownerScopes.get(claim) ||
     auth.status !== "active" ||
     !Number.isFinite(Date.parse(auth.expiresAt)) ||
     Date.parse(auth.expiresAt) <= Date.now() ||
@@ -158,6 +160,8 @@ type Unit = <T>(op: (tx: OrderedTx, audit: AppendRequiredAudit) => Promise<T>) =
 const claimUnits = new WeakMap<Readonly<ClaimBinding>, Unit>();
 const dispatchBoundaries = new WeakMap<Readonly<ClaimBinding>, DispatchBoundary>();
 export function beginProtectedDispatch(binding: Readonly<ClaimBinding>) {
+  if (currentTenantTransactionScope() !== ownerScopes.get(binding))
+    throw new ProtectedPreDispatchRefusal();
   if (!dispatchBoundaries.get(binding)?.enter()) throw conflict();
 }
 type Proposal = typeof transactions.$inferSelect;
@@ -339,7 +343,8 @@ async function tryWorkerFence(db: Pick<OrderedTx, "select">, userId: string, att
     })
     .from(users)
     .where(eq(users.id, userId));
-  return row?.held === true;
+  if (!row || typeof row.held !== "boolean") throw conflict();
+  return row.held;
 }
 export async function coordinateProtectedVote(input: Input, deps: Dependencies) {
   const { tenantId, agentId, txId, userId } = input;
@@ -352,7 +357,7 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
     );
   const outer = currentTenantTransactionScope();
   const separated = independentClaimSupported();
-  if (!hasTenantTransactionDatabase({ tenantId, userId })) throw conflict();
+  if (!outer || !hasTenantTransactionDatabase({ tenantId, userId })) throw conflict();
   // A request-lifetime liveness key, not a domain lock. It is random per
   // invocation; neither the vote nor the signer ever waits for it on I. A
   // reconciler can only TRY this key, never take over the dead worker's vote.
@@ -689,6 +694,7 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
   await observers.getStore()?.("committed");
   const binding = Object.freeze(result.binding);
   const permit = permits.issue(binding);
+  ownerScopes.set(binding, outer);
   claimUnits.set(binding, unit);
   dispatchBoundaries.set(binding, new DispatchBoundary());
   return { ...result, permit };
@@ -737,6 +743,17 @@ export async function matchesConsumedClaim(
       ),
     );
   return rows.length === 1;
+}
+/** Called on the independent snapshot backend, never R: a free key means
+ * the request that committed the vote is gone. A try-lock never waits. */
+export async function liveClaimForSnapshot(
+  tx: Pick<OrderedTx, "select">,
+  claim: Readonly<ClaimBinding>,
+) {
+  return (
+    (await matchesConsumedClaim(tx, claim)) &&
+    !(await tryWorkerFence(tx, claim.userId, claim.authorizationId))
+  );
 }
 export type ClaimOutcome = "prepared" | "signed" | "broadcast" | "failed" | "outcome_unknown";
 /** Terminal results are never overwritten. A prepared hash is evidence for

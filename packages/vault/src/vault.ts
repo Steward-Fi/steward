@@ -9,6 +9,7 @@ import {
   getDatabaseDriver,
   getDb,
   hasPGLiteOverride,
+  hasTenantTransactionDatabase,
   highestHeldLockClass,
   LockClass,
   lockAgentAuthorities,
@@ -22,6 +23,7 @@ import {
   tenants,
   toAgentIdentity,
   transactions,
+  withIndependentDatabase,
   withTenantRlsTransaction,
   withTenantTransactionDatabase,
 } from "@stwd/db";
@@ -123,7 +125,7 @@ import {
 import {
   beginProtectedDispatch,
   type ClaimBinding,
-  matchesConsumedClaim,
+  liveClaimForSnapshot,
   ProtectedPreDispatchRefusal,
   recordProtectedOutcome,
   takeRawHandoff,
@@ -2376,7 +2378,7 @@ export class Vault {
               isSolana ||
               claim.reviewDigest !==
                 computeProtectedReviewDigest({ ...request, data: request.data ?? "0x" }) ||
-              !(await matchesConsumedClaim(tx, claim))
+              !(await liveClaimForSnapshot(tx, claim))
             )
               throw new ProtectedPreDispatchRefusal();
             const [pending] = await tx
@@ -2431,27 +2433,34 @@ export class Vault {
     const resolveAndSign = async (db: VaultDb, session: boolean) => {
       let captured: Awaited<ReturnType<typeof snapshot>>;
       try {
+        // S owns a separate socket. Prove the authenticated request agrees
+        // with the selector before leaving R's ambient capability; then bind
+        // the transaction on S, not another checkout from R's pool.
+        if (session)
+          hasTenantTransactionDatabase({ tenantId: request.tenantId, userId: claim?.userId });
         captured = session
-          ? await withTenantRlsTransaction(
-              db as never,
-              "postgres-js",
-              claim
-                ? tenantContextFromAuthenticatedPrincipal({
-                    tenantId: claim.tenantId,
-                    userId: claim.userId,
-                    subject: claim.userId,
-                    method: "session-jwt",
-                  })
-                : tenantContextForInternalJob({
-                    tenantId: request.tenantId,
-                    job: "venue-signing-snapshot",
-                  }),
-              async (tx) =>
-                withTenantTransactionDatabase(
-                  tx as never,
-                  { tenantId: request.tenantId, userId: claim?.userId },
-                  () => snapshot(tx as unknown as VaultDb),
-                ),
+          ? await withIndependentDatabase(() =>
+              withTenantRlsTransaction(
+                db as never,
+                "postgres-js",
+                claim
+                  ? tenantContextFromAuthenticatedPrincipal({
+                      tenantId: claim.tenantId,
+                      userId: claim.userId,
+                      subject: claim.userId,
+                      method: "session-jwt",
+                    })
+                  : tenantContextForInternalJob({
+                      tenantId: request.tenantId,
+                      job: "venue-signing-snapshot",
+                    }),
+                async (tx) =>
+                  withTenantTransactionDatabase(
+                    tx as never,
+                    { tenantId: request.tenantId, userId: claim?.userId },
+                    () => snapshot(tx as unknown as VaultDb),
+                  ),
+              ),
             )
           : claim
             ? await withClaimSnapshot(claim, (tx) => snapshot(tx as unknown as VaultDb))
