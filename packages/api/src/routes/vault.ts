@@ -2112,6 +2112,29 @@ function applySignerPolicyScope(
   }
 }
 
+/**
+ * Fail-closed guard for every direct (non-quorum) signing and key-mutation
+ * route. A protected signer agent may only produce signatures through the
+ * governed `/sign` -> M-of-N officer `/approve` path, so this runs BEFORE any
+ * break-glass or compatibility flag is consulted: no flag combination can
+ * re-open a direct path on a protected agent.
+ *
+ * Posture is only disclosed to callers already scoped to the agent. Callers
+ * that fail the route's own access check fall through to that route's
+ * existing denial, so responses for unprotected agents are unchanged.
+ */
+async function rejectProtectedAgentDirectAccess(
+  c: Context<{ Variables: AppVariables }>,
+  actionLabel: string,
+  hasRouteAccess: (c: Context<{ Variables: AppVariables }>) => boolean = requireAgentAccess,
+): Promise<Response | null> {
+  if (!hasRouteAccess(c)) return null;
+  const tenantId = c.get("tenantId");
+  const agentId = c.req.param("agentId");
+  if (!tenantId || !agentId) return null;
+  return rejectIfProtectedAgent(c, tenantId, agentId, actionLabel);
+}
+
 async function requireSignerPermission(
   c: Context<{ Variables: AppVariables }>,
   tenantId: string,
@@ -7432,6 +7455,8 @@ vaultRoutes.post("/:agentId/transactions/:txId/replace", async (c) => {
 // body: { "message": "<string>" }
 // resp: { ok: true, data: { signature: "0x..." } }
 vaultRoutes.post("/:agentId/sign-message", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "Message signing");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!allowUnsafeMessageSigning() || !allowVaultUnsafeMessageSigning()) {
     return c.json<ApiResponse>(
       {
@@ -7533,6 +7558,8 @@ vaultRoutes.post("/:agentId/sign-message", async (c) => {
 // body: { "hash": "0x<32-byte digest>", "referenceId"?: "caller-id" }
 // resp: { ok: true, data: { signature, hash, walletAddress } }
 vaultRoutes.post("/:agentId/sign-raw-hash", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "Raw hash signing");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!allowUnsafeRawSigning() || !allowVaultUnsafeRawSigning()) {
     return c.json<ApiResponse>(
       {
@@ -7639,6 +7666,8 @@ vaultRoutes.post("/:agentId/sign-raw-hash", async (c) => {
 // signatures that bypass transaction/message policy controls. Fail-closed by
 // default; auth gate fires before any parsing.
 vaultRoutes.post("/:agentId/sign-raw-digest", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "Raw digest signing");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!allowUnsafeRawSigning() || !allowVaultUnsafeRawSigning()) {
     return c.json<ApiResponse>(
       {
@@ -7870,6 +7899,8 @@ vaultRoutes.post("/:agentId/sign-raw-digest", async (c) => {
 // body: { "walletScope": "bitcoin:testnet:p2wpkh:0:0:0", "psbtBase64": "...", "finalize"?: true, "referenceId"?: "caller-id" }
 // resp: { ok: true, data: { signedPsbtBase64, signedInputs, addressType, network, walletScope, walletAddress, transactionId, finalizedTxHex?, txId?, vsize?, feeSats? } }
 vaultRoutes.post("/:agentId/sign-bitcoin-psbt", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "Bitcoin PSBT signing");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!requireAgentAccess(c)) {
     return c.json<ApiResponse>(
       { ok: false, error: "Forbidden: token scope does not match agent" },
@@ -8336,6 +8367,8 @@ vaultRoutes.get("/:agentId/monero/balance", async (c) => {
 // body: { "walletScope": "monero:mainnet:0", "destinations": [{ "address": "4...", "amountPiconero": "1000000000000" }], "priority"?: 0-3, "referenceId"?: "caller-id" }
 // resp: { ok: true, data: { transactionId, txHash, feePiconero, amountPiconero, totalPiconero, walletScope, walletAddress, network } }
 vaultRoutes.post("/:agentId/monero/transfer", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "Monero transfer");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!requireAgentAccess(c)) {
     return c.json<ApiResponse>(
       { ok: false, error: "Forbidden: token scope does not match agent" },
@@ -9211,6 +9244,8 @@ vaultRoutes.post("/:agentId/monero/transactions/:txId/reconcile", async (c) => {
 });
 
 vaultRoutes.post("/:agentId/sign-typed-data", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "Typed data signing");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!requireAgentAccess(c)) {
     return c.json<ApiResponse>(
       { ok: false, error: "Forbidden: token scope does not match agent" },
@@ -9546,6 +9581,8 @@ vaultRoutes.post("/:agentId/sign-typed-data", async (c) => {
 // ─── ERC-4337 User Operation Signing ─────────────────────────────────────────
 
 vaultRoutes.post("/:agentId/sign-user-operation", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(c, "User operation signing");
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!allowUnsafeUserOperationSigning()) {
     return c.json<ApiResponse>(
       {
@@ -9939,6 +9976,11 @@ vaultRoutes.get("/:agentId/eip7702-delegation", async (c) => {
 });
 
 vaultRoutes.post("/:agentId/sign-authorization", async (c) => {
+  const protectedDirectBlock = await rejectProtectedAgentDirectAccess(
+    c,
+    "EIP-7702 authorization signing",
+  );
+  if (protectedDirectBlock) return protectedDirectBlock;
   if (!allowUnsafeAuthorizationSigning()) {
     return c.json<ApiResponse>(
       {

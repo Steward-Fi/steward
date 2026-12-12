@@ -1163,46 +1163,62 @@ export class Vault {
     tenantId: string;
     agentId: string;
     walletScope: string;
+    /**
+     * Set ONLY by the non-moving entry points (balance read, discarding a
+     * denied prepared transfer). Every other caller fails closed for protected
+     * signer agents.
+     */
+    allowProtectedNonSigning?: boolean;
   }): Promise<{ payload: MoneroKeyPayloadV1; walletAddress: string }> {
     const { tenantId, agentId, walletScope } = args;
     parseMoneroWalletScope(walletScope);
-    const db = getDb();
-
-    const [agentRow] = await db
-      .select({ id: agents.id })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-    if (!agentRow) {
-      throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    }
-
-    const [wallet] = await db
-      .select({ address: agentWallets.address })
-      .from(agentWallets)
-      .where(
-        and(
-          eq(agentWallets.agentId, agentId),
-          eq(agentWallets.chainFamily, "monero"),
-          eq(agentWallets.venue, walletScope),
-        ),
-      );
-    if (!wallet) {
-      throw missingSigningKeyError(agentId, "monero", walletScope);
-    }
-
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, "monero"),
-          eq(encryptedChainKeys.venue, walletScope),
-        ),
-      );
-    if (!chainKey) {
-      throw missingSigningKeyError(agentId, "monero", walletScope);
-    }
+    // Posture, the scoped wallet, and its encrypted key are read from ONE
+    // FOR SHARE locked agent generation.
+    const { wallet, chainKey } = await getDb().transaction(async (rawTx) => {
+      const tx = rawTx as unknown as VaultDb;
+      const [agentRow] = await tx
+        .select({ id: agents.id, isProtected: agents.isProtected })
+        .from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+        .for("share");
+      if (!agentRow) {
+        throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
+      }
+      // Common resolver for every Monero custody entry point. Fail-closed by
+      // default: the spend key payload is never decrypted for a protected
+      // signer agent, so a transfer can be neither prepared (signed) nor
+      // relayed. Only the balance read and denied-transfer discard opt out.
+      if (args.allowProtectedNonSigning !== true) {
+        assertNotProtectedAgent(agentRow, "Monero transfer");
+      }
+      const [walletRow] = await tx
+        .select({ address: agentWallets.address })
+        .from(agentWallets)
+        .where(
+          and(
+            eq(agentWallets.agentId, agentId),
+            eq(agentWallets.chainFamily, "monero"),
+            eq(agentWallets.venue, walletScope),
+          ),
+        );
+      if (!walletRow) {
+        throw missingSigningKeyError(agentId, "monero", walletScope);
+      }
+      const [keyRow] = await tx
+        .select()
+        .from(encryptedChainKeys)
+        .where(
+          and(
+            eq(encryptedChainKeys.agentId, agentId),
+            eq(encryptedChainKeys.chainFamily, "monero"),
+            eq(encryptedChainKeys.venue, walletScope),
+          ),
+        );
+      if (!keyRow) {
+        throw missingSigningKeyError(agentId, "monero", walletScope);
+      }
+      return { wallet: walletRow, chainKey: keyRow };
+    });
 
     const serialized = await this.keyStore.decrypt(
       {
@@ -1327,8 +1343,10 @@ export class Vault {
     return (await this.resolveExecutionTarget(request)).backend;
   }
 
-  private async assertNoExternalKeyWalletsForExport(agentId: string): Promise<void> {
-    const db = getDb();
+  private async assertNoExternalKeyWalletsForExport(
+    agentId: string,
+    db: Pick<VaultDb, "select"> = getDb(),
+  ): Promise<void> {
     const wallets = await db
       .select({ metadata: agentWallets.metadata })
       .from(agentWallets)
@@ -4610,223 +4628,236 @@ export class Vault {
       `[Vault] BREAK-GLASS private key export: tenant=${tenantId} agent=${agentId} actor=${authorization.actorId} reason=${authorization.reason ?? "unspecified"}`,
     );
 
-    const db = getDb();
+    // The protected-posture check and every encrypted key read share ONE
+    // transaction holding the agent row lock, so the posture that authorized
+    // the export is the posture in force while key material is read.
+    return getDb().transaction(async (tx) => {
+      const db = tx as unknown as VaultDb;
 
-    // Verify agent belongs to this tenant
-    const [agentRow] = await db
-      .select({ id: agents.id, tenantId: agents.tenantId })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
+      // Verify agent belongs to this tenant
+      const [agentRow] = await db
+        .select({ id: agents.id, tenantId: agents.tenantId, isProtected: agents.isProtected })
+        .from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+        .for("update");
 
-    if (!agentRow) {
-      throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    }
-    await this.assertNoExternalKeyWalletsForExport(agentId);
+      if (!agentRow) {
+        throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
+      }
+      assertNotProtectedAgent(agentRow, "Private key export");
+      await this.assertNoExternalKeyWalletsForExport(agentId, db);
 
-    const result: ExportPrivateKeyResult = {};
+      const result: ExportPrivateKeyResult = {};
 
-    // ── Get EVM key (prefer multi-chain table, fall back to legacy) ──────
-    const [evmChainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, "evm"),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
-
-    if (evmChainKey) {
-      const pk = await this.keyStore.decrypt(
-        {
-          ciphertext: evmChainKey.ciphertext,
-          iv: evmChainKey.iv,
-          tag: evmChainKey.tag,
-          salt: evmChainKey.salt,
-        },
-        { tenantId, agentId, chainFamily: "evm", venue: null },
-      );
-      const [evmWallet] = await db
-        .select({ address: agentWallets.address })
-        .from(agentWallets)
+      // ── Get EVM key (prefer multi-chain table, fall back to legacy) ──────
+      const [evmChainKey] = await db
+        .select()
+        .from(encryptedChainKeys)
         .where(
           and(
-            eq(agentWallets.agentId, agentId),
-            eq(agentWallets.chainFamily, "evm"),
-            isNull(agentWallets.venue),
+            eq(encryptedChainKeys.agentId, agentId),
+            eq(encryptedChainKeys.chainFamily, "evm"),
+            isNull(encryptedChainKeys.venue),
           ),
         );
-      result.evm = {
-        privateKey: pk,
-        address: evmWallet?.address ?? privateKeyToAccount(pk as `0x${string}`).address,
-      };
-    } else {
-      // Legacy: encrypted_keys table (EVM only)
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, agentId));
-      if (legacyKey) {
-        const pk = await this.keyStore.decrypt(legacyKey as EncryptedKey, {
-          tenantId,
-          agentId,
-          chainFamily: "evm",
-          venue: null,
-        });
+
+      if (evmChainKey) {
+        const pk = await this.keyStore.decrypt(
+          {
+            ciphertext: evmChainKey.ciphertext,
+            iv: evmChainKey.iv,
+            tag: evmChainKey.tag,
+            salt: evmChainKey.salt,
+          },
+          { tenantId, agentId, chainFamily: "evm", venue: null },
+        );
+        const [evmWallet] = await db
+          .select({ address: agentWallets.address })
+          .from(agentWallets)
+          .where(
+            and(
+              eq(agentWallets.agentId, agentId),
+              eq(agentWallets.chainFamily, "evm"),
+              isNull(agentWallets.venue),
+            ),
+          );
         result.evm = {
           privateKey: pk,
-          address: privateKeyToAccount(pk as `0x${string}`).address,
+          address: evmWallet?.address ?? privateKeyToAccount(pk as `0x${string}`).address,
         };
+      } else {
+        // Legacy: encrypted_keys table (EVM only)
+        const [legacyKey] = await db
+          .select()
+          .from(encryptedKeys)
+          .where(eq(encryptedKeys.agentId, agentId));
+        if (legacyKey) {
+          const pk = await this.keyStore.decrypt(legacyKey as EncryptedKey, {
+            tenantId,
+            agentId,
+            chainFamily: "evm",
+            venue: null,
+          });
+          result.evm = {
+            privateKey: pk,
+            address: privateKeyToAccount(pk as `0x${string}`).address,
+          };
+        }
       }
-    }
 
-    // ── Get Solana key ───────────────────────────────────────────────────
-    const [solChainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, "solana"),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
-
-    if (solChainKey) {
-      const pk = await this.keyStore.decrypt(
-        {
-          ciphertext: solChainKey.ciphertext,
-          iv: solChainKey.iv,
-          tag: solChainKey.tag,
-          salt: solChainKey.salt,
-        },
-        { tenantId, agentId, chainFamily: "solana", venue: null },
-      );
-      const [solWallet] = await db
-        .select({ address: agentWallets.address })
-        .from(agentWallets)
+      // ── Get Solana key ───────────────────────────────────────────────────
+      const [solChainKey] = await db
+        .select()
+        .from(encryptedChainKeys)
         .where(
           and(
-            eq(agentWallets.agentId, agentId),
-            eq(agentWallets.chainFamily, "solana"),
-            isNull(agentWallets.venue),
+            eq(encryptedChainKeys.agentId, agentId),
+            eq(encryptedChainKeys.chainFamily, "solana"),
+            isNull(encryptedChainKeys.venue),
           ),
         );
-      result.solana = { privateKey: pk, address: solWallet?.address ?? "" };
-    }
 
-    // ── Get Bitcoin scoped keys ──────────────────────────────────────────
-    // Bitcoin wallets are always stored as scoped rows because their address
-    // metadata includes network/script/path. Return every Bitcoin key under
-    // this agent through the same audited break-glass gate.
-    const bitcoinChainKeys = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(eq(encryptedChainKeys.agentId, agentId), eq(encryptedChainKeys.chainFamily, "bitcoin")),
-      );
-
-    if (bitcoinChainKeys.length > 0) {
-      const bitcoinWalletRows = await db
-        .select({
-          address: agentWallets.address,
-          venue: agentWallets.venue,
-          purpose: agentWallets.purpose,
-          metadata: agentWallets.metadata,
-        })
-        .from(agentWallets)
-        .where(and(eq(agentWallets.agentId, agentId), eq(agentWallets.chainFamily, "bitcoin")));
-      const walletByVenue = new Map(
-        bitcoinWalletRows.map((wallet) => [wallet.venue ?? "", wallet]),
-      );
-
-      result.bitcoin = await Promise.all(
-        bitcoinChainKeys.map(async (chainKey) => {
-          const pk = await this.keyStore.decrypt(
-            {
-              ciphertext: chainKey.ciphertext,
-              iv: chainKey.iv,
-              tag: chainKey.tag,
-              salt: chainKey.salt,
-            },
-            {
-              tenantId,
-              agentId,
-              chainFamily: "bitcoin",
-              venue: chainKey.venue ?? null,
-            },
+      if (solChainKey) {
+        const pk = await this.keyStore.decrypt(
+          {
+            ciphertext: solChainKey.ciphertext,
+            iv: solChainKey.iv,
+            tag: solChainKey.tag,
+            salt: solChainKey.salt,
+          },
+          { tenantId, agentId, chainFamily: "solana", venue: null },
+        );
+        const [solWallet] = await db
+          .select({ address: agentWallets.address })
+          .from(agentWallets)
+          .where(
+            and(
+              eq(agentWallets.agentId, agentId),
+              eq(agentWallets.chainFamily, "solana"),
+              isNull(agentWallets.venue),
+            ),
           );
-          const wallet = walletByVenue.get(chainKey.venue ?? "");
-          return {
-            privateKey: pk,
-            address: wallet?.address ?? "",
-            venue: chainKey.venue ?? null,
-            purpose: chainKey.purpose ?? wallet?.purpose ?? null,
-            metadata: (wallet?.metadata ?? {}) as WalletAddressMetadata,
-          };
-        }),
-      );
-    }
+        result.solana = { privateKey: pk, address: solWallet?.address ?? "" };
+      }
 
-    // ── Get Monero scoped keys ───────────────────────────────────────────
-    // Monero wallets are always scoped rows (venue = monero:<network>:<account>).
-    // The exported spend key alone is sufficient to restore the wallet in any
-    // Monero wallet software ("restore from keys"); the view key and restore
-    // height make the restore instant instead of a full rescan.
-    const moneroChainKeys = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(eq(encryptedChainKeys.agentId, agentId), eq(encryptedChainKeys.chainFamily, "monero")),
-      );
+      // ── Get Bitcoin scoped keys ──────────────────────────────────────────
+      // Bitcoin wallets are always stored as scoped rows because their address
+      // metadata includes network/script/path. Return every Bitcoin key under
+      // this agent through the same audited break-glass gate.
+      const bitcoinChainKeys = await db
+        .select()
+        .from(encryptedChainKeys)
+        .where(
+          and(
+            eq(encryptedChainKeys.agentId, agentId),
+            eq(encryptedChainKeys.chainFamily, "bitcoin"),
+          ),
+        );
 
-    if (moneroChainKeys.length > 0) {
-      const moneroWalletRows = await db
-        .select({
-          address: agentWallets.address,
-          venue: agentWallets.venue,
-          purpose: agentWallets.purpose,
-          metadata: agentWallets.metadata,
-        })
-        .from(agentWallets)
-        .where(and(eq(agentWallets.agentId, agentId), eq(agentWallets.chainFamily, "monero")));
-      const moneroWalletByVenue = new Map(
-        moneroWalletRows.map((wallet) => [wallet.venue ?? "", wallet]),
-      );
+      if (bitcoinChainKeys.length > 0) {
+        const bitcoinWalletRows = await db
+          .select({
+            address: agentWallets.address,
+            venue: agentWallets.venue,
+            purpose: agentWallets.purpose,
+            metadata: agentWallets.metadata,
+          })
+          .from(agentWallets)
+          .where(and(eq(agentWallets.agentId, agentId), eq(agentWallets.chainFamily, "bitcoin")));
+        const walletByVenue = new Map(
+          bitcoinWalletRows.map((wallet) => [wallet.venue ?? "", wallet]),
+        );
 
-      result.monero = await Promise.all(
-        moneroChainKeys.map(async (chainKey) => {
-          const serialized = await this.keyStore.decrypt(
-            {
-              ciphertext: chainKey.ciphertext,
-              iv: chainKey.iv,
-              tag: chainKey.tag,
-              salt: chainKey.salt,
-            },
-            {
-              tenantId,
-              agentId,
-              chainFamily: "monero",
+        result.bitcoin = await Promise.all(
+          bitcoinChainKeys.map(async (chainKey) => {
+            const pk = await this.keyStore.decrypt(
+              {
+                ciphertext: chainKey.ciphertext,
+                iv: chainKey.iv,
+                tag: chainKey.tag,
+                salt: chainKey.salt,
+              },
+              {
+                tenantId,
+                agentId,
+                chainFamily: "bitcoin",
+                venue: chainKey.venue ?? null,
+              },
+            );
+            const wallet = walletByVenue.get(chainKey.venue ?? "");
+            return {
+              privateKey: pk,
+              address: wallet?.address ?? "",
               venue: chainKey.venue ?? null,
-            },
-          );
-          const payload = parseMoneroKeyPayload(serialized);
-          const wallet = moneroWalletByVenue.get(chainKey.venue ?? "");
-          return {
-            spendKey: payload.spendKey,
-            viewKey: payload.viewKey,
-            address: payload.address,
-            restoreHeight: payload.restoreHeight,
-            venue: chainKey.venue ?? null,
-            purpose: chainKey.purpose ?? wallet?.purpose ?? null,
-            metadata: (wallet?.metadata ?? {}) as WalletAddressMetadata,
-          };
-        }),
-      );
-    }
+              purpose: chainKey.purpose ?? wallet?.purpose ?? null,
+              metadata: (wallet?.metadata ?? {}) as WalletAddressMetadata,
+            };
+          }),
+        );
+      }
 
-    return result;
+      // ── Get Monero scoped keys ───────────────────────────────────────────
+      // Monero wallets are always scoped rows (venue = monero:<network>:<account>).
+      // The exported spend key alone is sufficient to restore the wallet in any
+      // Monero wallet software ("restore from keys"); the view key and restore
+      // height make the restore instant instead of a full rescan.
+      const moneroChainKeys = await db
+        .select()
+        .from(encryptedChainKeys)
+        .where(
+          and(
+            eq(encryptedChainKeys.agentId, agentId),
+            eq(encryptedChainKeys.chainFamily, "monero"),
+          ),
+        );
+
+      if (moneroChainKeys.length > 0) {
+        const moneroWalletRows = await db
+          .select({
+            address: agentWallets.address,
+            venue: agentWallets.venue,
+            purpose: agentWallets.purpose,
+            metadata: agentWallets.metadata,
+          })
+          .from(agentWallets)
+          .where(and(eq(agentWallets.agentId, agentId), eq(agentWallets.chainFamily, "monero")));
+        const moneroWalletByVenue = new Map(
+          moneroWalletRows.map((wallet) => [wallet.venue ?? "", wallet]),
+        );
+
+        result.monero = await Promise.all(
+          moneroChainKeys.map(async (chainKey) => {
+            const serialized = await this.keyStore.decrypt(
+              {
+                ciphertext: chainKey.ciphertext,
+                iv: chainKey.iv,
+                tag: chainKey.tag,
+                salt: chainKey.salt,
+              },
+              {
+                tenantId,
+                agentId,
+                chainFamily: "monero",
+                venue: chainKey.venue ?? null,
+              },
+            );
+            const payload = parseMoneroKeyPayload(serialized);
+            const wallet = moneroWalletByVenue.get(chainKey.venue ?? "");
+            return {
+              spendKey: payload.spendKey,
+              viewKey: payload.viewKey,
+              address: payload.address,
+              restoreHeight: payload.restoreHeight,
+              venue: chainKey.venue ?? null,
+              purpose: chainKey.purpose ?? wallet?.purpose ?? null,
+              metadata: (wallet?.metadata ?? {}) as WalletAddressMetadata,
+            };
+          }),
+        );
+      }
+
+      return result;
+    });
   }
 
   async inspectBitcoinPsbt(request: SignBitcoinPsbtRequest): Promise<InspectBitcoinPsbtResult> {
@@ -4900,13 +4931,6 @@ export class Vault {
     }
     const db = getDb();
 
-    const [agentRow] = await db
-      .select({ id: agents.id, tenantId: agents.tenantId })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-    if (!agentRow) {
-      throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    }
     await assertVaultSigningActive({
       tenantId,
       agentId,
@@ -4926,37 +4950,51 @@ export class Vault {
       );
     }
 
-    const [wallet] = await db
-      .select({
-        address: agentWallets.address,
-        venue: agentWallets.venue,
-        metadata: agentWallets.metadata,
-      })
-      .from(agentWallets)
-      .where(
-        and(
-          eq(agentWallets.agentId, agentId),
-          eq(agentWallets.chainFamily, "bitcoin"),
-          eq(agentWallets.venue, walletScope),
-        ),
-      );
-    if (!wallet) {
-      throw missingSigningKeyError(agentId, "bitcoin", walletScope);
-    }
-
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, "bitcoin"),
-          eq(encryptedChainKeys.venue, walletScope),
-        ),
-      );
-    if (!chainKey) {
-      throw missingSigningKeyError(agentId, "bitcoin", walletScope);
-    }
+    // Posture, the scoped wallet, and its encrypted key are read from ONE
+    // FOR SHARE locked agent generation.
+    const { wallet, chainKey } = await db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as VaultDb;
+      const [agentRow] = await tx
+        .select({ id: agents.id, tenantId: agents.tenantId, isProtected: agents.isProtected })
+        .from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+        .for("share");
+      if (!agentRow) {
+        throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
+      }
+      assertNotProtectedAgent(agentRow, "Bitcoin PSBT signing");
+      const [walletRow] = await tx
+        .select({
+          address: agentWallets.address,
+          venue: agentWallets.venue,
+          metadata: agentWallets.metadata,
+        })
+        .from(agentWallets)
+        .where(
+          and(
+            eq(agentWallets.agentId, agentId),
+            eq(agentWallets.chainFamily, "bitcoin"),
+            eq(agentWallets.venue, walletScope),
+          ),
+        );
+      if (!walletRow) {
+        throw missingSigningKeyError(agentId, "bitcoin", walletScope);
+      }
+      const [keyRow] = await tx
+        .select()
+        .from(encryptedChainKeys)
+        .where(
+          and(
+            eq(encryptedChainKeys.agentId, agentId),
+            eq(encryptedChainKeys.chainFamily, "bitcoin"),
+            eq(encryptedChainKeys.venue, walletScope),
+          ),
+        );
+      if (!keyRow) {
+        throw missingSigningKeyError(agentId, "bitcoin", walletScope);
+      }
+      return { wallet: walletRow, chainKey: keyRow };
+    });
 
     const privateKey = await this.keyStore.decrypt(
       {
@@ -4993,6 +5031,7 @@ export class Vault {
       tenantId,
       agentId,
       walletScope,
+      allowProtectedNonSigning: true,
     });
     const balance = await backend.getBalance(payload, {
       cacheId: this.moneroCacheId(tenantId, agentId, walletScope),
@@ -5097,7 +5136,12 @@ export class Vault {
   async discardMoneroTransfer(request: GetMoneroBalanceRequest): Promise<void> {
     const { tenantId, agentId, walletScope } = request;
     const backend = this.getMoneroBackend();
-    const { payload } = await this.resolveMoneroWallet({ tenantId, agentId, walletScope });
+    const { payload } = await this.resolveMoneroWallet({
+      tenantId,
+      agentId,
+      walletScope,
+      allowProtectedNonSigning: true,
+    });
     await backend.discardPreparedTransfer(payload, {
       cacheId: this.moneroCacheId(tenantId, agentId, walletScope),
     });
