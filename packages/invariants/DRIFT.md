@@ -35,6 +35,46 @@ covered files have no diff in that range. `last_checked_sha` moves from
 42c535d0 to 4134f2e1. `onchain_protected_signer` is not bumped: its remodel is
 slice 3, and it stays listed as known drift.
 
+Re-pinned at 01244af9 (#966 slice 3 core). `4134f2e1` was a pre-squash #979
+commit that is not in this repository's history, so the checker reported
+`last-checked-sha-unknown`. The supervisor verified that
+`git diff 4134f2e1 9172115c` is empty on all four covered files, so
+`9172115c` (develop) is an equivalent verified tree. Slice 3 changes only
+`routes/vault.ts` among the covered files; the three policy-engine files have
+no diff in `9172115c..01244af9`. The core branch carries the protected
+quorum claim without the receipt poller, outbox and webhook lock-order work
+(deferred to s3b); its `routes/vault.ts` diff from `9172115c` is
+byte-identical to the one reviewed on the full slice 3 branch, so the
+classification below is unchanged. Classification of the vault.ts hunks against
+this model:
+
+- Protected `/approve`: a protected agent now returns from
+  `protectedVoteResponse` before the ordinary path runs, and the in-route
+  officer-step logic and final-vote `officerApprovals` write are removed. That
+  protocol is modeled by `onchain_protected_signer`, not here.
+- Ordinary `/approve`: rejects a queued row that carries a `reviewDigest`
+  (protected posture changed), and the approval CAS and the Solana claim
+  select additionally require `consumed_at is null` and `review_digest is null`.
+  These narrow the queued set to ordinary rows only. The stored digest check
+  (`executionPayloadDigest` against the recomputed replay request), the
+  current-policy re-evaluation inside `withAgentSpendLock`, and the single-use
+  `pending -> approved` CAS are unchanged. The preflight approve audit moved
+  inside the spend lock; it does not affect the modeled decision.
+- `/sign`: under the spend lock, a protected digest whose spent proposal is
+  still `pending` or `outcome_unknown` returns `PROTECTED_RECONCILIATION_REQUIRED`
+  before evaluation. The failure cleanup marks a row `failed` only when this
+  request staged it, and only while the linked row is unclaimed. Neither
+  changes auto-approval, queueing or the evaluation verdict for ordinary rows.
+- `/reject`: takes the spend lock and refuses a consumed proposal. Rejection is
+  not a model action.
+- Direct signing routes: protected agents are refused before any compatibility
+  flag. These routes are outside this model.
+
+The ordinary path's modeled semantics are therefore unchanged apart from
+excluding protected rows, so no remodel is needed. Quint, the replay and all
+three policy mutants were rerun at `01244af9`. `last_checked_sha` moves from
+`4134f2e1` to `01244af9`.
+
 ## Tenant switch re-verification at ee73954d
 
 The pin change to `46d79a64` is a squash-merge remap for #976, not a new
@@ -308,6 +348,8 @@ At `f14a70d4` the decision service and its PG-dependent boundaries have been
 reviewed against this model, and the production replay now replaces the
 historical reference above. The signer pin covers both the route/gateway and
 the new decision, permit, nonce and committed-unit sources. The remaining
-checkout findings are two tenant-switch files, two trading files and a missing
-policy-approval review commit (`4134f2e1`, published PR ancestry). Do not
-repoint that independent policy spec to hide a history gap.
+checkout findings were two tenant-switch files, two trading files and a missing
+policy-approval review commit (`4134f2e1`, published PR ancestry). The policy
+spec was not repointed then. It is now re-pinned to `01244af9` after an explicit
+re-verification against the slice 3 `routes/vault.ts` changes (see Approval
+coverage), not to hide the history gap.
