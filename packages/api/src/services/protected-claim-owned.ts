@@ -1,4 +1,4 @@
-import { approvalQueue, type OrderedTx, transactions } from "@stwd/db";
+import { approvalQueue, LockClass, noteRowLock, type OrderedTx, transactions } from "@stwd/db";
 import { CLAIM_CONSUMER } from "@stwd/vault/src/protected-claim-core";
 import { and, eq, isNotNull, or } from "drizzle-orm";
 
@@ -46,9 +46,11 @@ export async function isConsumedProtectedProposal(
  * anti-join inside the locking statement could have snapshotted the queue
  * before the claimant committed.
  *
- * Lock order: the linked transaction row (class 8) is the only lock taken,
- * and it is the lock the caller's own UPDATE of that row takes next in the
- * same unit, so the guard adds no lock edge. The queue read does not lock.
+ * Lock order: the linked transaction row (class 8) is the only lock taken
+ * and is declared to the order checker. Callers take it before their audit
+ * append (class 10), the same order the deciding vote uses, and it is the
+ * lock their own UPDATE of that row needs anyway. The queue read does not
+ * lock.
  *
  * Returns the live locked row: callers derive every write from it, never
  * from a snapshot read before the lock.
@@ -58,6 +60,7 @@ export async function lockRowForNonClaimWrite(
   agentId: string,
   txId: string,
 ): Promise<{ row: typeof transactions.$inferSelect | undefined; claimOwned: boolean }> {
+  noteRowLock(tx, LockClass.linkedTransaction, `transaction:${txId}`);
   const [row] = await tx
     .select()
     .from(transactions)

@@ -22,9 +22,7 @@ import {
   executionAuthorizationNonces,
   getDatabaseDriver,
   getDb,
-  LockClass,
   lockAgentSpend,
-  noteRowLock,
   runInRequestLockOrderScope,
   tenantConfigs as tenantConfigsTable,
   users,
@@ -161,11 +159,7 @@ import {
 } from "../services/gas-sponsorship";
 import { plaintextKeyExportResponseGateError } from "../services/key-export-plaintext-gate";
 import { commitPreflightAudit } from "../services/ordered-audit";
-import {
-  isConsumedProtectedProposal,
-  lockRowForNonClaimWrite,
-  PROTECTED_CLAIM_OWNED,
-} from "../services/protected-claim-owned";
+import { lockRowForNonClaimWrite, PROTECTED_CLAIM_OWNED } from "../services/protected-claim-owned";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { verifySignerCredential } from "../services/signer-credentials";
 import { lockUnclaimedProposal } from "../services/unclaimed-proposal";
@@ -7066,9 +7060,12 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     .from(transactions)
     .where(and(eq(transactions.id, txId), eq(transactions.agentId, agentId)));
   if (!row) return c.json<ApiResponse>({ ok: false, error: "Transaction not found" }, 404);
-  // Early refusal before any preflight effect or audit. The locked re-check
-  // in the write unit below closes the unconsumed-to-consumed race.
-  if (await isConsumedProtectedProposal(db, agentId, txId)) return protectedClaimOwnedResponse(c);
+  // Take the linked row before any preflight effect or audit append, in the
+  // canonical order (row, then audit chain). Inside a request transaction the
+  // lock is held to the end; the write unit below re-checks under its own
+  // lock for runtimes where this statement is its own transaction.
+  if ((await lockRowForNonClaimWrite(db, agentId, txId)).claimOwned)
+    return protectedClaimOwnedResponse(c);
   const lifecycleMetadata = readSolanaRecoveryMetadata(row.actionPayload);
 
   // A signed artifact remains independently broadcastable after Steward loses
@@ -7461,9 +7458,10 @@ vaultRoutes.post("/:agentId/transactions/:txId/replace", async (c) => {
     .from(transactions)
     .where(and(eq(transactions.id, txId), eq(transactions.agentId, agentId)));
   if (!row) return c.json<ApiResponse>({ ok: false, error: "Transaction not found" }, 404);
-  // Early refusal before any audit. The locked re-check in the write unit
-  // below closes the unconsumed-to-consumed race.
-  if (await isConsumedProtectedProposal(db, agentId, txId)) return protectedClaimOwnedResponse(c);
+  // Take the linked row before the audit append, in the canonical order.
+  // The write unit below re-checks under its own lock.
+  if ((await lockRowForNonClaimWrite(db, agentId, txId)).claimOwned)
+    return protectedClaimOwnedResponse(c);
   if (!["signed", "broadcast"].includes(row.status)) {
     return c.json<ApiResponse>(
       { ok: false, error: "Transaction must be signed or broadcast before replacement" },
@@ -13086,7 +13084,6 @@ vaultRoutes.post("/:agentId/transactions/:txId/retire-signed", async (c) => {
     tenantId,
     async (rawTx, appendRequiredAudit) => {
       const tx = rawTx as typeof db;
-      noteRowLock(tx, LockClass.linkedTransaction, `transaction:${txId}`);
       const locked = await lockRowForNonClaimWrite(tx, agentId, txId);
       if (!locked.row) return false;
       stagedProtectedDebit =
