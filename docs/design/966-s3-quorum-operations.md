@@ -23,7 +23,9 @@ unconsumed row requires a fresh submission, not a repair that sets its claim.
   both row identities, tenant, agent generation, review and execution digests,
   sealed local key fingerprint or provider identity, policy revision, request
   ID, authorization ID and consumed nonce row PK. The raw signature uses
-  material captured on the re-locked generation. The venue address assertion
+  material captured on the re-locked generation. The snapshot backend tries
+  the private worker key and refuses a free key. Dispatch also requires the
+  same in-process request scope that observed the commit. The venue address assertion
   does not decrypt ahead of that check. JSON, structured clones, fixture
   registries and historical approvals cannot supply a production permit.
 - Signed-only evidence and broadcast checkpoints use fresh claim-aware units.

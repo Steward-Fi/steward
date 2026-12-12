@@ -304,7 +304,7 @@ commit acknowledgments, authenticated role visibility, provider behavior or
 crash recovery. The dedicated quorum-claim Integration step exercises those
 obligations; do not deploy without its restricted-role positive path.
 
-At `078d27ae` the decision service and its PG-dependent boundaries have been
+At `f14a70d4` the decision service and its PG-dependent boundaries have been
 reviewed against this model, and the production replay now replaces the
 historical reference above. The signer pin covers both the route/gateway and
 the new decision, permit, nonce and committed-unit sources. The remaining
