@@ -76,3 +76,17 @@ export class OneShotDispatchRegistry<T> {
     return entry;
   }
 }
+
+/** A signer call is a one-way boundary even if the provider throws before it
+ * returns evidence. Only the holder can enter; keys are not serializable. */
+export class DispatchBoundary {
+  #started = false;
+  get started() {
+    return this.#started;
+  }
+  enter() {
+    if (this.#started) return false;
+    this.#started = true;
+    return true;
+  }
+}

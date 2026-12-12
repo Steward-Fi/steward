@@ -9,6 +9,7 @@ import {
   getDatabaseDriver,
   getDb,
   hasPGLiteOverride,
+  highestHeldLockClass,
   LockClass,
   lockAgentAuthorities,
   lockCustodyTuples,
@@ -120,6 +121,7 @@ import {
   serializeMoneroKeyPayload,
 } from "./monero";
 import {
+  beginProtectedDispatch,
   type ClaimBinding,
   matchesConsumedClaim,
   ProtectedPreDispatchRefusal,
@@ -1348,6 +1350,70 @@ export class Vault {
     return { backend: "local-vault" };
   }
 
+  /** Called by the voting unit while it already holds the tenant agent FOR
+   * SHARE. Fingerprint sealed material, never decrypt to authorize a vote. */
+  async resolveProtectedExecutionTarget(
+    request: SignRequest,
+    tx: Pick<VaultDb, "select" | "transaction">,
+  ) {
+    const venue = resolveSignVenueSelector(request);
+    const snapshot = await this.readAgentSigningSnapshot(tx as VaultDb, {
+      tenantId: request.tenantId,
+      agentId: request.agentId,
+      chainFamily: () => "evm",
+      venue,
+      evmIdentity: true,
+      onAgent: async (row) => {
+        if (!row.isProtected) throw new ProtectedPreDispatchRefusal();
+      },
+    });
+    return this.protectedSnapshotIdentity(snapshot, request.walletAddress);
+  }
+  private protectedSnapshotIdentity(
+    snapshot: Awaited<ReturnType<Vault["readAgentSigningSnapshot"]>>,
+    assertion?: string,
+  ) {
+    const address = snapshot.expectedAddress?.toLowerCase();
+    if (
+      !address ||
+      !/^0x[0-9a-f]{40}$/.test(address) ||
+      (assertion && assertion.toLowerCase() !== address)
+    )
+      throw new ProtectedPreDispatchRefusal();
+    const wallet = snapshot.externalWallet;
+    if (wallet) {
+      if (
+        wallet.address.toLowerCase() !== address ||
+        wallet.metadata.externalKey.signingAvailability !== "provider-signing" ||
+        !this.externalKeyCustodyProvider?.signTransaction
+      )
+        throw new ProtectedPreDispatchRefusal();
+      const digest = externalCustodyIdentityDigest({ ...wallet.metadata.externalKey, address });
+      return {
+        backend: "external-custody" as const,
+        backendIdentityDigest: digest,
+        custodyFingerprint: digest,
+      };
+    }
+    const sealed = snapshot.chainKey ?? snapshot.legacyKey;
+    if (!sealed) throw new ProtectedPreDispatchRefusal();
+    const { ciphertext, iv, tag, salt } = sealed;
+    return {
+      backend: "local-vault" as const,
+      custodyFingerprint: createHash("sha256")
+        .update(
+          canonicalJsonStringify({
+            address,
+            keyRow: snapshot.chainKey?.id ?? "legacy",
+            ciphertext,
+            iv,
+            tag,
+            salt,
+          }),
+        )
+        .digest("hex"),
+    };
+  }
   async resolveExecutionBackend(
     request: Parameters<Vault["resolveExecutionTarget"]>[0],
   ): Promise<"local-vault" | "external-custody"> {
@@ -1389,6 +1455,7 @@ export class Vault {
       chainFamily: (agentRow: { walletAddress: string }) => WalletChainFamily;
       venue: string | null;
       custodyFamily?: WalletChainFamily;
+      evmIdentity?: boolean;
       onAgent: (
         agentRow: { id: string; walletAddress: string; isProtected: boolean; generation: number },
         tx: VaultDb,
@@ -1397,6 +1464,7 @@ export class Vault {
   ): Promise<{
     agentRow: { id: string; walletAddress: string; isProtected: boolean; generation: number };
     chainFamily: WalletChainFamily;
+    expectedAddress?: string;
     chainKey: typeof encryptedChainKeys.$inferSelect | undefined;
     externalWallet: { address: string; metadata: ExternalKeyWalletMetadata } | undefined;
     legacyKey: typeof encryptedKeys.$inferSelect | undefined;
@@ -1423,7 +1491,9 @@ export class Vault {
         })
         .from(agents)
         .where(and(eq(agents.id, args.agentId), eq(agents.tenantId, args.tenantId)))
-        .for("share");
+        // Legacy direct callers can arrive after a request-owned audit. Do
+        // not wait behind a writer that needs that same chain to finish.
+        .for("share", highestHeldLockClass(tx) > LockClass.agentRow ? { noWait: true } : undefined);
       if (!agentRow) {
         throw new Error(`Agent ${args.agentId} not found for tenant ${args.tenantId}`);
       }
@@ -1454,7 +1524,23 @@ export class Vault {
           .from(encryptedKeys)
           .where(eq(encryptedKeys.agentId, args.agentId));
       }
-      return { agentRow, chainFamily, chainKey, externalWallet, legacyKey };
+      let expectedAddress: string | undefined;
+      if (args.evmIdentity) {
+        const [wallet] = await tx
+          .select({ address: agentWallets.address, metadata: agentWallets.metadata })
+          .from(agentWallets)
+          .where(
+            and(
+              eq(agentWallets.agentId, args.agentId),
+              eq(agentWallets.chainFamily, chainFamily),
+              args.venue ? eq(agentWallets.venue, args.venue) : isNull(agentWallets.venue),
+            ),
+          );
+        if (chainKey && isExternalKeyWalletMetadata(wallet?.metadata))
+          throw new ProtectedPreDispatchRefusal();
+        expectedAddress = wallet?.address ?? (args.venue ? undefined : agentRow.walletAddress);
+      }
+      return { agentRow, chainFamily, chainKey, externalWallet, legacyKey, expectedAddress };
     });
   }
 
@@ -2278,6 +2364,7 @@ export class Vault {
         agentId: request.agentId,
         chainFamily: () => family,
         custodyFamily: claim ? family : undefined,
+        evmIdentity: Boolean(claim),
         venue,
         onAgent: async (row, tx) => {
           if (!custodySnapshotAuthorized(row.isProtected, row.generation, claim?.generation)) {
@@ -2309,6 +2396,7 @@ export class Vault {
               !payload ||
               payload.type !== "transaction" ||
               (pending.actionType !== null && pending.actionType !== "transaction") ||
+              pending.executionPolicyRevisionHash !== claim.policyRevisionHash ||
               pending.executionBackend !== claim.backend ||
               pending.executionBackendIdentityDigest !== (claim.backendIdentityDigest ?? null) ||
               pending.toAddress !== request.to ||
@@ -2369,18 +2457,11 @@ export class Vault {
             ? await withClaimSnapshot(claim, (tx) => snapshot(tx as unknown as VaultDb))
             : await snapshot(db);
         if (claim) {
-          const wallet = captured.externalWallet;
-          const backend = wallet ? "external-custody" : "local-vault";
-          const digest = wallet
-            ? externalCustodyIdentityDigest({
-                ...wallet.metadata.externalKey,
-                address: wallet.address,
-              })
-            : undefined;
+          const identity = this.protectedSnapshotIdentity(captured, request.walletAddress);
           if (
-            backend !== claim.backend ||
-            digest !== claim.backendIdentityDigest ||
-            (!captured.chainKey && !wallet && !captured.legacyKey)
+            identity.backend !== claim.backend ||
+            identity.backendIdentityDigest !== claim.backendIdentityDigest ||
+            identity.custodyFingerprint !== claim.custodyFingerprint
           )
             throw new ProtectedPreDispatchRefusal();
         }
@@ -2397,6 +2478,7 @@ export class Vault {
           captured,
           claim,
           () => {
+            if (claim) beginProtectedDispatch(claim);
             dispatchStarted = true;
           },
         );
@@ -2754,7 +2836,10 @@ export class Vault {
         ...signed.evidence,
       };
     } else {
-      assertEvmWalletAddressMatches(secretKey, request.walletAddress);
+      assertEvmWalletAddressMatches(
+        secretKey,
+        claim ? snapshot.expectedAddress : request.walletAddress,
+      );
       const account = privateKeyToAccount(secretKey as `0x${string}`);
       const chain = CHAINS[chainId];
       if (!chain) {

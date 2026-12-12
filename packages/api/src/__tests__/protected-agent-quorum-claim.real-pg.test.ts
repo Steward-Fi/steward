@@ -390,7 +390,8 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     expect((await f.vote(1)).status).toBe(200);
     expect((await f.vote(1)).status).toBe(409);
     const winner = observeProtectedVoteForTests(
-      (p) => (p === "locked" ? locked.hook() : committed.hook()),
+      (p) =>
+        p === "locked" ? locked.hook() : p === "committed" ? committed.hook() : Promise.resolve(),
       () => f.vote(2),
     );
     let loser: Promise<Response> | undefined;
@@ -612,6 +613,7 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
         () => f.vote(1),
       );
       expect(res.status).toBe(200);
+      console.info(`[quorum-claim-pool] scope=${venue ?? "unscoped"} observed_peak=${peak}`);
       expect(peak).toBe(expected);
     });
   test("saturated pool denies a vote before nonce, claim or signer", async () => {
@@ -767,7 +769,7 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       "PROTECTED_AGENT_IMMUTABLE",
     );
   });
-  for (const change of ["generation", "binding"] as const)
+  for (const change of ["generation", "binding", "payload"] as const)
     test(`${change} changed after commit: refuse before dispatch without reopening`, async () => {
       const f = await fixture(1),
         post = barrier();
@@ -779,6 +781,8 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
         await post.reached;
         if (change === "generation")
           await inspector`update agents set name='replacement' where id=${f.agentId}`;
+        else if (change === "payload")
+          await inspector`update transactions set action_payload=jsonb_set(action_payload,'{nonce}','99') where id=${f.txId}`;
         else
           await inspector`update agent_wallets set metadata=jsonb_set(metadata,'{externalKey,version}','"new"') where agent_id=${f.agentId}`;
       } finally {
@@ -843,5 +847,40 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     expect(await f.inspect()).toMatchObject({ result: "outcome_unknown", reservation: "held" });
     expect((await voteSecond()).status).toBe(403);
     expect(f.effects.calls).toBe(1);
+  });
+  test("lost acknowledgment verifies the committed claim but releases no permit", async () => {
+    const f = await fixture(1);
+    const response = await observeProtectedVoteForTests(
+      async (phase) => {
+        if (phase === "commit_returned") throw new Error("Lost commit acknowledgment");
+      },
+      () => f.vote(1),
+    );
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "outcome_unknown" });
+    expect(await f.inspect()).toMatchObject({
+      spent: true,
+      nonces: 1,
+      decisions: 1,
+      result: "outcome_unknown",
+      reservation: "held",
+    });
+    expect(f.effects.calls).toBe(0);
+  });
+  test("a changed locked transaction digest records neither vote nor claim", async () => {
+    const f = await fixture(1);
+    await inspector`update transactions set data='0x5678' where id=${f.txId}`;
+    const res = await f.vote(1);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "REVIEW_DIGEST_MISMATCH" });
+    expect(await f.inspect()).toMatchObject({
+      status: "pending",
+      spent: false,
+      result: "pending",
+      votes: [],
+      nonces: 0,
+      decisions: 0,
+    });
+    expect(f.effects.calls).toBe(0);
   });
 });

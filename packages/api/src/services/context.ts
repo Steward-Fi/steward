@@ -826,7 +826,26 @@ export async function getTransactionStats(
   // supplied, scope the spend aggregates to that chain so the counters stay in a
   // single consistent unit. When omitted, the fragment is empty and the result
   // is byte-for-byte the prior cross-chain sum (used by display-only callers).
-  const claimTime = sql`(select max(q.consumed_at) from ${approvalQueue} q where q.tx_id=${transactions.id} and q.agent_id=${transactions.agentId} and q.approval_kind='transaction' and q.status='approved' and q.consumed_by='steward-protected-signer')`;
+  // Aggregate once per linked row. This avoids running a correlated queue
+  // lookup for each window/metric, and a duplicate cannot double-charge.
+  const claimed = query
+    .select({
+      txId: approvalQueue.txId,
+      agentId: approvalQueue.agentId,
+      at: sql<Date>`max(${approvalQueue.consumedAt})`.as("protected_claim_time"),
+    })
+    .from(approvalQueue)
+    .where(
+      and(
+        eq(approvalQueue.agentId, agentId),
+        eq(approvalQueue.approvalKind, "transaction"),
+        eq(approvalQueue.status, "approved"),
+        eq(approvalQueue.consumedBy, "steward-protected-signer"),
+      ),
+    )
+    .groupBy(approvalQueue.txId, approvalQueue.agentId)
+    .as("claimed_proposal");
+  const claimTime = claimed.at;
   const reservation = sql`${transactions.actionPayload}->'protectedSpendReservation'`;
   const chargeValue = sql`case when ${claimTime} is not null then coalesce(${reservation}->>'amount',${transactions.value}) else ${transactions.value} end`;
   const chargeChain = sql`case when ${claimTime} is not null then coalesce((${reservation}->>'chainId')::int,${transactions.chainId}) else ${transactions.chainId} end`;
@@ -853,7 +872,7 @@ export async function getTransactionStats(
   };
   // A protected claim is the spend reservation. Keep unresolved attempts in
   // every window even if the proposal predates that window; a lost result is
-  // not evidence that the value was never broadcast. EXISTS counts a tx once.
+  // not evidence that the value was never broadcast. The joined claim aggregate counts a tx once.
   const chargeAt = sql`coalesce(${claimTime},${transactions.createdAt})`;
   const reserved = sql`(${claimTime} is not null and (${reservation}->>'state'='held' or ${transactions.status} in ('pending','outcome_unknown')))`;
   const [stats] = await query
@@ -919,6 +938,10 @@ export async function getTransactionStats(
       `,
     })
     .from(transactions)
+    .leftJoin(
+      claimed,
+      and(eq(claimed.txId, transactions.id), eq(claimed.agentId, transactions.agentId)),
+    )
     .where(
       and(
         eq(transactions.agentId, agentId),

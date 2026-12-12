@@ -7,6 +7,7 @@ import {
   canCloseUnclaimed,
   canRecordClaimOutcome,
   custodySnapshotAuthorized,
+  DispatchBoundary,
   decidingVoteAllowed,
   expiredProposal,
   OneShotDispatchRegistry,
@@ -63,6 +64,7 @@ function readVotes(v: ItfValue | undefined) {
 // ephemeral worker mailboxes; they are never capabilities to the real gateway.
 // Drive each event from the previous implementation state, never the expected next row.
 class ClaimAttempt {
+  boundary = new DispatchBoundary();
   readonly registry = new OneShotDispatchRegistry<number>();
   readonly mailboxes = new Map<number, object>();
   readonly config: ProtectedSignerConfig | null;
@@ -168,7 +170,8 @@ class ClaimAttempt {
           consumedAt: null,
           officerApprovals: this.votes,
           reviewDigest: this.digest,
-          requestedByType: this.maker === null ? "agent" : "user",
+          requestedByType:
+            this.maker === null || this.mutant === "signer_allow_proposer" ? "agent" : "user",
           requestedById: this.mutant === "signer_allow_proposer" ? null : this.maker,
         },
         config,
@@ -230,7 +233,8 @@ class ClaimAttempt {
         return "expired";
       case "take":
         if (this.mutant === "signer_retry_unknown" && this.tx === "outcome_unknown") {
-          this.tx = "pending";
+          // Fault at the handoff seam: issue from a recovered row rather
+          // than from acknowledgment of a new deciding commit.
           this.issue(actor);
         }
         if (this.registry.take(this.mailboxes.get(actor) ?? {}) !== actor) return "permit_denied";
@@ -251,6 +255,7 @@ class ClaimAttempt {
           this.tx = "failed";
           return "failed";
         }
+        if (!this.boundary.enter()) return "not_prepared";
         this.calls++;
         this.inFlight = actor;
         return "dispatched";

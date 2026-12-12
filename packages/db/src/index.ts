@@ -67,6 +67,7 @@ export {
   LockOrderViolation,
   type LockTx,
   lockAgentAuthorities,
+  lockAgentSpend,
   lockCustodyTuples,
   lockTenantDeletionFence,
   markLockOrderSavepoint,

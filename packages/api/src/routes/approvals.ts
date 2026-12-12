@@ -4,7 +4,7 @@
  * Mount: app.route("/approvals", approvalRoutes)
  */
 
-import { withOrderedAuditedTransaction } from "@stwd/db";
+import { lockAgentSpend, withOrderedAuditedTransaction } from "@stwd/db";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { and, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
@@ -878,6 +878,7 @@ approvalRoutes.post("/:txId/deny", async (c) => {
   // retries idempotent because already-rejected rows are not re-selected.
   const updated = await withOrderedAuditedTransaction(tenantId, async (tx, appendRequiredAudit) => {
     const dbTx = tx as typeof db;
+    await lockAgentSpend(dbTx, entry.agentId);
     if (!(await lockUnclaimedProposal(dbTx, tenantId, entry.agentId, txId))) return null;
     const updatedRows = await dbTx
       .update(approvalQueue)

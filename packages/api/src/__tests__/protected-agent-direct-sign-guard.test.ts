@@ -1,5 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
-import { agents, approvalQueue, closeDb, getDb, tenants, transactions } from "@stwd/db";
+import {
+  agents,
+  approvalQueue,
+  closeDb,
+  encryptedChainKeys,
+  getDb,
+  tenants,
+  transactions,
+} from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { computeProtectedReviewDigest, GovernedVault, KeyStore, Vault } from "@stwd/vault";
 import { eq } from "drizzle-orm";
@@ -120,6 +128,28 @@ describe("protected agents reject alternate signing surfaces", () => {
       await expect(
         raw.exportPrivateKey(tenantId, agentId, { breakGlass: true, actorId: userId }),
       ).rejects.toThrow("PROTECTED_AGENT_IMMUTABLE");
+      expect(decrypt).not.toHaveBeenCalled();
+    } finally {
+      decrypt.mockRestore();
+    }
+  });
+  it("fingerprints the local sealed binding without decrypting at review", async () => {
+    const decrypt = spyOn(KeyStore.prototype, "decrypt");
+    try {
+      const sentinel = new Error("rollback fixture");
+      await expect(
+        getDb().transaction(async (tx) => {
+          const before = await raw.resolveProtectedExecutionTarget(request, tx);
+          expect(before.backend).toBe("local-vault");
+          await tx
+            .update(encryptedChainKeys)
+            .set({ ciphertext: "changed-test-binding" })
+            .where(eq(encryptedChainKeys.agentId, agentId));
+          const after = await raw.resolveProtectedExecutionTarget(request, tx);
+          expect(after.custodyFingerprint).not.toBe(before.custodyFingerprint);
+          throw sentinel;
+        }),
+      ).rejects.toThrow(sentinel);
       expect(decrypt).not.toHaveBeenCalled();
     } finally {
       decrypt.mockRestore();

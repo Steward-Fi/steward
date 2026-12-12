@@ -20,6 +20,8 @@ import {
   agents,
   appendRequiredAuditOnTransaction,
   executionAuthorizationNonces,
+  getDatabaseDriver,
+  lockAgentSpend,
   runInRequestLockOrderScope,
   tenantConfigs as tenantConfigsTable,
   users,
@@ -5128,6 +5130,12 @@ async function protectedVoteResponse(
             venue: payload.venue,
             walletAddress: payload.walletAddress,
           };
+          if (payload.venue && payload.walletAddress && getDatabaseDriver() !== "postgres-js")
+            throw new ClaimRefusal(
+              "PROTECTED_COMMIT_BOUNDARY_UNAVAILABLE",
+              503,
+              "Venue custody requires a PostgreSQL session transport",
+            );
           const digest = executionPayloadDigestForEvmSign(request);
           if (digest !== row.executionPayloadDigest)
             throw new ClaimRefusal(
@@ -5149,7 +5157,7 @@ async function protectedVoteResponse(
             venue: payload.venue ?? null,
             db: tx as unknown as typeof db,
           });
-          const target = await vault.resolveExecutionTarget(request, tx);
+          const target = await vault.resolveProtectedExecutionTarget(request, tx);
           if (
             target.backend !== row.executionBackend ||
             (target.backendIdentityDigest ?? null) !== row.executionBackendIdentityDigest
@@ -5317,7 +5325,8 @@ async function protectedVoteResponse(
         data: broadcast ? { txId, txHash: result } : { txId, signedTx: result },
       });
     } catch (error) {
-      const refused = error instanceof ProtectedPreDispatchRefusal;
+      const refused =
+        error instanceof ProtectedPreDispatchRefusal || error instanceof GovernedVaultError;
       const status = await recordProtectedOutcome(
         binding,
         refused ? "failed" : "outcome_unknown",
@@ -5328,6 +5337,15 @@ async function protectedVoteResponse(
       return unknown();
     }
   } catch (error) {
+    if (error instanceof ProtectedPreDispatchRefusal)
+      return c.json(
+        {
+          ok: false,
+          code: "PROTECTED_CUSTODY_CHANGED",
+          error: "Protected custody is unavailable or no longer matches",
+        },
+        409,
+      );
     if (error instanceof ProtectedSignerError)
       return c.json(
         { ok: false, code: error.code, error: error.message },
@@ -5621,28 +5639,31 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
       403,
     );
   }
-  await writeVaultAudit(c, {
-    tenantId,
-    actorType: "user",
-    actorId,
-    action: transferPayload
-      ? "wallet_action.transfer.approve.authorized"
-      : isSendCallsAction
-        ? "wallet_action.send_calls.approve.authorized"
-        : "vault.approve.authorized",
-    resourceType: transferPayload || isSendCallsAction ? "wallet_action" : "transaction",
-    resourceId: txId,
-    metadata: {
-      agentId,
-      chainId: transactionRow.chainId,
-      to: transactionRow.toAddress,
-      value: transactionRow.value,
-      broadcast:
-        transferPayload?.broadcast ?? sendCallsPayload?.broadcast ?? transactionPayload?.broadcast,
-    },
-  });
-
   return withAgentSpendLock(agentId, async () => {
+    // Resource-before-chain, including the ordinary path. Do not hold a
+    // linked-row lock on R across the venue session's durable checkpoint.
+    await writeVaultAudit(c, {
+      tenantId,
+      actorType: "user",
+      actorId,
+      action: transferPayload
+        ? "wallet_action.transfer.approve.authorized"
+        : isSendCallsAction
+          ? "wallet_action.send_calls.approve.authorized"
+          : "vault.approve.authorized",
+      resourceType: transferPayload || isSendCallsAction ? "wallet_action" : "transaction",
+      resourceId: txId,
+      metadata: {
+        agentId,
+        chainId: transactionRow.chainId,
+        to: transactionRow.toAddress,
+        value: transactionRow.value,
+        broadcast:
+          transferPayload?.broadcast ??
+          sendCallsPayload?.broadcast ??
+          transactionPayload?.broadcast,
+      },
+    });
     const resolvedAt = new Date();
     let irreversibleResult = false;
     let completedTxHash: string | null = null;
@@ -5930,6 +5951,8 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
                   eq(approvalQueue.txId, txId),
                   eq(approvalQueue.agentId, agentId),
                   eq(approvalQueue.status, "pending"),
+                  sql`${approvalQueue.consumedAt} is null`,
+                  sql`${approvalQueue.reviewDigest} is null`,
                 ),
               )
               .limit(1)
@@ -5947,6 +5970,8 @@ vaultRoutes.post("/:agentId/approve/:txId", async (c) => {
                   eq(approvalQueue.txId, txId),
                   eq(approvalQueue.agentId, agentId),
                   eq(approvalQueue.status, "pending"),
+                  sql`${approvalQueue.consumedAt} is null`,
+                  sql`${approvalQueue.reviewDigest} is null`,
                 ),
               )
               .returning();
@@ -6721,6 +6746,7 @@ vaultRoutes.post("/:agentId/reject/:txId", async (c) => {
   );
 
   const [rejectedTransaction] = await db.transaction(async (tx) => {
+    await lockAgentSpend(tx, agentId);
     if (!(await lockUnclaimedProposal(tx, tenantId, agentId, txId, true))) return [];
     const rejectResult = await tx
       .update(approvalQueue)

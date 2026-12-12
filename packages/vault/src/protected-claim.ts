@@ -12,6 +12,7 @@ import {
   hasPGLiteOverride,
   hasTenantTransactionDatabase,
   LockClass,
+  lockAgentSpend,
   noteRowLock,
   type OrderedTx,
   rowLockKey,
@@ -28,6 +29,7 @@ import {
   CLAIM_CONSUMER,
   canCloseUnclaimed,
   canRecordClaimOutcome,
+  DispatchBoundary,
   decidingVoteAllowed,
   expiredProposal,
   OneShotDispatchRegistry,
@@ -43,7 +45,7 @@ import {
   validateProtectedSignerConfig,
 } from "./protected-signer";
 
-type ClaimPhase = "locked" | "committed" | "recording";
+type ClaimPhase = "locked" | "commit_returned" | "committed" | "recording";
 const observers = new AsyncLocalStorage<(phase: ClaimPhase) => Promise<void>>();
 /** Pauses only the installing test's async chain. No decision data or signing capability crosses this hook. */
 export function observeProtectedVoteForTests<T>(
@@ -96,6 +98,7 @@ export function independentClaimSupported() {
   );
 }
 export interface ClaimBinding {
+  custodyFingerprint: string;
   nonceId: string;
   policyRevisionHash: string;
   requestId: string;
@@ -123,8 +126,11 @@ export function takeProtectedPermit(
   auth: ExecutionAuthorization,
 ) {
   const claim = permits.take(permit);
+  if (!claim) throw conflict();
   if (
-    !claim ||
+    auth.status !== "active" ||
+    !Number.isFinite(Date.parse(auth.expiresAt)) ||
+    Date.parse(auth.expiresAt) <= Date.now() ||
     claim.txId !== txId ||
     claim.tenantId !== request.tenantId ||
     claim.agentId !== request.agentId ||
@@ -140,7 +146,7 @@ export function takeProtectedPermit(
     auth.backend !== claim.backend ||
     auth.backendIdentityDigest !== claim.backendIdentityDigest
   )
-    throw conflict();
+    throw new ProtectedPreDispatchRefusal();
   handoffs.set(rawOptions, claim);
 }
 export function takeRawHandoff(rawOptions: object) {
@@ -150,6 +156,10 @@ export function takeRawHandoff(rawOptions: object) {
 }
 type Unit = <T>(op: (tx: OrderedTx, audit: AppendRequiredAudit) => Promise<T>) => Promise<T>;
 const claimUnits = new WeakMap<Readonly<ClaimBinding>, Unit>();
+const dispatchBoundaries = new WeakMap<Readonly<ClaimBinding>, DispatchBoundary>();
+export function beginProtectedDispatch(binding: Readonly<ClaimBinding>) {
+  if (!dispatchBoundaries.get(binding)?.enter()) throw conflict();
+}
 type Proposal = typeof transactions.$inferSelect;
 type Queue = typeof approvalQueue.$inferSelect;
 interface Input {
@@ -159,7 +169,9 @@ interface Input {
   userId: string;
   suppliedDigest: unknown;
 }
+type ClaimIdentity = Omit<ClaimBinding, "generation" | "custodyFingerprint">;
 interface Evaluation {
+  custodyFingerprint: string;
   request: SignRequest;
   policyResults: PolicyResult[];
   backend: ClaimBinding["backend"];
@@ -195,6 +207,7 @@ export async function expireDueProtectedProposal(
   cutoff = new Date(),
 ): Promise<boolean> {
   const { tenantId, agentId, txId, userId } = ids;
+  await lockAgentSpend(tx, agentId);
   noteRowLock(tx, LockClass.linkedTransaction, `transaction:${txId}`);
   const [row] = await tx
     .select({ status: transactions.status })
@@ -264,6 +277,14 @@ export async function expireDueProtectedProposal(
   });
   return true;
 }
+function refuseHistoricalApproval(queue: Pick<Queue, "status" | "consumedAt">) {
+  if (queue.status === "approved" && queue.consumedAt === null)
+    throw new ClaimRefusal(
+      "PROTECTED_FRESH_SUBMISSION_REQUIRED",
+      409,
+      "Historical approval cannot authorize protected signing. Submit a fresh proposal.",
+    );
+}
 export function evaluateProtectedVote(
   input: Input,
   proposal: Pick<Proposal, "status" | "chainId" | "toAddress" | "value" | "data">,
@@ -279,12 +300,7 @@ export function evaluateProtectedVote(
   configValue: unknown,
   now: Date,
 ) {
-  if (queue.status === "approved" && queue.consumedAt === null)
-    throw new ClaimRefusal(
-      "PROTECTED_FRESH_SUBMISSION_REQUIRED",
-      409,
-      "Historical approval cannot authorize protected signing. Submit a fresh proposal.",
-    );
+  refuseHistoricalApproval(queue);
   if (!openVote(proposal.status, queue.status, queue.consumedAt !== null)) throw conflict();
   const validated = validateProtectedSignerConfig(configValue);
   if (!validated.ok) throw new ProtectedSignerError(validated.code, validated.error);
@@ -303,6 +319,7 @@ export function evaluateProtectedVote(
       "REVIEW_DIGEST_MISMATCH",
       "Stored review digest does not match locked proposal",
     );
+  if (queue.requestedByType === "user" && !queue.requestedById) throw conflict();
   const step = evaluateOfficerApprovalStep({
     config,
     existingApprovals: parseProtectedOfficerApprovals(queue.officerApprovals),
@@ -383,9 +400,7 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
         403,
         "Active owner or admin membership required",
       );
-    noteRowLock(tx, LockClass.agentAuthority, `spend:${agentId}`);
-    if (separated)
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${agentId},0))`);
+    await lockAgentSpend(tx, agentId);
     await acquireOrderedLocks(tx, tenantId, { authorities: [agentId] });
     noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(tenantId, agentId), agentId);
     const [agent] = await tx
@@ -415,6 +430,7 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
     const queue = rows[0];
     if (!proposal || rows.length !== 1 || !queue) throw conflict();
     await observers.getStore()?.("locked");
+    refuseHistoricalApproval(queue);
     if (
       proposal.chainId === 101 ||
       proposal.chainId === 102 ||
@@ -469,13 +485,12 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
         nonce.payloadDigest !== proposal.executionPayloadDigest
       )
         throw conflict();
-      const claim: ClaimBinding = {
+      const claim: ClaimIdentity = {
         nonceId: nonce.id,
         policyRevisionHash: nonce.policyRevisionHash,
         userId: queue.resolvedById,
         requestId: nonce.requestId,
         authorizationId: nonce.authorizationId,
-        generation: agent.generation,
         tenantId,
         agentId,
         queueId: queue.id,
@@ -609,6 +624,7 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
     );
     if (authorization.id !== attemptId) throw conflict();
     const binding: ClaimBinding = {
+      custodyFingerprint: evaluation.custodyFingerprint,
       nonceId,
       policyRevisionHash: evaluation.policyRevisionHash,
       requestId: authorization.requestId,
@@ -649,26 +665,32 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
     });
     unacknowledged = binding;
     return { kind: "claimed" as const, evaluation, authorization, binding };
-  }).catch(async (error) => {
-    // The callback returned but COMMIT may not have been acknowledged. An
-    // independent read may settle that attempt; it can NEVER mint a permit.
-    const claim = unacknowledged;
-    if (claim) {
-      const status = await unit(async (tx, audit) =>
-        (await matchesConsumedClaim(tx, claim))
-          ? finalizeConsumedClaim(tx, audit, claim, "outcome_unknown")
-          : null,
-      ).catch(() => "unconfirmed" as const);
-      if (status === "outcome_unknown" || status === "unconfirmed")
-        return { kind: "unknown" as const };
-    }
-    throw error;
-  });
+  })
+    .then(async (decision) => {
+      if (decision.kind === "claimed") await observers.getStore()?.("commit_returned");
+      return decision;
+    })
+    .catch(async (error) => {
+      // The callback returned but COMMIT may not have been acknowledged. An
+      // independent read may settle that attempt; it can NEVER mint a permit.
+      const claim = unacknowledged;
+      if (claim) {
+        const status = await unit(async (tx, audit) =>
+          (await matchesConsumedClaim(tx, claim))
+            ? finalizeConsumedClaim(tx, audit, claim, "outcome_unknown")
+            : null,
+        ).catch(() => "unconfirmed" as const);
+        if (status === "outcome_unknown" || status === "unconfirmed")
+          return { kind: "unknown" as const };
+      }
+      throw error;
+    });
   if (result.kind !== "claimed") return result;
   await observers.getStore()?.("committed");
   const binding = Object.freeze(result.binding);
   const permit = permits.issue(binding);
   claimUnits.set(binding, unit);
+  dispatchBoundaries.set(binding, new DispatchBoundary());
   return { ...result, permit };
 }
 
@@ -676,7 +698,7 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
  * after taking the transaction lock during completion. */
 export async function matchesConsumedClaim(
   db: Pick<OrderedTx, "select">,
-  claim: Readonly<ClaimBinding>,
+  claim: Readonly<ClaimIdentity>,
 ) {
   const rows = await db
     .select({ queue: approvalQueue.id, nonce: executionAuthorizationNonces.authorizationId })
@@ -722,7 +744,7 @@ export type ClaimOutcome = "prepared" | "signed" | "broadcast" | "failed" | "out
 async function finalizeConsumedClaim(
   tx: OrderedTx,
   audit: AppendRequiredAudit,
-  claim: Readonly<ClaimBinding>,
+  claim: Readonly<ClaimIdentity>,
   outcome: ClaimOutcome,
   details: {
     hash?: string;
@@ -796,6 +818,7 @@ async function finalizeConsumedClaim(
       queueId: claim.queueId,
       agentId: claim.agentId,
       authorizationId: claim.authorizationId,
+      nonceId: claim.nonceId,
       reviewDigest: claim.reviewDigest,
       txHash: details.hash ?? row.hash,
     },
@@ -809,6 +832,7 @@ export function recordProtectedOutcome(
 ) {
   const unit = claimUnits.get(claim);
   if (!unit) throw conflict();
+  if (outcome === "failed" && dispatchBoundaries.get(claim)?.started) outcome = "outcome_unknown";
   return unit((tx, audit) => finalizeConsumedClaim(tx, audit, claim, outcome, details));
 }
 
