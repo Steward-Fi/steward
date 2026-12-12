@@ -21,12 +21,16 @@ import {
   appendRequiredAuditOnTransaction,
   executionAuthorizationNonces,
   getDatabaseDriver,
+  getDb,
+  LockClass,
   lockAgentSpend,
+  noteRowLock,
   runInRequestLockOrderScope,
   tenantConfigs as tenantConfigsTable,
   users,
   userTenants,
   withTenantAuditedTransaction,
+  withTenantAuditedTransactionOnDb,
 } from "@stwd/db";
 import { recordAggregationEvent } from "@stwd/redis";
 import {
@@ -157,6 +161,11 @@ import {
 } from "../services/gas-sponsorship";
 import { plaintextKeyExportResponseGateError } from "../services/key-export-plaintext-gate";
 import { commitPreflightAudit } from "../services/ordered-audit";
+import {
+  isConsumedProtectedProposal,
+  lockRowForNonClaimWrite,
+  PROTECTED_CLAIM_OWNED,
+} from "../services/protected-claim-owned";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { verifySignerCredential } from "../services/signer-credentials";
 import { lockUnclaimedProposal } from "../services/unclaimed-proposal";
@@ -2430,6 +2439,19 @@ async function withAgentTransferSpendLock<T>(agentId: string, fn: () => Promise<
     release();
     if (pgliteAgentSpendQueues.get(agentId) === tail) pgliteAgentSpendQueues.delete(agentId);
   }
+}
+
+/** A writer outside the protected claim family reached a claimed row. */
+function protectedClaimOwnedResponse(c: Context<{ Variables: AppVariables }>): Response {
+  return c.json(
+    {
+      ok: false,
+      code: PROTECTED_CLAIM_OWNED,
+      error:
+        "Transaction belongs to a consumed protected proposal; only the protected claim path may change its outcome",
+    },
+    409,
+  );
 }
 
 function accountingEffectsPendingResponse(
@@ -7044,6 +7066,9 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     .from(transactions)
     .where(and(eq(transactions.id, txId), eq(transactions.agentId, agentId)));
   if (!row) return c.json<ApiResponse>({ ok: false, error: "Transaction not found" }, 404);
+  // Early refusal before any preflight effect or audit. The locked re-check
+  // in the write unit below closes the unconsumed-to-consumed race.
+  if (await isConsumedProtectedProposal(db, agentId, txId)) return protectedClaimOwnedResponse(c);
   const lifecycleMetadata = readSolanaRecoveryMetadata(row.actionPayload);
 
   // A signed artifact remains independently broadcastable after Steward loses
@@ -7147,6 +7172,8 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     typeof body.recipient === "string" && body.recipient.trim() ? body.recipient.trim() : undefined;
 
   const update: Partial<typeof transactions.$inferInsert> = {};
+  // Payload writes derive from the live locked row, never this snapshot.
+  let nextPayload: ((live: unknown) => Record<string, unknown>) | undefined;
   let eventTxHash = txHash ?? row.txHash;
   let nextStatus = row.status;
   const now = new Date();
@@ -7160,16 +7187,20 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
       update.txHash = eventTxHash;
       update.signedAt = row.signedAt ?? now;
       if (row.chainId === 101 || row.chainId === 102) {
-        update.actionPayload = {
-          ...lifecycleMetadata,
-          lifecycleOriginStatus: lifecycleMetadata.lifecycleOriginStatus ?? row.status,
+        nextPayload = (live) => {
+          const metadata = readSolanaRecoveryMetadata(live);
+          return {
+            ...metadata,
+            lifecycleOriginStatus: metadata.lifecycleOriginStatus ?? row.status,
+          };
         };
       } else if (row.status === "signed") {
-        update.actionPayload = stageNonSolanaAccountingEffects(row.actionPayload, {
-          txId,
-          occurredAt: row.signedAt ?? now,
-          shouldAccount: true,
-        });
+        nextPayload = (live) =>
+          stageNonSolanaAccountingEffects(live, {
+            txId,
+            occurredAt: row.signedAt ?? now,
+            shouldAccount: true,
+          });
       }
       nextStatus = "broadcast";
       break;
@@ -7199,9 +7230,12 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
       update.status = "broadcast";
       update.txHash = replacementTxHash;
       update.signedAt = row.signedAt ?? now;
-      update.actionPayload = {
-        ...lifecycleMetadata,
-        lifecycleOriginStatus: lifecycleMetadata.lifecycleOriginStatus ?? row.status,
+      nextPayload = (live) => {
+        const metadata = readSolanaRecoveryMetadata(live);
+        return {
+          ...metadata,
+          lifecycleOriginStatus: metadata.lifecycleOriginStatus ?? row.status,
+        };
       };
       eventTxHash = replacementTxHash;
       nextStatus = "broadcast";
@@ -7246,24 +7280,35 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     },
   });
 
-  const [updated] =
+  const updated =
     Object.keys(update).length > 0
-      ? await db
-          .update(transactions)
-          .set(update)
-          .where(
-            and(
-              eq(transactions.id, txId),
-              eq(transactions.agentId, agentId),
-              eq(transactions.status, row.status),
-              row.txHash === null
-                ? sql`${transactions.txHash} is null`
-                : eq(transactions.txHash, row.txHash),
-            ),
-          )
-          .returning()
-      : [row];
+      ? await db.transaction(async (tx) => {
+          const locked = await lockRowForNonClaimWrite(tx, agentId, txId);
+          if (locked.claimOwned) return PROTECTED_CLAIM_OWNED;
+          if (!locked.row) return undefined;
+          const [written] = await tx
+            .update(transactions)
+            .set(
+              nextPayload
+                ? { ...update, actionPayload: nextPayload(locked.row.actionPayload) }
+                : update,
+            )
+            .where(
+              and(
+                eq(transactions.id, txId),
+                eq(transactions.agentId, agentId),
+                eq(transactions.status, row.status),
+                row.txHash === null
+                  ? sql`${transactions.txHash} is null`
+                  : eq(transactions.txHash, row.txHash),
+              ),
+            )
+            .returning();
+          return written;
+        })
+      : row;
 
+  if (updated === PROTECTED_CLAIM_OWNED) return protectedClaimOwnedResponse(c);
   if (!updated) {
     return c.json<ApiResponse>(
       { ok: false, error: "Transaction state changed concurrently; retry" },
@@ -7416,6 +7461,9 @@ vaultRoutes.post("/:agentId/transactions/:txId/replace", async (c) => {
     .from(transactions)
     .where(and(eq(transactions.id, txId), eq(transactions.agentId, agentId)));
   if (!row) return c.json<ApiResponse>({ ok: false, error: "Transaction not found" }, 404);
+  // Early refusal before any audit. The locked re-check in the write unit
+  // below closes the unconsumed-to-consumed race.
+  if (await isConsumedProtectedProposal(db, agentId, txId)) return protectedClaimOwnedResponse(c);
   if (!["signed", "broadcast"].includes(row.status)) {
     return c.json<ApiResponse>(
       { ok: false, error: "Transaction must be signed or broadcast before replacement" },
@@ -7473,30 +7521,39 @@ vaultRoutes.post("/:agentId/transactions/:txId/replace", async (c) => {
     },
   });
 
-  const [updated] = await db
-    .update(transactions)
-    .set({
-      status: "broadcast",
-      txHash: replacementTxHash,
-      signedAt: row.signedAt ?? now,
-      actionPayload: {
-        ...readSolanaRecoveryMetadata(row.actionPayload),
-        lifecycleOriginStatus:
-          readSolanaRecoveryMetadata(row.actionPayload).lifecycleOriginStatus ?? row.status,
-      },
-    })
-    .where(
-      and(
-        eq(transactions.id, txId),
-        eq(transactions.agentId, agentId),
-        eq(transactions.status, row.status),
-        row.txHash === null
-          ? sql`${transactions.txHash} is null`
-          : eq(transactions.txHash, row.txHash),
-      ),
-    )
-    .returning();
+  const updated = await db.transaction(async (tx) => {
+    const locked = await lockRowForNonClaimWrite(tx, agentId, txId);
+    if (locked.claimOwned) return PROTECTED_CLAIM_OWNED;
+    if (!locked.row) return undefined;
+    // The payload derives from the live locked row: a completed accounting
+    // effect committed after the read above is never written back as pending.
+    const liveMetadata = readSolanaRecoveryMetadata(locked.row.actionPayload);
+    const [written] = await tx
+      .update(transactions)
+      .set({
+        status: "broadcast",
+        txHash: replacementTxHash,
+        signedAt: row.signedAt ?? now,
+        actionPayload: {
+          ...liveMetadata,
+          lifecycleOriginStatus: liveMetadata.lifecycleOriginStatus ?? row.status,
+        },
+      })
+      .where(
+        and(
+          eq(transactions.id, txId),
+          eq(transactions.agentId, agentId),
+          eq(transactions.status, row.status),
+          row.txHash === null
+            ? sql`${transactions.txHash} is null`
+            : eq(transactions.txHash, row.txHash),
+        ),
+      )
+      .returning();
+    return written;
+  });
 
+  if (updated === PROTECTED_CLAIM_OWNED) return protectedClaimOwnedResponse(c);
   if (!updated) {
     return c.json<ApiResponse>(
       { ok: false, error: "Transaction state changed concurrently; retry" },
@@ -13017,10 +13074,33 @@ vaultRoutes.post("/:agentId/transactions/:txId/retire-signed", async (c) => {
           ? "failed"
           : null;
   const nextStatus = landedStatus ?? "retired";
-  const transitioned = await withTenantAuditedTransaction(
+  // Chain-authoritative reconciliation is the one writer outside the claim
+  // machinery that may land a claimed protected row: the exact artifact was
+  // inspected on chain. A protected signed-only claim staged no debit, so a
+  // landed result stages the stable debit intent in this same UPDATE; the
+  // claim-aware retry completes it if the completion below does not.
+  // Lock order: linked transaction row first, audit chain deferred after it.
+  let stagedProtectedDebit = false;
+  const transitioned = await withTenantAuditedTransactionOnDb(
+    getDb(),
     tenantId,
     async (rawTx, appendRequiredAudit) => {
       const tx = rawTx as typeof db;
+      noteRowLock(tx, LockClass.linkedTransaction, `transaction:${txId}`);
+      const locked = await lockRowForNonClaimWrite(tx, agentId, txId);
+      if (!locked.row) return false;
+      stagedProtectedDebit =
+        locked.claimOwned &&
+        row.chainId !== 101 &&
+        row.chainId !== 102 &&
+        (nextStatus === "confirmed" || nextStatus === "broadcast");
+      const livePayload = stagedProtectedDebit
+        ? stageNonSolanaAccountingEffects(locked.row.actionPayload, {
+            txId,
+            occurredAt: locked.row.signedAt ?? checkedAt,
+            shouldAccount: true,
+          })
+        : readSolanaRecoveryMetadata(locked.row.actionPayload);
       const [updated] = await tx
         .update(transactions)
         .set({
@@ -13028,7 +13108,7 @@ vaultRoutes.post("/:agentId/transactions/:txId/retire-signed", async (c) => {
           txHash: artifactId,
           confirmedAt: nextStatus === "confirmed" ? checkedAt : row.confirmedAt,
           actionPayload: {
-            ...readSolanaRecoveryMetadata(row.actionPayload),
+            ...livePayload,
             signedArtifactResolution: {
               checkedAt: checkedAt.toISOString(),
               evidence:
@@ -13068,6 +13148,7 @@ vaultRoutes.post("/:agentId/transactions/:txId/retire-signed", async (c) => {
           evidenceDigest,
           inspectionResult,
           reason,
+          ...(stagedProtectedDebit ? { protectedDebitStaged: true } : {}),
         },
         ipAddress: c.req.header("x-forwarded-for") ?? null,
         userAgent: c.req.header("user-agent") ?? null,
@@ -13075,6 +13156,8 @@ vaultRoutes.post("/:agentId/transactions/:txId/retire-signed", async (c) => {
       });
       return true;
     },
+    undefined,
+    true,
   );
   if (!transitioned) {
     return c.json<ApiResponse>(
@@ -13082,6 +13165,10 @@ vaultRoutes.post("/:agentId/transactions/:txId/retire-signed", async (c) => {
       409,
     );
   }
+
+  // Best effort: the staged intent is durable, and a same-proposal officer
+  // retry repairs it through the recorded claim branch if this fails.
+  if (stagedProtectedDebit) await completeNonSolanaAccountingEffects({ tenantId, agentId, txId });
 
   if (landedStatus) {
     return c.json<ApiResponse>(
