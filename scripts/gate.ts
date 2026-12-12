@@ -182,6 +182,7 @@ const REPLAYED_SOURCES = [
   "packages/policy-engine/src/**/*.ts",
   "packages/shared/src/**/*.ts",
   "packages/trade-sessions/src/**/*.ts",
+  "packages/vault/src/**/*.ts",
   "bun.lock",
 ];
 

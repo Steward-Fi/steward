@@ -108,6 +108,7 @@ describe("ITF replay against real Steward code", () => {
       "policy_approval_lifecycle",
       "trading_session_policy",
       "credential_proxy_capability",
+      "pqc_crypto_agility",
     ]);
     for (const s of summaries) expect(s.stepsReplayed).toBeGreaterThan(100);
   }, 60_000);

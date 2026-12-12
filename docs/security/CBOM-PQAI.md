@@ -1,0 +1,16 @@
+# Cryptographic inventory and migration boundaries
+
+Phase 1 adds opt-in recipient encryption. It does not change existing records, TLS negotiation, receipt verification or the signatures a chain accepts.
+
+| Surface and source | Current protection | Migration boundary |
+| --- | --- | --- |
+| Wallet records (`vault/src/keystore.ts`), credential and webhook secrets | AES-256-GCM; the password keystore uses scrypt for the master and record keys. Password entropy matters. | Symmetric encryption is not the ECC exposure. Keep legacy decrypt explicit during migration. |
+| Wrapping and backups (`vault/src/keystore-kms.ts`, `pqc-keystore.ts`) | AWS KMS or operator PKCS#11 wrapping; optional fresh per-record DEK wrapped using X25519 plus ML-KEM. New backup helper encrypts to a recipient. | Protect and separately recover recipient secret keys. Old exports and previously captured transport are not retroactively protected. Local signing exposes plaintext to the process. |
+| Offline receipts (`shared/src/receipt.ts`, `sdk/src/receipt-verifier.ts`), audit checkpoints | SHA-256 payload digests, EdDSA or ES256 detached JWS; Ed25519 signed checkpoints and HMAC-SHA-256 audit chains | Phase 2 needs versioned receipts, attestations and delegation proofs, trusted hybrid public keys, and mandatory verification of both signatures. |
+| OIDC and session tokens (`auth/src/jwt.ts`) | RS256 or ES256 public JWKS; separate HS256 secrets | Phase 3: negotiate RFC 9964 ML-DSA only with supporting issuers, verifiers and key formats. Phase 1 signatures are not JOSE messages. |
+| WebAuthn and agent authentication (`packages/auth`, `sdk/src/agent-keypair.ts`) | Authenticator-selected supported COSE credentials; P-256 agent request keys | Requires authenticator, platform and verifier support. No passkey upgrade is implied. |
+| Credential proxy (`proxy/src/middleware/auth.ts`, `sigv4.ts`), webhooks | Keyed request authentication including HMAC-SHA-256; transport depends on TLS endpoints | HMAC does not encrypt traffic or upgrade the TLS handshake. Audit actual negotiated groups on both hops. |
+| Rust SDK (`packages/rust/Cargo.toml`) | `ureq` TLS feature using rustls | Phase 3: evaluate rustls with `aws-lc-rs`, peer support and downgrade policy; do not infer negotiated PQ from dependency presence. |
+| EVM, Solana and other native signing (`packages/vault`, `packages/signer-frost`) | EVM secp256k1, Solana Ed25519; native Bitcoin, Monero and external custody retain their own signing rules | Hegota and Solana 2027 readiness are tracking items, not promised fork dates or deployed PQ verification. Threshold signing does not change consensus algorithms. |
+
+Phase 1 suites are Steward-specific protocols using FIPS 203, 204 and 205 primitives, not validated cryptographic modules or CNSA compliance claims. ML-KEM-768 and ML-KEM-1024 target categories 3 and 5 respectively. Hash-based SLH-DSA offers a signature option independent of lattice assumptions. Suite selection must come from trusted local policy, not from a sender asking to retry with weaker protection. The finite-state model addresses policy, not cryptanalysis or side-channel resistance. JavaScript runtimes do not guarantee constant-time execution or complete secret erasure.

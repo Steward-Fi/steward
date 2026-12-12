@@ -93,3 +93,42 @@ the Rust evaluator. Run standalone at 20cc840e:
 
 The checker has no baseline or allowlist mechanism, and none was added. This
 drift is real, so the gate stays red until the remodels land.
+
+## PQC crypto agility coverage
+
+`pqc_crypto_agility.qnt` covers `packages/shared/src/pqc/{bytes,suites,envelope,signatures}.ts`
+and `packages/vault/src/pqc-keystore.ts`. Model level 3 maps to the
+X25519 + ML-KEM-768 suite and level 5 to X25519 + ML-KEM-1024. The replay
+adapter (`src/replay/pqc-crypto-agility-adapter.ts`) runs every step through
+real `rewrapHybridEnvelope`, `openHybridEnvelope`, `sealHybridEnvelope`,
+`verifyPq`, and `HybridPqKeystoreBackend` (including writer MAC verification,
+context isolation, retired-suite lifecycle checks, and the scrypt legacy-record
+migration path). Every rejected operation asserts that the stored envelope and
+keystore record remain unchanged and still decrypt to the original plaintext.
+The corpus is the three named `quint test` witnesses (`upgradeReachableTest`,
+`downgradeRejectTest`, `isolationAndTamperRejectTest`) plus 60 MBT traces.
+
+Mutants killed by replay:
+
+- `pqc_ignore_retired_lifecycle`: runs a test-only build of
+  `packages/shared/src/pqc/envelope.ts` + `suites.ts` with only the
+  `entry.lifecycle !== "active"` check removed while holding `RETIRED_KEM_EXAMPLE`
+  and the valid ML-KEM-1024 public key fixed.
+- `pqc_skip_writer_auth`: runs a test-only build of
+  `packages/vault/src/pqc-keystore.ts` with only the constant-time writer MAC
+  check removed, keeping strict record parsing, hex validation, context AAD,
+  and envelope decryption identical to production.
+- `pqc_allow_downgrade`: rewrap re-seals without the suite downgrade check.
+- `pqc_accept_classical_half`: a hybrid signature passes when only Ed25519 verifies.
+- `pqc_legacy_fallback_always`: legacy scrypt decrypt is enabled without the migration switch.
+
+Covered by unit tests (not modelled in Quint): signed PQ backup manifests
+(`sealPqBackupBundle` / `openPqBackupBundle` schema, writer key ID, and hybrid
+signature verification), `rewrapRecord` mutable-context snapshotting across
+`await`, type-tagged AAD framing (`undefined` vs `null` vs number vs string),
+creation-time `CryptoAgilityPolicy` enforcement on `sealHybridEnvelope` and
+`signPq`, and exception-path shared-secret zeroization.
+
+Out of scope for Phase 1: key generation lifecycle, KMS or HSM custody, backup
+bundle transport, multi-recipient rotation, and per-tenant suite policy rollout.
+The model has one recipient record and one signer.
