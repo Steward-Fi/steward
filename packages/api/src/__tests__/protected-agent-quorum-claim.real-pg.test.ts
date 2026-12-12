@@ -821,6 +821,42 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     expect(await duplicate.json()).toMatchObject({ data: { txId: f.txId, txHash: row.hash } });
     expect(f.effects.calls).toBe(1);
   });
+  test("a receipt-reconciled claim repairs pending accounting once on retry with no new permit", async () => {
+    const f = await fixture(1, null, { broadcast: true });
+    f.effects.timeout = true;
+    expect((await f.vote(1)).status).toBe(409);
+    expect(await f.inspect()).toMatchObject({ spent: true, result: "outcome_unknown", nonces: 1 });
+    const calls = f.effects.calls;
+    // The poller's exact-hash success receipt promotes the row and settles the
+    // reservation without signedAt; accounting is still pending.
+    const hash = `0x${"cd".repeat(32)}`;
+    await inspector`update transactions set status='confirmed',tx_hash=${hash},signed_at=null,action_payload=jsonb_set(jsonb_set(jsonb_set(action_payload,'{protectedSpendReservation,state}','"settled"'),'{recoveryEffectsState}','"pending"'),'{lifecyclePolling}','{"receiptStatus":"success","blockNumber":"100"}') where id=${f.txId}`;
+    const [{ consumed_at: consumedAt }] =
+      await inspector`select consumed_at from approval_queue where tx_id=${f.txId}`;
+    const retry = await f.vote(2);
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ data: { txId: f.txId, txHash: hash } });
+    const [first] =
+      await inspector`select action_payload->>'recoveryEffectsCompletedAt' as done,signed_at from transactions where id=${f.txId}`;
+    expect(first?.done).toEqual(expect.any(String));
+    expect(first?.signed_at).toBeNull();
+    expect((await f.vote(3)).status).toBe(200);
+    const [second] =
+      await inspector`select action_payload->>'recoveryEffectsCompletedAt' as done from transactions where id=${f.txId}`;
+    expect(second?.done).toBe(first?.done);
+    expect(await f.inspect()).toMatchObject({
+      spent: true,
+      result: "confirmed",
+      accounting: "complete",
+      reservation: "settled",
+      nonces: 1,
+      decisions: 1,
+    });
+    const [{ consumed_at: after }] =
+      await inspector`select consumed_at from approval_queue where tx_id=${f.txId}`;
+    expect(after).toEqual(consumedAt);
+    expect(f.effects.calls).toBe(calls);
+  });
   test("pending claim reserves the cap and ambiguous completion does not release it", async () => {
     const f = await fixture(1, null, { cap: true });
     const queued = await f.client.request(`/vault/${f.agentId}/sign`, f.tokens[0]!, f.tenantId, {
