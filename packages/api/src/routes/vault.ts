@@ -84,6 +84,7 @@ import {
   coordinateProtectedVote,
   ProtectedPreDispatchRefusal,
   recordProtectedOutcome,
+  runProtectedUnit,
 } from "@stwd/vault/src/protected-claim";
 import { and, desc, eq, inArray, type SQL, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
@@ -141,6 +142,7 @@ import {
 } from "../services/custody-runtime";
 import {
   consumeExecutionAuthorization,
+  consumeExecutionAuthorizationNonce,
   executionPayloadDigestForEvmSign,
   executionPayloadDigestForTypedData,
   mintExecutionAuthorization,
@@ -5091,12 +5093,16 @@ async function protectedVoteResponse(
   const correlation = c.get("requestId") || crypto.randomUUID();
   const requestId =
     correlation.length <= 64 ? correlation : createHash("sha256").update(correlation).digest("hex");
+  const finishAccounting = () =>
+    runProtectedUnit(tenantId, userId, () =>
+      completeNonSolanaAccountingEffects({ tenantId, agentId, txId }),
+    ).catch(() => false);
   const unknown = () =>
     c.json<ApiResponse & { code: string }>(
       {
         ok: false,
         code: "outcome_unknown",
-        error: "Protected claim spent; execution outcome is unknown",
+        error: "Protected execution outcome is unknown. Do not retry signing.",
         data: { txId, status: "outcome_unknown" },
       },
       409,
@@ -5157,6 +5163,35 @@ async function protectedVoteResponse(
           const limit = await enforceRateLimit(agentId, policies);
           if (!limit.allowed)
             throw new ClaimRefusal("PROTECTED_RATE_LIMIT", 429, "Rate limit exceeded");
+          // Redis aggregates cannot include a claim still in flight. Serialize
+          // this policy family conservatively until the prior debit is settled.
+          if (policies.some((rule) => rule.enabled && rule.type === "aggregation")) {
+            const [unsettled] = await tx
+              .select({ id: transactions.id })
+              .from(transactions)
+              .innerJoin(
+                approvalQueue,
+                and(
+                  eq(approvalQueue.txId, transactions.id),
+                  eq(approvalQueue.agentId, transactions.agentId),
+                ),
+              )
+              .where(
+                and(
+                  eq(transactions.agentId, agentId),
+                  eq(approvalQueue.consumedBy, "steward-protected-signer"),
+                  sql`${approvalQueue.consumedAt} is not null`,
+                  sql`(${transactions.status} in ('pending','outcome_unknown') or (${transactions.status} in ('broadcast','confirmed') and coalesce(${transactions.actionPayload}->>'recoveryEffectsState','') <> 'complete'))`,
+                ),
+              )
+              .limit(1);
+            if (unsettled)
+              throw new ClaimRefusal(
+                "PROTECTED_ACCOUNTING_PENDING",
+                409,
+                "An earlier protected attempt has unresolved spend",
+              );
+          }
           const stats = await getTransactionStats(agentId, request.chainId, tx);
           const evaluation = await policyEngine.evaluate(policies, {
             request,
@@ -5179,7 +5214,46 @@ async function protectedVoteResponse(
             ...target,
           };
         },
-        authorize: async (tx, evaluation, queueId, authorizationId) => {
+        authorize: async (tx, evaluation, queueId, authorizationId, proposal) => {
+          // The held amount and chain are the original locked values. A
+          // status-only cleanup, or even a much later unknown outcome, cannot
+          // reopen spend. Only the claim-aware finalizer settles/releases it.
+
+          const [staged] = await tx
+            .update(transactions)
+            .set({
+              actionPayload: stageNonSolanaAccountingEffects(
+                {
+                  ...proposal.actionPayload,
+                  protectedSpendReservation: {
+                    queueId,
+                    amount: proposal.value,
+                    chainId: proposal.chainId,
+                    state: "held",
+                  },
+                },
+                {
+                  txId,
+                  occurredAt: new Date(),
+                  shouldAccount: evaluation.request.broadcast !== false,
+                },
+              ),
+            })
+            .where(
+              and(
+                eq(transactions.id, txId),
+                eq(transactions.agentId, agentId),
+                eq(transactions.status, "pending"),
+              ),
+            )
+            .returning({ id: transactions.id });
+          if (!staged)
+            throw new ClaimRefusal(
+              "PROTECTED_PROPOSAL_CLOSED",
+              409,
+              "Protected proposal no longer pending",
+            );
+
           const expected = {
             tenantId,
             agentId,
@@ -5198,8 +5272,8 @@ async function protectedVoteResponse(
             tx,
             authorizationId,
           );
-          await consumeExecutionAuthorization(auth, expected, tx);
-          return auth;
+          const nonceId = await consumeExecutionAuthorizationNonce(auth, expected, tx);
+          return { authorization: auth, nonceId };
         },
       },
     );
@@ -5208,7 +5282,14 @@ async function protectedVoteResponse(
         { ok: false, code: "PROTECTED_PROPOSAL_EXPIRED", error: "Protected proposal expired" },
         409,
       );
-    if (decision.kind === "unknown") return unknown();
+    if (decision.kind === "recorded")
+      return (await finishAccounting())
+        ? c.json({ ok: true, data: { txId, txHash: decision.txHash } })
+        : accountingEffectsPendingResponse(c, txId, decision.status);
+    if (decision.kind === "unknown") {
+      await finishAccounting();
+      return unknown();
+    }
     if (decision.kind === "pending") return c.json<ApiResponse>({ ok: true, data: decision.data });
     const { evaluation, authorization, binding, permit } = decision;
     try {
@@ -5224,6 +5305,13 @@ async function protectedVoteResponse(
         policyResults: evaluation.policyResults,
         status: broadcast ? "broadcast" : "signed",
       });
+      if (broadcast && !(await finishAccounting()))
+        return accountingEffectsPendingResponse(c, txId, "broadcast");
+      dispatchWebhook(tenantId, agentId, "tx_signed", {
+        txId,
+        txHash: broadcast ? result : undefined,
+        chainId: evaluation.request.chainId,
+      });
       return c.json<ApiResponse>({
         ok: true,
         data: broadcast ? { txId, txHash: result } : { txId, signedTx: result },
@@ -5236,6 +5324,7 @@ async function protectedVoteResponse(
       ).catch(() => null);
       if (refused && status === "failed")
         return c.json<ApiResponse>({ ok: false, error: "Protected signer refused dispatch" }, 409);
+      if (status === "outcome_unknown") await finishAccounting();
       return unknown();
     }
   } catch (error) {

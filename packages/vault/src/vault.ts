@@ -729,10 +729,11 @@ const MAX_CUSTODY_SIGNING_CONNECTIONS = 4;
 let availableCustodySigningConnections = MAX_CUSTODY_SIGNING_CONNECTIONS;
 const custodySigningConnectionWaiters: Array<() => void> = [];
 
-async function acquireCustodySigningConnectionSlot(): Promise<() => void> {
+async function acquireCustodySigningConnectionSlot(failFast = false): Promise<() => void> {
   if (availableCustodySigningConnections > 0) {
     availableCustodySigningConnections -= 1;
   } else {
+    if (failFast) throw new ProtectedPreDispatchRefusal();
     await new Promise<void>((resolve) => custodySigningConnectionWaiters.push(resolve));
   }
 
@@ -973,20 +974,28 @@ async function custodyTransaction<T>(
 async function withCustodySigningLock<T>(
   lockKey: string,
   use: (db: VaultDb) => Promise<T>,
+  protectedAttempt = false,
 ): Promise<T> {
   if (getDatabaseDriver() !== "postgres-js") {
     throw new Error("Custody-fenced transaction signing requires a PostgreSQL session transport");
   }
 
-  const releaseSlot = await acquireCustodySigningConnectionSlot();
+  const releaseSlot = await acquireCustodySigningConnectionSlot(protectedAttempt);
   let connection: ReturnType<typeof createDb> | undefined;
   let locked = false;
   try {
-    connection = createDb(undefined, { max: 1, connectTimeoutSeconds: 10 });
+    connection = createDb(undefined, {
+      max: 1,
+      connectTimeoutSeconds: 10,
+      ...(protectedAttempt ? { lockTimeoutMs: 5000 } : {}),
+    });
     const { client, db } = connection;
     await client`select pg_advisory_lock(hashtextextended(${lockKey}, 0))`;
     locked = true;
     return await use(db);
+  } catch (error) {
+    if (protectedAttempt && !locked) throw new ProtectedPreDispatchRefusal();
+    throw error;
   } finally {
     if (locked && connection) {
       await connection.client`
@@ -2392,7 +2401,12 @@ export class Vault {
           },
         );
       } catch (error) {
-        if (claim && !dispatchStarted) throw new ProtectedPreDispatchRefusal();
+        if (claim) {
+          if (!dispatchStarted) throw new ProtectedPreDispatchRefusal();
+          // Never trust a provider's exception class as evidence it did not sign.
+          if (error instanceof ProtectedPreDispatchRefusal)
+            throw new Error("Protected signer outcome unconfirmed");
+        }
         throw error;
       }
     };
@@ -2400,6 +2414,7 @@ export class Vault {
       return withCustodySigningLock(
         custodyTransitionLockKey(request.tenantId, request.agentId, "evm", venue),
         (db) => resolveAndSign(db, true),
+        Boolean(claim),
       );
     return resolveAndSign(getDb(), false);
   }

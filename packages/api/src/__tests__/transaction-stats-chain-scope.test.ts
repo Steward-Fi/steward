@@ -195,6 +195,28 @@ describe("getTransactionStats chain scoping (issue #110)", () => {
       expect((await getTransactionStats(AGENT_ID, ETH_MAINNET)).spentToday).toBe(
         baseline.spentToday + 37n,
       );
+      const reservation = { queueId: id, amount: "37", chainId: ETH_MAINNET, state: "held" };
+      await db
+        .update(transactions)
+        .set({
+          status: "failed",
+          value: "0",
+          chainId: UNRELATED_CHAIN,
+          actionPayload: { protectedSpendReservation: reservation },
+        })
+        .where(eq(transactions.id, id));
+      expect((await getTransactionStats(AGENT_ID, ETH_MAINNET)).spentToday).toBe(
+        baseline.spentToday + 37n,
+      );
+      await db
+        .update(transactions)
+        .set({
+          actionPayload: { protectedSpendReservation: { ...reservation, state: "released" } },
+        })
+        .where(eq(transactions.id, id));
+      expect((await getTransactionStats(AGENT_ID, ETH_MAINNET)).spentToday).toBe(
+        baseline.spentToday,
+      );
     } finally {
       await db.delete(transactions).where(eq(transactions.id, id));
     }

@@ -229,6 +229,14 @@ export async function consumeExecutionAuthorization(
   expected: ConsumeExecutionAuthorizationContext,
   db: Pick<ReturnType<typeof getDb>, "update"> = getDb(),
 ): Promise<void> {
+  await consumeExecutionAuthorizationNonce(authorization, expected, db);
+}
+
+export async function consumeExecutionAuthorizationNonce(
+  authorization: ExecutionAuthorization,
+  expected: ConsumeExecutionAuthorizationContext,
+  db: Pick<ReturnType<typeof getDb>, "update"> = getDb(),
+): Promise<string> {
   verifyExecutionAuthorization(authorization, expected);
   const [row] = await db
     .update(executionAuthorizationNonces)
@@ -236,6 +244,18 @@ export async function consumeExecutionAuthorization(
     .where(
       and(
         eq(executionAuthorizationNonces.authorizationId, authorization.id),
+        eq(executionAuthorizationNonces.version, 1),
+        eq(executionAuthorizationNonces.requestId, authorization.requestId),
+        eq(executionAuthorizationNonces.capability, expected.capability),
+        eq(executionAuthorizationNonces.agentId, expected.agentId),
+        eq(executionAuthorizationNonces.tenantId, expected.tenantId),
+        eq(executionAuthorizationNonces.payloadDigest, expected.payloadDigest),
+        authorization.approvalId === undefined
+          ? sql`${executionAuthorizationNonces.approvalId} is null`
+          : eq(executionAuthorizationNonces.approvalId, authorization.approvalId),
+        authorization.policyRevisionHash === undefined
+          ? sql`${executionAuthorizationNonces.policyRevisionHash} is null`
+          : eq(executionAuthorizationNonces.policyRevisionHash, authorization.policyRevisionHash),
         eq(executionAuthorizationNonces.nonce, authorization.nonce),
         eq(executionAuthorizationNonces.backend, authorization.backend),
         authorization.backendIdentityDigest
@@ -255,6 +275,7 @@ export async function consumeExecutionAuthorization(
       Date.parse(authorization.expiresAt) <= Date.now() ? "expired" : "nonce_consumed",
     );
   }
+  return row.id;
 }
 
 export function verifyExecutionAuthorization(

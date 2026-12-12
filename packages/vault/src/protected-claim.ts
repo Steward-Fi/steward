@@ -55,6 +55,21 @@ export function observeProtectedVoteForTests<T>(
 }
 const admission = new ProtectedUnitAdmission(4, 1000);
 
+/** Bound every independent phase, including recovery/accounting on a duplicate. */
+export function runProtectedUnit<T>(
+  tenantId: string,
+  userId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!hasTenantTransactionDatabase({ tenantId, userId }))
+    throw new ClaimRefusal("PROTECTED_SESSION_REQUIRED", 403, "Protected user session required");
+  return admission.run((enter) =>
+    runCommittedUnit(tenantId, { authType: "session-jwt", userId }, () => {
+      enter();
+      return fn();
+    }),
+  );
+}
 export { CLAIM_CONSUMER } from "./protected-claim-core";
 export class ClaimRefusal extends Error {
   constructor(
@@ -81,6 +96,8 @@ export function independentClaimSupported() {
   );
 }
 export interface ClaimBinding {
+  nonceId: string;
+  policyRevisionHash: string;
   requestId: string;
   userId: string;
   tenantId: string;
@@ -113,6 +130,7 @@ export function takeProtectedPermit(
     claim.agentId !== request.agentId ||
     claim.payloadDigest !== digest ||
     claim.authorizationId !== auth.id ||
+    claim.policyRevisionHash !== auth.policyRevisionHash ||
     claim.queueId !== auth.approvalId ||
     claim.requestId !== auth.requestId ||
     auth.tenantId !== claim.tenantId ||
@@ -156,7 +174,8 @@ interface Dependencies {
     evaluation: Evaluation,
     queueId: string,
     authorizationId: string,
-  ) => Promise<ExecutionAuthorization>;
+    proposal: Proposal,
+  ) => Promise<{ authorization: ExecutionAuthorization; nonceId: string }>;
 }
 export function proposalQueueWhere(tenantId: string, agentId: string, txId: string) {
   return and(
@@ -323,11 +342,8 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
   const attemptId = crypto.randomUUID();
   if (separated && !(await tryWorkerFence(getDb(), userId, attemptId))) throw conflict();
   const unit: Unit = (op) =>
-    admission.run((enter) =>
-      runCommittedUnit(tenantId, { authType: "session-jwt", userId }, () => {
-        enter();
-        return withOrderedAuditedTransaction(tenantId, (tx, audit) => op(tx as OrderedTx, audit));
-      }),
+    runProtectedUnit(tenantId, userId, () =>
+      withOrderedAuditedTransaction(tenantId, (tx, audit) => op(tx as OrderedTx, audit)),
     );
   let unacknowledged: ClaimBinding | undefined;
   const result = await unit(async (tx, audit) => {
@@ -411,24 +427,14 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
         "Protected approvals require a primary EVM transaction",
       );
     if (
-      proposal.status === "outcome_unknown" &&
-      queue.consumedAt &&
-      queue.consumedBy === CLAIM_CONSUMER
-    )
-      throw new ClaimRefusal(
-        "outcome_unknown",
-        409,
-        "Protected claim spent; execution outcome is unknown",
-      );
-    if (
-      proposal.status === "pending" &&
+      ["pending", "broadcast", "confirmed", "outcome_unknown"].includes(proposal.status) &&
       queue.status === "approved" &&
       queue.consumedAt &&
       queue.consumedBy === CLAIM_CONSUMER
     ) {
       const cfg = validateProtectedSignerConfig(agent.config);
       if (
-        !separated ||
+        (!separated && proposal.status === "pending") ||
         !cfg.ok ||
         !cfg.config.officerUserIds.includes(userId) ||
         typeof input.suppliedDigest !== "string" ||
@@ -436,7 +442,15 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
       )
         throw conflict();
       const nonceRows = await tx
-        .select()
+        .select({
+          id: executionAuthorizationNonces.id,
+          policyRevisionHash: executionAuthorizationNonces.policyRevisionHash,
+          authorizationId: executionAuthorizationNonces.authorizationId,
+          requestId: executionAuthorizationNonces.requestId,
+          backend: executionAuthorizationNonces.backend,
+          backendIdentityDigest: executionAuthorizationNonces.backendIdentityDigest,
+          payloadDigest: executionAuthorizationNonces.payloadDigest,
+        })
         .from(executionAuthorizationNonces)
         .where(
           and(
@@ -447,19 +461,17 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
           ),
         );
       const nonce = nonceRows[0];
+      if (nonceRows.length !== 1 || !nonce || !queue.resolvedById) throw conflict();
+      if (nonce.backend !== "local-vault" && nonce.backend !== "external-custody") throw conflict();
       if (
-        nonceRows.length !== 1 ||
-        !nonce ||
-        !queue.resolvedById ||
-        !canRecordClaimOutcome(
-          proposal.status,
-          queue.consumedAt !== null,
-          !(await tryWorkerFence(tx, userId, nonce.authorizationId)),
-        )
+        !nonce.policyRevisionHash ||
+        nonce.policyRevisionHash !== proposal.executionPolicyRevisionHash ||
+        nonce.payloadDigest !== proposal.executionPayloadDigest
       )
         throw conflict();
-      if (nonce.backend !== "local-vault" && nonce.backend !== "external-custody") throw conflict();
       const claim: ClaimBinding = {
+        nonceId: nonce.id,
+        policyRevisionHash: nonce.policyRevisionHash,
         userId: queue.resolvedById,
         requestId: nonce.requestId,
         authorizationId: nonce.authorizationId,
@@ -473,6 +485,20 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
         backend: nonce.backend,
         backendIdentityDigest: nonce.backendIdentityDigest ?? undefined,
       };
+      if (!(await matchesConsumedClaim(tx, claim))) throw conflict();
+      if (proposal.status === "outcome_unknown") return { kind: "unknown" as const };
+      if (proposal.status === "broadcast" || proposal.status === "confirmed") {
+        if (!proposal.txHash || !proposal.signedAt) throw conflict();
+        return { kind: "recorded" as const, txHash: proposal.txHash, status: proposal.status };
+      }
+      if (
+        !canRecordClaimOutcome(
+          proposal.status,
+          true,
+          !(await tryWorkerFence(tx, userId, nonce.authorizationId)),
+        )
+      )
+        throw conflict();
       const status = await finalizeConsumedClaim(tx, audit, claim, "outcome_unknown");
       if (status !== "outcome_unknown") throw conflict();
       return { kind: "unknown" as const };
@@ -526,7 +552,7 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
         "Resolve the earlier spent proposal before voting on the same call",
       );
     const evaluation = await deps.validate(tx, proposal);
-    const [changed] = await tx
+    const changedRows = await tx
       .update(approvalQueue)
       .set(protectedVoteWrite(step.approvals, step.satisfied, now, userId))
       .where(
@@ -539,8 +565,17 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
           sql`exists(select 1 from ${transactions} where ${transactions.id}=${txId} and ${transactions.agentId}=${agentId} and ${transactions.status}='pending')`,
         ),
       )
-      .returning({ id: approvalQueue.id, consumedAt: approvalQueue.consumedAt });
-    if (!changed || Boolean(changed.consumedAt) !== step.satisfied) throw conflict();
+      .returning({
+        id: approvalQueue.id,
+        txId: approvalQueue.txId,
+        consumedAt: approvalQueue.consumedAt,
+      });
+    if (
+      changedRows.length !== 1 ||
+      changedRows[0]?.txId !== txId ||
+      Boolean(changedRows[0].consumedAt) !== step.satisfied
+    )
+      throw conflict();
     const event = {
       tenantId,
       actorId: userId,
@@ -565,9 +600,17 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
       });
       return { kind: "pending" as const, data };
     }
-    const authorization = await deps.authorize(tx, evaluation, queue.id, attemptId);
+    const { authorization, nonceId } = await deps.authorize(
+      tx,
+      evaluation,
+      queue.id,
+      attemptId,
+      proposal,
+    );
     if (authorization.id !== attemptId) throw conflict();
     const binding: ClaimBinding = {
+      nonceId,
+      policyRevisionHash: evaluation.policyRevisionHash,
       requestId: authorization.requestId,
       userId,
       tenantId,
@@ -615,8 +658,9 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
         (await matchesConsumedClaim(tx, claim))
           ? finalizeConsumedClaim(tx, audit, claim, "outcome_unknown")
           : null,
-      );
-      if (status === "outcome_unknown") return { kind: "unknown" as const };
+      ).catch(() => "unconfirmed" as const);
+      if (status === "outcome_unknown" || status === "unconfirmed")
+        return { kind: "unknown" as const };
     }
     throw error;
   });
@@ -640,6 +684,11 @@ export async function matchesConsumedClaim(
     .innerJoin(
       executionAuthorizationNonces,
       and(
+        eq(executionAuthorizationNonces.id, claim.nonceId),
+        eq(executionAuthorizationNonces.version, 1),
+        eq(executionAuthorizationNonces.capability, "wallet.sign_transaction"),
+        isNotNull(executionAuthorizationNonces.consumedAt),
+        eq(executionAuthorizationNonces.policyRevisionHash, claim.policyRevisionHash),
         eq(executionAuthorizationNonces.authorizationId, claim.authorizationId),
         eq(executionAuthorizationNonces.approvalId, approvalQueue.id),
         eq(executionAuthorizationNonces.tenantId, claim.tenantId),
@@ -684,12 +733,32 @@ async function finalizeConsumedClaim(
   noteRowLock(tx, LockClass.linkedTransaction, `transaction:${claim.txId}`);
   const identity = and(eq(transactions.id, claim.txId), eq(transactions.agentId, claim.agentId));
   const [row] = await tx
-    .select({ status: transactions.status, hash: transactions.txHash })
+    .select({
+      status: transactions.status,
+      hash: transactions.txHash,
+      evidenceDigest: transactions.signedArtifactEvidenceDigest,
+    })
     .from(transactions)
     .where(identity)
     .for("update");
   if (!row || !(await matchesConsumedClaim(tx, claim))) throw conflict();
-  if (!canRecordClaimOutcome(row.status, true, false)) return row.status;
+  const digest = details.evidence
+    ? createHash("sha256").update(canonicalJsonStringify(details.evidence)).digest("hex")
+    : undefined;
+  if (outcome === "signed" && !digest) throw conflict();
+  if (
+    (outcome === "broadcast" || outcome === "prepared") &&
+    !/^0x[0-9a-f]{64}$/i.test(details.hash ?? "")
+  )
+    throw conflict();
+  if (!canRecordClaimOutcome(row.status, true, false)) {
+    if (outcome === "signed" && row.status === "signed" && digest !== row.evidenceDigest)
+      throw conflict();
+    if (outcome === "broadcast" && row.status === "broadcast" && details.hash !== row.hash)
+      throw conflict();
+    return row.status;
+  }
+  if (outcome === "failed" && row.hash) outcome = "outcome_unknown";
   if (row.hash && details.hash && row.hash !== details.hash) throw conflict();
   const evidence = details.evidence;
   await observers.getStore()?.("recording");
@@ -698,15 +767,18 @@ async function finalizeConsumedClaim(
     .set({
       status: outcome === "prepared" ? "pending" : outcome,
       txHash: details.hash ?? row.hash,
+      ...(outcome === "failed" || outcome === "signed" || outcome === "broadcast"
+        ? {
+            actionPayload: sql`jsonb_set(${transactions.actionPayload},'{protectedSpendReservation,state}',to_jsonb(${outcome === "failed" ? "released" : "settled"}::text),false)`,
+          }
+        : {}),
       ...(["signed", "broadcast"].includes(outcome)
         ? { signedAt: new Date(), policyResults: details.policyResults }
         : {}),
       ...(evidence
         ? {
             signedArtifactEvidence: evidence,
-            signedArtifactEvidenceDigest: createHash("sha256")
-              .update(canonicalJsonStringify(evidence))
-              .digest("hex"),
+            signedArtifactEvidenceDigest: digest,
           }
         : {}),
     })

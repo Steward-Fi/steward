@@ -1,6 +1,7 @@
 import { type createDb, withRequestDatabase } from "@stwd/db";
 import { type ExternalKeySignTransactionRequest, Vault } from "@stwd/vault";
 import { Hono } from "hono";
+import { keccak256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { correlationId } from "../middleware/correlation";
 import type { AppVariables } from "../services/context";
@@ -31,8 +32,7 @@ export async function protectedQuorumPgClient(
         throw new Error("Unexpected registration");
       },
       async signTransaction(req) {
-        if (req.address !== account.address || req.broadcast)
-          throw new Error("Unexpected signer call");
+        if (req.address !== account.address) throw new Error("Unexpected signer call");
         await called("enter", req);
         const result = await account.signTransaction({
           type: "legacy",
@@ -44,6 +44,13 @@ export async function protectedQuorumPgClient(
           nonce: req.nonce!,
           gasPrice: 1n,
         });
+        if (req.broadcast) {
+          const hash = keccak256(result);
+          if (!req.onPreparedBroadcast) throw new Error("Missing protected checkpoint");
+          await req.onPreparedBroadcast(hash);
+          await called("accepted", req);
+          return { result: hash, broadcast: true };
+        }
         await called("accepted", req);
         return { result, broadcast: false };
       },

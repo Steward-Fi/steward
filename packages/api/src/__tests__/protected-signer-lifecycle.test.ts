@@ -7,6 +7,7 @@ import {
   auditEvents,
   encryptedChainKeys,
   encryptedKeys,
+  executionAuthorizationNonces,
   getDb,
   policies,
   runMigrations,
@@ -670,14 +671,47 @@ describe("Protected Signer API lifecycle", () => {
   });
   it("refuses cleanup and resubmission of an unresolved consumed proposal", async () => {
     const db = getDb();
-    await db
+    const [queue] = await db
       .update(approvalQueue)
-      .set({ status: "approved", consumedAt: new Date(), consumedBy: "steward-protected-signer" })
-      .where(eq(approvalQueue.txId, queuedTxId));
+      .set({
+        status: "approved",
+        consumedAt: new Date(),
+        consumedBy: "steward-protected-signer",
+        resolvedByType: "user",
+        resolvedById: OFFICER_3_ID,
+      })
+      .where(eq(approvalQueue.txId, queuedTxId))
+      .returning({ id: approvalQueue.id });
     await db
       .update(transactions)
       .set({ status: "outcome_unknown" })
       .where(eq(transactions.id, queuedTxId));
+    // Seed already-recorded evidence, not an embedded execution. A bare
+    // consumed marker has no permission to publish a result or mint a permit.
+    const [proposal] = await db.select().from(transactions).where(eq(transactions.id, queuedTxId));
+    const existing = await db
+      .select({ id: executionAuthorizationNonces.id })
+      .from(executionAuthorizationNonces)
+      .where(eq(executionAuthorizationNonces.approvalId, queue!.id));
+    if (!existing.length) {
+      const { mintExecutionAuthorization, consumeExecutionAuthorization } = await import(
+        "../services/execution-authorization"
+      );
+      const input = {
+        tenantId: TEST_TENANT,
+        agentId: protectedAgentId,
+        capability: "wallet.sign_transaction" as const,
+        backend: "local-vault" as const,
+        payloadDigest: proposal!.executionPayloadDigest!,
+      };
+      const auth = await mintExecutionAuthorization({
+        ...input,
+        requestId: crypto.randomUUID(),
+        approvalId: queue!.id,
+        policyRevisionHash: proposal!.executionPolicyRevisionHash!,
+      });
+      await consumeExecutionAuthorization(auth, input);
+    }
     const before = governedSignCalls;
     const repeat = await app.request(`/vault/${protectedAgentId}/approve/${queuedTxId}`, {
       method: "POST",

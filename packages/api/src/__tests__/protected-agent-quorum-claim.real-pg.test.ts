@@ -287,7 +287,11 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     throw new Error("Did not observe a backend blocked by the paused production transaction");
   }
   const target = "0x0000000000000000000000000000000000000002";
-  async function fixture(threshold = 2, venue: string | null = null) {
+  async function fixture(
+    threshold = 2,
+    venue: string | null = null,
+    options: { broadcast?: boolean; cap?: boolean } = {},
+  ) {
     const tenantId = `q-${crypto.randomUUID()}`,
       agentId = `a-${crypto.randomUUID()}`;
     const key = generatePrivateKey(),
@@ -329,6 +333,8 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       };
       await tx`insert into agent_wallets(agent_id,chain_family,address,venue,metadata) values (${agentId},'evm',${account.address},${venue},${JSON.stringify(meta)}::text::jsonb)`;
       await tx`insert into policies(id,agent_id,type,enabled,config) values (${crypto.randomUUID()},${agentId},'approved-addresses',true,${JSON.stringify({ addresses: [target], mode: "whitelist" })}::text::jsonb)`;
+      if (options.cap)
+        await tx`insert into policies(id,agent_id,type,enabled,config) values (${crypto.randomUUID()},${agentId},'spending-limit',true,'{"maxPerTx":"10","maxPerDay":"10","maxPerWeek":"10"}'::jsonb)`;
     });
     const effects = { calls: 0, accepted: 0, timeout: false };
     const client = await protectedQuorumPgClient(requestDb, key, async (phase) => {
@@ -342,9 +348,9 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       agentId,
       chainId: 8453,
       to: target,
-      value: "0",
+      value: options.cap ? "6" : "0",
       data: "0x1234",
-      broadcast: false,
+      broadcast: options.broadcast ?? false,
       nonce: 0,
       ...(venue ? { venue, walletAddress: account.address } : {}),
     };
@@ -356,7 +362,7 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       client.request(path, tokens[n]!, tenantId, { reviewDigest: digest }, { rollback });
     const inspect = async () => {
       const [row] =
-        await inspector`select q.id as queue,q.status as status,q.consumed_at is not null as spent,q.consumed_by,q.resolved_by,q.resolved_by_id,q.officer_approvals as votes,t.status as result,t.signed_artifact_evidence is not null as evidence,(select count(*)::int from audit_events where tenant_id=${tenantId} and resource_id=t.id and action='vault.approve.protected_claimed') as decisions,(select count(*)::int from execution_authorization_nonces where approval_id=q.id and status='consumed') as nonces from approval_queue q join transactions t on t.id=q.tx_id and t.agent_id=q.agent_id where t.id=${data.txId}`;
+        await inspector`select q.id as queue,q.status as status,q.consumed_at is not null as spent,q.consumed_by,q.resolved_by,q.resolved_by_id,q.officer_approvals as votes,t.status as result,t.tx_hash as hash,t.action_payload->'protectedSpendReservation'->>'state' as reservation,t.action_payload->>'recoveryEffectsState' as accounting,t.signed_artifact_evidence is not null as evidence,(select count(*)::int from audit_events where tenant_id=${tenantId} and resource_id=t.id and action='vault.approve.protected_claimed') as decisions,(select count(*)::int from execution_authorization_nonces where approval_id=q.id and status='consumed') as nonces from approval_queue q join transactions t on t.id=q.tx_id and t.agent_id=q.agent_id where t.id=${data.txId}`;
       if (!row) throw new Error("Missing proposal");
       return row;
     };
@@ -508,7 +514,7 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
   });
   for (const stop of ["committed", "accepted"] as const)
     test(`killed at ${stop}: a new request only reconciles, never takes over`, async () => {
-      const f = await fixture(1);
+      const f = await fixture(1, null, { broadcast: stop === "accepted" });
       const reached = Promise.withResolvers<number>();
       let calls = 0;
       const child = Bun.spawn(
@@ -553,6 +559,7 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
           decisions: 1,
           nonces: 1,
         });
+        if (stop === "accepted") expect((await f.inspect()).hash).toMatch(/^0x[0-9a-f]{64}$/);
         expect(calls).toBe(stop === "accepted" ? 1 : 0);
       } finally {
         child.kill("SIGKILL");
@@ -787,4 +794,54 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       expect(f.effects.calls).toBe(0);
       expect((await f.vote(2)).status).toBe(409);
     });
+  test("signed broadcast evidence and accounting survive R; duplicate reads the recorded hash", async () => {
+    const f = await fixture(1, null, { broadcast: true });
+    expect((await f.vote(1, f.reviewDigest, true)).status).toBe(500);
+    const row = await f.inspect();
+    expect(row).toMatchObject({
+      spent: true,
+      result: "broadcast",
+      decisions: 1,
+      nonces: 1,
+      reservation: "settled",
+      accounting: "complete",
+    });
+    expect(row.hash).toMatch(/^0x[0-9a-f]{64}$/);
+    const duplicate = await f.vote(2);
+    expect(duplicate.status).toBe(200);
+    expect(await duplicate.json()).toMatchObject({ data: { txId: f.txId, txHash: row.hash } });
+    expect(f.effects.calls).toBe(1);
+  });
+  test("pending claim reserves the cap and ambiguous completion does not release it", async () => {
+    const f = await fixture(1, null, { cap: true });
+    const queued = await f.client.request(`/vault/${f.agentId}/sign`, f.tokens[0]!, f.tenantId, {
+      ...f.request,
+      data: "0x5678",
+    });
+    expect(queued.status).toBe(202);
+    const { data: second } = (await queued.json()) as {
+      data: { txId: string; reviewDigest: string };
+    };
+    const voteSecond = () =>
+      f.client.request(`/vault/${f.agentId}/approve/${second.txId}`, f.tokens[2]!, f.tenantId, {
+        reviewDigest: second.reviewDigest,
+      });
+    const hold = barrier();
+    f.effects.timeout = true;
+    const first = observeProtectedVoteForTests(
+      (p) => (p === "committed" ? hold.hook() : Promise.resolve()),
+      () => f.vote(1),
+    );
+    try {
+      await hold.reached;
+      expect(await f.inspect()).toMatchObject({ result: "pending", reservation: "held" });
+      expect((await voteSecond()).status).toBe(403);
+    } finally {
+      hold.release();
+    }
+    expect((await first).status).toBe(409);
+    expect(await f.inspect()).toMatchObject({ result: "outcome_unknown", reservation: "held" });
+    expect((await voteSecond()).status).toBe(403);
+    expect(f.effects.calls).toBe(1);
+  });
 });

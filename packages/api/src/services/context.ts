@@ -826,9 +826,11 @@ export async function getTransactionStats(
   // supplied, scope the spend aggregates to that chain so the counters stay in a
   // single consistent unit. When omitted, the fragment is empty and the result
   // is byte-for-byte the prior cross-chain sum (used by display-only callers).
-  const chainFilter =
-    chainId === undefined ? sql`` : sql` and ${transactions.chainId} = ${chainId}`;
-
+  const claimTime = sql`(select max(q.consumed_at) from ${approvalQueue} q where q.tx_id=${transactions.id} and q.agent_id=${transactions.agentId} and q.approval_kind='transaction' and q.status='approved' and q.consumed_by='steward-protected-signer')`;
+  const reservation = sql`${transactions.actionPayload}->'protectedSpendReservation'`;
+  const chargeValue = sql`case when ${claimTime} is not null then coalesce(${reservation}->>'amount',${transactions.value}) else ${transactions.value} end`;
+  const chargeChain = sql`case when ${claimTime} is not null then coalesce((${reservation}->>'chainId')::int,${transactions.chainId}) else ${transactions.chainId} end`;
+  const chainFilter = chainId === undefined ? sql`` : sql` and ${chargeChain}=${chainId}`;
   const solana = chainId === 101 || chainId === 102;
   const solanaWindow = (daily: boolean) => {
     if (!solana) return sql`null`;
@@ -852,9 +854,8 @@ export async function getTransactionStats(
   // A protected claim is the spend reservation. Keep unresolved attempts in
   // every window even if the proposal predates that window; a lost result is
   // not evidence that the value was never broadcast. EXISTS counts a tx once.
-  const claimTime = sql`(select max(q.consumed_at) from ${approvalQueue} q where q.tx_id=${transactions.id} and q.agent_id=${transactions.agentId} and q.approval_kind='transaction' and q.status='approved' and q.consumed_by='steward-protected-signer')`;
   const chargeAt = sql`coalesce(${claimTime},${transactions.createdAt})`;
-  const reserved = sql`(${transactions.status} in ('pending','outcome_unknown') and ${claimTime} is not null)`;
+  const reserved = sql`(${claimTime} is not null and (${reservation}->>'state'='held' or ${transactions.status} in ('pending','outcome_unknown')))`;
   const [stats] = await query
     .select({
       solanaDay: sql<Record<string, string | null>>`${solanaWindow(true)}`,
@@ -884,14 +885,14 @@ export async function getTransactionStats(
                   coalesce(${transactions.actionPayload}->>'type', '') = 'transfer'
                   and coalesce(${transactions.actionPayload}->>'token', 'native') <> 'native'
                 )
-              then (${transactions.value})::numeric
+              then (${chargeValue})::numeric
               else 0
             end
           ),
           0
         )::text
       `,
-      spentThisWeek: sql<string>`coalesce(sum((${transactions.value})::numeric) filter (
+      spentThisWeek: sql<string>`coalesce(sum((${chargeValue})::numeric) filter (
         where true${chainFilter}
           and not (
             coalesce(${transactions.actionPayload}->>'type', '') = 'transfer'
