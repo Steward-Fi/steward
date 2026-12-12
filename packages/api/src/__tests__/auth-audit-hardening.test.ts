@@ -238,10 +238,12 @@ describe("auth and audit hardening", () => {
       authSource.indexOf("async function requireRecentFactorEnrollmentStepUp", factorStepUpStart),
     );
     expect(factorStepUpSource).toContain("existingDurableFactor");
-    expect(factorStepUpSource).toContain("session.payload.factorEnrollmentVerifiedAt");
-    expect(factorStepUpSource).toContain("session.payload.mfaVerifiedAt");
-    expect(factorStepUpSource).toContain('session.payload.authMethod !== "passkey"');
+    expect(factorStepUpSource).toContain('Object.hasOwn(payload, "factorEnrollmentVerifiedAt")');
+    expect(factorStepUpSource).toContain("payload.factorEnrollmentVerifiedAt");
+    expect(factorStepUpSource).toContain("hasRecentOwnMfaStepUp(payload");
+    expect(factorStepUpSource).toContain('readOwnStringClaim(payload, "authMethod") !== "passkey"');
     expect(factorStepUpSource).not.toContain("session.payload.iat");
+    expect(factorStepUpSource).not.toContain("payload.iat");
 
     for (const route of [
       'auth.post("/mfa/totp/enroll"',
