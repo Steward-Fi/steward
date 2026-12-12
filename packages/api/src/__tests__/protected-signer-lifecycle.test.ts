@@ -31,7 +31,9 @@ const OFFICER_2_ID = crypto.randomUUID();
 const OFFICER_3_ID = crypto.randomUUID();
 const NON_OFFICER_ADMIN_ID = crypto.randomUUID();
 
-const PINNED_ADMIN_BASE = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
+// Mixed case with a valid EIP-55 checksum: the real-PG branch signs for real,
+// and viem refuses a mixed-case address whose checksum does not match.
+const PINNED_ADMIN_BASE = "0xabCDeF0123456789AbcdEf0123456789aBCDEF01";
 const WRONG_ADMIN_ADDR = "0x9999999999999999999999999999999999999999";
 
 let app: { request: (input: string | Request, init?: RequestInit) => Promise<Response> };
