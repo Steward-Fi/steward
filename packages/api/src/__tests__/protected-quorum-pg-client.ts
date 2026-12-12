@@ -16,6 +16,18 @@ export function errorCode(error: unknown): string {
   return error instanceof Error ? error.constructor.name.slice(0, 64) : typeof error;
 }
 
+/**
+ * Production (withWorkerRequestDatabase) creates a fresh driver handle per
+ * request, so every request has its own getDatabaseIdentity() root. Concurrent
+ * harness requests share one pool; give each a distinct, transparent handle
+ * over it so request-scoped state (the vault override) cannot leak between or
+ * be torn down under an overlapping request. The membrane fix in packages/db
+ * does not depend on this wrapper.
+ */
+export function requestScopedHandle<T extends object>(db: T): T {
+  return new Proxy(db, {});
+}
+
 /** Only external custody is replaced. The route authenticates a real bearer,
  * the governed gateway consumes a real permit and raw vault checks lineage. */
 export async function protectedQuorumPgClient(
@@ -84,9 +96,7 @@ export async function protectedQuorumPgClient(
   mounted.route("/vault", vaultRoutes);
   mounted.route("/agents", agentRoutes);
   const run = <T>(fn: () => Promise<T>) =>
-    // Production (withWorkerRequestDatabase) binds the driver's Drizzle handle
-    // itself; tenantAuth then opens the RLS transaction on that membrane.
-    withRequestDatabase(db, () => _withVaultOverrideForTests(raw, fn));
+    withRequestDatabase(requestScopedHandle(db), () => _withVaultOverrideForTests(raw, fn));
   return {
     raw,
     run,
