@@ -8,12 +8,35 @@ import type { AppVariables } from "../services/context";
 
 export const ERROR_CODE_HEADER = "x-test-error-code";
 
-/** Safe error identifier: a leading UPPER_SNAKE code, else the class name. */
+/**
+ * Fixed fixture codes the mounted stack throws as a bare message or a
+ * `CODE: detail` prefix: the request membrane, the RLS tenant/user context
+ * and the lock-order checker (whose class name already says so). Only these
+ * cross as-is; any other token, however code-shaped, could be data.
+ */
+export const KNOWN_FIXTURE_ERROR_CODES: ReadonlySet<string> = new Set([
+  "REQUEST_DATABASE_CONTEXT_CLOSED",
+  "REQUEST_DATABASE_CONTEXT_INVALID",
+  "REQUEST_DATABASE_CONTEXT_NESTED",
+  "REQUEST_DATABASE_REFLECTION_UNAVAILABLE",
+  "LOCK_ORDER_VIOLATION",
+  "RLS_USER_CONTEXT_INVALID",
+  "RLS_TENANT_AUTHORITY_INVALID",
+  "RLS_TENANT_CONTEXT_INVALID",
+  "RLS_TENANT_CONTEXT_NOT_BOUND",
+  "RLS_TENANT_DATABASE_CONTEXT_MISMATCH",
+  "RLS_TENANT_DATABASE_CONTEXT_NESTED",
+  "RLS_TENANT_DATABASE_CONTEXT_REQUIRED",
+  "RLS_TENANT_RAW_SQL_UNAVAILABLE",
+  "RLS_TENANT_TRANSACTION_NESTED",
+]);
+
+/** Safe error identifier: an allowlisted fixture code, else the class name. */
 export function errorCode(error: unknown): string {
-  const message = error instanceof Error ? error.message : "";
-  const code = /^[A-Z][A-Z0-9_]{2,63}(?=$|:)/.exec(message)?.[0];
-  if (code) return code;
-  return error instanceof Error ? error.constructor.name.slice(0, 64) : typeof error;
+  if (!(error instanceof Error)) return typeof error;
+  const prefix = error.message.split(":", 1)[0] ?? "";
+  if (KNOWN_FIXTURE_ERROR_CODES.has(prefix)) return prefix;
+  return error.constructor.name.slice(0, 64);
 }
 
 /**
@@ -81,7 +104,7 @@ export async function protectedQuorumPgClient(
   const mounted = new Hono<{ Variables: AppVariables }>();
   mounted.use("*", correlationId);
   // Keep the 500 the production handler returns, but surface a diagnosable
-  // code to the test. Only an UPPER_SNAKE code prefix or the error class name
+  // code to the test. Only an allowlisted fixture code or the error class name
   // crosses; never the message body, which may carry SQL or secrets.
   mounted.onError(
     (error) =>

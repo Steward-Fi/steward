@@ -15,6 +15,23 @@ describe("protected quorum harness error code", () => {
     expect(errorCode("REQUEST_DATABASE_REFLECTION_UNAVAILABLE")).toBe("string");
   });
 
+  test("never echoes an unknown code-shaped token", () => {
+    // A standalone identifier or a colon-delimited one is data unless it is
+    // a known fixture code; both fall back to the class name.
+    expect(errorCode(new Error("SECRET_VALUE"))).toBe("Error");
+    expect(errorCode(new RangeError("SECRET_VALUE"))).toBe("RangeError");
+    expect(errorCode(new Error("TENANT_API_KEY_ABC123: leaked detail"))).toBe("Error");
+    expect(errorCode(new TypeError("UNKNOWN_IDENTIFIER:"))).toBe("TypeError");
+    expect(errorCode(new Error("RLS_USER_CONTEXT_INVALID"))).toBe("RLS_USER_CONTEXT_INVALID");
+    expect(errorCode(new Error("LOCK_ORDER_VIOLATION: class 5 after 8"))).toBe(
+      "LOCK_ORDER_VIOLATION",
+    );
+    class LockOrderViolation extends Error {}
+    expect(errorCode(new LockOrderViolation("lock order violation: class 5"))).toBe(
+      "LockOrderViolation",
+    );
+  });
+
   test("each harness request owns a distinct database identity, like a Worker request", async () => {
     const pool = { marker: "shared pool" } as unknown as Parameters<typeof withRequestDatabase>[0];
     const identities: object[] = [];
