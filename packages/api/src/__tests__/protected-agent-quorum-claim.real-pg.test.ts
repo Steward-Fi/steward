@@ -691,6 +691,47 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       );
       expect(f.effects.calls).toBe(first === "expiry" ? 0 : 1);
     }, 25000);
+  test("a generic lifecycle writer waits for the deciding unit and is refused the consumed claim", async () => {
+    const f = await fixture(1),
+      held = barrier();
+    // The vote holds the linked row, unconsumed, when the generic writer
+    // arrives. The guard takes the same row lock, so it must wait, and its
+    // second statement must observe the committed consumption.
+    const officer = observeProtectedVoteForTests(
+      (p) => (p === "locked" ? held.hook() : Promise.resolve()),
+      () => f.vote(1),
+    );
+    let generic: Promise<Response> | undefined;
+    try {
+      const pid = await held.reached;
+      expect(await f.inspect()).toMatchObject({ spent: false, result: "pending" });
+      generic = f.client.request(
+        `/vault/${f.agentId}/transactions/${f.txId}/lifecycle`,
+        f.tokens[2]!,
+        f.tenantId,
+        { type: "transaction.failed", reason: "generic relabel" },
+      );
+      await waiterBlockedBy(pid);
+    } finally {
+      held.release();
+    }
+    expect((await officer).status).toBe(200);
+    const refused = await generic!;
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ code: "PROTECTED_CLAIM_OWNED" });
+    expect(await f.inspect()).toMatchObject({
+      status: "approved",
+      spent: true,
+      result: "signed",
+      evidence: true,
+      decisions: 1,
+    });
+    // Refused before any lifecycle evidence was appended for the claimed row.
+    const [{ n }] =
+      await inspector`select count(*)::int as n from audit_events where tenant_id=${f.tenantId} and resource_id=${f.txId} and action like 'transaction.%'`;
+    expect(n).toBe(0);
+    expect(f.effects.calls).toBe(1);
+  }, 25000);
   test("deletion waits for the deciding unit and refuses the protected generation", async () => {
     const { deleteAgentAuthority } = await import("../services/agent-deletion");
     const f = await fixture(1),
@@ -831,6 +872,12 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     // reservation without signedAt; accounting is still pending.
     const hash = `0x${"cd".repeat(32)}`;
     await inspector`update transactions set status='confirmed',tx_hash=${hash},signed_at=null,action_payload=jsonb_set(jsonb_set(jsonb_set(action_payload,'{protectedSpendReservation,state}','"settled"'),'{recoveryEffectsState}','"pending"'),'{lifecyclePolling}','{"receiptStatus":"success","blockNumber":"100"}') where id=${f.txId}`;
+    // A receipt not bound to the row's exact hash proves nothing: the legacy
+    // shape and a receipt verified for another hash both fail closed.
+    expect((await f.vote(3)).status).toBe(409);
+    await inspector`update transactions set action_payload=jsonb_set(action_payload,'{lifecyclePolling,receiptHash}',to_jsonb(${`0x${"ef".repeat(32)}`}::text)) where id=${f.txId}`;
+    expect((await f.vote(3)).status).toBe(409);
+    await inspector`update transactions set action_payload=jsonb_set(action_payload,'{lifecyclePolling,receiptHash}',to_jsonb(${hash}::text)) where id=${f.txId}`;
     const [{ consumed_at: consumedAt }] =
       await inspector`select consumed_at from approval_queue where tx_id=${f.txId}`;
     const retry = await f.vote(2);
