@@ -45,8 +45,16 @@ async function makeApp() {
   return app;
 }
 
-async function waitForAdvisoryWaiters(observer: Sql, holderPid: number, count: number) {
+type RequestOutcome = { name: string; status?: number; body?: unknown; error?: string };
+
+async function waitForAdvisoryWaiters(
+  observer: Sql,
+  holderPid: number,
+  count: number,
+  outcomes: RequestOutcome[],
+) {
   const deadline = Date.now() + 10_000;
+  let lastWaiters: number | undefined;
   while (Date.now() < deadline) {
     const [row] = await observer<[{ waiters: number }]>`
       select count(*)::integer as waiters
@@ -62,10 +70,28 @@ async function waitForAdvisoryWaiters(observer: Sql, holderPid: number, count: n
         and held.granted
         and not waiting.granted
     `;
-    if (row?.waiters === count) return;
+    lastWaiters = row?.waiters;
+    if (lastWaiters === count) return;
     await Bun.sleep(10);
   }
-  throw new Error(`Timed out waiting for ${count} policy-template quota lock waiters`);
+  const activity = await observer<
+    {
+      pid: number;
+      state: string | null;
+      wait_event_type: string | null;
+      wait_event: string | null;
+      query: string | null;
+    }[]
+  >`
+    select pid::integer as pid, state, wait_event_type, wait_event, left(query, 160) as query
+    from pg_stat_activity
+    where datname = current_database() and pid <> pg_backend_pid()
+    order by pid
+  `;
+  throw new Error(
+    `Timed out waiting for ${count} policy-template quota lock waiters; last=${String(lastWaiters)}; ` +
+      `requests=${JSON.stringify(outcomes)}; activity=${JSON.stringify(activity)}`,
+  );
 }
 
 beforeAll(async () => {
@@ -119,17 +145,37 @@ realPostgresIt("serializes same-tenant creates at the 100-template quota", async
   try {
     const holderPid = await acquired;
     const app = await makeApp();
-    const create = (name: string) =>
-      app.request("/policies", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, rules: [] }),
-      });
+    const outcomes: RequestOutcome[] = [];
+    const create = (name: string) => {
+      const outcome: RequestOutcome = { name };
+      outcomes.push(outcome);
+      return app
+        .request("/policies", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, rules: [] }),
+        })
+        .then(
+          async (response) => {
+            outcome.status = response.status;
+            outcome.body = await response
+              .clone()
+              .json()
+              .catch(() => "<non-json>");
+            return response;
+          },
+          (error: unknown) => {
+            outcome.error = error instanceof Error ? error.message : String(error);
+            throw error;
+          },
+        );
+    };
 
     const requests = [create("racer-a"), create("racer-b")];
-    // The first request waits on the quota lock while holding the canonical
-    // tenant audit lock; the second waits behind it on that tenant lock.
-    await waitForAdvisoryWaiters(observer, holderPid, 1);
+    // The route defers the tenant audit-chain lock to its first append (#966
+    // canonical order: audit chain last), so neither request holds a lock
+    // when it reaches the quota lock. Both must queue on it before release.
+    await waitForAdvisoryWaiters(observer, holderPid, 2, outcomes);
     releaseLock();
 
     const responses = await Promise.all(requests);
