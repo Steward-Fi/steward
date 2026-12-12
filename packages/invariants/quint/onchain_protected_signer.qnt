@@ -107,7 +107,7 @@ module onchain_protected_signer {
     val unknown = live and op == "unknown" and (prepared == -1 or prepared == actor)
       and (permit == -1 or permit == actor) and (inFlight == -1 or inFlight == actor)
     val success = live and calls == 1 and op == "success" and (inFlight == -1 or inFlight == actor)
-    val expire = not(row.consumed) and row.tx == "pending" and op == "expire"
+    val expire = not(row.consumed) and row.tx == "pending" and row.queue == "pending" and op == "expire"
     all {
       priorCalls' = calls, priorPrepared' = prepared, maker' = maker,
       verdict' = if (take) "taken" else if (send) "dispatched" else if (refuse) "failed"
@@ -119,7 +119,7 @@ module onchain_protected_signer {
       row' = if (unknown) { ...row, tx: "outcome_unknown" }
         else if (success) { ...row, tx: "signed" }
         else if (refuse) { ...row, tx: "failed" }
-        else if (expire) { ...row, tx: "expired" } else row,
+        else if (expire) { ...row, tx: "rejected", queue: "expired" } else row,
       // An owner can surrender its own handle; reconciliation cannot revoke another worker.
       permit' = if (take or ((unknown or crash) and permit == actor)) -1 else permit,
       inFlight' = if (send) actor else if (success or ((unknown or crash) and inFlight == actor)) -1 else inFlight,
@@ -151,7 +151,7 @@ module onchain_protected_signer {
   val unknownTerminal = unknownCalls >= 0 implies (row.tx == "outcome_unknown" and
     calls == unknownCalls and permit == -1 and prepared == -1 and inFlight == -1)
   val durableBoundary = not(cfg.separated) implies (claims == 0 and calls == 0)
-  val expiryExcludesClaim = row.tx == "expired" implies not(row.consumed)
+  val expiryExcludesClaim = row.queue == "expired" implies (row.tx == "rejected" and not(row.consumed))
   val refusalBeforeDispatch = row.tx == "failed" implies calls == 0
   val signedAfterDispatch = row.tx == "signed" implies calls == 1
   val inv = expiryExcludesClaim and refusalBeforeDispatch and signedAfterDispatch and
@@ -200,7 +200,7 @@ module onchain_protected_signer {
     .then(effect("take", 4)).then(effect("take", 4)).then(effect("dispatch", 4)).then(effect("dispatch", 4))
     .expect(uses == 1 and calls == 1 and inv)
   run expiryFirstRejectTest = fresh.then(first).then(effect("expire", 6)).then(decide)
-    .expect(row.tx == "expired" and not(row.consumed) and inv)
+    .expect(row.tx == "rejected" and row.queue == "expired" and not(row.consumed) and inv)
   run legacyRejectTest = start(2, 1, 11, true, true).then(vote("vote", 2, 1)).then(effect("take", 2)).then(effect("dispatch", 2))
     .expect(binding(row.votes).size() == 2 and row.queue == "approved" and not(row.consumed) and calls == 0 and inv)
   run embeddedRejectTest = start(2, 1, 11, false, false).then(first).then(decide).then(effect("directTx", 4))

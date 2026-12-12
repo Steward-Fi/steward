@@ -25,11 +25,14 @@ import { canonicalJsonStringify, type SignedArtifactEvidence } from "@stwd/share
 import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { ProtectedUnitAdmission } from "./protected-admission";
 import {
+  CLAIM_CONSUMER,
   canCloseUnclaimed,
   canRecordClaimOutcome,
   decidingVoteAllowed,
+  expiredProposal,
   OneShotDispatchRegistry,
   openVote,
+  protectedVoteWrite,
 } from "./protected-claim-core";
 import {
   assertPinnedAdminForChain,
@@ -51,7 +54,8 @@ export function observeProtectedVoteForTests<T>(
   return observers.run(observer, op);
 }
 const admission = new ProtectedUnitAdmission(4, 1000);
-export const CLAIM_CONSUMER = "steward-protected-signer";
+
+export { CLAIM_CONSUMER } from "./protected-claim-core";
 export class ClaimRefusal extends Error {
   constructor(
     readonly code: string,
@@ -206,7 +210,7 @@ export async function expireDueProtectedProposal(
     return false;
   const [expired] = await tx
     .update(approvalQueue)
-    .set({ status: "expired" })
+    .set({ status: expiredProposal.queue })
     .where(
       and(
         scope,
@@ -220,7 +224,7 @@ export async function expireDueProtectedProposal(
   if (!expired) return false;
   const [closed] = await tx
     .update(transactions)
-    .set({ status: "rejected" })
+    .set({ status: expiredProposal.tx })
     .where(
       and(
         eq(transactions.id, txId),
@@ -524,20 +528,7 @@ export async function coordinateProtectedVote(input: Input, deps: Dependencies) 
     const evaluation = await deps.validate(tx, proposal);
     const [changed] = await tx
       .update(approvalQueue)
-      .set({
-        officerApprovals: step.approvals,
-        ...(step.satisfied
-          ? {
-              status: "approved" as const,
-              resolvedAt: now,
-              resolvedBy: `user:${userId}`,
-              resolvedByType: "user",
-              resolvedById: userId,
-              consumedAt: now,
-              consumedBy: CLAIM_CONSUMER,
-            }
-          : {}),
-      })
+      .set(protectedVoteWrite(step.approvals, step.satisfied, now, userId))
       .where(
         and(
           scope,

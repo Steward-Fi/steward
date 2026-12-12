@@ -1,3 +1,29 @@
+import type { ProtectedOfficerApproval } from "./protected-signer";
+
+export const CLAIM_CONSUMER = "steward-protected-signer";
+export const expiredProposal = Object.freeze({ tx: "rejected", queue: "expired" } as const);
+export function protectedVoteWrite(
+  approvals: ProtectedOfficerApproval[],
+  satisfied: boolean,
+  now: Date,
+  userId: string,
+) {
+  return {
+    officerApprovals: approvals,
+    ...(satisfied
+      ? {
+          status: "approved" as const,
+          resolvedAt: now,
+          resolvedBy: `user:${userId}`,
+          resolvedByType: "user",
+          resolvedById: userId,
+          consumedAt: now,
+          consumedBy: CLAIM_CONSUMER,
+        }
+      : {}),
+  };
+}
+
 /** Driver-independent predicates used at the decision, custody and result boundaries. */
 export function openVote(txStatus: string, queueStatus: string, consumed: boolean): boolean {
   return txStatus === "pending" && queueStatus === "pending" && !consumed;

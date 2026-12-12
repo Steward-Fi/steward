@@ -3,14 +3,6 @@
 The following models intentionally remain flagged. Passing
 Quint simulations or replaying the existing adapters does not resolve these differences.
 
-- **Protected signing (slice 3 target):** The model now checks configured
-  eligibility, per-person digest-bound votes, per-chain pins, atomic claim,
-  private handoff, spent outcomes and cleanup. It is ahead of the implementation.
-  Replay uses the real pure signer functions, not a production claim coordinator.
-  The pin at `68e6ae4f` is the introduction of that pure core, not a declaration
-  of coordinator parity. The covered paths now track the route, gateway, signer
-  core and raw vault, not downstream broadcast. Do not advance the pin until
-  slice 3 replaces the reference transitions and passes the real PG schedules.
 - **Trade settlement:** `TradeSessionManager.reserveSpend` still gates new spend
   atomically, but its submission fence releases the database lock before venue
   I/O. `packages/plugin-trading/src/routes/trade.ts` distinguishes a pre-submit
@@ -290,3 +282,24 @@ Signer mutants perturbing usage of production rules (adapter inputs or outputs):
 `signer_double_claim`, `signer_remint_permit`, `signer_retry_unknown`,
 `signer_expire_consumed`, `signer_direct_without_permit`. The `foreignTenant`
 input is an abstract failed join, not a tenant isolation test.
+
+## Protected signer production replay
+
+The slice 3 vote adapter now applies `evaluateProtectedVote` to the stored
+proposal and officer list, and applies `protectedVoteWrite` to the simulated
+queue. It uses a separate instance of the production one-shot registry.
+Custody generation, terminal outcome and cleanup decisions call the production
+guards. Expiry projects to the real `expired` queue and `rejected` transaction
+rather than inventing a transaction status. The live-worker success fence has
+a rejection witness as well as a successful completion witness.
+
+The four rule mutants still perturb officer, proposer, digest or threshold
+inputs at the production decision. The five former reference mutants now
+exercise these seams: stale pending/unconsumed input to the CAS decision,
+issuing a second capability with the registry, issuing after an unknown
+outcome, hiding consumption from the expiry predicate, and sending ordinary
+posture to the raw snapshot gate. No mutant was retired. These are interface
+faults, not edits to PostgreSQL's evaluator. Replay cannot prove SQL locking,
+commit acknowledgments, authenticated role visibility, provider behavior or
+crash recovery. The dedicated quorum-claim Integration step exercises those
+obligations; do not deploy without its restricted-role positive path.

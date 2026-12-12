@@ -9,7 +9,7 @@
  * - `policy_approval_lifecycle.qnt`  -> `@stwd/policy-engine` (`PolicyEngine`)
  * - `trading_session_policy.qnt`     -> `@stwd/trade-sessions` (`checkOrderAllowed`)
  * - `credential_proxy_capability.qnt` -> `@stwd/proxy` + `@stwd/plugin-capabilities` (in-memory PGLite)
- * - `onchain_protected_signer.qnt` -> real pure signer rules + slice 3 claim reference
+ * - `onchain_protected_signer.qnt` -> production officer decision + private handoff on an in-memory store
  *
  * State and verdict parity is asserted after EVERY transition.
  *
@@ -35,9 +35,9 @@ import {
 } from "./itf";
 import {
   replaySigner,
+  SIGNER_COORDINATOR_MUTANTS,
   SIGNER_CORE_MUTANTS,
   SIGNER_MUTANTS,
-  SIGNER_REFERENCE_MUTANTS,
   type SignerMutant,
 } from "./onchain-protected-signer-adapter";
 import { POLICY_MUTANTS, type PolicyMutant, replayPolicyApproval } from "./policy-approval-adapter";
@@ -394,13 +394,13 @@ async function main(): Promise<number> {
     `[itf-replay] signer mutants perturbing production rule usage: ${SIGNER_CORE_MUTANTS.join(", ")}`,
   );
   console.log(
-    `[itf-replay] signer mutants perturbing TODO(slice3) reference only: ${SIGNER_REFERENCE_MUTANTS.join(", ")}`,
+    `[itf-replay] signer mutants at production decision/permit/finalization seams: ${SIGNER_COORDINATOR_MUTANTS.join(", ")}`,
   );
   if (mutants === null) {
     const summaries = await replayCorpus(corpus, "none", seed);
     for (const s of summaries) {
       console.log(
-        `[itf-replay] ${s.protocol}: ${String(s.traces)} traces, ${String(s.stepsReplayed)} steps replayed${s.protocol === "onchain_protected_signer" ? " against real signer rules + reference coordinator" : " against real code"}, parity OK`,
+        `[itf-replay] ${s.protocol}: ${String(s.traces)} traces, ${String(s.stepsReplayed)} steps replayed${s.protocol === "onchain_protected_signer" ? " against production claim core + in-memory commit/worker harness" : " against real code"}, parity OK`,
       );
     }
     return 0;

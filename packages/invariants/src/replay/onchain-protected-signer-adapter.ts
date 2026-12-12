@@ -1,14 +1,20 @@
-/**
- * Live pure-code seam: config parsing, chain/admin pin, locked review digest,
- * eligibility, duplicate-user checks and quorum counting are production code.
- * Alias -> authenticated user and one fixed queue/tx are replay fixtures.
- * No database, signing key, provider, or claim coordinator is exercised here.
- */
+/** ITFs drive the real vote evaluator, mutation builder, capability registry,
+ * snapshot fence and finalizer eligibility. Storage, commit acks, process
+ * lifetime, liveness observations and provider effects are in-memory here;
+ * PostgreSQL schedules exercise the actual transaction and RLS boundaries. */
+import { ClaimRefusal, evaluateProtectedVote } from "@stwd/vault/src/protected-claim";
 import {
-  assertPinnedAdminForChain,
+  canCloseUnclaimed,
+  canRecordClaimOutcome,
+  custodySnapshotAuthorized,
+  decidingVoteAllowed,
+  expiredProposal,
+  OneShotDispatchRegistry,
+  openVote,
+  protectedVoteWrite,
+} from "@stwd/vault/src/protected-claim-core";
+import {
   computeProtectedReviewDigest,
-  countBindingOfficerApprovals,
-  evaluateOfficerApprovalStep,
   type ProtectedOfficerApproval,
   type ProtectedSignerConfig,
   ProtectedSignerError,
@@ -32,14 +38,14 @@ export const SIGNER_CORE_MUTANTS = [
   "signer_trust_vote_length",
   "signer_allow_proposer",
 ] as const;
-export const SIGNER_REFERENCE_MUTANTS = [
+export const SIGNER_COORDINATOR_MUTANTS = [
   "signer_double_claim",
   "signer_remint_permit",
   "signer_retry_unknown",
   "signer_expire_consumed",
   "signer_direct_without_permit",
 ] as const;
-export const SIGNER_MUTANTS = [...SIGNER_CORE_MUTANTS, ...SIGNER_REFERENCE_MUTANTS] as const;
+export const SIGNER_MUTANTS = [...SIGNER_CORE_MUTANTS, ...SIGNER_COORDINATOR_MUTANTS] as const;
 export type SignerMutant = "none" | (typeof SIGNER_MUTANTS)[number];
 
 const userId = (n: number) => `officer-${n}`;
@@ -53,9 +59,12 @@ function readVotes(v: ItfValue | undefined) {
   });
 }
 
-// TODO(slice3): replace with production coordinator, private handoff and finalizer.
+// The test registry is isolated from production. Actor indexes address only
+// ephemeral worker mailboxes; they are never capabilities to the real gateway.
 // Drive each event from the previous implementation state, never the expected next row.
 class ClaimAttempt {
+  readonly registry = new OneShotDispatchRegistry<number>();
+  readonly mailboxes = new Map<number, object>();
   readonly config: ProtectedSignerConfig | null;
   readonly maker: string | null;
   verdict = "init";
@@ -111,6 +120,10 @@ class ClaimAttempt {
     });
   }
 
+  issue(actor: number) {
+    this.mailboxes.set(actor, this.registry.issue(actor));
+    this.permit = actor;
+  }
   vote(op: string, actor: number, supplied: number): string {
     const user = userId(Math.floor(actor / 2));
     // Simulate a distinct final voter using a stale pending CAS predicate.
@@ -120,54 +133,70 @@ class ClaimAttempt {
       this.consumed &&
       op === "vote" &&
       !this.votes.some((v) => v.userId === user);
-    if (this.tx !== "pending" || (!staleCAS && (this.queue !== "pending" || this.consumed)))
-      return "closed";
+    const queueStatus = staleCAS ? "pending" : this.queue;
+    const consumed = staleCAS ? false : this.consumed;
+    if (!openVote(this.tx, queueStatus, consumed)) return "closed";
     if (!this.config) return "PROTECTED_CONFIG_INVALID";
-    // Reference only: a failed tenant join. No tenant state or production RLS check here.
+    // In PG this is a missing row from the tenant-scoped join.
     if (op === "foreignTenant") return "unlinked";
-    try {
-      assertPinnedAdminForChain(this.config, this.chain, this.destination);
-    } catch (e) {
-      if (e instanceof ProtectedSignerError) return e.code;
-      throw e;
-    }
-    if (this.review(op === "changedPayload" ? 2 : 1) !== this.digest)
-      return "locked_digest_mismatch";
-    const proposer = this.mutant === "signer_allow_proposer" ? null : this.maker;
-    // Model the identity bug at the real evaluator seam: an existing credential
-    // of this same human is treated as a separately configured officer.
     const split =
       this.mutant === "signer_count_duplicate_person" && this.votes.some((v) => v.userId === user);
     const config = split
       ? { ...this.config, officerUserIds: [...this.config.officerUserIds, `${user}-alias`] }
       : this.config;
-    const result = evaluateOfficerApprovalStep({
-      config,
-      existingApprovals: this.votes,
-      approverUserId: split ? `${user}-alias` : user,
-      proposerUserId: proposer,
-      suppliedReviewDigest:
-        this.mutant === "signer_ignore_digest" ? this.digest : this.review(supplied),
-      expectedReviewDigest: this.digest,
-      now: time,
-    });
-    if (!result.ok) return result.code;
-    const binding = countBindingOfficerApprovals(config, result.approvals, this.digest, proposer);
-    if (binding >= config.requiredApprovals !== result.satisfied)
-      throw new Error("inconsistent production vote result");
+    const actorUser = split ? `${user}-alias` : user;
+    let result: ReturnType<typeof evaluateProtectedVote>;
+    try {
+      result = evaluateProtectedVote(
+        {
+          tenantId: "tenant",
+          agentId: "agent",
+          txId: "tx",
+          userId: actorUser,
+          suppliedDigest:
+            this.mutant === "signer_ignore_digest" ? this.digest : this.review(supplied),
+        },
+        {
+          status: "pending",
+          chainId: this.chain,
+          toAddress: this.destination,
+          value: "0",
+          data: op === "changedPayload" ? "0x02" : "0x01",
+        },
+        {
+          status: "pending",
+          consumedAt: null,
+          officerApprovals: this.votes,
+          reviewDigest: this.digest,
+          requestedByType: this.maker === null ? "agent" : "user",
+          requestedById: this.mutant === "signer_allow_proposer" ? null : this.maker,
+        },
+        config,
+        time,
+      );
+    } catch (err) {
+      if (err instanceof ProtectedSignerError)
+        return err.code === "REVIEW_DIGEST_MISMATCH" && op === "changedPayload"
+          ? "locked_digest_mismatch"
+          : err.code;
+      if (err instanceof ClaimRefusal) return "closed";
+      throw err;
+    }
+    const { step } = result;
     const quorum =
       this.mutant === "signer_trust_vote_length"
-        ? result.approvals.length >= config.requiredApprovals
-        : result.satisfied;
+        ? step.approvals.length >= config.requiredApprovals
+        : step.satisfied;
     if (op === "abortVote") return "rollback";
-    if (quorum && !this.separated) return "no_top_level_commit";
-    this.votes = result.approvals;
-    if (!quorum) return "below_threshold";
-    this.queue = "approved";
-    this.consumed = true;
+    if (!decidingVoteAllowed(quorum, this.separated)) return "no_top_level_commit";
+    const write = protectedVoteWrite(step.approvals, quorum, time, actorUser);
+    this.votes = write.officerApprovals;
+    if (!write.status) return "below_threshold";
+    this.queue = write.status;
+    this.consumed = Boolean(write.consumedAt);
     this.claims++;
     if (op === "lostAck") return "committed_without_ack";
-    this.permit = actor;
+    this.issue(actor);
     return "claimed";
   }
 
@@ -175,7 +204,10 @@ class ClaimAttempt {
     switch (op) {
       case "crash":
         if (this.inFlight === actor) this.inFlight = -1;
-        if (this.permit === actor) this.permit = -1;
+        if (this.permit === actor) {
+          this.permit = -1;
+          this.mailboxes.delete(actor);
+        }
         if (this.prepared === actor) this.prepared = -1;
         return "worker_gone";
       case "rollbackRequest":
@@ -184,20 +216,26 @@ class ClaimAttempt {
       case "directTx":
       case "typedData":
       case "message":
-        if (this.mutant === "signer_direct_without_permit") this.calls++;
+        if (custodySnapshotAuthorized(this.mutant !== "signer_direct_without_permit", 1))
+          this.calls++;
         return "direct_denied";
       case "expire":
-        if (this.tx !== "pending" || (this.consumed && this.mutant !== "signer_expire_consumed"))
+        if (
+          !canCloseUnclaimed(this.tx, this.mutant !== "signer_expire_consumed" && this.consumed) ||
+          (this.queue !== "pending" && !(this.mutant === "signer_expire_consumed" && this.consumed))
+        )
           return "expiry_denied";
-        this.tx = "expired";
+        this.tx = expiredProposal.tx;
+        this.queue = expiredProposal.queue;
         return "expired";
       case "take":
         if (this.mutant === "signer_retry_unknown" && this.tx === "outcome_unknown") {
           this.tx = "pending";
-          this.permit = actor;
+          this.issue(actor);
         }
-        if (this.permit !== actor) return "permit_denied";
-        this.permit = this.mutant === "signer_remint_permit" ? actor : -1;
+        if (this.registry.take(this.mailboxes.get(actor) ?? {}) !== actor) return "permit_denied";
+        this.permit = -1;
+        if (this.mutant === "signer_remint_permit") this.issue(actor);
         this.prepared = actor;
         this.uses++;
         return "taken";
@@ -206,7 +244,10 @@ class ClaimAttempt {
       case "refuse":
         if (this.prepared !== actor) return "not_prepared";
         this.prepared = -1;
-        if (op !== "dispatch") {
+        if (
+          op === "refuse" ||
+          !custodySnapshotAuthorized(true, op === "changedBinding" ? 2 : 1, 1)
+        ) {
           this.tx = "failed";
           return "failed";
         }
@@ -215,9 +256,12 @@ class ClaimAttempt {
         return "dispatched";
       case "success":
         if (
-          this.tx !== "pending" ||
           this.calls !== 1 ||
-          (this.inFlight !== -1 && this.inFlight !== actor)
+          !canRecordClaimOutcome(
+            this.tx,
+            this.consumed,
+            this.inFlight !== -1 && this.inFlight !== actor,
+          )
         )
           return "completion_denied";
         this.tx = "signed";
@@ -225,15 +269,20 @@ class ClaimAttempt {
         return "signed";
       case "unknown":
         if (
-          this.tx !== "pending" ||
-          !this.consumed ||
-          [this.permit, this.prepared, this.inFlight].some(
-            (owner) => owner !== -1 && owner !== actor,
+          !canRecordClaimOutcome(
+            this.tx,
+            this.consumed,
+            [this.permit, this.prepared, this.inFlight].some(
+              (owner) => owner !== -1 && owner !== actor,
+            ),
           )
         )
           return "completion_denied";
         this.tx = "outcome_unknown";
-        if (this.permit === actor) this.permit = -1;
+        if (this.permit === actor) {
+          this.permit = -1;
+          this.mailboxes.delete(actor);
+        }
         if (this.prepared === actor) this.prepared = -1;
         if (this.inFlight === actor) this.inFlight = -1;
         return this.tx;
