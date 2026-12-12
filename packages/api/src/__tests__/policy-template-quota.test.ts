@@ -45,7 +45,15 @@ async function makeApp() {
   return app;
 }
 
-type RequestOutcome = { name: string; status?: number; body?: unknown; error?: string };
+type RequestOutcome = { name: string; status?: number; body?: string; error?: string };
+
+const DIAGNOSTIC_TEXT_LIMIT = 200;
+
+function boundDiagnosticText(text: string): string {
+  return text.length > DIAGNOSTIC_TEXT_LIMIT
+    ? `${text.slice(0, DIAGNOSTIC_TEXT_LIMIT)}...[truncated ${text.length - DIAGNOSTIC_TEXT_LIMIT} chars]`
+    : text;
+}
 
 async function waitForAdvisoryWaiters(
   observer: Sql,
@@ -74,18 +82,21 @@ async function waitForAdvisoryWaiters(
     if (lastWaiters === count) return;
     await Bun.sleep(10);
   }
+  // Only the holder and the backends it blocks; no query text, just a fixed
+  // label when a backend is on the advisory-lock statement.
   const activity = await observer<
     {
       pid: number;
       state: string | null;
       wait_event_type: string | null;
       wait_event: string | null;
-      query: string | null;
+      hint: string | null;
     }[]
   >`
-    select pid::integer as pid, state, wait_event_type, wait_event, left(query, 160) as query
+    select pid::integer as pid, state, wait_event_type, wait_event,
+      case when query like '%pg_advisory_xact_lock(%' then 'quota-lock' end as hint
     from pg_stat_activity
-    where datname = current_database() and pid <> pg_backend_pid()
+    where pid = ${holderPid} or ${holderPid} = any(pg_blocking_pids(pid))
     order by pid
   `;
   throw new Error(
@@ -158,14 +169,18 @@ realPostgresIt("serializes same-tenant creates at the 100-template quota", async
         .then(
           async (response) => {
             outcome.status = response.status;
-            outcome.body = await response
-              .clone()
-              .json()
-              .catch(() => "<non-json>");
+            outcome.body = boundDiagnosticText(
+              await response
+                .clone()
+                .text()
+                .catch(() => "<unreadable>"),
+            );
             return response;
           },
           (error: unknown) => {
-            outcome.error = error instanceof Error ? error.message : String(error);
+            outcome.error = boundDiagnosticText(
+              error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+            );
             throw error;
           },
         );
