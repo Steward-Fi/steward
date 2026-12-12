@@ -18,6 +18,7 @@ const AGENT_ID = "receipt-reconcile-agent";
 const HASH = `0x${"ab".repeat(32)}` as const;
 let pollBroadcastTransactionReceipts: typeof import("../services/transaction-receipt-poller")["pollBroadcastTransactionReceipts"];
 let getTransactionStats: typeof import("../services/context")["getTransactionStats"];
+let classifyReceiptLifecycle: typeof import("../services/transaction-receipt-poller")["classifyReceiptLifecycle"];
 
 setDefaultTimeout(120_000);
 
@@ -84,6 +85,14 @@ async function seedProtectedUnknown(id: string) {
     });
 }
 
+async function auditCount(id: string) {
+  const events = await getDb()
+    .select({ action: auditEvents.action })
+    .from(auditEvents)
+    .where(eq(auditEvents.resourceId, id));
+  return events.length;
+}
+
 async function reservationState(id: string) {
   const [row] = await getDb()
     .select({ status: transactions.status, payload: transactions.actionPayload })
@@ -136,6 +145,7 @@ describe("outcome_unknown receipt reconciliation", () => {
     setPGLiteOverride(db, async () => client.close());
     ({ pollBroadcastTransactionReceipts } = await import("../services/transaction-receipt-poller"));
     ({ getTransactionStats } = await import("../services/context"));
+    ({ classifyReceiptLifecycle } = await import("../services/transaction-receipt-poller"));
     await getDb().insert(tenants).values({
       id: TENANT_ID,
       name: "Receipt Reconciliation",
@@ -332,6 +342,91 @@ describe("outcome_unknown receipt reconciliation", () => {
         expect(stats.spentThisWeek).toBe(0n);
         expect(stats.recentTxCount24h).toBe(0);
       });
+    }
+  });
+
+  describe("a receipt with an unclassified status proves nothing", () => {
+    const malformed: Array<[string, unknown]> = [
+      ["missing", undefined],
+      ["hex zero", "0x0"],
+      ["pending", "pending"],
+      ["numeric", 1],
+    ];
+
+    it("never classifies a non-success, non-reverted status as a revert", () => {
+      for (const [, status] of malformed) {
+        expect(classifyReceiptLifecycle(status, 5, 1)).toBeNull();
+      }
+      expect(classifyReceiptLifecycle("success", 5, 1)).toBe("transaction.confirmed");
+      expect(classifyReceiptLifecycle("reverted", 5, 1)).toBe("transaction.execution_reverted");
+    });
+
+    function malformedClient(status: unknown): TransactionReceiptClient {
+      return {
+        async getTransactionReceipt() {
+          return { ...receipt(), status } as unknown as TransactionReceipt;
+        },
+        async getBlockNumber() {
+          return 100n;
+        },
+      };
+    }
+
+    for (const [label, status] of malformed) {
+      for (const minConfirmations of [1, 2]) {
+        const threshold = minConfirmations === 1 ? "at threshold" : "below threshold";
+        it(`keeps a protected outcome_unknown hold on a ${label} status ${threshold}`, async () => {
+          const id = `malformed-protected-${label.replace(" ", "-")}-${minConfirmations}`;
+          await seedProtectedUnknown(id);
+          const summary = await pollBroadcastTransactionReceipts({
+            clientFactory: () => malformedClient(status),
+            minConfirmations,
+          });
+          expect(summary).toMatchObject({
+            checked: 1,
+            skipped: 1,
+            confirmed: 0,
+            reverted: 0,
+            pending: 0,
+          });
+          expect(await reservationState(id)).toEqual({
+            status: "outcome_unknown",
+            reservation: "held",
+          });
+          expect(await auditCount(id)).toBe(0);
+          const stats = await getTransactionStats(AGENT_ID, 8453);
+          expect(stats.spentThisWeek).toBe(1n);
+          expect(stats.spentToday).toBe(1n);
+        });
+
+        it(`keeps a plain broadcast row on a ${label} status ${threshold}`, async () => {
+          const id = `malformed-broadcast-${label.replace(" ", "-")}-${minConfirmations}`;
+          await getDb()
+            .insert(transactions)
+            .values({
+              id,
+              agentId: AGENT_ID,
+              status: "broadcast",
+              toAddress: "0x0000000000000000000000000000000000000002",
+              value: "1",
+              chainId: 8453,
+              txHash: HASH,
+              actionType: "transaction",
+              actionPayload: { type: "transaction", broadcast: true },
+            });
+          const summary = await pollBroadcastTransactionReceipts({
+            clientFactory: () => malformedClient(status),
+            minConfirmations,
+          });
+          expect(summary).toMatchObject({ checked: 1, skipped: 1, confirmed: 0, reverted: 0 });
+          expect(await reservationState(id)).toEqual({
+            status: "broadcast",
+            reservation: undefined,
+          });
+          expect(await auditCount(id)).toBe(0);
+          expect((await getTransactionStats(AGENT_ID, 8453)).spentToday).toBe(1n);
+        });
+      }
     }
   });
 });

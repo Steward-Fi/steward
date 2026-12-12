@@ -85,13 +85,28 @@ export function resolveEvmReceiptRpcUrl(chainId: number): string | null {
   return EVM_CHAIN_RPCS[chainId] ?? null;
 }
 
+/**
+ * Provider data is untrusted at runtime whatever its static type says. Only an
+ * exact "success" or "reverted" status, with a block number, is a classified
+ * receipt. Anything else proves nothing about the outcome.
+ */
+export function isClassifiedReceipt(receipt: unknown): receipt is TransactionReceipt {
+  if (!receipt || typeof receipt !== "object") return false;
+  const { status, blockNumber } = receipt as Record<string, unknown>;
+  return (status === "success" || status === "reverted") && typeof blockNumber === "bigint";
+}
+
+/** An unrecognized status is never a revert: it classifies as nothing, and
+ * pollOneTransaction refuses such a receipt before any transition. */
 export function classifyReceiptLifecycle(
-  status: TransactionReceipt["status"],
+  status: unknown,
   confirmations: number,
   minConfirmations: number,
 ): "transaction.confirmed" | "transaction.execution_reverted" | null {
   if (confirmations < minConfirmations) return null;
-  return status === "success" ? "transaction.confirmed" : "transaction.execution_reverted";
+  if (status === "success") return "transaction.confirmed";
+  if (status === "reverted") return "transaction.execution_reverted";
+  return null;
 }
 
 /** Confirmation threshold for a chain: explicit override wins, else the
@@ -513,6 +528,14 @@ async function pollOneTransaction(
   // hash requested. A malicious RPC must not reconcile using another receipt.
   if (receipt.transactionHash.toLowerCase() !== row.txHash.toLowerCase()) {
     console.warn(`[tx-poller] Receipt hash mismatch for ${row.id}; refusing reconciliation`);
+    return "skipped";
+  }
+
+  // A missing or unrecognized status is not a proven revert, and a protected
+  // hold must never be cleared on it. Refuse before both the finalize and the
+  // under-confirmed reconcile paths: no transition, no settlement, no audit.
+  if (!isClassifiedReceipt(receipt)) {
+    console.warn(`[tx-poller] Unclassified receipt for ${row.id}; keeping it unreconciled`);
     return "skipped";
   }
 
