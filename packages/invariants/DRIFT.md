@@ -42,6 +42,12 @@ slice 3, and it stays listed as known drift.
 
 ## Tenant switch re-verification at ee73954d
 
+The pin change to `46d79a64` is a squash-merge remap for #976, not a new
+re-verification. All six covered files are byte-identical to those in the
+verified pre-publish tree `5b990046`, rewritten as `ee73954d` for publication.
+The pre-squash publish SHAs `ee73954d`, `9dddb4f3` and `ed59e00e` are not
+reachable from `develop`.
+
 After rebasing onto `2eb34e09`, all six covered files were compared with
 the previously reviewed tree at `079dff4a`. They are byte-identical at
 `ee73954d`, the corresponding commit in the rebased history.
