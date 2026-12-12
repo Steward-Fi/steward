@@ -70,14 +70,15 @@ the destination successor; that route wiring is covered by the regression in
 
 ## Re-verification at 20cc840e (2026-12-11)
 
-Each covered file was diffed `0c85efa0..20cc840e`. No header was bumped: all
-three models still carry the deep divergence above, so a bump would certify a
+Each covered file was diffed `0c85efa0..20cc840e`. No header was bumped at that point: all
+three models then carried the deep divergence above (historical; the
+tenant-switch model was since remodeled, see the 0af70d3a section), so a bump would certify a
 model that does not match the code. Classification: (A) no change relevant to
 the model, (B) real divergence.
 
 | Model | Covered file | Class | Evidence at 20cc840e |
 | --- | --- | --- | --- |
-| auth_session_tenant_switch | `packages/api/src/routes/auth.ts` (eb277107, 949f55de, c82b87c4) | B | Cross-tenant refresh checks recent MFA with a 5 minute window (`auth.ts:1050`, `auth.ts:1355`) and the destination login policy (`auth.ts:1113`, `auth.ts:1365`), then strips tenant-scoped claims (`auth.ts:1066`, `auth.ts:1382`). In the model, `switchTenant` reuses the same `stepUp` bit for admission and keeps it after the switch (`auth_session_tenant_switch.qnt:86-94`). |
+| auth_session_tenant_switch | `packages/api/src/routes/auth.ts` (eb277107, 949f55de, c82b87c4) | B | Cross-tenant refresh checks recent MFA with a 5 minute window (`auth.ts:1050`, `auth.ts:1355`) and the destination login policy (`auth.ts:1113`, `auth.ts:1365`), then strips tenant-scoped claims (`auth.ts:1066`, `auth.ts:1382`). In the model, `switchTenant` reuses the same `stepUp` bit for admission and keeps it after the switch (`auth_session_tenant_switch.qnt:86-94`). Superseded by the remodel at 0af70d3a. |
 | auth_session_tenant_switch | `packages/auth/src/session.ts` (5d5f5349) | A | `git diff 0c85efa0 20cc840e` is empty. Shallow-boundary artifact. |
 | onchain_protected_signer | `packages/vault/src/governed-vault.ts` (497320a6 and others) | B | New governed signing surfaces `wallet.sign_typed_data` and `wallet.sign_message` with their own payload digests (`governed-vault.ts:21`, `governed-vault.ts:220`, `governed-vault.ts:226`). The model has one transaction path and a single `directSign` denial (`onchain_protected_signer.qnt:177`). |
 | onchain_protected_signer | `packages/vault/src/local-evm-broadcast.ts` (5d5f5349) | A | Empty diff. Shallow-boundary artifact. |

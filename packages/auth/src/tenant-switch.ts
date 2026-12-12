@@ -23,6 +23,19 @@ export function isRecentMfaTimestamp(
 export const REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS = 5 * 60_000;
 
 /**
+ * Recent MFA check for a stored session claim set. Only an own `mfaVerifiedAt`
+ * counts, so a timestamp reachable through the claims prototype never admits.
+ */
+export function hasRecentOwnMfaStepUp(
+  claims: Record<string, unknown> | undefined,
+  maxAgeMs: number,
+  nowMs = Date.now(),
+): boolean {
+  if (!claims || !Object.hasOwn(claims, "mfaVerifiedAt")) return false;
+  return isRecentMfaTimestamp(claims.mfaVerifiedAt, maxAgeMs, nowMs);
+}
+
+/**
  * Session claims that are scoped to the tenant where they were earned. They are
  * never carried into another tenant's token: MFA freshness must be re-proven
  * there, and tenant/app-client bindings belong to the source tenant.

@@ -3,6 +3,7 @@ import {
   directLoginMethodDisabled,
   evaluateTenantSwitchLoginPolicy,
   extractSessionProvenanceClaims,
+  hasRecentOwnMfaStepUp,
   providerLoginMethodDisabled,
   readOwnStringClaim,
   resolveSessionLoginMethod,
@@ -142,5 +143,17 @@ describe("policy lookups ignore prototype keys", () => {
     expect(providerLoginMethodDisabled({ oauth: { google: false } }, "oauth", " Google ")).toBe(
       true,
     );
+  });
+});
+
+describe("hasRecentOwnMfaStepUp", () => {
+  it("only admits an own, recent mfaVerifiedAt", () => {
+    const now = 1_000_000;
+    expect(hasRecentOwnMfaStepUp({ mfaVerifiedAt: now - 1_000 }, 60_000, now)).toBe(true);
+    expect(hasRecentOwnMfaStepUp({ mfaVerifiedAt: now - 120_000 }, 60_000, now)).toBe(false);
+    expect(hasRecentOwnMfaStepUp({}, 60_000, now)).toBe(false);
+    expect(hasRecentOwnMfaStepUp(undefined, 60_000, now)).toBe(false);
+    const inherited = Object.create({ mfaVerifiedAt: now }) as Record<string, unknown>;
+    expect(hasRecentOwnMfaStepUp(inherited, 60_000, now)).toBe(false);
   });
 });

@@ -78,6 +78,7 @@ import {
   getIdentityJwtIssuer,
   getProviderConfig,
   hashSha256Hex,
+  hasRecentOwnMfaStepUp,
   IdentityJwtConfigurationError,
   InMemoryRecoveryCodeStore,
   isBuiltInProvider,
@@ -177,7 +178,6 @@ import {
   normalizeOidcProviders,
 } from "../services/oidc-provider-config";
 import { withPlatformAuthorityDatabase } from "../services/platform-authority-database";
-import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { socketPeerFromEnv } from "../services/runtime-gate";
 import { buildSamlServiceProviderUrls } from "../services/saml-sso-config";
 import { lockUserSession } from "../services/session-lock";
@@ -1244,9 +1244,7 @@ async function rotateRefreshTokenInsideTenant(
     // Cross-tenant switch: same bar as /user/me/tenants/switch. Refuse before
     // any mutation so the presented token stays usable in its own tenant.
     if (switchingTenant) {
-      if (
-        !isRecentMfaTimestamp(storedClaims.mfaVerifiedAt, REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS)
-      ) {
+      if (!hasRecentOwnMfaStepUp(storedClaims, REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS)) {
         return {
           status: "switch_refused",
           userId: record.userId,
@@ -3033,7 +3031,7 @@ async function writeAuthLoginAudit(
       action: "auth.login",
       resourceType: "session",
       metadata: {
-        method: typeof claims?.authMethod === "string" ? claims.authMethod : "unknown",
+        method: readOwnStringClaim(claims, "authMethod") ?? "unknown",
         ...metadata,
       },
       ipAddress: c.req.header("x-forwarded-for") ?? null,
@@ -3907,11 +3905,7 @@ async function buildAuthOrMfaResponse(
   }
   const token = await createSessionToken(address, tenantId, sessionClaims);
   const refreshToken = await createRefreshToken(userId, tenantId, sessionClaims);
-  dispatchUserAuthenticated(
-    tenantId,
-    userId,
-    typeof claims.authMethod === "string" ? claims.authMethod : undefined,
-  );
+  dispatchUserAuthenticated(tenantId, userId, readOwnStringClaim(claims, "authMethod"));
   return buildAuthResponse(token, refreshToken, user);
 }
 
@@ -7849,7 +7843,7 @@ auth.post("/mfa/totp/complete", async (c) => {
   dispatchUserAuthenticated(
     challenge.tenantId,
     challenge.userId,
-    typeof challenge.claims?.authMethod === "string" ? challenge.claims.authMethod : undefined,
+    readOwnStringClaim(challenge.claims, "authMethod"),
   );
   return c.json(buildAuthResponse(token, refreshToken, challenge.user));
 });
@@ -8298,7 +8292,7 @@ auth.post("/mfa/sms/complete", async (c) => {
   dispatchUserAuthenticated(
     challenge.tenantId,
     challenge.userId,
-    typeof challenge.claims?.authMethod === "string" ? challenge.claims.authMethod : undefined,
+    readOwnStringClaim(challenge.claims, "authMethod"),
   );
   return c.json(buildAuthResponse(token, refreshToken, challenge.user));
 });

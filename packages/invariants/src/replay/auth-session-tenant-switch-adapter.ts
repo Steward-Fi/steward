@@ -14,6 +14,7 @@
 import { randomBytes } from "node:crypto";
 import {
   evaluateTenantSwitchLoginPolicy,
+  hasRecentOwnMfaStepUp,
   isRecentMfaTimestamp,
   MemoryBackend,
   REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
@@ -151,13 +152,7 @@ class Lineage {
     if (!members.has(target)) return "not_member";
     const switching = target !== this.tenant;
     if (switching) {
-      if (
-        !isRecentMfaTimestamp(
-          stored.mfaVerifiedAt,
-          REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
-          this.now,
-        )
-      )
+      if (!hasRecentOwnMfaStepUp(stored, REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS, this.now))
         return "step_up_required";
       const denied = switchPolicyOutcome(stored, target, mutant);
       if (denied) return denied;
