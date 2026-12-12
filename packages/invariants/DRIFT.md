@@ -353,3 +353,34 @@ policy-approval review commit (`4134f2e1`, published PR ancestry). The policy
 spec was not repointed then. It is now re-pinned to `01244af9` after an explicit
 re-verification against the slice 3 `routes/vault.ts` changes (see Approval
 coverage), not to hide the history gap.
+
+## Re-pin at 37c2516a (#966 slice 3 core r1)
+
+Both specs move from `01244af9` to `37c2516a`, the last code commit of the
+core r1 fix for review `966-s3-core-r1-astra` (P2, s3b-2). Covered-file diff
+in `01244af9..37c2516a`:
+
+- `routes/vault.ts` (both models): the protected aggregation gate query moved
+  verbatim into `findUnsettledProtectedSpend`
+  (`services/vault-accounting-effects.ts`). The predicate, its position after
+  the rate limit and before policy evaluation, and the
+  `PROTECTED_ACCOUNTING_PENDING` refusal are unchanged. The ordinary approval
+  path, digest binding, current-policy evaluation and single-use CAS that
+  `policy_approval_lifecycle` tracks are untouched.
+- `protected-claim.ts` (signer model): the recorded branch of a spent claim
+  now also accepts a broadcast or confirmed row with a null `signedAt` when
+  `receiptVerifiedOutcome` holds (exact-hash success receipt with a block
+  number, settled reservation). The branch still runs after the full lock
+  order and consumed-claim identity match, and it returns before permit,
+  nonce or signer I/O.
+
+The signer model has no broadcast, confirmed or accounting state. A recorded
+read changes none of `row`, `permit`, `prepared`, `inFlight`, `uses`, `calls`
+or `claims`, so the modeled outcome semantics are unchanged and no remodel
+was needed. The "repair re-mints a permit" fault is the existing
+`signer_remint_permit` mutant at the registry seam, and it is still killed.
+The idempotent repair itself (no signer call, no new nonce, unchanged
+`consumed_at`, accounting completed exactly once) is a PostgreSQL obligation,
+proven by the new quorum-claim real-PG case and the PGlite lifecycle case.
+Quint (`--invariant=inv`, all witnesses), `REPLAY_MUTANT=0` parity and
+`REPLAY_MUTANT=1` (18/18 killed) were rerun at `37c2516a`.

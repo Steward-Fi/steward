@@ -1,5 +1,5 @@
 // covered_files: packages/vault/src/governed-vault.ts, packages/vault/src/protected-signer.ts, packages/vault/src/protected-claim-core.ts, packages/vault/src/protected-claim.ts, packages/vault/src/protected-admission.ts, packages/vault/src/vault.ts, packages/api/src/routes/vault.ts, packages/api/src/services/unclaimed-proposal.ts, packages/api/src/services/execution-authorization.ts, packages/db/src/committed-unit.ts
-// last_checked_sha: 01244af9
+// last_checked_sha: 37c2516a
 // Decision, one-shot handoff and outcome guards replay against production seams.
 // This pin does not certify the PostgreSQL schedules or provider behavior.
 // One fixed (tenant, agent, queue, linked primary EVM tx). Transitions linearize
