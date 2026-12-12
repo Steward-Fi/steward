@@ -93,3 +93,66 @@ the Rust evaluator. Run standalone at 20cc840e:
 
 The checker has no baseline or allowlist mechanism, and none was added. This
 drift is real, so the gate stays red until the remodels land.
+
+## Re-verification of trading_session_policy at 9172115c (2026-12-12)
+
+Scope: the covered-file diff `0c85efa0..9172115c` for
+`packages/trade-sessions/src/index.ts` and
+`packages/policy-engine/src/evaluators.ts`, each read in full.
+Classification: (a) behavior outside the modeled protocol, (b) behavior inside
+it. The modeled protocol covers session authority, the rolling multi-asset USD
+cap, atomic reservation, release on failure, commit on fill, kill-switch
+dominance, the allowlist, the per-order cap and expiry.
+
+| Commit | Covered file | Change | Class | Evidence at 9172115c |
+| --- | --- | --- | --- | --- |
+| 5d5f5349 (#848) | `packages/trade-sessions/src/index.ts` | None | a | `git diff 0c85efa0 9172115c` is empty, and the blob is `481fe06e` at both ends. 5d5f5349 is the parentless shallow boundary, not a change. `checkOrderAllowed` (`index.ts:117-148`), `reserveSpend` (`index.ts:476-500`), `withActiveSubmissionFence` (`index.ts:502-535`) and `releaseSpend` (`index.ts:537-553`) are byte-identical to the pinned tree. |
+| 5d5f5349 (#848) | `packages/policy-engine/src/evaluators.ts` | None of its own | a | Shallow-boundary artifact. All content changes in the range come from 44da9910 and e0525dab, listed below. |
+| 44da9910 (#938) | `packages/policy-engine/src/evaluators.ts` | Solana per-mint USD pricing: `solanaAssets` and `solanaUsdHistory` context (`evaluators.ts:302-304`), per-mint request valuation in `spending-limit` and `auto-approve-threshold` (`evaluators.ts:751-756`, `evaluators.ts:995-1000`), and day and week history priced per mint that fails closed on unknown or non-integer amounts (`evaluators.ts:775-789`, `evaluators.ts:791`, `evaluators.ts:813`) | a | These are the generic signing-policy `spending-limit` and `auto-approve-threshold` evaluators over `EvaluatorContext`. They do not read or write the trade session row. The trade-order routes gate orders through `evaluateTradeOrder` from `policy-engine/src/trade-order.ts` (`plugin-trading/src/routes/trade.ts:25-30`), and `trade-order.ts` imports nothing from `evaluators.ts`. The callers of `policyEngine.evaluate` in plugin-trading (`evm-swap.ts:538`, `operator-recovery.ts:565`, `operator-recovery.ts:590`) never call `TradeSessionManager`. The session's rolling USD cap is still `checkOrderAllowed` plus the conditional `UPDATE` in `reserveSpend`, which are unchanged. |
+| 44da9910 (#938) | `packages/policy-engine/src/evaluators.ts` | `contract-allowlist` entries are bound to `config.chainIds` and the entry's `chainId` (`evaluators.ts:1327-1333`) | a | The EVM contract allowlist for signing requests. This is not the session asset allowlist, which is `session.allowedAssets` in `checkOrderAllowed` (`index.ts:130-132`). |
+| e0525dab (#951) | `packages/policy-engine/src/evaluators.ts` | ERC-20 and ERC-721 approval guard (`blockUnlimitedApprovals`, `maxApprovalAmount`), which fails closed on malformed calldata (`evaluators.ts:26-31`, `evaluators.ts:1351-1354`, `evaluators.ts:1365-1417`); `increaseAllowance` and EIP-2612 `permit` selector constraints (`evaluators.ts:1628-1629`, `evaluators.ts:1643-1665`) | a | Calldata constraints inside `contract-allowlist` for EVM signing. They have no effect on session status, reservations, the daily or per-order caps, or settlement. The other #951 surfaces named in the subject (hosted wallet tiers, WebAuthn step-up, nonce reconciliation, tenant export) are not in this file. |
+
+Result: no change falls in class (b), so no remodel is needed for this drift. The
+`trading_session_policy.qnt` state, actions, invariants and witnesses, and
+`src/replay/trading-session-adapter.ts`, are unchanged. `last_checked_sha` moves
+from 0c85efa0 to 9172115c. That bump makes one claim: the covered diff above was
+re-read and does not move any modeled transition.
+
+The bump does not claim to close the settlement abstraction gap under "Open model
+drift" above. That gap is already present in the pinned tree, so it is not drift.
+At 0c85efa0 and 9172115c alike, `withActiveSubmissionFence` drops its lock before
+venue I/O (`index.ts:506-515`), `trade.ts:1663` audits a submission it observes
+after revoke, and `trade.ts:1609` and `trade.ts:2766` keep the reservation when
+the venue outcome is unknown. In the model, `settle` releases every pending order
+after revoke. This refines the 20cc840e note, which held the pin for that gap.
+The pin certifies covered-file drift. The gap is now an explicit, tracked
+remodel item, listed below.
+
+### What the #968 / #765 settlement remodel must add
+
+- Add `packages/plugin-trading/src/routes/trade.ts` to `covered_files`, with the
+  Hyperliquid and Polymarket order routes.
+- Split `settle` into `submit`, which runs through the fence and requires an
+  active, unexpired session at fence time, and a separate venue outcome. That
+  outcome can be `filled` (commit), `rejected` before submission (release),
+  `unknown` (retain the reservation; a bare `{status:"err"}` with no `statuses`
+  counts as unknown), or `aborted` after the D6 journal-first
+  `prepared -> submitting` CAS.
+- Allow `revoke` and `expire` while an order is in flight. Replace
+  `fillsAfterRevoke == 0` with two invariants: no submission starts after
+  revoke, and every fill observed after revoke has a matching
+  `submitted-after-revoke` audit event. Do not delete the current invariant
+  without replacing it with something at least as strong for orders submitted
+  after revoke.
+- Spend retention: `reserved` must include unknown-outcome orders until the
+  atomic reconcile CAS resolves them, so the ledger never reopens capacity
+  without proof of non-dispatch. `releaseSpend` clamps at zero
+  (`index.ts:545`), and the remodel should model and replay that clamp.
+- Witnesses: reachability for an unknown outcome followed by reconcile to filled
+  or released, and for revoke during an in-flight order. Adversarial rejections
+  for submit after revoke, release of an unknown outcome without proof, and a
+  double reconcile.
+- Replay: drive `TradeSessionManager` (`reserveSpend`, `withActiveSubmissionFence`
+  and `releaseSpend`) on PGlite instead of only `checkOrderAllowed`. Add
+  mutants for an unknown outcome that releases spend, a missing post-submit
+  revoke re-check, and a fence that ignores expiry.
