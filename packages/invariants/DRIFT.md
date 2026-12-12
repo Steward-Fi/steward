@@ -384,3 +384,47 @@ The idempotent repair itself (no signer call, no new nonce, unchanged
 proven by the new quorum-claim real-PG case and the PGlite lifecycle case.
 Quint (`--invariant=inv`, all witnesses), `REPLAY_MUTANT=0` parity and
 `REPLAY_MUTANT=1` (18/18 killed) were rerun at `37c2516a`.
+
+## Re-pin at 0b117070 (#966 slice 3 core r2)
+
+Both specs move from `37c2516a` to `0b117070`, the last code commit of the
+core r2 fix for review `966-s3-core-r2-astra` (P1 1, P2 2). The signer spec
+also gains `services/protected-claim-owned.ts` as a covered file. Covered-file
+diff in `37c2516a..0b117070`:
+
+- `routes/vault.ts` (both models): generic lifecycle, lifecycle
+  `transaction.replaced` and `/replace` take the linked transaction row lock,
+  re-read the durable consumed identity and refuse a claimed row with
+  `PROTECTED_CLAIM_OWNED`. Their payload writes derive from the live locked
+  row. `/retire-signed` locks the row in its audited unit and, when it lands a
+  claimed signed-only row, stages the debit intent in the same UPDATE.
+- `protected-claim.ts` (signer model): `receiptVerifiedOutcome` additionally
+  requires `lifecyclePolling.receiptHash` to equal the row hash. The last
+  commit only rewraps that function's comment.
+- `protected-claim-core.ts` (signer model): new rule `nonClaimWriteRefused`.
+
+Signer model: REMODELED. The refusal of a non-claim writer is new modeled
+behavior, so the spec gains the `genericWrite` event (verdicts `claim_owned`,
+`generic_written`, `generic_permitted`), the `nonClaimWriterInert` conjunct of
+`inv`, and three witnesses (`genericWriterClaimOwnedRejectTest`,
+`genericWriterSignedRejectTest`, `genericWriterFirstReachableTest`). The
+replay adapter drives the production `nonClaimWriteRefused` rule, replay
+coverage requires all three verdicts, and the new mutant
+`signer_generic_write_consumed` (the writer ignores the consumed identity) is
+killed. The model abstracts the writer to its effect on a still-pending
+proposal; the lifecycle of an ordinary, never consumed row is out of scope.
+
+Not modeled, and proven on PostgreSQL instead: the row lock that orders the
+guard against the deciding vote (quorum-claim real-PG race case), the receipt
+hash binding, and landed accounting. The signer model still has no broadcast,
+confirmed or accounting state, so the `/retire-signed` debit staging changes
+no modeled variable; its recovery through the officer retry is the second new
+quorum-claim real-PG case.
+
+Policy approval model: no remodel. The ordinary approval path, digest
+binding, current-policy re-evaluation and single-use consumption that
+`policy_approval_lifecycle` tracks are untouched; the guarded routes act only
+after an authorization has been consumed, and they refuse rather than execute.
+
+Quint (`--invariant=inv`, all witnesses, signer 23 tests), `REPLAY_MUTANT=0`
+parity and `REPLAY_MUTANT=1` (19/19 killed) were rerun on the final code.
