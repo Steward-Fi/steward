@@ -45,15 +45,9 @@ async function makeApp() {
   return app;
 }
 
-type RequestOutcome = { name: string; status?: number; body?: string; error?: string };
-
-const DIAGNOSTIC_TEXT_LIMIT = 200;
-
-function boundDiagnosticText(text: string): string {
-  return text.length > DIAGNOSTIC_TEXT_LIMIT
-    ? `${text.slice(0, DIAGNOSTIC_TEXT_LIMIT)}...[truncated ${text.length - DIAGNOSTIC_TEXT_LIMIT} chars]`
-    : text;
-}
+// Diagnostics carry only the racer name, the HTTP status, and a fixed marker
+// for a rejected request; response bodies and error messages are never echoed.
+type RequestOutcome = { name: string; status?: number; rejected?: true };
 
 async function waitForAdvisoryWaiters(
   observer: Sql,
@@ -167,20 +161,12 @@ realPostgresIt("serializes same-tenant creates at the 100-template quota", async
           body: JSON.stringify({ name, rules: [] }),
         })
         .then(
-          async (response) => {
+          (response) => {
             outcome.status = response.status;
-            outcome.body = boundDiagnosticText(
-              await response
-                .clone()
-                .text()
-                .catch(() => "<unreadable>"),
-            );
             return response;
           },
           (error: unknown) => {
-            outcome.error = boundDiagnosticText(
-              error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-            );
+            outcome.rejected = true;
             throw error;
           },
         );
