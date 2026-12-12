@@ -904,6 +904,48 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     expect(after).toEqual(consumedAt);
     expect(f.effects.calls).toBe(calls);
   });
+  test("a signed-only claim found landed stages its debit atomically and the officer retry completes it", async () => {
+    const f = await fixture(1);
+    expect((await f.vote(1)).status).toBe(200);
+    expect(await f.inspect()).toMatchObject({ result: "signed", accounting: null, spent: true });
+    // The artifact was published externally. Only the chain inspection is
+    // replaced; the route, its guard and its audited unit are production.
+    const raw = f.client.raw as unknown as { inspectEvmSignedArtifact: unknown };
+    const original = raw.inspectEvmSignedArtifact;
+    raw.inspectEvmSignedArtifact = async () => ({ result: "landed_confirmed" });
+    try {
+      const landed = await f.client.request(
+        `/vault/${f.agentId}/transactions/${f.txId}/retire-signed`,
+        f.tokens[2]!,
+        f.tenantId,
+        { reason: "artifact published externally" },
+      );
+      expect(landed.status).toBe(409);
+      expect(await landed.json()).toMatchObject({ data: { txId: f.txId, status: "confirmed" } });
+    } finally {
+      raw.inspectEvmSignedArtifact = original;
+    }
+    const [staged] =
+      await inspector`select action_payload->>'recoveryEffectsEventId' as event,action_payload->'signedArtifactResolution'->>'result' as resolution from transactions where id=${f.txId}`;
+    expect(staged).toMatchObject({ event: `vault:${f.txId}`, resolution: "landed_confirmed" });
+    // The worker died before completion: the durable intent is still pending
+    // and gates the agent. The same-proposal officer retry repairs it once.
+    await inspector`update transactions set action_payload=jsonb_set(action_payload,'{recoveryEffectsState}','"pending"') - 'recoveryEffectsCompletedAt' where id=${f.txId}`;
+    const [{ gated }] =
+      await inspector`select count(*)::int as gated from transactions t join approval_queue q on q.tx_id=t.id and q.agent_id=t.agent_id where t.id=${f.txId} and q.consumed_at is not null and t.status in ('broadcast','confirmed') and coalesce(t.action_payload->>'recoveryEffectsState','') <> 'complete'`;
+    expect(gated).toBe(1);
+    const retry = await f.vote(3);
+    expect(retry.status).toBe(200);
+    expect(await f.inspect()).toMatchObject({
+      spent: true,
+      result: "confirmed",
+      accounting: "complete",
+      reservation: "settled",
+      nonces: 1,
+      decisions: 1,
+    });
+    expect(f.effects.calls).toBe(1);
+  });
   test("pending claim reserves the cap and ambiguous completion does not release it", async () => {
     const f = await fixture(1, null, { cap: true });
     const queued = await f.client.request(`/vault/${f.agentId}/sign`, f.tokens[0]!, f.tenantId, {
