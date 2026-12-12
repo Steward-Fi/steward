@@ -179,11 +179,11 @@ The slice 3 core branch carries the protected quorum claim and one minimal polle
 - Review: `966-s3-fixA-r1-astra.md` P2.
 - s3b fix: merge only the polling and reservation fields into the live column inside the guarded UPDATE.
 
-### s3b-3 Unclassified receipts
+### s3b-3 Unclassified receipts (closed in core)
 
-- Where: `classifyReceiptLifecycle` maps every status that is not `success` to `transaction.execution_reverted`. A provider result with the right hash and block but a missing or unrecognized status is therefore finalized as reverted, and with the core settle change that also settles a held protected reservation.
-- Review: `966-s3-fixA-r1-astra.md`, rated P1 against the settle path. This is the most severe deferred item: s3b closes it before the poller is relied on for protected agents.
-- s3b fix: refuse any status other than exact `success` or `reverted` (and a bigint block) before any transition.
+- Was: `classifyReceiptLifecycle` mapped every status that is not `success` to `transaction.execution_reverted`, so a malformed status would finalize as reverted and, with the core settle change, settle a held protected reservation.
+- Review: `966-s3-fixA-r1-astra.md`, rated P1 against the settle path.
+- Closed in core by carrying the s3b fix forward: the poller refuses any status other than exact `success` or `reverted` (and a bigint block) before any transition, and the malformed-status matrix in `transaction-outcome-reconciliation.test.ts` covers both protected and plain rows. Bounded operator escalation for persistently malformed receipts stays in s3b.
 
 ### s3b-4 Webhook writer order
 
