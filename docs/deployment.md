@@ -63,7 +63,7 @@ PLATFORM_KEY="$(grep '^STEWARD_PLATFORM_KEYS=' .env | cut -d= -f2 | cut -d, -f1)
 curl -sS -X POST http://127.0.0.1:3200/platform/tenants \
   -H "Content-Type: application/json" \
   -H "X-Steward-Platform-Key: $PLATFORM_KEY" \
-  -d '{"id":"default","name":"Default Tenant"}'
+  -d '{"id":"acme","name":"Acme"}'
 ```
 
 The response includes the tenant API key once. Store it; the raw key is not retrievable later.
@@ -136,7 +136,7 @@ Steward is self-hosted. Run your own instance with the Docker and Compose steps 
 ### Automated Railway deploys via GitHub Actions (optional)
 
 The repo ships reference deploy workflows (`deploy-staging.yml`, `deploy-railway.yml`)
-but **bakes no deployment target into source** — Steward is sovereign and
+but **bakes no deployment target into source**. Steward is sovereign and
 self-hostable, so every instance points the workflows at its **own** Railway via
 repo configuration. To use them on your own fork/instance, set these GitHub repo
 **variables** (Settings → Secrets and variables → Actions → Variables) and the
@@ -231,8 +231,8 @@ Steward backup.
 | `SKIP_MIGRATIONS` | Disable API startup migrations | false | Required as `true` or `1` for production Postgres after the release gate completes. |
 | `STEWARD_MONERO_WALLET_RPC_URL` | monero-wallet-rpc sidecar endpoint | none | Empty disables Monero: every Monero endpoint fails closed with 503. In Compose use `http://monero-wallet-rpc:18083/json_rpc`. |
 | `MONERO_WALLET_RPC_PASSWORD` | Password for the sidecar's `--rpc-login` (username `steward`) | none | Required when the `monero` Compose profile is enabled; Compose mounts it into the sidecar as a secret and derives `STEWARD_MONERO_WALLET_RPC_LOGIN` from it. |
-| `STEWARD_MONERO_DAEMON_URL` | Explicit Monero daemon URL used for chain height at wallet creation | — (required when Monero is enabled) | Use HTTPS for remote daemons. Prefer a daemon you operate; a third-party node can correlate your IP with wallet activity. |
-| `MONERO_DAEMON_ADDRESS` | Explicit daemon `host:port` the sidecar syncs wallets against | — (required when Monero is enabled) | Keep consistent with `STEWARD_MONERO_DAEMON_URL`. Prefer a daemon you operate or an appropriately protected private-network endpoint. |
+| `STEWARD_MONERO_DAEMON_URL` | Explicit Monero daemon URL used for chain height at wallet creation | none (required when Monero is enabled) | Use HTTPS for remote daemons. Prefer a daemon you operate; a third-party node can correlate your IP with wallet activity. |
+| `MONERO_DAEMON_ADDRESS` | Explicit daemon `host:port` the sidecar syncs wallets against | none (required when Monero is enabled) | Keep consistent with `STEWARD_MONERO_DAEMON_URL`. Prefer a daemon you operate or an appropriately protected private-network endpoint. |
 | `STEWARD_MONERO_NETWORK` | Monero network of the sidecar | `mainnet` | `mainnet` or `stagenet`; must match the sidecar's flags (add `--stagenet` there for stagenet). |
 | `STEWARD_MAX_MONERO_FEE_PICONERO` | Fee ceiling for Monero transfers | `100000000000` (0.1 XMR) | Transfers whose network fee exceeds this are rejected before relay. |
 
@@ -242,7 +242,7 @@ Monero runs as an opt-in Compose profile: the official `monero-wallet-rpc`
 (wallet2) container connects to an explicitly configured daemon with
 `--untrusted-daemon`, so there is no local `monerod` and no blockchain
 storage. The vault generates keys in-process, stores them AAD-encrypted in
-Postgres (canonical), and rehydrates sidecar wallet files on demand — new
+Postgres (canonical), and rehydrates sidecar wallet files on demand. New
 wallets record the chain height as their restore height, so wallet scanning
 stays incremental. USD-denominated policy rules fail closed for Monero (no
 XMR price source); use piconero-denominated limits. Enable with:

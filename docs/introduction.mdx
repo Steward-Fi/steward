@@ -1,90 +1,90 @@
 ---
 title: "What is Steward?"
-description: "An open-source, self-hostable governed credential proxy and policy and approval layer for configured agent provider actions and wallets."
+description: "Delegated authority with receipts. Open source, self-hosted, vendor neutral."
 ---
 
-Steward is an open-source, self-hostable governed credential proxy and policy and approval layer for agent provider actions and wallets. It ships scoped grants, exact-request approval, policy-bound execution authorization on the primary EVM sign path, and signed audit evidence verifiable offline.
+Steward sits between agents and the keys and credentials they act with. It decides who may act for whom, within what limits, and with whose approval, and it keeps a record that can be checked later.
 
-Steward runs in your infrastructure. Configured provider calls can receive credentials at the proxy without returning those credentials to the supported agent caller. Governed wallet routes evaluate policy and approval before signing. The primary EVM transaction sign path adds a signed, short-lived, payload-bound, single-use authorization immediately before raw signing.
+You run it. You hold the root secrets and choose your own database, identity provider, custodian, and mail relay. Its guarantees are meant to be checkable instead of promised: protocol models replayed against the real code in CI, and signed records that verify offline.
 
-Steward also maintains a tenant-scoped HMAC audit chain and exports Ed25519-signed evidence bundles. Verify a bundle offline with `scripts/verify-evidence-bundle.mjs <bundle.json>`. The script checks the signature against the public key carried in the bundle. Separately compare that key with an out-of-band trusted Steward signing key or fingerprint. Optional RFC 3161 anchoring can add an auditor-verifiable third-party time bound. Verification detects changes relative to those trust roots; it does not make the system operator-proof.
-
-<CardGroup cols={2}>
-  <Card title="Wallet vault" icon="vault" href="/concepts/wallet-vault">
-    Encrypted wallet-key storage and signing primitives for supported EVM and Solana routes. Policy enforcement is provided by governed execution paths, not by every vault primitive.
-  </Card>
-  <Card title="Secret vault" icon="key" href="/concepts/secret-vault">
-    Encrypted credential storage for configured proxy routes. The proxy injects credentials server-side instead of returning them to the supported agent caller.
-  </Card>
-  <Card title="Policy engine" icon="shield-check" href="/concepts/policy-engine">
-    Declarative policy decisions for supported wallet routes and named provider capabilities, including argument and rate constraints.
-  </Card>
-  <Card title="API proxy" icon="shuffle" href="/concepts/proxy-gateway">
-    Configured provider calls flow through strict route matching, server-side credential injection, and audit events.
-  </Card>
-</CardGroup>
+Read the [thesis](/THESIS) for who Steward is for, why self-hosting and vendor neutrality are the point, and what Steward will not be.
 
 ## The problem
 
-Agent processes are often given standing provider credentials and wallet keys through environment variables:
+Agent processes are often given standing credentials and wallet keys through environment variables:
 
 ```bash
 OPENAI_API_KEY=sk-proj-abc123...
-ANTHROPIC_API_KEY=sk-ant-def456...
 EVM_PRIVATE_KEY=0xdeadbeef...
-DATABASE_URL=postgres://user:pass@host/db
 ```
 
-Code running in that process may be able to read and misuse those credentials. Rotation also requires updating every process that received the secret.
+Any code in that process can read and misuse them. Nothing records who granted them, what they were allowed to do, or who approved an action. Hosted wallet and auth products solve part of this by holding the keys for you, which moves the trust to a vendor.
 
 ## The Steward model
 
-A supported agent integration can receive a Steward URL and scoped token instead:
+A supported agent integration receives a Steward URL and a scoped token instead:
 
 ```bash
 STEWARD_PROXY_URL=http://steward-proxy:8080
 STEWARD_AGENT_TOKEN=stwd_jwt_...
 ```
 
-Configured provider calls and wallet actions then enter Steward through authenticated routes. Depending on the route, Steward checks grants, evaluates policy, requests exact-action approval, signs or injects a credential, and records evidence.
+Every request then answers one question at the boundary where the secret is used:
+
+> May this principal perform this exact action, against this scoped resource, using this credential or wallet, under the applicable policy and approval, right now?
+
+<CardGroup cols={2}>
+  <Card title="Delegate" icon="key">
+    Scoped, time-boxed, revocable grants of authority over specific resources.
+  </Card>
+  <Card title="Limit" icon="shield-check" href="/concepts/policy-engine">
+    Operations, amounts, rates, time windows, hosts, chains. An empty policy set is a deny.
+  </Card>
+  <Card title="Approve" icon="user-check">
+    Where policy requires it, the right humans approve the exact request, not a reusable permission.
+  </Card>
+  <Card title="Prove" icon="file-signature" href="/concepts/audit-logging">
+    A tamper-evident audit chain and signed records you can verify offline.
+  </Card>
+</CardGroup>
 
 <Warning>
-  Coverage is route-specific. Steward does not govern arbitrary agent network egress, every wallet operation, or every action in the product. The shipped execution authorization boundary applies to the primary EVM transaction sign path and compatible approval replay.
+  Coverage is per route. Steward does not govern arbitrary agent network egress or every action in the product. A path is governed only if it is enrolled, tested, and listed in `packages/shared/src/security-surface.ts`.
 </Warning>
 
-## Current capabilities
+## What is shipped today
 
-- **Scoped provider grants:** named capabilities support per-agent grants, expiry, revocation, strict host, path, and method matching, argument constraints, and rate constraints.
-- **Exact-request approval:** wallet workflows and provider capabilities can hold a consequential request for human approval and resume the approved request.
-- **Primary EVM execution authorization:** the primary EVM transaction sign path requires a signed, short-lived, payload-bound, backend-bound, single-use authorization before raw signing.
-- **Credential proxy:** configured provider requests receive credentials server-side without returning them to the supported agent caller.
-- **Audit evidence:** HMAC chaining, Ed25519 checkpoints, bundle export, and offline verification, with a separate out-of-band check of the bundled public key.
-- **Self-hosting:** Docker with PostgreSQL and Redis, or embedded PGLite for local and desktop use.
-- **Custody choices:** local encrypted storage, AWS KMS envelope wrapping, a PKCS#11 wrapping adapter, a versioned external-custody interface, and an EVM-only AWS KMS asymmetric signing reference provider. Steward does not claim MPC or threshold signing.
+- **Credential proxy:** configured provider calls get credentials injected server-side. The agent never receives them.
+- **Provider authority:** workspaces, provider accounts, role bindings, grants, budgets, and exact-request approval for provider actions.
+- **Wallet policy and approval:** policies are evaluated before signing, and requests above a threshold wait for approval.
+- **Execution authorization:** a signed, single-use authorization immediately before raw signing on the primary EVM transaction routes.
+- **Evidence:** HMAC audit chain, Ed25519-signed checkpoints and bundles, an offline verifier, and a receipt format with its own offline verifier.
+- **Authentication:** passkeys, TOTP, recovery codes, SIWE, OIDC, and SAML, with per-tenant sign-in policy.
+- **Custody choices:** local encryption, KMS envelope wrapping, and AWS KMS external signing where the key never enters Steward.
+- **Self-hosting:** embedded PGLite for local use, and Docker with PostgreSQL forced row-level security and Redis.
 
-## Direction
+The full status, including what is in progress and planned, is in the [thesis](/THESIS). The [README](https://github.com/Steward-Fi/steward#status) has the same table.
 
-Steward's direction is an open authority plane across explicitly supported agent execution surfaces. "Authority plane" is shorthand for that direction, not a claim of universal enforcement today.
+## Trust limits
 
-## Quick links
+- Local and KMS envelope custody modes hold the plaintext key in process memory at sign time. Only external custody keeps it out.
+- Evidence is tamper-evident once the bundled public key is matched to a key you trust. It is not operator-proof when the operator holds every key.
+- Email sign-in has one production delivery integration, and whoever delivers sign-in email can use it. Tenants can turn email sign-in off today. See [ADR-0005](https://github.com/Steward-Fi/steward/blob/develop/docs/adrs/0005-email-trust-and-passkey-native-auth.md).
+- The formal gate is red on `develop` while protocol models are reworked to match the code. See the [README](https://github.com/Steward-Fi/steward#what-is-checked-formally).
+
+## Next steps
 
 <CardGroup cols={2}>
   <Card title="Quickstart" icon="rocket" href="/quickstart">
-    Run Steward in your infrastructure and create a governed wallet flow.
+    Run Steward locally and create a governed agent wallet.
   </Card>
-  <Card title="Architecture" icon="sitemap" href="/concepts/architecture">
-    Understand the current execution boundaries.
+  <Card title="Self-hosting" icon="server" href="/SELF-HOSTING">
+    The short path, the configuration you need, and the known gaps.
   </Card>
-  <Card title="React components" icon="react" href="/sdk/react-components">
-    Add wallet, policy, and approval UI to your application.
+  <Card title="Trust model" icon="scale-balanced" href="/security/TRUST-MODEL">
+    Who you have to trust for what.
   </Card>
-  <Card title="Local mode" icon="computer" href="/guides/local-mode">
-    Run Steward locally with PGLite.
-  </Card>
-  <Card title="SDK reference" icon="code" href="/sdk/installation">
-    Install the TypeScript SDK.
-  </Card>
-  <Card title="API reference" icon="server" href="/api-reference/overview">
+  <Card title="API reference" icon="code" href="/api-reference/overview">
     Explore the self-hosted REST API.
   </Card>
 </CardGroup>
