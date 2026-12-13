@@ -4,7 +4,9 @@ import {
   currentTenantTransactionScope,
   deferUntilTenantTransactionsEnd,
   eq,
+  gt,
   inArray,
+  isNotNull,
   waitUntilRequestDatabaseTask,
   webhookConfigs,
   webhookDeliveries,
@@ -40,9 +42,12 @@ export { redactWebhookSecrets } from "./webhook-redaction";
 type WebhookDispatchSeam = (
   /** authorized-send: a test or replay send, after its authorization audit
    * and before its delivery row. fan-out: an event's deferred fan-out, before
-   * it reads the configs. outbox-event: one outbox event's rows are written. */
-  phase: "authorized-send" | "fan-out" | "outbox-event",
-  detail: { tenantId: string; eventType: string },
+   * it reads the configs. fan-out-recorded: one deferred delivery row has
+   * committed (`deliveryId` set). fan-out-send: a deferred send has renewed
+   * its claim or found it lost (`deliveryId` and `renewed` set), before any
+   * network I/O. outbox-event: one outbox event's rows are written. */
+  phase: "authorized-send" | "fan-out" | "fan-out-recorded" | "fan-out-send" | "outbox-event",
+  detail: { tenantId: string; eventType: string; deliveryId?: string; renewed?: boolean },
 ) => Promise<void>;
 let webhookDispatchSeamForTests: WebhookDispatchSeam | null = null;
 
@@ -559,10 +564,19 @@ async function dispatchConfiguredWebhooks(
  * 1. read the enabled configs again (plain read, no lock);
  * 2. per matching config, in id order: insert the processing delivery row
  *    (one config foreign key share, class 9) and commit it;
- * 3. after every row is committed: send, then settle each row by claim token
- *    (one delivery row lock);
+ * 3. after every row is committed, per row: renew the processing claim (one
+ *    delivery row lock, class 9), then send, then settle the row by claim
+ *    token (the same delivery row lock);
  * 4. a legacy plaintext config secret is sealed in place by a single
  *    compare-and-set statement in a unit of its own.
+ *
+ * Recording a later row can wait on its config for longer than an earlier
+ * row's lease. Meanwhile the retry worker may claim that expired row (a new
+ * token), then deliver it or terminalize it after its config was deleted.
+ * The renewal in step 3 is the ownership check before the external effect:
+ * it matches the exact id, the exact claim token, `processing`, an unexpired
+ * lease and a still attached config. If it changes no row the send is
+ * skipped and the row is left to its current owner.
  *
  * No unit holds one lock while requesting another, so none can be part of a
  * lock cycle. The transaction owner awaits steps 1 and 2 only; the sends are
@@ -591,9 +605,20 @@ async function dispatchConfiguredWebhooksAfterCommit(
   for (const config of configs) {
     if (!configReceivesEvent(config.events, configuredType, pluginEventType)) continue;
     try {
-      recorded.push(
-        await recordConfiguredDelivery(event, targetOf(config), webhookAuthority, unit, true),
+      const delivery = await recordConfiguredDelivery(
+        event,
+        targetOf(config),
+        webhookAuthority,
+        unit,
+        true,
+        { renewClaimBeforeSend: true },
       );
+      recorded.push(delivery);
+      await webhookDispatchSeamForTests?.("fan-out-recorded", {
+        tenantId: event.tenantId,
+        eventType: event.type,
+        deliveryId: delivery.deliveryId,
+      });
     } catch (error) {
       // One endpoint (an unusable secret, a config deleted in the meantime)
       // must not block the others.
@@ -637,8 +662,18 @@ async function dispatchConfiguredWebhook(
 }
 
 interface RecordedDelivery {
+  deliveryId: string;
   /** Validate the destination, send, and settle the row by claim token. */
   send(): Promise<typeof webhookDeliveries.$inferSelect>;
+}
+
+interface RecordOptions {
+  /**
+   * Renew the processing claim in a unit of its own before any network I/O,
+   * and skip the send when the claim is no longer this sender's. Required
+   * whenever the send can start after the lease the row was written with.
+   */
+  renewClaimBeforeSend?: boolean;
 }
 
 async function recordConfiguredDelivery(
@@ -647,6 +682,7 @@ async function recordConfiguredDelivery(
   webhookAuthority: WebhookRuntimeAuthority,
   unit: DeliveryUnit,
   upgradeLegacySecret: boolean,
+  options: RecordOptions = {},
 ): Promise<RecordedDelivery> {
   const signingSecret = decryptWebhookSecret(config.secret);
   // Delivery rows snapshot only ciphertext. A plaintext compatibility row is
@@ -714,7 +750,7 @@ async function recordConfiguredDelivery(
     const [existing] = await unit(() =>
       db.select().from(webhookDeliveries).where(eq(webhookDeliveries.id, deliveryId)).limit(1),
     );
-    if (existing) return { send: async () => existing };
+    if (existing) return { deliveryId, send: async () => existing };
     throw new Error("Failed to create webhook delivery record");
   }
 
@@ -745,8 +781,47 @@ async function recordConfiguredDelivery(
     return settled ?? (await currentDelivery());
   };
 
+  const visibilityMs = config.visibilityTimeoutMs ?? INLINE_DELIVERY_VISIBILITY_TIMEOUT_MS;
+  /**
+   * One short unit on the delivery row only (class 9; no config, transaction
+   * or audit lock). A worker that claimed the expired row has rotated the
+   * token; one that terminalized it has left `processing`; a deleted config
+   * has detached it. In each case no row matches and the sender must not
+   * start the external effect.
+   */
+  const renewClaim = async (): Promise<boolean> => {
+    const now = new Date();
+    const [renewed] = await unit(() =>
+      db
+        .update(webhookDeliveries)
+        .set({ nextRetryAt: new Date(now.getTime() + visibilityMs) })
+        .where(
+          and(
+            eq(webhookDeliveries.id, delivery.id),
+            eq(webhookDeliveries.claimToken, claimToken),
+            eq(webhookDeliveries.status, "processing"),
+            gt(webhookDeliveries.nextRetryAt, now),
+            isNotNull(webhookDeliveries.webhookConfigId),
+          ),
+        )
+        .returning({ id: webhookDeliveries.id }),
+    );
+    return renewed !== undefined;
+  };
+
   return {
+    deliveryId: delivery.id,
     async send() {
+      if (options.renewClaimBeforeSend) {
+        const renewed = await renewClaim();
+        await webhookDispatchSeamForTests?.("fan-out-send", {
+          tenantId: event.tenantId,
+          eventType: event.type,
+          deliveryId: delivery.id,
+          renewed,
+        });
+        if (!renewed) return currentDelivery();
+      }
       // SEC-017: re-validate the destination at delivery time with FRESH DNS
       // answers: registration-time validation cannot see DNS rebinding (public A
       // record at config time, private at fetch time). Fail closed: no fetch.
