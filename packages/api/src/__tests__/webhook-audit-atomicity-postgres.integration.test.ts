@@ -223,6 +223,57 @@ realPostgres("webhook mutation audit atomicity (mounted Postgres)", () => {
     throw new Error("unreachable tenant-audit wait");
   }
 
+  // Update and delete take the config row (lock class 9) before the tenant
+  // audit chain (class 10). A second writer of the same config therefore
+  // queues on the config ROW, and must hold no chain lock while it waits.
+  async function waitForConfigRowBlockedBy(applicationName: string, blockerPid: number) {
+    for (let attempt = 0; attempt < 600; attempt++) {
+      const [row] = await admin.client<
+        { pid: number; blockers: number[]; waits_on_row: boolean; holds_tenant_audit: boolean }[]
+      >`
+        select
+          activity.pid::int as pid,
+          pg_blocking_pids(activity.pid)::int[] as blockers,
+          exists (
+            select 1
+            from pg_locks waiting
+            where waiting.pid = activity.pid
+              and waiting.locktype in ('transactionid', 'tuple')
+              and waiting.granted = false
+          ) as waits_on_row,
+          exists (
+            select 1
+            from pg_locks held
+            where held.pid = activity.pid
+              and held.locktype = 'advisory'
+              and held.classid::bigint =
+                ((hashtextextended(${`steward_audit_${tenantId}`}, 0) >> 32) & 4294967295)
+              and held.objid::bigint =
+                (hashtextextended(${`steward_audit_${tenantId}`}, 0) & 4294967295)
+              and held.objsubid = 1
+          ) as holds_tenant_audit
+        from pg_stat_activity activity
+        where activity.datname = current_database()
+          and activity.application_name = ${applicationName}
+      `;
+      if (
+        row?.waits_on_row &&
+        !row.holds_tenant_audit &&
+        row.blockers.map(Number).includes(blockerPid) &&
+        row.pid !== blockerPid
+      ) {
+        return row.pid;
+      }
+      if (attempt === 599) {
+        throw new Error(
+          `expected ${applicationName} to wait on the config row held by backend ${blockerPid} with no tenant audit lock; observed ${JSON.stringify(row)}`,
+        );
+      }
+      await Bun.sleep(10);
+    }
+    throw new Error("unreachable config-row wait");
+  }
+
   async function installAuditGate(input: {
     requestId: string;
     action: string;
@@ -362,7 +413,7 @@ realPostgres("webhook mutation audit atomicity (mounted Postgres)", () => {
         { description: "winner" },
         winnerId,
       );
-      const winnerPid = await waitForTenantAuditBlockedBy(writerApplication(winnerId), failedPid);
+      const winnerPid = await waitForConfigRowBlockedBy(writerApplication(winnerId), failedPid);
       expect(new Set([lockerPid, failedPid, winnerPid]).size).toBe(3);
       await locker`select pg_advisory_unlock(${gateKey})`;
       locked = false;
@@ -402,7 +453,7 @@ realPostgres("webhook mutation audit atomicity (mounted Postgres)", () => {
       );
       const updatePid = await waitForGate(gateKey, lockerPid);
       const deletion = spawnWriter("DELETE", `/webhooks/${webhook.id}`, undefined, deleteId);
-      const deletePid = await waitForTenantAuditBlockedBy(writerApplication(deleteId), updatePid);
+      const deletePid = await waitForConfigRowBlockedBy(writerApplication(deleteId), updatePid);
       expect(new Set([lockerPid, updatePid, deletePid]).size).toBe(3);
       await locker`select pg_advisory_unlock(${gateKey})`;
       locked = false;
@@ -452,7 +503,7 @@ realPostgres("webhook mutation audit atomicity (mounted Postgres)", () => {
         { description: "must-not-resurrect" },
         updateId,
       );
-      const updatePid = await waitForTenantAuditBlockedBy(writerApplication(updateId), deletePid);
+      const updatePid = await waitForConfigRowBlockedBy(writerApplication(updateId), deletePid);
       expect(new Set([lockerPid, deletePid, updatePid]).size).toBe(3);
       await locker`select pg_advisory_unlock(${gateKey})`;
       locked = false;

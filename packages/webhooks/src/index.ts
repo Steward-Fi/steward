@@ -15,6 +15,8 @@ export {
   encryptWebhookSecret,
   isEncryptedWebhookSecret,
   resolveWebhookSecretAuthority,
+  WebhookSecretAuthenticationError,
+  WebhookSecretFormatError,
 } from "./secret-codec";
 export type {
   QueuedWebhookDelivery,

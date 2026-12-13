@@ -5,12 +5,19 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { tenantConfigs as tenantConfigsTable } from "@stwd/db";
+import {
+  LockClass,
+  noteRowLock,
+  rowLockKey,
+  tenantConfigs as tenantConfigsTable,
+  tenants,
+  withOrderedAuditedTransaction,
+} from "@stwd/db";
 import { redactedThrownDiagnostics, type TenantAuthAbuseConfig } from "@stwd/shared";
 import { currentWebhookRuntimeAuthority, encryptWebhookSecret } from "@stwd/webhooks";
 import { and, count, desc, eq, or, type SQL, sql } from "drizzle-orm";
 import { Hono } from "hono";
-import { withTenantAuditedTransaction, writeAuditEvent } from "../services/audit";
+import { writeAuditEvent } from "../services/audit";
 import {
   type ApiResponse,
   type AppVariables,
@@ -34,6 +41,12 @@ import {
 import { validateWebhookUrlResolved } from "../services/webhook-url";
 
 export const webhookRoutes = new Hono<{ Variables: AppVariables }>();
+
+let retryLockedHookForTests: (() => Promise<void>) | null = null;
+export function __setRetryLockedHookForTests(hook: typeof retryLockedHookForTests): void {
+  if (hook && process.env.NODE_ENV !== "test") throw new Error("Test hook unavailable");
+  retryLockedHookForTests = hook;
+}
 
 webhookRoutes.use("*", async (c, next) => {
   setNoStoreHeaders(c);
@@ -385,8 +398,38 @@ webhookRoutes.post("/", async (c) => {
   const rawSecret = generateSecret();
   let webhook: typeof webhookConfigs.$inferSelect;
   try {
-    webhook = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    // Canonical order (docs/design/966-s2-lock-inventory.md, webhook section):
+    // the tenant parent key share the config INSERT needs (class 3) is taken
+    // first, then the audit chain (class 10) at the authorization append. The
+    // chain serializes every writer of this tenant's (tenant, url) index
+    // entries, so the count and URL checks below run under it and the INSERT
+    // waits on nothing. A refused check throws and the unit, including the
+    // authorization event, rolls back.
+    webhook = await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
+      noteRowLock(tx, LockClass.tenantParent, rowLockKey.tenantParent(tenantId), tenantId);
+      const [parent] = await tx
+        .select({ id: tenants.id })
+        .from(tenants)
+        .where(eq(tenants.id, tenantId))
+        .for("key share");
+      if (!parent) throw new WebhookConfigError("Tenant not found", 404);
+
+      await appendRequiredAudit(
+        webhookAuditEvent(c, {
+          action: "webhook.create.authorized",
+          resourceType: "webhook",
+          resourceId: null,
+          metadata: {
+            url: body.url,
+            events: body.events || [...VALID_EVENTS],
+            enabled: true,
+            maxRetries: body.maxRetries ?? 5,
+            retryBackoffMs: body.retryBackoffMs ?? 60000,
+          },
+        }),
+      );
+
       const [{ count: existingCount } = { count: 0 }] = await tx
         .select({ count: count() })
         .from(webhookConfigs)
@@ -405,21 +448,6 @@ webhookRoutes.post("/", async (c) => {
       if (existingUrl) {
         throw new WebhookConfigError("Webhook URL already registered", 409);
       }
-
-      await appendRequiredAudit(
-        webhookAuditEvent(c, {
-          action: "webhook.create.authorized",
-          resourceType: "webhook",
-          resourceId: null,
-          metadata: {
-            url: body.url,
-            events: body.events || [...VALID_EVENTS],
-            enabled: true,
-            maxRetries: body.maxRetries ?? 5,
-            retryBackoffMs: body.retryBackoffMs ?? 60000,
-          },
-        }),
-      );
 
       const [created] = await tx
         .insert(webhookConfigs)
@@ -558,13 +586,24 @@ webhookRoutes.put("/:id", async (c) => {
   if (body.retryBackoffMs !== undefined) updates.retryBackoffMs = body.retryBackoffMs;
   let updated: typeof webhookConfigs.$inferSelect;
   try {
-    updated = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    // Config row (class 9) before the audit chain (class 10). The row lock is
+    // taken here at the full strength the UPDATE below needs, so the UPDATE
+    // never upgrades it after the chain is held:
+    // - `url` belongs to the unique (tenant_id, url) index. PostgreSQL treats
+    //   every column of a unique index as a key column, so changing it needs
+    //   the FOR UPDATE row lock, which conflicts with the foreign key share
+    //   of a delivery INSERT.
+    // - every other column needs only FOR NO KEY UPDATE, which is compatible
+    //   with that key share: such an update never waits for, or blocks, a
+    //   transaction that is recording a delivery for this webhook.
+    updated = await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
+      noteRowLock(tx, LockClass.childRows);
       const [current] = await tx
         .select()
         .from(webhookConfigs)
         .where(and(eq(webhookConfigs.id, webhookId), eq(webhookConfigs.tenantId, tenantId)))
-        .for("update");
+        .for(body.url !== undefined ? "update" : "no key update");
 
       if (!current) {
         throw new WebhookConfigError("Webhook not found", 404);
@@ -589,6 +628,20 @@ webhookRoutes.put("/:id", async (c) => {
           metadata: { before: redactWebhookSecret(current), updates: committedUpdates },
         }),
       );
+
+      if (body.url !== undefined) {
+        // Decide URL uniqueness again under the chain. Every writer of this
+        // tenant's (tenant, url) index entries holds the chain while it
+        // writes them, so this read is final and the UPDATE below cannot
+        // raise the unique violation. A conflict rolls the unit back.
+        const [takenUrl] = await tx
+          .select({ id: webhookConfigs.id })
+          .from(webhookConfigs)
+          .where(and(eq(webhookConfigs.tenantId, tenantId), eq(webhookConfigs.url, body.url)));
+        if (takenUrl && takenUrl.id !== webhookId) {
+          throw new WebhookConfigError("Webhook URL already registered", 409);
+        }
+      }
 
       const [next] = await tx
         .update(webhookConfigs)
@@ -632,8 +685,10 @@ webhookRoutes.delete("/:id", async (c) => {
   const webhookId = c.req.param("id");
 
   try {
-    await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    // Config row (class 9) before the audit chain (class 10); see update.
+    await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
+      noteRowLock(tx, LockClass.childRows);
       const [existing] = await tx
         .select()
         .from(webhookConfigs)
@@ -686,10 +741,16 @@ webhookRoutes.post("/:id/test", async (c) => {
   const tenantId = c.get("tenantId");
   const webhookId = c.req.param("id");
 
+  // Config row key share (class 9) before the authorization audit (class 10).
+  // This is the same lock the delivery INSERT's foreign key takes, so after
+  // the audit this request waits on no config lock, and the config cannot be
+  // deleted or re-keyed between the authorization and the delivery.
+  noteRowLock(db, LockClass.childRows);
   const [webhook] = await db
     .select()
     .from(webhookConfigs)
-    .where(and(eq(webhookConfigs.id, webhookId), eq(webhookConfigs.tenantId, tenantId)));
+    .where(and(eq(webhookConfigs.id, webhookId), eq(webhookConfigs.tenantId, tenantId)))
+    .for("key share");
   if (!webhook) {
     return c.json<ApiResponse>({ ok: false, error: "Webhook not found" }, 404);
   }
@@ -878,6 +939,10 @@ webhookRoutes.post("/deliveries/:id/replay", async (c) => {
     );
   }
 
+  // Config row key share (class 9) before the authorization audit (class
+  // 10); see the test endpoint. The delivery above is a plain read: only the
+  // config is locked, and a config deleted since that read is not found here.
+  noteRowLock(db, LockClass.childRows);
   const [activeWebhook] = await db
     .select({
       id: webhookConfigs.id,
@@ -895,7 +960,8 @@ webhookRoutes.post("/deliveries/:id/replay", async (c) => {
         eq(webhookConfigs.id, delivery.webhookConfigId),
         eq(webhookConfigs.enabled, true),
       ),
-    );
+    )
+    .for("key share");
   if (!activeWebhook) {
     return c.json<ApiResponse>(
       {
@@ -998,8 +1064,36 @@ webhookRoutes.post("/deliveries/:id/retry", async (c) => {
 
   let updated: typeof webhookDeliveries.$inferSelect;
   try {
-    updated = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    // Class 9 rows, config before delivery, then the audit chain (class 10).
+    // Config deletion locks the config and then (ON DELETE SET NULL) its
+    // deliveries, so locking the delivery first could close a cycle with it.
+    updated = await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
+      noteRowLock(tx, LockClass.childRows);
+      const [observed] = await tx
+        .select({ webhookConfigId: webhookDeliveries.webhookConfigId })
+        .from(webhookDeliveries)
+        .where(and(eq(webhookDeliveries.id, deliveryId), eq(webhookDeliveries.tenantId, tenantId)));
+      if (!observed) throw new WebhookConfigError("Delivery not found", 404);
+      if (!observed.webhookConfigId) {
+        throw new WebhookConfigError(
+          "Delivery cannot be retried because its original webhook is unknown",
+          409,
+        );
+      }
+
+      const [activeWebhook] = await tx
+        .select({ id: webhookConfigs.id, url: webhookConfigs.url, events: webhookConfigs.events })
+        .from(webhookConfigs)
+        .where(
+          and(
+            eq(webhookConfigs.tenantId, tenantId),
+            eq(webhookConfigs.id, observed.webhookConfigId),
+            eq(webhookConfigs.enabled, true),
+          ),
+        )
+        .for("share");
+
       const [delivery] = await tx
         .select()
         .from(webhookDeliveries)
@@ -1028,19 +1122,7 @@ webhookRoutes.post("/deliveries/:id/retry", async (c) => {
           409,
         );
       }
-
-      const [activeWebhook] = await tx
-        .select({ id: webhookConfigs.id, url: webhookConfigs.url, events: webhookConfigs.events })
-        .from(webhookConfigs)
-        .where(
-          and(
-            eq(webhookConfigs.tenantId, tenantId),
-            eq(webhookConfigs.id, delivery.webhookConfigId),
-            eq(webhookConfigs.enabled, true),
-          ),
-        )
-        .for("share");
-      if (!activeWebhook) {
+      if (!activeWebhook || delivery.webhookConfigId !== activeWebhook.id) {
         throw new WebhookConfigError(
           "Delivery cannot be retried because the webhook is disabled or deleted",
           409,
@@ -1059,6 +1141,7 @@ webhookRoutes.post("/deliveries/:id/retry", async (c) => {
         );
       }
 
+      await retryLockedHookForTests?.();
       await appendRequiredAudit(
         webhookAuditEvent(c, {
           action: "webhook_delivery.retry.authorized",

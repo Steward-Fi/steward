@@ -1,5 +1,7 @@
+// drift_reviewed_s3b_poller: last covered poller or tenant-context change: slice 3b total: per-row units, outbox before audit, monotonic cursor, deferred tenant-context side effects; status/hash CAS, live JSONB merge, hash binding, depth and promote unchanged (DRIFT.md slice 3b poller section)
 // covered_files: packages/api/src/services/vault-accounting-effects.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts, packages/vault/src/local-evm-broadcast.ts, packages/api/src/services/transaction-receipt-poller.ts, packages/redis/src/spend-tracker.ts, packages/redis/src/aggregation-tracker.ts, packages/api/src/middleware/redis-enforcement.ts, packages/api/src/middleware/redis.ts, packages/api/src/services/context.ts, packages/api/src/services/tenant-job.ts, packages/api/src/services/execution-authorization.ts, packages/api/src/app.ts, packages/db/src/client.ts, packages/db/src/tenant-rls-context.ts
 // last_checked_sha: b182a534
+// drift_reviewed: s3b routes/vault.ts typed WebhookConfigBusyError import + busy return in the Solana-only completeSolanaRecoveryEffects; non-Solana /sign, accounting, /lifecycle and /replace paths unchanged (slice 3b review)
 //
 // Protocol: non-Solana spend recovery for ONE direct EVM `/sign` broadcast row
 // (local EVM signer, no venue), as the code at last_checked_sha implements it

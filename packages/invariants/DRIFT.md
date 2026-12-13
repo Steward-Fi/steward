@@ -1297,3 +1297,120 @@ exercise this spec.
 CI must run `bun scripts/check-formal-vacuity.ts --pr-range "${BASE_SHA}..${MERGE_SHA}"`
 with full history. The full audit alone does not replace this pre-merge check;
 a shallow checkout cannot certify the PR range.
+
+## Slice 3b covered drift on b182a534 (no re-pin)
+
+`onchain_protected_signer`, `policy_approval_lifecycle`, `spend_recovery` and
+`spend_recovery_planned` keep `last_checked_sha: b182a534`. All four cover
+`packages/api/src/routes/vault.ts`, which slice 3b changes in one commit, the
+one that makes busy Solana recovery webhook claims retryable. That same commit
+adds a `drift_reviewed` header line to all four specs, so the PR guard and the
+full audit see the claim made where the change is.
+
+Changed covered lines (`routes/vault.ts` relative to `b182a534`):
+
+- the `../services/webhook-dispatch` import also takes
+  `WebhookConfigBusyError` (about line 171);
+- `completeSolanaRecoveryEffects`, in its catch block, after the existing
+  guarded release of the Solana recovery token: `if (error instanceof
+  WebhookConfigBusyError) return false;` (about line 12299).
+
+Signer and policy models: the change is limited to the Solana post-sign
+recovery effects path. It runs after signing, does not touch the EVM quorum
+vote, claim, permit handoff, consumption, finalization or the `genericWrite`
+refusal on a consumed claim, and it grants no new authority to sign. The
+claim token is released before the return, and the caller maps `false` to the
+existing retryable 409. It does not touch digest binding, current-policy
+evaluation or single-use execution. All other covered files of these two
+specs are byte-identical to `b182a534`, including `protected-claim-owned.ts`,
+`protected-claim-core.ts` and the policy engine.
+
+Spend models: `completeSolanaRecoveryEffects` is reached only through
+`tryCompleteSolanaRecoveryEffects` on the Solana native execution branch
+(`solanaNativeExecutionToken`) and from `/reconcile-solana`. The modeled
+non-Solana `/sign` row takes the `completeNonSolanaAccountingEffects` branch
+of the same `if`, and neither `/lifecycle`, `/replace` nor
+`vault-accounting-effects.ts` reaches the changed lines. Solana producers are
+out of scope for both spend specs. The typed import adds no behavior.
+
+Both spend specs also cover `services/transaction-receipt-poller.ts` and
+`spend_recovery` covers `db/tenant-rls-context.ts`; slice 3b changes those in
+other commits. That drift is recorded in "Slice 3b poller and tenant-context
+drift for the spend models" below.
+
+Evidence: slice 3b review round 1 found the covered paths of the signer and
+policy specs differ only at those two `routes/vault.ts` sites, and review
+round 2 found all of them unchanged by its delta. `check:quint`,
+`REPLAY_MUTANT=0` parity and `REPLAY_MUTANT=1` (all mutants killed) pass on
+this code.
+
+## Slice 3b poller and tenant-context drift for the spend models
+
+`spend_recovery` and `spend_recovery_planned` cover
+`services/transaction-receipt-poller.ts`, and `spend_recovery` also covers
+`db/tenant-rls-context.ts`. Slice 3b changes both. Every commit that does
+also updates a `drift_reviewed_s3b_poller` header line in the affected spend
+specs. `last_checked_sha` stays `b182a534`.
+
+What changed in the poller: the batch runs as one short selection and cursor
+unit (`SKIP LOCKED`, id tie-breaker, a cursor that never moves backwards),
+then one short audited unit per row with the RPC outside any transaction.
+Each row unit writes the guarded row first, then the webhook delivery intent
+(class 9), then the audit (class 10). Still-pending reminders are decided on
+the locked live row. Unusable webhook secrets are skipped and configs are
+never rewritten. Outbox and escalation payloads bind `receiptHash` to the
+row hash.
+
+What did not change, and what the model replays: the per-write status/hash
+CAS in `transitionPolledRow`, the live JSONB merge of `lifecyclePolling`, the
+held-to-settled reservation flip, exact-hash receipt binding, the depth check
+and the promotion of shallow `outcome_unknown` rows. `spend_recovery` models
+each poller write as one committed step on `row`, which the per-row units now
+match more closely than the old single batch transaction did.
+
+One observable difference: when `/replace` wins the race, the old batch
+counted the lost CAS as `confirmed` or `reverted` in its summary. The per-row
+poller reports it as `skipped`, because the guarded UPDATE matched no row and
+nothing was finalized. A row unit that throws is also counted as `skipped`,
+so the summary alone is not evidence of a lost CAS. The replay adapter's
+`racedPoll` therefore observes the poller's existing test seam for the
+replayed row and reports `poll_cas_lost` only when the batch checked one row
+and skipped it, the row unit reached `transition-audited` (it ran to
+completion) and no `row-failed` was reported. A failed unit is reported as
+`racedPoll:row-failed` and diverges from the model. The replacement now
+commits after the selection and cursor unit has committed and before the
+per-row transition unit, at the receipt client's head read. The new mutant
+`spend_unit_fail_as_cas_lost` makes the row unit throw after the replacement
+committed. It is killed by the verdict check: the model says `poll_cas_lost`,
+the code says `racedPoll:row-failed`. State parity still checks the row.
+
+`tenant-rls-context.ts` gains `deferUntilTenantTransactionsEnd`. A task runs
+only after the outermost tenant unit of its async context ends, and is
+dropped if the registering unit rolls back. Transaction visibility is
+unchanged: the request is still one tenant RLS transaction with `getDb()`
+bound to it. The only user is the deferred webhook fan-out, which runs after
+commit and touches no `transactions` row.
+
+`REPLAY_MUTANT=0` parity holds for all adapters, including `spend_recovery`
+(160 traces), and `REPLAY_MUTANT=1` kills every mutant, including
+`spend_unit_fail_as_cas_lost`.
+
+## Slice 3b deferred send ownership (no re-pin)
+
+After slice 3b review round 1, the deferred webhook fan-out renews its exact
+processing claim before each send and skips the send when the retry worker
+owns or has finished the row (`services/webhook-dispatch.ts`). Neither that
+file nor `packages/webhooks` is a `covered_files` entry of any spec. The
+receipt poller comment now states its per-unit lock order. The poller is
+covered by `spend_recovery` and `spend_recovery_planned`, and that
+comment-only change is reviewed in both spend headers (see the poller drift
+section above). The `b182a534` pins on all four specs and the covered drift
+recorded above are unchanged. The restricted-role
+quorum-claim suite grows to 42 cases with the two lost-claim schedules.
+
+Slice 3b review round 2 found that the renewal read the time
+before its row-lock wait. It now locks the delivery row first, then judges
+expiry and sets the new lease from `clock_timestamp()`, and declines a lease
+without a safety margin on return. The file is still not covered by any
+spec, so the `b182a534` pins stand. The quorum-claim suite now has 43 cases,
+adding a renewal held behind a row lock past its lease.

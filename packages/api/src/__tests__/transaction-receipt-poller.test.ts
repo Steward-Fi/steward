@@ -35,17 +35,22 @@ describe("transaction receipt poller", () => {
     // guarded UPDATE re-checks the polled status and exact hash on the live row.
     expect(pollerSource).toContain('if (row.status !== "outcome_unknown") return null;');
     expect(pollerSource).toContain("eq(transactions.status, row.status)");
-    expect(pollerSource).toContain('action: "transaction.broadcast.reconciled"');
-    // Audited unit with the chain lock deferred until after the row lock.
+    expect(pollerSource).toContain('systemLifecycleAudit(row, "transaction.broadcast.reconciled"');
+    // Each row is its own ordered audited unit: row lock (class 8) noted
+    // first, then the deferred audit chain (class 10), released at commit.
+    expect(pollerSource).toContain("withOrderedAuditedTransaction(row.tenantId");
     expect(pollerSource).toContain(
-      "withTenantAuditedTransactionOnDb(getDb(), tenantId, fn, undefined, true)",
+      "noteRowLock(tx, LockClass.linkedTransaction, `transaction:${row.id}`)",
     );
+    // Selection never waits on a row and has a total order.
+    expect(pollerSource).toContain('.for("update", { of: transactions, skipLocked: true })');
+    expect(pollerSource).toContain("asc(transactions.id)");
     expect(pollerSource).not.toContain("sendRawTransaction");
     expect(pollerSource).not.toContain("writeContract");
   });
 
   it("rotates durable polling batches instead of pinning the oldest missing receipt", () => {
-    expect(pollerSource).toContain("receiptPolledAt: now");
+    expect(pollerSource).toContain("statement_timestamp()");
     expect(pollerSource).toContain("receiptPolledAt} ASC NULLS FIRST");
   });
 
@@ -85,10 +90,13 @@ describe("transaction receipt poller", () => {
   });
 
   it("emits transaction and user-operation lifecycle webhooks from automatic finalization", () => {
-    expect(pollerSource).toContain("dispatchTransactionLifecycleWebhook");
-    expect(pollerSource).toContain('"transaction.confirmed" ? "user_operation.completed"');
+    expect(pollerSource).toContain("lifecycleNotification(");
+    expect(pollerSource).toContain('"user_operation.completed"');
     expect(pollerSource).toContain('"user_operation.failed"');
-    expect(pollerSource).toContain("writeSystemLifecycleAudit");
+    expect(pollerSource).toContain("systemLifecycleAudit(");
+    // Notifications are emitted only after the row unit commits.
+    expect(pollerSource).toContain("await dispatchCommitted(options, notifications)");
+    expect(pollerSource).toContain("await persistLifecycleIntents(options, tx, terminal)");
   });
 
   it("starts and stops the scheduler from the long-lived API runtime", () => {

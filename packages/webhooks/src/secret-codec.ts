@@ -143,20 +143,85 @@ export function encryptWebhookSecret(secret: string): string {
   }
 }
 
+/**
+ * The stored envelope itself is unusable: it is not the JSON envelope this
+ * codec writes, or one of its fields is not well-formed hexadecimal of the
+ * expected size. Raised before any key derivation.
+ */
+export class WebhookSecretFormatError extends Error {
+  constructor(reason: string) {
+    super(`Webhook secret envelope is malformed: ${reason}`);
+    this.name = "WebhookSecretFormatError";
+  }
+}
+
+/**
+ * The envelope is well formed but fails authenticated decryption under the
+ * resolved key and salt. Either the record was written under a different
+ * key or salt, or it was altered. Raised only by the GCM tag check.
+ */
+export class WebhookSecretAuthenticationError extends Error {
+  constructor() {
+    super("Webhook secret envelope failed authenticated decryption");
+    this.name = "WebhookSecretAuthenticationError";
+  }
+}
+
+function envelopeHex(value: unknown, field: string, bytes?: number): Buffer {
+  if (
+    typeof value !== "string" ||
+    value.length % 2 !== 0 ||
+    !/^[0-9a-fA-F]*$/.test(value) ||
+    (bytes !== undefined && value.length !== bytes * 2)
+  ) {
+    throw new WebhookSecretFormatError(`${field} is not valid`);
+  }
+  return Buffer.from(value, "hex");
+}
+
+function parseEnvelope(secret: string) {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(secret.slice(PREFIX.length));
+  } catch {
+    throw new WebhookSecretFormatError("not JSON");
+  }
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    throw new WebhookSecretFormatError("not an object");
+  }
+  const fields = payload as Partial<Record<keyof EncryptedWebhookSecret, unknown>>;
+  return {
+    ciphertext: envelopeHex(fields.ciphertext, "ciphertext"),
+    iv: envelopeHex(fields.iv, "iv", 16),
+    tag: envelopeHex(fields.tag, "tag", 16),
+    salt: envelopeHex(fields.salt, "salt", 16),
+  };
+}
+
+/**
+ * Failures are typed at this boundary. A malformed envelope throws
+ * WebhookSecretFormatError and a failed GCM tag check throws
+ * WebhookSecretAuthenticationError. Everything else (key resolution, key
+ * derivation, cipher setup, any runtime fault) propagates unchanged, so a
+ * caller can tell a per-record condition from a deployment or runtime fault.
+ */
 export function decryptWebhookSecret(secret: string): string {
   if (!isEncryptedWebhookSecret(secret)) return secret;
-  const encoded = secret.slice(PREFIX.length);
-  const payload = JSON.parse(encoded) as EncryptedWebhookSecret;
-  const iv = Buffer.from(payload.iv, "hex");
-  const salt = Buffer.from(payload.salt, "hex");
-  const tag = Buffer.from(payload.tag, "hex");
-  const recordKey = deriveRecordKey(salt);
+  const envelope = parseEnvelope(secret);
+  const recordKey = deriveRecordKey(envelope.salt);
   try {
-    const decipher = createDecipheriv("aes-256-gcm", recordKey, iv);
-    decipher.setAuthTag(tag);
-    let plaintext = decipher.update(payload.ciphertext, "hex", "utf8");
-    plaintext += decipher.final("utf8");
-    return plaintext;
+    const decipher = createDecipheriv("aes-256-gcm", recordKey, envelope.iv);
+    decipher.setAuthTag(envelope.tag);
+    const head = decipher.update(envelope.ciphertext);
+    let tail: Buffer;
+    try {
+      tail = decipher.final();
+    } catch {
+      // With a well-formed envelope and a 32-byte key, the only failure of
+      // final() is the authentication tag mismatch.
+      throw new WebhookSecretAuthenticationError();
+    }
+    return Buffer.concat([head, tail]).toString("utf8");
   } finally {
     recordKey.fill(0);
   }

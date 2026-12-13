@@ -10,12 +10,16 @@ const webhookDispatches: Array<{
   webhook: { url: string; secret: string };
 }> = [];
 
+// Preserve the real codec error classes and all other unmocked exports.
+const webhookExports = { ...(await import("@stwd/webhooks")) };
 mock.module("@stwd/webhooks", () => ({
+  ...webhookExports,
   currentWebhookRuntimeAuthority: () =>
     Object.freeze({ allowInsecureHttp: false, allowPrivateNetwork: false }),
   encryptWebhookSecret: (secret: string) => `enc:${secret}`,
   decryptWebhookSecret: (secret: string) => secret.replace(/^enc:/, ""),
   isEncryptedWebhookSecret: (secret: string) => secret.startsWith("enc:"),
+  resolveWebhookSecretAuthority: () => Object.freeze({}),
   WebhookDispatcher: class {
     async dispatch(
       event: { type: string; deliveryId?: string },

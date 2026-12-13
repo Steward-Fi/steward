@@ -66,6 +66,9 @@
  *   status without the mandatory accounting completion.
  * - `spend_relabel_ignores_signed_origin`: a refused signed-origin failure
  *   relabel is written anyway.
+ * - `spend_unit_fail_as_cas_lost`: on `racedPoll`, the receipt row unit throws
+ *   after the replacement committed, instead of losing its CAS. The batch
+ *   counts it as skipped; replay must not accept it as a lost CAS.
  */
 import { agents, closeDb, eq, getDb, tenants, transactions } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
@@ -97,7 +100,8 @@ export type SpendRecoveryMutant =
   | "spend_unawaited_checkpoint"
   | "spend_readmit_reuses_identity"
   | "spend_relabel_skips_completion"
-  | "spend_relabel_ignores_signed_origin";
+  | "spend_relabel_ignores_signed_origin"
+  | "spend_unit_fail_as_cas_lost";
 
 // The api modules read their environment at import time, so they are loaded
 // only after the replay environment is installed. The specifiers are kept out
@@ -125,6 +129,14 @@ interface Api {
         getBlockNumber(): Promise<bigint>;
       };
     }): Promise<unknown>;
+    __setReceiptPollerSeamForTests(
+      seam:
+        | ((
+            phase: "selected" | "lifecycle-intent" | "transition-audited" | "row-failed",
+            detail: { rowId?: string; error?: unknown },
+          ) => Promise<void | readonly string[]>)
+        | null,
+    ): void;
   };
   redis: { initRedis(): Promise<boolean>; shutdownRedis(): Promise<void> };
   routes: { vaultRoutes: Hono<{ Variables: AppVariables }> };
@@ -153,6 +165,7 @@ export const SPEND_RECOVERY_MUTANTS: readonly SpendRecoveryMutant[] = [
   "spend_readmit_reuses_identity",
   "spend_relabel_skips_completion",
   "spend_relabel_ignores_signed_origin",
+  "spend_unit_fail_as_cas_lost",
 ];
 
 const TENANT_ID = "spend-replay-tenant";
@@ -322,6 +335,7 @@ class SpendRecoverySut {
   /** Verdict of the last real call, compared to the model's lastOutcome. */
   lastVerdict = "";
   private beforePollCas: (() => Promise<void>) | null = null;
+  private lastSummary: { checked: number; skipped: number } | null = null;
 
   constructor(
     private readonly mutant: SpendRecoveryMutant,
@@ -706,7 +720,14 @@ class SpendRecoverySut {
           return sut.deep ? 100n + BigInt(MIN_CONFIRMATIONS) : 100n;
         },
       }),
-    })) as { checked: number; confirmed: number; reverted: number; pending: number };
+    })) as {
+      checked: number;
+      confirmed: number;
+      reverted: number;
+      pending: number;
+      skipped: number;
+    };
+    this.lastSummary = { checked: summary.checked, skipped: summary.skipped };
     this.lastVerdict =
       summary.checked === 0
         ? "poll:none"
@@ -792,23 +813,50 @@ class SpendRecoverySut {
     }
   }
 
-  // The replacement commits between the poller's candidate read and its CAS
-  // (hooked at the receipt client's head read: a CAS-unit approximation of
-  // the production window between the candidate SELECT and the cursor
-  // UPDATE, see DRIFT.md).
+  // The replacement commits after the poller's selection and cursor unit
+  // committed and before its per-row transition unit (hooked at the receipt
+  // client's head read, see DRIFT.md).
   async racedPoll(): Promise<void> {
     this.beforePollCas = () => this.replace();
-    await this.poll();
+    // A lost CAS is a row unit that ran to completion with its guarded UPDATE
+    // matching no row. The batch counts that, and also a unit that threw, as
+    // skipped, so the summary alone is not evidence. Observe the poller's
+    // test seam for this row: the unit must reach `transition-audited` and no
+    // `row-failed` may be reported. The poller swallows errors thrown by a
+    // `row-failed` observer, so failures are recorded and judged afterwards.
+    let unitCompleted = false;
+    const rowFailures: unknown[] = [];
+    this.api.poller.__setReceiptPollerSeamForTests(async (phase, detail) => {
+      if (detail.rowId !== this.txId) return;
+      if (phase === "transition-audited") {
+        if (this.mutant === "spend_unit_fail_as_cas_lost") {
+          throw new Error("replay mutant: receipt row unit failed after replacement");
+        }
+        unitCompleted = true;
+      }
+      if (phase === "row-failed") rowFailures.push(detail.error ?? "row-failed");
+    });
+    try {
+      await this.poll();
+    } finally {
+      this.api.poller.__setReceiptPollerSeamForTests(null);
+    }
     if (this.mutant === "spend_skip_cas" && this.minedOk) {
       await getDb()
         .update(transactions)
         .set({ status: "confirmed", confirmedAt: new Date() })
         .where(eq(transactions.id, this.txId));
     }
-    // The poller summary reports the receipt even though its CAS lost.
-    this.lastVerdict =
-      this.lastVerdict === "poll:confirmed" || this.lastVerdict === "poll:reverted"
-        ? "poll_cas_lost"
+    const lostCas =
+      this.lastVerdict === "poll:skipped" &&
+      this.lastSummary?.checked === 1 &&
+      this.lastSummary.skipped === 1 &&
+      unitCompleted &&
+      rowFailures.length === 0;
+    this.lastVerdict = lostCas
+      ? "poll_cas_lost"
+      : rowFailures.length > 0
+        ? "racedPoll:row-failed"
         : `racedPoll:${this.lastVerdict}`;
   }
 

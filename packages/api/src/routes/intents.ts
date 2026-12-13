@@ -1397,6 +1397,9 @@ async function enqueueIntentSuccessWebhooksWithinTx(
   );
 }
 
+/** The success outbox exactly as finalization runs it, for lock-order proofs. */
+export const __enqueueIntentSuccessWebhooksForTests = enqueueIntentSuccessWebhooksWithinTx;
+
 class IntentExecutionError extends Error {
   constructor(
     message: string,
@@ -2699,9 +2702,10 @@ async function updateIntentStatus(
           );
         if (!finalized) return null;
 
-        // Webhook enqueue updates webhook config rows and inserts delivery
-        // rows (class 9); it precedes the final append on this same
-        // transaction so the audit chain is the last lock (#966).
+        // Webhook enqueue inserts delivery rows and key-shares their config
+        // rows (class 9, ascending config id); it never writes a config row.
+        // It precedes the final append on this same transaction so the audit
+        // chain is the last lock (#966).
         noteRowLock(tx, LockClass.childRows);
         await enqueueIntentSuccessWebhooksWithinTx(
           tx,
