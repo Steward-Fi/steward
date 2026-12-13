@@ -1118,3 +1118,32 @@ to MFA-gated operations (for example signing, `user.ts:6122-6124`).
   Grant-based first registration on a new/bare identity also lacks independent
   notice (`auth.ts:9359-9403,9455-9472`). This does not imply a grant can
   overwrite an existing factor. An optional tenant webhook is insufficient.
+
+### Model boundary and checks
+
+`auth_factor_recovery.qnt` checks PLANNED `step` against `inv`. This is a
+candidate safety envelope pending the auth ADR, not a product decision:
+email alone cannot mint, the bare-account passkey ceremony requires independent
+confirmation and an unsuppressible owner notice, and there is no delayed
+reset. The model takes the strong-proof branch of the downgrade rule only.
+A future delay alternative must model elapsed time and actual independent
+notice before allowing removal. Recovery codes are offline bearer proofs,
+not delivered by the email provider.
+
+CURRENT `stepCurrentCode` checks `invCurrentCode`: only `f1PasskeyEmailSession`
+relaxes `noEmailOnlyTakeover`, and only `f2SilentBootstrap` relaxes
+`noSilentFactorAdd`. Neither relaxes `noRecoveryDowngrade` or
+`sessionsOnlyViaModeledPaths`. The F1 and F2 witnesses require `inv` to fail;
+`unearnedSessionRejectTest` and `retainedAfterTotpRejectTest` require unrelated
+failures to remain visible even with the respective exemption active.
+
+This is a serialized slice, not a concurrency or cryptographic proof. It tracks
+one account and RP, up to two passkeys, TOTP (no SMS), one offline code, and
+one session per actor. It ends at a hostile first enrollment rather than treating
+the newly acquired credential as email-only authority. It abstracts verified
+WebAuthn and OTP checks, successful revocation, and the post-login use of a
+bearer; it does not simulate refresh rotation, other identity providers,
+linked accounts, policy changes or wallet restore. Live ITF replay and handler
+mutant checks are follow-ups: drive the real delivery, challenge, WebAuthn,
+recovery store and session handlers together. Existing replay gates do not
+exercise this spec.
