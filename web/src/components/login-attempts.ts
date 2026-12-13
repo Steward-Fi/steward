@@ -56,6 +56,7 @@ export interface ActiveChallenge {
  */
 export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
   const closed = useRef(false);
+  const [cancelled, setCancelled] = useState(false);
   const [succeeded, setSucceeded] = useState(false);
   const close = useCallback(() => {
     closed.current = true;
@@ -81,6 +82,20 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
     setBusy(false);
   }, []);
 
+  // There is no SDK abort signal. Release the busy UI and invalidate the
+  // attempt, but retry in a fresh document only: the old SDK can still write
+  // a session before resolving. Until reload, only a real auth notification
+  // can turn a cancelled attempt into success. Never race a second writer.
+  const cancel = useCallback(() => {
+    if (closed.current || !inFlight.current) return;
+    closed.current = true;
+    latestAttempt.current += 1;
+    active.current = null;
+    setActiveChallenge(null);
+    end();
+    setCancelled(true);
+  }, [end]);
+
   const fenced = useMemo<StewardAuthContextValue | null>(() => {
     if (!upstream) return null;
     // Disable the form's own controls while any attempt is in flight.
@@ -96,6 +111,7 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
         begin("first");
         try {
           const result = await original(...args);
+          if (attempt !== latestAttempt.current) throw new Error("Sign-in cancelled");
           if (typeof result === "object" && result !== null) {
             if ("token" in result && result.token) close();
             else owners.current.set(result, attempt);
@@ -123,6 +139,7 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
         begin("mfa");
         try {
           const result = await original(...args);
+          if (current.attempt !== latestAttempt.current) throw new Error("Sign-in cancelled");
           close();
           return result;
         } finally {
@@ -172,6 +189,8 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
   return {
     fenced,
     succeeded,
+    cancel,
+    cancelled,
     busy,
     activeChallenge,
     claimChallenge,

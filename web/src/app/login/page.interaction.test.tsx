@@ -585,6 +585,67 @@ describe("login wallet sign-in", () => {
       expect(routerPushes).toEqual(["/dashboard"]);
     });
 
+    test("a stalled wallet call offers a full reload to retry, not a competing SDK call", async () => {
+      await render(<LoginPage />);
+      await flush();
+      await click("wallet-sign-in-evm");
+      await click("login-cancel");
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("try again");
+      expect(query("wallet-panels")).toBeNull();
+      const reload = window.location.reload;
+      const retry = mock(() => {});
+      window.location.reload = retry;
+      try {
+        await click("login-retry");
+        expect(retry).toHaveBeenCalledTimes(1);
+      } finally {
+        window.location.reload = reload;
+      }
+      expect(pending).toHaveLength(1);
+      expect(routerPushes).toEqual([]);
+    });
+
+    test("a challenge arriving after cancellation is ignored", async () => {
+      await render(<LoginPage />);
+      await flush();
+      await click("wallet-sign-in-evm");
+      await click("login-cancel");
+      await settle(0, challengeResult("late"));
+      expect(challengeMounts).toEqual([]);
+      expect(routerPushes).toEqual([]);
+      expect(query("login-retry")).not.toBeNull();
+    });
+
+    test("a late session notification after cancellation wins once, before the SDK resolves", async () => {
+      await render(<LoginPage />);
+      await flush();
+      await click("wallet-sign-in-evm");
+      await click("login-cancel");
+      await render(<LoginPage />, {
+        ...authValue(),
+        isAuthenticated: true,
+        session: { token: "late" },
+      });
+      expect(routerPushes).toEqual(["/dashboard"]);
+      expect(query("login-retry")).toBeNull();
+      await settle(0, { token: "late" });
+      expect(sessions).toEqual(["late"]);
+      expect(routerPushes).toEqual(["/dashboard"]);
+    });
+
+    test("a stalled verification also allows cancellation and retry", async () => {
+      await render(<LoginPage />, { ...authValue(), completeTotpMfa: deferredCall("totp") });
+      await flush();
+      await click("wallet-sign-in-evm");
+      await settle(0, challengeResult("stuck"));
+      await click("mfa-submit-123456");
+      expect(pending[1]?.method).toBe("totp");
+      await click("login-cancel");
+      expect(query("login-mfa")).toBeNull();
+      expect(query("login-retry")).not.toBeNull();
+      expect(routerPushes).toEqual([]);
+    });
+
     test("rapid competing attempts never reach the SDK; only the first counts", async () => {
       await render(<LoginPage />);
       await flush();

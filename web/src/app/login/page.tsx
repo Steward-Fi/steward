@@ -70,6 +70,28 @@ export default function LoginPage() {
   // instead of rendering a login form whose every action will fail.
   const api = useApiReachability();
 
+  if (fence.cancelled) {
+    if (fence.succeeded) return <LoginLoading />;
+    return (
+      <div className="min-h-screen bg-bg flex items-center justify-center px-4">
+        <div className="max-w-sm text-center">
+          <p role="alert">
+            Stopped waiting for sign-in. It may still finish. Dismiss any open sign-in prompts, then
+            reload to try again.
+          </p>
+          <button
+            type="button"
+            className="mt-4 underline"
+            data-testid="login-retry"
+            onClick={() => window.location.reload()}
+          >
+            reload and try again
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (api.status === "checking") return <LoginLoading />;
 
   if (api.status === "unreachable") {
@@ -132,6 +154,16 @@ export default function LoginPage() {
             )}
           </StewardAuthContext.Provider>
         </div>
+        {fence.busy && !fence.succeeded && (
+          <button
+            type="button"
+            className="mt-4 w-full text-center text-sm underline"
+            data-testid="login-cancel"
+            onClick={fence.cancel}
+          >
+            cancel and retry sign-in
+          </button>
+        )}
       </div>
     </div>
   );
