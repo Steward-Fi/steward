@@ -74,6 +74,7 @@ mock.module("@stwd/react/wallet", () => ({
   SolanaWalletProvider: MockWalletProvider("solana"),
 }));
 mock.module("@/lib/api", () => ({
+  API_URL: "https://api.steward.test",
   clearAuthToken: () => {
     clearedTokens += 1;
     currentToken = null;
