@@ -8,11 +8,27 @@
  *   real `recordVaultSpend` -> `recordAgentSpend` -> `recordSpend` Lua call and
  *   the real `recordAggregationEvent` through the real Upstash adapter.
  * - `executeLocalEvmBroadcast` (vault local-evm-broadcast). The RPC callback is
- *   instrumented: it counts calls, checks the exact signed bytes, records
- *   whether the checkpoint had completed, and is released only on the model's
- *   `send`/`respond` steps. The thrown error class is asserted.
+ *   instrumented at two points (review r2 finding 4): at callback ENTRY it
+ *   records whether the checkpoint had completed and checks the exact signed
+ *   bytes, before it waits for anything; AFTER the model's handoff gate it
+ *   counts the actual handoff. A refused RPC is one entry and no handoff. The
+ *   checkpoint callback has a real asynchronous boundary before it completes,
+ *   so a checkpoint that is not awaited is observed as incomplete at entry.
+ *   The thrown error class is asserted.
  * - `pollBroadcastTransactionReceipts` with a stub read-only receipt client.
- * - `/replace` and `/lifecycle` (`transaction.broadcasted`) via `vaultRoutes`.
+ * - `/replace` (from broadcast and from signed) and `/lifecycle`
+ *   (`transaction.broadcasted`, `transaction.failed`, `transaction.confirmed`)
+ *   via `vaultRoutes`. The relabels run the real handler: signed-origin 409,
+ *   mandatory accounting completion (503 under the injected fault), source
+ *   guard, status write.
+ *
+ * Attempt identity (review r2 finding 2): every admission mints a fresh
+ * transaction id (as `routes/vault.ts:3134` does) with fresh signed bytes. A
+ * rollback discards the request-private row and the id; the fake Redis is NOT
+ * rolled back. The adapter then reports, per rolled-back id, whether its bytes
+ * were handed to the RPC and whether its Redis marker exists, and compares
+ * both with the model's `lostSent` / `orphanDebits`. The /sign admission
+ * itself is emulated, so the fresh id is the adapter's, not the route's.
  *
  * Visibility (review R1): the model separates the open /sign request's
  * private row from the committed row. The adapter keeps the request-private
@@ -39,8 +55,17 @@
  * - `spend_ack_as_final`: the accepted terminal write says `confirmed`.
  * - `spend_skip_cas`: the receipt finalize write drops its status/hash CAS.
  * - `spend_double_send`: the RPC callback is invoked twice for one send.
- * - `spend_send_before_checkpoint`: the RPC is called from `prepare`, before
- *   the checkpoint completes.
+ * - `spend_send_before_checkpoint`: the orchestration starts
+ *   `lifecycle.broadcast(bytes)` before awaiting the checkpoint and awaits it
+ *   afterwards (same callbacks, reordered copy of the orchestration).
+ * - `spend_unawaited_checkpoint`: the orchestration does not await the
+ *   checkpoint before the broadcast callback.
+ * - `spend_readmit_reuses_identity`: a readmission after a rollback reuses the
+ *   rolled-back transaction id and signed bytes.
+ * - `spend_relabel_skips_completion`: the failed/confirmed relabel writes the
+ *   status without the mandatory accounting completion.
+ * - `spend_relabel_ignores_signed_origin`: a refused signed-origin failure
+ *   relabel is written anyway.
  */
 import { agents, closeDb, eq, getDb, tenants, transactions } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
@@ -53,6 +78,7 @@ import {
   asBool,
   asInt,
   asRecord,
+  asSet,
   asStr,
   type ItfState,
   type ItfTrace,
@@ -67,7 +93,11 @@ export type SpendRecoveryMutant =
   | "spend_ack_as_final"
   | "spend_skip_cas"
   | "spend_double_send"
-  | "spend_send_before_checkpoint";
+  | "spend_send_before_checkpoint"
+  | "spend_unawaited_checkpoint"
+  | "spend_readmit_reuses_identity"
+  | "spend_relabel_skips_completion"
+  | "spend_relabel_ignores_signed_origin";
 
 // The api modules read their environment at import time, so they are loaded
 // only after the replay environment is installed. The specifiers are kept out
@@ -119,6 +149,10 @@ export const SPEND_RECOVERY_MUTANTS: readonly SpendRecoveryMutant[] = [
   "spend_skip_cas",
   "spend_double_send",
   "spend_send_before_checkpoint",
+  "spend_unawaited_checkpoint",
+  "spend_readmit_reuses_identity",
+  "spend_relabel_skips_completion",
+  "spend_relabel_ignores_signed_origin",
 ];
 
 const TENANT_ID = "spend-replay-tenant";
@@ -153,10 +187,13 @@ class FakeUpstash {
   aggIncrements = 0;
   spendMarkers: string[] = [];
   aggMarkers: string[] = [];
+  /** Spend increments per marker key (one event key per transaction id). */
+  spendByMarker = new Map<string, number>();
   lastError = "";
 
   reset(): void {
     this.markers.clear();
+    this.spendByMarker.clear();
     this.spendIncrements = 0;
     this.aggIncrements = 0;
     this.spendMarkers = [];
@@ -183,8 +220,10 @@ class FakeUpstash {
       else this.aggMarkers.push(marker);
       if (this.markers.has(marker)) return 0;
       this.markers.add(marker);
-      if (isSpend) this.spendIncrements += 1;
-      else this.aggIncrements += 1;
+      if (isSpend) {
+        this.spendIncrements += 1;
+        this.spendByMarker.set(marker, (this.spendByMarker.get(marker) ?? 0) + 1);
+      } else this.aggIncrements += 1;
       return 1;
     }
     throw new Error(`fake upstash: unsupported command ${name}`);
@@ -249,8 +288,15 @@ type BroadcastResult = { ok: true; hash: Hex } | { ok: false; error: unknown };
 
 class SpendRecoverySut {
   private readonly app: ReturnType<typeof makeApp>;
-  private txSeq = 0;
   txId = "";
+  /** Admissions in this trace (the model's `txId`). */
+  attempt = 0;
+  /** Distinct transaction ids minted in this trace, by attempt number. */
+  mintedIds = new Map<number, string>();
+  /** Ledger of rolled-back attempts: observed external effects with no row. */
+  rolledBack = new Set<number>();
+  private handoffsByAttempt = new Map<number, number>();
+  private byteSeq = 0;
   hashes = new Map<number, Hex>();
   minedHash = 0;
   minedOk = false;
@@ -258,10 +304,14 @@ class SpendRecoverySut {
   inflight: "none" | "awaiting" | "sent" = "none";
   priv: PrivRow | null = null;
   // RPC instrumentation.
-  rpcCalls = 0;
+  // `rpcEntries`: broadcast callback entries. `rpcHandoffs`: entries that
+  // passed the handoff gate (bytes actually handed to the RPC).
+  rpcEntries = 0;
+  rpcHandoffs = 0;
   rpcBeforeCheckpoint = 0;
   rpcBadBytes = 0;
   releaseCalls = 0;
+  checkpoints = 0;
   private checkpointDone = false;
   private sendGate: Deferred<void> | null = null;
   private rpc: Deferred<Hex> | null = null;
@@ -286,22 +336,24 @@ class SpendRecoverySut {
     this.api.effects.__setVaultAccountingEffectFaultForTests(null);
     this.redis.reset();
     await getDb().delete(transactions).where(eq(transactions.agentId, AGENT_ID));
-    this.txSeq += 1;
-    this.txId = `spend-replay-tx-${String(this.txSeq)}`;
-    this.rawTx = `0x${this.txSeq.toString(16).padStart(8, "0")}` as Hex;
-    this.hashes = new Map([
-      [1, keccak256(this.rawTx)],
-      [2, REPLACEMENT_HASH],
-    ]);
+    this.txId = "";
+    this.rawTx = "0x";
+    this.attempt = 0;
+    this.mintedIds = new Map();
+    this.rolledBack = new Set();
+    this.handoffsByAttempt = new Map();
+    this.hashes = new Map([[2, REPLACEMENT_HASH]]);
     this.minedHash = 0;
     this.minedOk = false;
     this.deep = false;
     this.inflight = "none";
     this.priv = null;
-    this.rpcCalls = 0;
+    this.rpcEntries = 0;
+    this.rpcHandoffs = 0;
     this.rpcBeforeCheckpoint = 0;
     this.rpcBadBytes = 0;
     this.releaseCalls = 0;
+    this.checkpoints = 0;
     this.checkpointDone = false;
     this.faultReleased = false;
     this.replayKey = 0;
@@ -348,7 +400,22 @@ class SpendRecoverySut {
   }
 
   // /sign admission anchor (request-private, routes/vault.ts:3242).
+  // Each admission mints a fresh transaction id and signs fresh bytes
+  // (`routes/vault.ts:3134`); nothing of a rolled-back attempt is reused.
   admit(signedOnly: boolean): void {
+    this.attempt += 1;
+    const reuse =
+      this.mutant === "spend_readmit_reuses_identity" && this.rolledBack.has(this.attempt - 1);
+    if (!reuse) {
+      this.byteSeq += 1;
+      this.txId = `spend-replay-tx-${crypto.randomUUID()}`;
+      this.rawTx = `0x${this.byteSeq.toString(16).padStart(8, "0")}` as Hex;
+    }
+    this.mintedIds.set(this.attempt, this.txId);
+    this.hashes = new Map([
+      [1, keccak256(this.rawTx)],
+      [2, REPLACEMENT_HASH],
+    ]);
     this.priv = {
       status: signedOnly ? "signed" : "approved",
       hash: null,
@@ -357,25 +424,33 @@ class SpendRecoverySut {
     this.lastVerdict = signedOnly ? "signed_only" : "admitted";
   }
 
-  private rpcCall(bytes: Hex): void {
-    this.rpcCalls += 1;
+  // Broadcast callback ENTRY: sampled before the callback waits for anything.
+  private rpcEntry(bytes: Hex): void {
+    this.rpcEntries += 1;
     if (!this.checkpointDone) this.rpcBeforeCheckpoint += 1;
     if (bytes !== this.rawTx) this.rpcBadBytes += 1;
   }
 
+  // The bytes passed the handoff gate: they are at the RPC.
+  private rpcHandoff(): void {
+    this.rpcHandoffs += 1;
+    this.handoffsByAttempt.set(this.attempt, (this.handoffsByAttempt.get(this.attempt) ?? 0) + 1);
+  }
+
   async checkpoint(fail: boolean): Promise<void> {
     const reached = deferred<void>();
+    const entered = deferred<void>();
     this.checkpointDone = false;
     this.sendGate = deferred<void>();
     this.rpc = deferred<Hex>();
     const gate = this.sendGate;
     const rpc = this.rpc;
-    this.broadcastRun = executeLocalEvmBroadcast({
-      prepare: async () => {
-        if (this.mutant === "spend_send_before_checkpoint") this.rpcCall(this.rawTx);
-        return this.rawTx;
-      },
-      checkpoint: async (hash) => {
+    const lifecycle = {
+      prepare: async () => this.rawTx,
+      checkpoint: async (hash: Hex) => {
+        // A real asynchronous boundary: the write is not complete when the
+        // callback returns its promise, only when that promise settles.
+        await tick();
         if (fail) {
           reached.resolve();
           throw new Error("replay checkpoint failure");
@@ -384,23 +459,47 @@ class SpendRecoverySut {
         // Vault.recordSignedTransaction upsert on the request-private row.
         this.priv = { ...this.priv, status: "outcome_unknown", hash };
         this.checkpointDone = true;
+        this.checkpoints += 1;
         reached.resolve();
       },
-      broadcast: async (bytes) => {
+      broadcast: async (bytes: Hex) => {
+        this.rpcEntry(bytes);
+        entered.resolve();
         await gate.promise;
-        this.rpcCall(bytes);
-        if (this.mutant === "spend_double_send") this.rpcCall(bytes);
+        this.rpcHandoff();
+        if (this.mutant === "spend_double_send") this.rpcHandoff();
         return rpc.promise;
       },
       reconcile: async () => false,
       releaseBeforeBroadcast: async () => {
         this.releaseCalls += 1;
       },
-      finalizeAccepted: async (hash) => {
+      finalizeAccepted: async (hash: Hex) => {
         if (!this.priv) throw new Error("finalize without request");
         this.priv = { ...this.priv, status: "broadcast", hash };
       },
-    }).then(
+    };
+    // Mutant orchestrations: the same callbacks in a wrong order. The
+    // checkpoint-failure path keeps the real orchestration, so each mutant is
+    // killed by the entry-order check and not by a missing release.
+    const run = fail
+      ? () => executeLocalEvmBroadcast(lifecycle)
+      : this.mutant === "spend_send_before_checkpoint"
+        ? async (): Promise<Hex> => {
+            const bytes = await lifecycle.prepare();
+            const pending = lifecycle.broadcast(bytes);
+            pending.catch(() => undefined);
+            await lifecycle.checkpoint(keccak256(bytes));
+            return pending;
+          }
+        : this.mutant === "spend_unawaited_checkpoint"
+          ? async (): Promise<Hex> => {
+              const bytes = await lifecycle.prepare();
+              void lifecycle.checkpoint(keccak256(bytes)).catch(() => undefined);
+              return lifecycle.broadcast(bytes);
+            }
+          : () => executeLocalEvmBroadcast(lifecycle);
+    this.broadcastRun = run().then(
       (hash): BroadcastResult => ({ ok: true, hash }),
       (error): BroadcastResult => ({ ok: false, error }),
     );
@@ -419,6 +518,9 @@ class SpendRecoverySut {
       this.lastVerdict = "checkpoint_failed";
       return;
     }
+    // The real orchestration enters the broadcast callback right after the
+    // checkpoint settles; wait for that entry so its ordering is observed.
+    await bounded(entered.promise, "broadcast callback entry");
     this.inflight = "awaiting";
     this.lastVerdict = "checkpointed";
   }
@@ -494,11 +596,39 @@ class SpendRecoverySut {
     this.lastVerdict = "committed";
   }
 
-  async rollbackBeforeSend(): Promise<void> {
+  // The request transaction never commits: the private row and the id are
+  // gone. Redis and the RPC are not part of that transaction, so the fake
+  // Redis state and the handoff count of this attempt are left as they are.
+  async rollback(verdict: string): Promise<void> {
     await this.abandonBroadcast();
+    if (await this.row()) throw new Error("rollback with a committed row is not replayed");
+    this.rolledBack.add(this.attempt);
     this.priv = null;
     this.inflight = "none";
-    this.lastVerdict = "rolled_back";
+    this.minedHash = 0;
+    this.minedOk = false;
+    this.deep = false;
+    this.lastVerdict = verdict;
+  }
+
+  /** Rolled-back attempts whose bytes were handed to the RPC. */
+  lostSent(): number[] {
+    return [...this.rolledBack].filter((a) => (this.handoffsByAttempt.get(a) ?? 0) > 0).sort();
+  }
+
+  spendKey(attempt: number): string {
+    return `spend:${AGENT_ID}:event:vault:${String(this.mintedIds.get(attempt))}`;
+  }
+
+  /** Rolled-back attempts whose Redis spend marker exists. */
+  orphanDebits(): number[] {
+    return [...this.rolledBack].filter((a) => this.redis.markers.has(this.spendKey(a))).sort();
+  }
+
+  /** Spend increments under the live (not rolled-back) id. */
+  liveCharges(): number {
+    if (this.attempt === 0 || this.rolledBack.has(this.attempt)) return 0;
+    return this.redis.spendByMarker.get(this.spendKey(this.attempt)) ?? 0;
   }
 
   private async rekeyAfterFault(): Promise<void> {
@@ -610,6 +740,58 @@ class SpendRecoverySut {
     this.lastVerdict = "replaced";
   }
 
+  // /lifecycle `transaction.failed` / `transaction.confirmed` on the real
+  // handler. `fault` injects the after-spend fault into the mandatory
+  // accounting completion, which must then refuse the relabel with a 503.
+  async operatorRelabel(kind: string, fault: boolean): Promise<void> {
+    const before = await this.row();
+    if (this.mutant === "spend_relabel_skips_completion" && !fault && before) {
+      const allowed =
+        kind === "failed"
+          ? before.status === "broadcast" || before.status === "outcome_unknown"
+          : before.status === "broadcast";
+      if (allowed && envOf(before.actionPayload) === "pending") {
+        await getDb()
+          .update(transactions)
+          .set({ status: kind as "failed" })
+          .where(eq(transactions.id, this.txId));
+        this.lastVerdict = "lifecycle:200";
+        return;
+      }
+    }
+    if (fault) this.api.effects.__setVaultAccountingEffectFaultForTests("after_spend");
+    let res: Response;
+    try {
+      res = await this.app.request(`/vault/${AGENT_ID}/transactions/${this.txId}/lifecycle`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ type: `transaction.${kind}`, reason: "replay operator relabel" }),
+      });
+    } finally {
+      if (fault) this.api.effects.__setVaultAccountingEffectFaultForTests(null);
+    }
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    const error = String(body.error ?? "");
+    const detail =
+      res.status !== 409
+        ? ""
+        : error.includes("signed artifact")
+          ? ":signed_origin"
+          : error.includes("must be broadcast before confirmation")
+            ? ":source"
+            : ":other";
+    this.lastVerdict = `lifecycle:${String(res.status)}${detail}`;
+    if (
+      this.mutant === "spend_relabel_ignores_signed_origin" &&
+      this.lastVerdict === "lifecycle:409:signed_origin"
+    ) {
+      await getDb()
+        .update(transactions)
+        .set({ status: "failed" })
+        .where(eq(transactions.id, this.txId));
+    }
+  }
+
   // The replacement commits between the poller's candidate read and its CAS
   // (hooked at the receipt client's head read: a CAS-unit approximation of
   // the production window between the candidate SELECT and the cursor
@@ -656,6 +838,15 @@ const EXPECTED_VERDICT: Readonly<Record<string, readonly string[]>> = {
   completed_in_request: ["completed_in_request:true"],
   committed: ["committed"],
   rolled_back: ["rolled_back"],
+  rolled_back_after_send: ["rolled_back_after_send"],
+  rolled_back_after_debit: ["rolled_back_after_debit"],
+  replaced_signed: ["replaced"],
+  operator_failed: ["lifecycle:200"],
+  operator_confirmed: ["lifecycle:200"],
+  operator_failed_noop: ["lifecycle:200"],
+  operator_failed_signed_origin: ["lifecycle:409:signed_origin"],
+  operator_confirm_rejected: ["lifecycle:409:source"],
+  operator_accounting_pending: ["lifecycle:503"],
   completed: ["complete:true"],
   completed_marker_hit: ["complete:true"],
   already_complete: ["complete:true", "completed_in_request:true"],
@@ -698,6 +889,7 @@ async function assertParity(
   trace: ItfTrace,
   state: ItfState,
   sendSteps: number,
+  markerCursor: { spend: number; agg: number },
 ) {
   const fail = (detail: string) => {
     throw new ReplayDivergence(
@@ -717,6 +909,12 @@ async function assertParity(
     if (envOf(r?.actionPayload) !== mEnv) {
       fail(`row.env model=${mEnv} code=${envOf(r?.actionPayload)}`);
     }
+    // The payload stamp the /lifecycle signed-origin guard reads.
+    const mOrigin = asBool(mRow.signedOrigin, "row.signedOrigin");
+    const origin =
+      (r?.actionPayload as Record<string, unknown> | null)?.lifecycleOriginStatus === "signed";
+    if (origin !== mOrigin)
+      fail(`row.signedOrigin model=${String(mOrigin)} code=${String(origin)}`);
   }
   const mReqOpen = asBool(state.vars.reqOpen, "reqOpen");
   if (mReqOpen !== (sut.priv !== null)) fail(`reqOpen model=${String(mReqOpen)}`);
@@ -734,20 +932,49 @@ async function assertParity(
   }
   const mInflight = asStr(state.vars.inflight, "inflight");
   if (mInflight !== sut.inflight) fail(`inflight model=${mInflight} code=${sut.inflight}`);
-  // Send contract: one Steward RPC per checkpointed send, never before the
-  // checkpoint, always the exact signed bytes.
-  // The model's `send` steps in this trace (operator-reported broadcasts
-  // and replacements are not Steward RPCs).
-  const expectedRpc = sendSteps;
-  if (sut.rpcCalls !== expectedRpc) {
-    fail(`rpc sends model=${String(expectedRpc)} code=${String(sut.rpcCalls)}`);
+  // Send contract. Entry: one broadcast callback entry per completed
+  // checkpoint, never before the checkpoint completed, always the exact
+  // signed bytes. Handoff: one per model `send` step (a refused RPC is an
+  // entry with no handoff; operator-reported broadcasts and replacements are
+  // not Steward RPCs).
+  if (sut.rpcEntries !== sut.checkpoints) {
+    fail(`rpc entries=${String(sut.rpcEntries)} checkpoints=${String(sut.checkpoints)}`);
   }
-  if (sut.rpcBeforeCheckpoint !== 0) fail("rpc called before the checkpoint completed");
+  if (sut.rpcHandoffs !== sendSteps) {
+    fail(`rpc handoffs model=${String(sendSteps)} code=${String(sut.rpcHandoffs)}`);
+  }
+  if (sut.rpcBeforeCheckpoint !== 0) fail("rpc callback entered before the checkpoint completed");
   if (sut.rpcBadBytes !== 0) fail("rpc called with bytes other than the signed bytes");
-  // Redis: spend and aggregation each once per charge, under the one key.
+  // Identity: one distinct transaction id per admission; a rolled-back id is
+  // never minted again.
+  const mTxId = asInt(state.vars.txId, "txId");
+  if (sut.attempt !== mTxId) fail(`txId model=${String(mTxId)} code=${String(sut.attempt)}`);
+  if (new Set(sut.mintedIds.values()).size !== mTxId) {
+    fail(
+      `distinct transaction ids=${String(new Set(sut.mintedIds.values()).size)} admissions=${String(mTxId)}`,
+    );
+  }
+  const ints = (name: string) =>
+    [...asSet(state.vars[name], name)].map((x) => asInt(x, name)).sort();
+  const same = (x: number[], y: number[]) => x.length === y.length && x.every((v, i) => v === y[i]);
+  if (!same(ints("rolledBack"), [...sut.rolledBack].sort())) fail("rolledBack ledger differs");
+  // Rollback ledger: external effects of rolled-back ids that have no row.
+  if (!same(ints("lostSent"), sut.lostSent())) {
+    fail(`lostSent model=${String(ints("lostSent"))} code=${String(sut.lostSent())}`);
+  }
+  if (!same(ints("orphanDebits"), sut.orphanDebits())) {
+    fail(`orphanDebits model=${String(ints("orphanDebits"))} code=${String(sut.orphanDebits())}`);
+  }
+  // Redis: spend and aggregation each once per charge, under the live id's
+  // key; every debit is either the live id's or an orphan in the ledger.
   const mCharges = asInt(state.vars.redisCharges, "redisCharges");
-  if (redis.spendIncrements !== mCharges) {
-    fail(`redisCharges model=${String(mCharges)} code=${String(redis.spendIncrements)}`);
+  if (sut.liveCharges() !== mCharges) {
+    fail(`redisCharges model=${String(mCharges)} code=${String(sut.liveCharges())}`);
+  }
+  if (redis.spendIncrements !== mCharges + ints("orphanDebits").length) {
+    fail(
+      `total debits model=${String(mCharges + ints("orphanDebits").length)} code=${String(redis.spendIncrements)}`,
+    );
   }
   // Aggregation is the second write: the injected fault after the spend
   // write leaves it behind; a completed envelope means both were written.
@@ -758,11 +985,17 @@ async function assertParity(
   ) {
     fail(`aggregation=${String(redis.aggIncrements)} spend=${String(redis.spendIncrements)}`);
   }
+  // Every Redis call made in this step used the current id's event key.
   const spendKey = `spend:${AGENT_ID}:event:vault:${sut.txId}`;
   const aggKey = `agg:${AGENT_ID}:event:vault:${sut.txId}`;
-  if (redis.spendMarkers.some((m) => m !== spendKey)) fail("spend marker key is not vault:<txId>");
-  if (redis.aggMarkers.some((m) => m !== aggKey))
-    fail("aggregation marker key is not vault:<txId>");
+  if (redis.spendMarkers.slice(markerCursor.spend).some((m) => m !== spendKey)) {
+    fail("spend marker key is not vault:<current txId>");
+  }
+  if (redis.aggMarkers.slice(markerCursor.agg).some((m) => m !== aggKey)) {
+    fail("aggregation marker key is not vault:<current txId>");
+  }
+  markerCursor.spend = redis.spendMarkers.length;
+  markerCursor.agg = redis.aggMarkers.length;
   // Independent verdict of the real call for this step.
   const outcome = asStr(state.vars.lastOutcome, "lastOutcome");
   const expected = EXPECTED_VERDICT[outcome];
@@ -832,12 +1065,15 @@ export async function replaySpendRecovery(
     sut = new SpendRecoverySut(mutant, redis, api);
     for (const trace of traces) {
       let sendSteps = 0;
+      const markerCursor = { spend: 0, agg: 0 };
       for (const state of trace.states) {
         const action = asStr(state.vars["mbt::actionTaken"], "mbt::actionTaken");
         if (action === "send") sendSteps += 1;
         switch (action) {
           case "init":
             await sut.reset();
+            markerCursor.spend = 0;
+            markerCursor.agg = 0;
             break;
           case "admit":
             sut.admit(false);
@@ -864,7 +1100,22 @@ export async function replaySpendRecovery(
             await sut.commit();
             break;
           case "rollbackBeforeSend":
-            await sut.rollbackBeforeSend();
+            await sut.rollback("rolled_back");
+            break;
+          case "rollbackAfterSend":
+            await sut.rollback("rolled_back_after_send");
+            break;
+          case "rollbackAfterDebit":
+            await sut.rollback("rolled_back_after_debit");
+            break;
+          case "replaceImpl":
+            await sut.replace();
+            break;
+          case "operatorRelabel":
+            await sut.operatorRelabel(asStr(nondetPick(state, "r"), "nondet r"), false);
+            break;
+          case "operatorRelabelBlocked":
+            await sut.operatorRelabel(asStr(nondetPick(state, "r"), "nondet r"), true);
             break;
           case "complete":
             await sut.complete();
@@ -896,7 +1147,16 @@ export async function replaySpendRecovery(
         }
         const outcome = asStr(state.vars.lastOutcome, "lastOutcome");
         outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
-        await assertParity(sut, redis, trace, state, sendSteps);
+        // Derived coverage: a readmission while an orphan debit is visible,
+        // and that readmission being charged under its own id.
+        const orphans = asSet(state.vars.orphanDebits, "orphanDebits").size;
+        if (orphans > 0 && (action === "admit" || action === "admitSignedOnly")) {
+          outcomes.readmitted_after_orphan = (outcomes.readmitted_after_orphan ?? 0) + 1;
+        }
+        if (orphans > 0 && asBool(state.vars.chargedNow, "chargedNow")) {
+          outcomes.charged_again_after_orphan = (outcomes.charged_again_after_orphan ?? 0) + 1;
+        }
+        await assertParity(sut, redis, trace, state, sendSteps, markerCursor);
         steps += 1;
       }
     }

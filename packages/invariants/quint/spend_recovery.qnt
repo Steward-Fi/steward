@@ -91,7 +91,8 @@
 // `inv` holds on `step` and `raceStep`. `gapStep` adds the current-code
 // divergences and is checked against `invCurrentCode`, which is `inv` with one
 // narrow, named exemption per divergence. `driftStep` is the replayed subset
-// of `gapStep` (S2, S3, S7 on the real handlers; no latent S1/S5 ordering).
+// of `gapStep` (S2, S3, S7 on the real handlers; no latent S1/S5 ordering) and
+// `readmitStep` is its S7 / lifecycle-ordering subset.
 // See DRIFT.md for S1-S7.
 module spend_recovery {
   // `signedOrigin` is the payload stamp `lifecycleOriginStatus == "signed"`.
@@ -568,6 +569,20 @@ module spend_recovery {
       completeInRequest, commit, rollbackBeforeSend, rollbackAfterSend, rollbackAfterDebit,
       complete, mine(h, ok), bury, poll, replace,
       replaceImpl(true), operatorBroadcast, operatorRelabel(r), operatorRelabelBlocked(r),
+    }
+  }
+
+  // Replay-focused S7 and lifecycle-ordering schedule
+  // (`--step=readmitStep`): a subset of `driftStep` biased to rollback after
+  // handoff or debit, readmission under a fresh id and the blocked relabel.
+  action readmitStep = {
+    nondet k = RESPONSES.oneOf()
+    nondet ok = Set(true, false).oneOf()
+    nondet r = Set("failed", "confirmed").oneOf()
+    any {
+      admit, checkpoint, send, respond(k), completeInRequest, commit,
+      rollbackAfterSend, rollbackAfterDebit,
+      mine(1, ok), bury, poll, operatorRelabel(r), operatorRelabelBlocked(r),
     }
   }
 

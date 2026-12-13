@@ -196,6 +196,17 @@ const REQUIRED_SPEND_RECOVERY_OUTCOMES = [
   "replaced",
   "poll_cas_lost",
   "operator_broadcast",
+  // driftStep: S2, S3 (lifecycle relabels on the real handler) and S7.
+  "replaced_signed",
+  "operator_failed",
+  "operator_confirmed",
+  "operator_failed_signed_origin",
+  "operator_confirm_rejected",
+  "operator_accounting_pending",
+  "rolled_back_after_send",
+  "rolled_back_after_debit",
+  "readmitted_after_orphan",
+  "charged_again_after_orphan",
 ];
 
 interface TraceCorpus {
@@ -306,6 +317,27 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         traces: 30,
         maxSteps: 20,
         step: "raceStep",
+      }),
+      // Drift step: the divergences the mounted handlers exhibit (S2, S3, S7),
+      // simulated against invCurrentCode: lifecycle relabels, rollback after
+      // handoff or debit, readmission under a fresh id.
+      ...generateMbtTraces({
+        spec: "spend_recovery.qnt",
+        seed,
+        traces: 60,
+        maxSteps: 25,
+        step: "driftStep",
+        invariant: "invCurrentCode",
+      }),
+      // Readmit step: rollback after handoff or debit, readmission under a
+      // fresh id (both charged, orphan debit visible), blocked relabel.
+      ...generateMbtTraces({
+        spec: "spend_recovery.qnt",
+        seed,
+        traces: 40,
+        maxSteps: 25,
+        step: "readmitStep",
+        invariant: "invCurrentCode",
       }),
     ],
     credentialProxy: [
