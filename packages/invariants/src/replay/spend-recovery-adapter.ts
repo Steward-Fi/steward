@@ -18,7 +18,8 @@
  * - `pollBroadcastTransactionReceipts` with a stub read-only receipt client.
  * - `/replace` (from broadcast and from signed) and `/lifecycle`
  *   (`transaction.broadcasted`, `transaction.failed`, `transaction.confirmed`)
- *   via `vaultRoutes`. The relabels run the real handler: signed-origin 409,
+ *   via `vaultRoutes`. Relabels check the real signed-origin, confirmed and
+ *   hash-conflict 409s (including absence of audit writes),
  *   mandatory accounting completion (503 under the injected fault), source
  *   guard, status write.
  *
@@ -69,8 +70,10 @@
  * - `spend_unit_fail_as_cas_lost`: on `racedPoll`, the receipt row unit throws
  *   after the replacement committed, instead of losing its CAS. The batch
  *   counts it as skipped; replay must not accept it as a lost CAS.
+ * - `spend_relabel_ignores_confirmed` / `spend_relabel_ignores_hash`: write
+ *   through the respective 409, restoring the old failure assignment.
  */
-import { agents, closeDb, eq, getDb, tenants, transactions } from "@stwd/db";
+import { agents, auditEvents, closeDb, eq, getDb, tenants, transactions } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import type { AppVariables } from "@stwd/shared";
 import { ExternalBroadcastOutcomeUnknownError } from "@stwd/vault/src/external-key-custody";
@@ -88,6 +91,7 @@ import {
   nondetPick,
   ReplayDivergence,
 } from "./itf";
+import { noteReplayStep } from "./replay-diagnostics";
 
 export type SpendRecoveryMutant =
   | "none"
@@ -101,7 +105,9 @@ export type SpendRecoveryMutant =
   | "spend_readmit_reuses_identity"
   | "spend_relabel_skips_completion"
   | "spend_relabel_ignores_signed_origin"
-  | "spend_unit_fail_as_cas_lost";
+  | "spend_unit_fail_as_cas_lost"
+  | "spend_relabel_ignores_confirmed"
+  | "spend_relabel_ignores_hash";
 
 // The api modules read their environment at import time, so they are loaded
 // only after the replay environment is installed. The specifiers are kept out
@@ -166,6 +172,8 @@ export const SPEND_RECOVERY_MUTANTS: readonly SpendRecoveryMutant[] = [
   "spend_relabel_skips_completion",
   "spend_relabel_ignores_signed_origin",
   "spend_unit_fail_as_cas_lost",
+  "spend_relabel_ignores_confirmed",
+  "spend_relabel_ignores_hash",
 ];
 
 const TENANT_ID = "spend-replay-tenant";
@@ -764,14 +772,20 @@ class SpendRecoverySut {
   // /lifecycle `transaction.failed` / `transaction.confirmed` on the real
   // handler. `fault` injects the after-spend fault into the mandatory
   // accounting completion, which must then refuse the relabel with a 503.
-  async operatorRelabel(kind: string, fault: boolean): Promise<void> {
+  async operatorRelabel(kind: string, fault: boolean, suppliedHash = 0): Promise<void> {
+    const txHash = suppliedHash === 0 ? undefined : this.hashes.get(suppliedHash);
+    if (suppliedHash !== 0 && !txHash) throw new Error("spend replay: unknown failure hash");
     const before = await this.row();
     if (this.mutant === "spend_relabel_skips_completion" && !fault && before) {
       const allowed =
         kind === "failed"
           ? before.status === "broadcast" || before.status === "outcome_unknown"
           : before.status === "broadcast";
-      if (allowed && envOf(before.actionPayload) === "pending") {
+      if (
+        allowed &&
+        (!txHash || txHash === before.txHash) &&
+        envOf(before.actionPayload) === "pending"
+      ) {
         await getDb()
           .update(transactions)
           .set({ status: kind as "failed" })
@@ -780,16 +794,31 @@ class SpendRecoverySut {
         return;
       }
     }
+    const auditCount = async () =>
+      (
+        await getDb()
+          .select({ id: auditEvents.id })
+          .from(auditEvents)
+          .where(eq(auditEvents.resourceId, this.txId))
+      ).length;
+    const auditsBefore = await auditCount();
     if (fault) this.api.effects.__setVaultAccountingEffectFaultForTests("after_spend");
     let res: Response;
     try {
       res = await this.app.request(`/vault/${AGENT_ID}/transactions/${this.txId}/lifecycle`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ type: `transaction.${kind}`, reason: "replay operator relabel" }),
+        body: JSON.stringify({
+          type: `transaction.${kind}`,
+          txHash,
+          reason: "replay operator relabel",
+        }),
       });
     } finally {
       if (fault) this.api.effects.__setVaultAccountingEffectFaultForTests(null);
+    }
+    if (res.status === 409 && (await auditCount()) !== auditsBefore) {
+      throw new ReplayDivergence("spend recovery divergence: refused relabel appended an audit");
     }
     const body = (await res.json().catch(() => ({}))) as { error?: string };
     const error = String(body.error ?? "");
@@ -798,17 +827,25 @@ class SpendRecoverySut {
         ? ""
         : error.includes("signed artifact")
           ? ":signed_origin"
-          : error.includes("must be broadcast before confirmation")
-            ? ":source"
-            : ":other";
+          : error === "Confirmed transactions cannot be relabeled as failed"
+            ? ":confirmed"
+            : error === "txHash does not match transaction"
+              ? ":hash_conflict"
+              : error.includes("must be broadcast before confirmation")
+                ? ":source"
+                : ":other";
     this.lastVerdict = `lifecycle:${String(res.status)}${detail}`;
     if (
-      this.mutant === "spend_relabel_ignores_signed_origin" &&
-      this.lastVerdict === "lifecycle:409:signed_origin"
+      (this.mutant === "spend_relabel_ignores_signed_origin" &&
+        this.lastVerdict === "lifecycle:409:signed_origin") ||
+      (this.mutant === "spend_relabel_ignores_confirmed" &&
+        this.lastVerdict === "lifecycle:409:confirmed") ||
+      (this.mutant === "spend_relabel_ignores_hash" &&
+        this.lastVerdict === "lifecycle:409:hash_conflict")
     ) {
       await getDb()
         .update(transactions)
-        .set({ status: "failed" })
+        .set({ status: "failed", txHash })
         .where(eq(transactions.id, this.txId));
     }
   }
@@ -893,6 +930,8 @@ const EXPECTED_VERDICT: Readonly<Record<string, readonly string[]>> = {
   operator_confirmed: ["lifecycle:200"],
   operator_failed_noop: ["lifecycle:200"],
   operator_failed_signed_origin: ["lifecycle:409:signed_origin"],
+  operator_failed_confirmed: ["lifecycle:409:confirmed"],
+  operator_failed_hash_conflict: ["lifecycle:409:hash_conflict"],
   operator_confirm_rejected: ["lifecycle:409:source"],
   operator_accounting_pending: ["lifecycle:503"],
   completed: ["complete:true"],
@@ -1115,6 +1154,7 @@ export async function replaySpendRecovery(
       let sendSteps = 0;
       const markerCursor = { spend: 0, agg: 0 };
       for (const state of trace.states) {
+        noteReplayStep("spend_recovery", trace, state);
         const action = asStr(state.vars["mbt::actionTaken"], "mbt::actionTaken");
         if (action === "send") sendSteps += 1;
         switch (action) {
@@ -1159,9 +1199,13 @@ export async function replaySpendRecovery(
           case "replaceImpl":
             await sut.replace();
             break;
-          case "operatorRelabel":
-            await sut.operatorRelabel(asStr(nondetPick(state, "r"), "nondet r"), false);
+          case "operatorRelabel": {
+            const kind = asStr(nondetPick(state, "r"), "nondet r");
+            const hash =
+              kind === "failed" ? asInt(nondetPick(state, "suppliedHash"), "suppliedHash") : 0;
+            await sut.operatorRelabel(kind, false, hash);
             break;
+          }
           case "operatorRelabelBlocked":
             await sut.operatorRelabel(asStr(nondetPick(state, "r"), "nondet r"), true);
             break;
@@ -1204,13 +1248,23 @@ export async function replaySpendRecovery(
         if (orphans > 0 && asBool(state.vars.chargedNow, "chargedNow")) {
           outcomes.charged_again_after_orphan = (outcomes.charged_again_after_orphan ?? 0) + 1;
         }
-        // Derived coverage: the failure relabel of a row that was confirmed.
+        // Require the original receipt-confirmed case, not just an operator
+        // confirmation, and a hash conflict before accounting completes.
         if (
-          outcome === "operator_failed" &&
-          asStr(asRecord(state.vars.prevRow, "prevRow").status, "prevRow.status") === "confirmed"
+          outcome === "operator_failed_confirmed" &&
+          !asBool(state.vars.labeledConfirm, "labeledConfirm")
         ) {
-          outcomes.operator_failed_from_confirmed =
-            (outcomes.operator_failed_from_confirmed ?? 0) + 1;
+          outcomes.refused_poll_confirmed = (outcomes.refused_poll_confirmed ?? 0) + 1;
+        }
+        if (outcome === "operator_failed_hash_conflict") {
+          const prev = asRecord(state.vars.prevRow, "prevRow");
+          if (
+            prev.env === "pending" &&
+            (prev.status === "broadcast" || prev.status === "outcome_unknown")
+          ) {
+            outcomes.refused_pending_hash_conflict =
+              (outcomes.refused_pending_hash_conflict ?? 0) + 1;
+          }
         }
         await assertParity(sut, redis, trace, state, sendSteps, markerCursor);
         steps += 1;

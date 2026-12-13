@@ -44,6 +44,7 @@ import {
   type SignerMutant,
 } from "./onchain-protected-signer-adapter";
 import { POLICY_MUTANTS, type PolicyMutant, replayPolicyApproval } from "./policy-approval-adapter";
+import { replayProgress, sanitizeErrorMessage } from "./replay-diagnostics";
 import {
   replaySpendRecovery,
   SPEND_RECOVERY_MUTANTS,
@@ -199,7 +200,10 @@ const REQUIRED_SPEND_RECOVERY_OUTCOMES = [
   "replaced_signed",
   "operator_failed",
   "operator_confirmed",
-  "operator_failed_from_confirmed",
+  "operator_failed_confirmed",
+  "operator_failed_hash_conflict",
+  "refused_poll_confirmed",
+  "refused_pending_hash_conflict",
   "operator_failed_noop",
   "operator_failed_signed_origin",
   "operator_confirm_rejected",
@@ -586,10 +590,14 @@ async function main(): Promise<number> {
 }
 
 if (import.meta.main) {
-  main()
+  const cursor: { location?: string } = {};
+  replayProgress
+    .run(cursor, main)
     .then((code) => process.exit(code))
-    .catch(() => {
-      console.error("[itf-replay] unexpected fatal error");
+    .catch((error: unknown) => {
+      console.error(
+        `[itf-replay] fatal error; last step: ${cursor.location ?? "not started"}\n${sanitizeErrorMessage(error)}`,
+      );
       process.exit(2);
     });
 }

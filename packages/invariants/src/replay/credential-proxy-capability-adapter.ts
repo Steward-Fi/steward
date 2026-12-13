@@ -46,6 +46,7 @@ import {
   REPO_ROOT,
   ReplayDivergence,
 } from "./itf";
+import { noteReplayStep } from "./replay-diagnostics";
 
 export type CredentialProxyMutant =
   | "none"
@@ -835,6 +836,7 @@ export async function replayCredentialProxyCapability(
       const fixture = await runtime.createTraceFixture();
       const sut = new CredentialProxySut(runtime, fixture, mutant);
       for (const state of trace.states) {
+        noteReplayStep("credential_proxy_capability", trace, state);
         sut.setPosition(trace.source, state.index);
         const action = asStr(state.vars["mbt::actionTaken"], "mbt::actionTaken");
         const int = (n: string) => asInt(nondetPick(state, n), `nondet ${n}`);

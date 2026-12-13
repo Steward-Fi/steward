@@ -47942,7 +47942,7 @@ export interface paths {
         put?: never;
         /**
          * Record a generic transaction lifecycle event
-         * @description Requires an owner/admin browser session with recent MFA. Records an externally observed lifecycle event for an ordinary vault transaction. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing (no state change, audit, or webhook).
+         * @description Requires an owner/admin browser session with recent MFA. Records an externally observed lifecycle event for an ordinary vault transaction. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing (no state change, audit, or webhook). For transaction.failed, transaction.provider_error, and transaction.execution_reverted, a confirmed transaction returns 409 (Confirmed transactions cannot be relabeled as failed), as does a supplied txHash that conflicts with the stored hash (txHash does not match transaction).
          */
         post: {
             parameters: {
@@ -48076,6 +48076,10 @@ export interface paths {
                         "application/json": {
                             /** @constant */
                             ok: false;
+                            /**
+                             * @example Confirmed transactions cannot be relabeled as failed
+                             * @example txHash does not match transaction
+                             */
                             error: string;
                             /**
                              * @description Present when the transaction belongs to a consumed protected proposal; only the protected claim path may change its outcome.

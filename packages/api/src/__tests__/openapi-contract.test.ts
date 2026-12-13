@@ -1035,6 +1035,15 @@ describe("generated OpenAPI contract", () => {
       const conflict = operation.responses["409"].content["application/json"].schema;
       expect(conflict.properties.code.enum).toEqual(["PROTECTED_CLAIM_OWNED"]);
       expect(conflict.required).toEqual(["ok", "error"]);
+      if (path.endsWith("/lifecycle")) {
+        for (const message of [
+          "Confirmed transactions cannot be relabeled as failed",
+          "txHash does not match transaction",
+        ]) {
+          expect(operation.description).toContain(message);
+          expect(conflict.properties.error.examples).toContain(message);
+        }
+      }
       expectHardening(operation, "/vault");
     }
     expect(

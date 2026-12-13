@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Document the two `409` refusals on the vault transaction lifecycle route in generated API types: `Confirmed transactions cannot be relabeled as failed` and `txHash does not match transaction`. Failure-class lifecycle events (`transaction.failed`, `transaction.provider_error`, `transaction.execution_reverted`) are now refused on an already confirmed transaction or with a conflicting `txHash`.
 - Document digest-bound officer vote results, embedded execution refusal and non-retryable `outcome_unknown` in generated vault approval types.
 - Add offline JWKS and JWT verification helpers (`verifyStewardToken`, `createJwksVerifier`) for institutional self-hosted deployments.
 - Add attended officer approval CLI (`steward-approve`) for digest-bound protected-signer approvals.

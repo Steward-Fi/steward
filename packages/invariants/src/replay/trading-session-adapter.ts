@@ -57,6 +57,7 @@ import {
   nondetPick,
   ReplayDivergence,
 } from "./itf";
+import { noteReplayStep } from "./replay-diagnostics";
 
 export type TradingMutant =
   | "none"
@@ -679,6 +680,7 @@ export async function replayTradingSession(
       const sut = new TradingSessionSut(mutant, traceNo);
       await sut.open();
       for (const state of trace.states) {
+        noteReplayStep("trading_session_policy", trace, state);
         const action = asStr(state.vars["mbt::actionTaken"], "mbt::actionTaken");
         const int = (n: string) => asInt(nondetPick(state, n), `nondet ${n}`);
         switch (action) {

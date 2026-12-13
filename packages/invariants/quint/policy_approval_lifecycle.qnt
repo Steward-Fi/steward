@@ -1,6 +1,7 @@
 // covered_files: packages/policy-engine/src/engine.ts, packages/policy-engine/src/manual-approval.ts, packages/policy-engine/src/evaluators.ts, packages/api/src/routes/vault.ts
 // last_checked_sha: b182a534
 // drift_reviewed: s3b routes/vault.ts typed WebhookConfigBusyError import + Solana busy return; EVM quorum/claim/permit/consume/policy-eval unchanged (slice 3b review)
+// drift_reviewed: locked-row lifecycle failed-relabel source and hash guards; no change to EVM quorum/claim/permit/consume/policy-eval
 //
 // Protocol: policy evaluation and the manual-approval queue for a native EVM
 // transfer with an address allowlist and a base-unit auto-approve threshold.

@@ -2,9 +2,10 @@
 // covered_files: packages/api/src/services/vault-accounting-effects.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts, packages/vault/src/local-evm-broadcast.ts, packages/api/src/services/transaction-receipt-poller.ts, packages/redis/src/spend-tracker.ts, packages/redis/src/aggregation-tracker.ts, packages/api/src/middleware/redis-enforcement.ts, packages/api/src/middleware/redis.ts, packages/api/src/services/context.ts, packages/api/src/services/tenant-job.ts, packages/api/src/services/execution-authorization.ts, packages/api/src/app.ts, packages/db/src/client.ts, packages/db/src/tenant-rls-context.ts
 // last_checked_sha: b182a534
 // drift_reviewed: s3b routes/vault.ts typed WebhookConfigBusyError import + busy return in the Solana-only completeSolanaRecoveryEffects; non-Solana /sign, accounting, /lifecycle and /replace paths unchanged (slice 3b review)
+// drift_reviewed: locked lifecycle preflight rejects confirmed and hash-conflicting failures before accounting; see DRIFT.md.
 //
 // Protocol: non-Solana spend recovery for ONE direct EVM `/sign` broadcast row
-// (local EVM signer, no venue), as the code at last_checked_sha implements it
+// (local EVM signer, no venue), at last_checked_sha plus the lifecycle guards above
 // (#967 / #701). CURRENT behavior. Scope is direct `/sign` only: transfer,
 // approval, intent (`routes/intents.ts:648-669,778-807`), external custody and
 // Solana producers are out of scope (DRIFT.md "Spend recovery model").
@@ -65,30 +66,30 @@
 //   sees the request-private row, so Redis is debited before commit.
 // - commit / rollback: end of the request transaction.
 // - complete: `completeNonSolanaAccountingEffects` from another request
-//   (replay `routes/vault.ts:2861`, lifecycle `:7099`, `:7320`) on the
+//   (replay `routes/vault.ts:2861`, lifecycle `:7111`, `:7331`) on the
 //   committed row (`vault-accounting-effects.ts:66-188`). crashAfterSpend: the
 //   injected fault after the spend write releases the claim to pending.
 // - poll: receipt poller on the committed row (`transaction-receipt-poller.ts`
 //   no receipt :524, hash binding :539, depth :563, promote :570, finalize via
 //   live merge and status/hash CAS). racedPoll: /replace commits between the
 //   poller's candidate SELECT (:630) and its CAS (FINDING S6).
-// - replace: /replace on committed broadcast (`routes/vault.ts:7413-7550`),
+// - replace: /replace on committed broadcast (`routes/vault.ts:7424-7561`),
 //   payload derived from the live locked row (S4 fixed at this sha).
 // - operatorBroadcast: /lifecycle `transaction.broadcasted` from signed stages
-//   from the live row (`routes/vault.ts:7195`) and completes (`:7320`).
+//   from the live row (`routes/vault.ts:7206`) and completes (`:7331`).
 // - operatorRelabel: /lifecycle `transaction.failed` / `transaction.confirmed`
 //   in handler order (review r2 finding 1):
-//   1. signed-origin guard (`routes/vault.ts:7075-7091`): a failure relabel of
+//   1. signed-origin guard (`routes/vault.ts:7075-7089`): a failure relabel of
 //      a `signed` row or a row stamped `lifecycleOriginStatus=signed` (written
-//      by /replace from signed, `:7535-7538`) is refused with 409, before any
+//      by /replace from signed, `:7546-7549`) is refused with 409, before any
 //      accounting.
-//   2. MANDATORY accounting completion (`:7093-7102`) for broadcast,
+//   2. failure from confirmed or with a conflicting supplied hash is a
+//      409 before accounting, audit or mutation (`:7095-7103`).
+//   3. mandatory accounting completion (`:7105-7114`) for broadcast,
 //      confirmed and outcome_unknown rows. A false return is a 503 with no
 //      relabel (`operatorRelabelBlocked`).
-//   3. source guard: confirmed only from broadcast (`:7117-7122`, 409 AFTER
-//      step 2 already ran). The failure case has NO source-status guard
-//      (`:7216-7222`), so it also relabels a confirmed row.
-//   4. status write under a status/hash CAS (`:7283-7305`).
+//   4. confirmation only from broadcast (`:7129-7134`, 409 AFTER step 3).
+//   5. authorization audit, then status/hash CAS (`:7265-7316`).
 //
 // `inv` holds on `step` and `raceStep`. `gapStep` adds the current-code
 // divergences and is checked against `invCurrentCode`, which is `inv` with one
@@ -171,7 +172,7 @@ module spend_recovery {
   def checkpointFailEnabled: bool = reqOpen and priv.status == "approved" and inflight == "none"
   def replaceEnabled: bool = not(reqOpen) and row.status == "broadcast" and row.hash == 1
   def admitEnabled: bool = row.status == "none" and not(reqOpen) and txId < MAX_ATTEMPTS
-  // /lifecycle signed-origin guard (`routes/vault.ts:7075-7091`).
+  // /lifecycle signed-origin guard (`routes/vault.ts:7075-7089`).
   def signedOriginRow: bool = row.status == "signed" or row.signedOrigin
 
   // Effect of one accounting run on a row, as `complete` decides it.
@@ -403,7 +404,7 @@ module spend_recovery {
 
   // /replace: new hash from the live locked row (S4 fixed). It stamps
   // `lifecycleOriginStatus` with the source status if not already set
-  // (`routes/vault.ts:7535-7538`), so a replacement from signed marks the
+  // (`routes/vault.ts:7546-7549`), so a replacement from signed marks the
   // row signed-origin. From signed it stages no envelope (FINDING S2) and is
   // the ONLY writer that starts the unstaged lineage.
   action replaceImpl(fromSigned: bool): bool = all {
@@ -449,27 +450,35 @@ module spend_recovery {
 
   // /lifecycle `transaction.failed` / `transaction.confirmed`, in handler
   // order (see the header). FINDING S3: the write needs no receipt.
-  // - rejectSigned: 409 before any accounting.
+  // - early refusal: 409 before accounting or either lifecycle audit.
+  // - suppliedHash: 0 omits the hash. Exercise both hash identities on
+  //   failures of rows with a known hash; confirmation is sent without one.
   // - otherwise the accounting completion runs FIRST and here succeeds: a
   //   pending envelope is completed and Redis is debited (or the marker
   //   hits). A legacy or complete row passes without a debit.
   // - rejectSource: confirmed from a non-broadcast row is a 409, but only
   //   after the completion above already took effect.
   // - noop: failed on an already failed row writes the same status (200).
-  action operatorRelabel(k: str): bool = {
-    val rejectSigned = k == "failed" and signedOriginRow
+  action operatorRelabel(k: str, suppliedHash: int): bool = {
+    val failure = k == "failed"
+    val rejectSigned = failure and signedOriginRow
+    val rejectConfirmed = failure and row.status == "confirmed"
+    val rejectHash = failure and suppliedHash != 0 and row.hash != 0 and suppliedHash != row.hash
+    val early = rejectSigned or rejectConfirmed or rejectHash
     val rejectSource = k == "confirmed" and row.status != "broadcast"
-    val noop = k == "failed" and row.status == "failed"
-    val written = not(rejectSigned) and not(rejectSource) and not(noop)
-    val accounted = if (not(rejectSigned) and claimable(row)) { ...row, env: "complete" } else row
+    val noop = failure and row.status == "failed"
+    val written = not(early) and not(rejectSource) and not(noop)
+    val accounted = if (not(early) and claimable(row)) { ...row, env: "complete" } else row
     all {
       not(reqOpen), row.status != "none",
+      suppliedHash == 0 or (failure and row.hash != 0),
       row' = if (written) { ...accounted, status: k } else accounted,
       priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
-      if (rejectSigned) noCharge else chargeAgainst(row),
+      if (early) noCharge else chargeAgainst(row),
       keepChain,
       stepGhost(
-        if (not(written)) "operator_rejected"
+        if (early or rejectSource) "operator_rejected"
+        else if (noop) "operator_failed_noop"
         else if (k == "failed") "operator_failed"
         else "operator_confirmed"
       ),
@@ -480,6 +489,8 @@ module spend_recovery {
       ),
       lastOutcome' =
         if (rejectSigned) "operator_failed_signed_origin"
+        else if (rejectConfirmed) "operator_failed_confirmed"
+        else if (rejectHash) "operator_failed_hash_conflict"
         else if (rejectSource) "operator_confirm_rejected"
         else if (noop) "operator_failed_noop"
         else if (k == "failed") "operator_failed"
@@ -488,9 +499,9 @@ module spend_recovery {
   }
 
   // The mandatory completion fails (injected fault after the spend write):
-  // 503 and NO relabel (`routes/vault.ts:7099-7101`). The Redis debit stays.
+  // 503 and NO relabel (`routes/vault.ts:7111-7113`). The Redis debit stays.
   action operatorRelabelBlocked(k: str): bool = all {
-    not(reqOpen), claimable(row), not(k == "failed" and signedOriginRow),
+    not(reqOpen), claimable(row), not(k == "failed" and (signedOriginRow or row.status == "confirmed")),
     row' = row, priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
     chargeAgainst(row), keepChain, stepGhost("complete"), keepOther,
     lastOutcome' = "operator_accounting_pending",
@@ -549,12 +560,13 @@ module spend_recovery {
     nondet h = Set(1, 2).oneOf()
     nondet ok = Set(true, false).oneOf()
     nondet r = Set("failed", "confirmed").oneOf()
+    nondet suppliedHash = Set(0, 1, 2).oneOf()
     any {
       admit, admitSignedOnly, checkpoint, checkpointFail, send, respond(k),
       completeInRequest, commit, rollbackBeforeSend, rollbackAfterSend, rollbackAfterDebit,
       independentCheckpoint, lateCommit,
       complete, crashAfterSpend, mine(h, ok), bury, poll, replace, racedPoll,
-      replaceImpl(true), operatorBroadcast, operatorRelabel(r), operatorRelabelBlocked(r),
+      replaceImpl(true), operatorBroadcast, operatorRelabel(r, if (r == "failed") suppliedHash else 0), operatorRelabelBlocked(r),
     }
   }
 
@@ -566,11 +578,12 @@ module spend_recovery {
     nondet h = Set(1, 2).oneOf()
     nondet ok = Set(true, false).oneOf()
     nondet r = Set("failed", "confirmed").oneOf()
+    nondet suppliedHash = Set(0, 1, 2).oneOf()
     any {
       admit, admitSignedOnly, checkpoint, send, respond(k),
       completeInRequest, commit, rollbackBeforeSend, rollbackAfterSend, rollbackAfterDebit,
       complete, mine(h, ok), bury, poll, replace,
-      replaceImpl(true), operatorBroadcast, operatorRelabel(r), operatorRelabelBlocked(r),
+      replaceImpl(true), operatorBroadcast, operatorRelabel(r, if (r == "failed") suppliedHash else 0), operatorRelabelBlocked(r),
     }
   }
 
@@ -581,10 +594,11 @@ module spend_recovery {
     nondet k = RESPONSES.oneOf()
     nondet ok = Set(true, false).oneOf()
     nondet r = Set("failed", "confirmed").oneOf()
+    nondet suppliedHash = Set(0, 1, 2).oneOf()
     any {
       admit, checkpoint, send, respond(k), completeInRequest, commit,
       rollbackAfterSend, rollbackAfterDebit,
-      mine(1, ok), bury, poll, operatorRelabel(r), operatorRelabelBlocked(r),
+      mine(1, ok), bury, poll, operatorRelabel(r, if (r == "failed") suppliedHash else 0), operatorRelabelBlocked(r),
     }
   }
 
@@ -611,6 +625,13 @@ module spend_recovery {
   // it never leaves a pending envelope behind.
   val relabelAccounted =
     (writeKind == "operator_failed" or writeKind == "operator_confirmed") implies row.env != "pending"
+  // An early failure refusal never reaches accounting or the authorized
+  // write. The adapter checks lifecycle audit absence on the live handler.
+  val failureRefusalInert =
+    Set("operator_failed_signed_origin", "operator_failed_confirmed", "operator_failed_hash_conflict")
+      .contains(lastOutcome) implies and {
+        row == prevRow, writeKind == "operator_rejected", not(chargedNow), chargedRow == NONE,
+      }
   // A rolled-back id is never live again, and an admission starts with no
   // Redis or chain evidence. Never exempted.
   val freshIdentity = and {
@@ -623,21 +644,21 @@ module spend_recovery {
 
   // `inv` with a switch per named exemption. `inv` passes false for all.
   def invWith(
-    eS1S5: bool, eS2: bool, eS3Fail: bool, eS3Confirm: bool, eS3Flip: bool, eS7: bool
+    eS1S5: bool, eS2: bool, eS3Fail: bool, eS3Confirm: bool, eS7: bool
   ): bool = and {
     noDoubleCharge,
     chargeEligible,
     noReopenWithoutProof or eS3Fail,
     ackNeverMined or eS3Confirm,
     chargeIdentity or eS2,
-    casMonotonic or eS1S5 or eS3Flip,
+    casMonotonic or eS1S5,
     sentRowDurable or eS7,
     debitHasRow or eS7,
-    relabelAccounted,
+    relabelAccounted, failureRefusalInert,
     freshIdentity,
   }
 
-  val inv = invWith(false, false, false, false, false, false)
+  val inv = invWith(false, false, false, false, false)
 
   // --- Narrow exemptions, one per divergence ---
   // S1 / S5: only the request's late commit may regress, and only by
@@ -661,33 +682,24 @@ module spend_recovery {
   // - confirmed with no receipt, as the label it wrote, never pending;
   def s3ConfirmExempt: bool =
     row.status == "confirmed" and labeledConfirm and row.env != "pending"
-  // - the failure relabel has no source guard, so this one write may flip a
-  //   confirmed row to failed. Hash and envelope may not move backwards.
-  def s3FlipExempt: bool = and {
-    writeKind == "operator_failed", prevRow.status == "confirmed", row.status == "failed",
-    row.hash == prevRow.hash, envRank(row.env) >= envRank(prevRow.env),
-    not(row.signedOrigin),
-  }
   // S7: only ids discarded by a rollback write may be in the ledger.
   def s7Exempt: bool = lostSent.subseteq(rolledBack) and orphanDebits.subseteq(rolledBack)
 
   val invCurrentCode =
-    invWith(s1s5Exempt, s2Exempt, s3FailExempt, s3ConfirmExempt, s3FlipExempt, s7Exempt)
+    invWith(s1s5Exempt, s2Exempt, s3FailExempt, s3ConfirmExempt, s7Exempt)
 
   // Each exemption is load-bearing: dropping it makes the matching gap
   // witness violate (asserted in `exemptionsLoadBearingTest`).
   val invNoS1S5Exempt =
-    invWith(false, s2Exempt, s3FailExempt, s3ConfirmExempt, s3FlipExempt, s7Exempt)
+    invWith(false, s2Exempt, s3FailExempt, s3ConfirmExempt, s7Exempt)
   val invNoS2Exempt =
-    invWith(s1s5Exempt, false, s3FailExempt, s3ConfirmExempt, s3FlipExempt, s7Exempt)
+    invWith(s1s5Exempt, false, s3FailExempt, s3ConfirmExempt, s7Exempt)
   val invNoS3FailExempt =
-    invWith(s1s5Exempt, s2Exempt, false, s3ConfirmExempt, s3FlipExempt, s7Exempt)
+    invWith(s1s5Exempt, s2Exempt, false, s3ConfirmExempt, s7Exempt)
   val invNoS3ConfirmExempt =
-    invWith(s1s5Exempt, s2Exempt, s3FailExempt, false, s3FlipExempt, s7Exempt)
-  val invNoS3FlipExempt =
-    invWith(s1s5Exempt, s2Exempt, s3FailExempt, s3ConfirmExempt, false, s7Exempt)
+    invWith(s1s5Exempt, s2Exempt, s3FailExempt, false, s7Exempt)
   val invNoS7Exempt =
-    invWith(s1s5Exempt, s2Exempt, s3FailExempt, s3ConfirmExempt, s3FlipExempt, false)
+    invWith(s1s5Exempt, s2Exempt, s3FailExempt, s3ConfirmExempt, false)
 
   // Unsupported writes (in no schedule). Used only by the tests that show a
   // permitted divergence does not excuse an unrelated violation.
@@ -841,13 +853,13 @@ module spend_recovery {
   // signed stamped. The same row still accepts the confirmed relabel.
   run signedOriginFailureRejectTest = init
     .then(admitSignedOnly).then(commit)
-    .then(operatorRelabel("failed"))
+    .then(operatorRelabel("failed", 0))
     .expect(lastOutcome == "operator_failed_signed_origin" and row.status == "signed" and inv)
     .then(replaceImpl(true)).expect(row.signedOrigin and row.status == "broadcast" and invCurrentCode)
-    .then(operatorRelabel("failed"))
+    .then(operatorRelabel("failed", 0))
     .expect(lastOutcome == "operator_failed_signed_origin" and row.status == "broadcast" and row.hash == 2
       and released == "none" and redisCharges == 0 and invCurrentCode)
-    .then(operatorRelabel("confirmed"))
+    .then(operatorRelabel("confirmed", 0))
     .expect(lastOutcome == "operator_confirmed" and row.status == "confirmed" and row.env == "none"
       and redisCharges == 0 and invCurrentCode)
 
@@ -859,7 +871,7 @@ module spend_recovery {
     .then(operatorRelabelBlocked("failed"))
     .expect(lastOutcome == "operator_accounting_pending" and row.status == "outcome_unknown"
       and row.env == "pending" and redisCharges == 1 and inv)
-    .then(operatorRelabel("confirmed"))
+    .then(operatorRelabel("confirmed", 0))
     .expect(lastOutcome == "operator_confirm_rejected" and row.status == "outcome_unknown"
       and row.env == "complete" and redisCharges == 1 and inv)
 
@@ -887,7 +899,7 @@ module spend_recovery {
   run s3OperatorFailGapTest = init
     .then(admit).then(checkpoint).then(respond("refused")).then(commit)
     .expect(row.env == "pending" and redisCharges == 0 and inv)
-    .then(operatorRelabel("failed"))
+    .then(operatorRelabel("failed", 0))
     .expect(lastOutcome == "operator_failed" and row.status == "failed" and released == "operator"
       and row.env == "complete" and redisCharges == 1 and redisMarker
       and relabelAccounted and not(noReopenWithoutProof) and not(inv) and invCurrentCode)
@@ -895,20 +907,33 @@ module spend_recovery {
   run s3OperatorConfirmGapTest = init
     .then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit)
     .expect(row.env == "pending" and redisCharges == 0 and inv)
-    .then(operatorRelabel("confirmed"))
+    .then(operatorRelabel("confirmed", 0))
     .expect(lastOutcome == "operator_confirmed" and row.status == "confirmed" and minedHash == 0
       and row.env == "complete" and redisCharges == 1 and redisMarker
       and relabelAccounted and not(ackNeverMined) and not(inv) and invCurrentCode)
 
-  // S3: the failure relabel has no source guard. It flips a row the poller
-  // confirmed with a deep success receipt, and keeps the charge.
-  run s3OperatorFlipConfirmedGapTest = init
-    .then(admit).then(checkpoint).then(send).then(respond("accepted")).then(completeInRequest).then(commit)
+  // S3 fixed: a deep success cannot be relabeled, even if completion is
+  // still pending. Confirmed takes precedence over a conflicting hash.
+  run s3OperatorFlipConfirmedRejectTest = init
+    .then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit)
     .then(mine(1, true)).then(bury).then(poll).expect(row.status == "confirmed" and inv)
-    .then(operatorRelabel("failed"))
-    .expect(lastOutcome == "operator_failed" and row.status == "failed" and minedOk and deep
-      and redisCharges == 1 and not(casMonotonic) and s3FlipExempt and not(inv) and invCurrentCode)
-    .then(operatorRelabel("failed"))
+    .then(operatorRelabel("failed", 0))
+    .expect(lastOutcome == "operator_failed_confirmed" and row == prevRow and minedOk and deep
+      and row.env == "pending" and redisCharges == 0 and casMonotonic and inv)
+    .then(complete).then(operatorRelabel("failed", 2))
+    .expect(lastOutcome == "operator_failed_confirmed" and row == prevRow
+      and row.env == "complete" and redisCharges == 1 and inv)
+
+  run s3FailureHashConflictRejectTest = init
+    .then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit)
+    .then(operatorRelabel("failed", 2))
+    .expect(lastOutcome == "operator_failed_hash_conflict" and row == prevRow and row.hash == 1
+      and row.env == "pending" and redisCharges == 0 and inv)
+    .then(replace).then(operatorRelabel("failed", 1))
+    .expect(lastOutcome == "operator_failed_hash_conflict" and row == prevRow and row.hash == 2 and inv)
+    .then(operatorRelabel("failed", 2))
+    .expect(lastOutcome == "operator_failed" and row.status == "failed" and not(inv) and invCurrentCode)
+    .then(operatorRelabel("failed", 0))
     .expect(lastOutcome == "operator_failed_noop" and row.status == "failed" and invCurrentCode)
 
   run s6RacedPollStuckGapTest = init
@@ -973,13 +998,10 @@ module spend_recovery {
     .expect(invCurrentCode and not(invNoS1S5Exempt))
     .then(init).then(admitSignedOnly).then(commit).then(replaceImpl(true))
     .expect(invCurrentCode and not(invNoS2Exempt))
-    .then(init).then(admit).then(checkpoint).then(respond("refused")).then(commit).then(operatorRelabel("failed"))
+    .then(init).then(admit).then(checkpoint).then(respond("refused")).then(commit).then(operatorRelabel("failed", 0))
     .expect(invCurrentCode and not(invNoS3FailExempt))
-    .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit).then(operatorRelabel("confirmed"))
+    .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit).then(operatorRelabel("confirmed", 0))
     .expect(invCurrentCode and not(invNoS3ConfirmExempt))
-    .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit)
-    .then(mine(1, true)).then(bury).then(poll).then(operatorRelabel("failed"))
-    .expect(invCurrentCode and not(invNoS3FlipExempt))
     .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(rollbackAfterSend)
     .expect(invCurrentCode and not(invNoS7Exempt))
     .then(init).then(admit).then(checkpoint).then(respond("refused")).then(completeInRequest).then(rollbackAfterDebit)
@@ -1002,11 +1024,11 @@ module spend_recovery {
       and not(chargeIdentity) and not(s2Exempt) and not(invCurrentCode))
     // S3 failed state (kept), then a debit against the relabeled row.
     .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit)
-    .then(operatorRelabel("failed")).expect(row.status == "failed" and invCurrentCode and not(inv))
+    .then(operatorRelabel("failed", 0)).expect(row.status == "failed" and invCurrentCode and not(inv))
     .then(forgeCharge).expect(row.status == "failed" and not(chargeEligible) and not(invCurrentCode))
     // S3 confirmed state (kept), then an unsupported release of it.
     .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit)
-    .then(operatorRelabel("confirmed")).expect(row.status == "confirmed" and invCurrentCode and not(inv))
+    .then(operatorRelabel("confirmed", 0)).expect(row.status == "confirmed" and invCurrentCode and not(inv))
     .then(forgeRelease)
     .expect(released == "forged" and not(noReopenWithoutProof) and not(casMonotonic) and not(invCurrentCode))
     // S7 state (kept), then a debit with no row under an id that was never

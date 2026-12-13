@@ -24,6 +24,7 @@ import {
   nondetPick,
   ReplayDivergence,
 } from "./itf";
+import { noteReplayStep } from "./replay-diagnostics";
 
 export type PolicyMutant =
   | "none"
@@ -232,6 +233,7 @@ export async function replayPolicyApproval(
   for (const trace of traces) {
     const sut = new PolicyApprovalSut(mutant);
     for (const state of trace.states) {
+      noteReplayStep("policy_approval_lifecycle", trace, state);
       const action = asStr(state.vars["mbt::actionTaken"], "mbt::actionTaken");
       const int = (n: string) => asInt(nondetPick(state, n), `nondet ${n}`);
       const bool = (n: string) => asBool(nondetPick(state, n), `nondet ${n}`);
