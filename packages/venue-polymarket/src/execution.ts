@@ -47,11 +47,15 @@ export interface PolymarketAdapterOptions {
 }
 
 /**
- * Upper bound on one order POST, including L2/builder header signing. The
- * clob-client issues it through axios with no timeout and no retry, so without
- * this bound a stalled POST could outlive the caller's 30 s submission lease.
- * A timeout is thrown as an ambiguous post error: the order may still land, so
- * callers hold the reservation and let a lookup decide.
+ * Upper bound on how long the caller waits for one order POST, including
+ * L2/builder header signing. The clob-client issues it through axios with no
+ * timeout and no retry, so without this bound a stalled POST could outlive the
+ * caller's 30 s submission lease. The bound does NOT cancel the underlying
+ * work: signing, the socket and dispatch continue, and the request may still
+ * reach the venue and land after the caller has given up. That is why a timeout
+ * is thrown as an ambiguous post error: callers hold the reservation and let a
+ * lookup decide. 10 s leaves margin inside the lease; it is not derived from a
+ * measured latency distribution, so a slow but successful POST can time out.
  */
 export const POLYMARKET_POST_ORDER_TIMEOUT_MS = 10_000;
 

@@ -15,6 +15,7 @@ import {
   auditEvents,
   closeDb,
   getDb,
+  proxyAuditLog,
   tenants,
   tradeOrderRecoveries,
   tradeSessions,
@@ -88,6 +89,8 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
       finish: () => Promise<Response>;
       checkStore: () => Promise<unknown>;
       lookup: ReturnType<typeof spyOn>;
+      sessionAudit: () => Promise<{ audits: string[]; proxy: string[] }>;
+      submit: ReturnType<typeof spyOn>;
     }) => Promise<void>,
   ) {
     const sessionId = `ses_${crypto.randomUUID()}`;
@@ -162,9 +165,30 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
       } as Awaited<ReturnType<PolymarketExecutionAdapter["submitSignedOrder"]>>;
     });
     const lookup = spyOn(PolymarketExecutionAdapter.prototype, "getOrder").mockResolvedValue({
+      id: IDENTITY,
       status: "MATCHED",
       size_matched: "20",
       price: "0.5",
+    });
+    // Every audit and proxy row this session's requests wrote, by action.
+    const sessionAudit = async () => ({
+      audits: (
+        await getDb()
+          .select({ action: auditEvents.action })
+          .from(auditEvents)
+          .where(and(eq(auditEvents.tenantId, tenantId), eq(auditEvents.resourceId, sessionId)))
+      )
+        .map((r) => r.action)
+        .sort(),
+      proxy: (
+        await getDb()
+          .select({ reason: proxyAuditLog.reason, path: proxyAuditLog.targetPath })
+          .from(proxyAuditLog)
+          .where(eq(proxyAuditLog.tenantId, tenantId))
+      )
+        .filter((r) => r.path?.includes(sessionId))
+        .map((r) => r.reason ?? "")
+        .sort(),
     });
     const direct = post();
     const finish = () => {
@@ -178,7 +202,7 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
           throw new Error(`dispatch failed: ${res.status}`);
         }),
       ]);
-      await run({ post, row, finish, checkStore, lookup });
+      await run({ post, row, finish, checkStore, lookup, sessionAudit, submit });
       expect(submit).toHaveBeenCalledTimes(1);
     } finally {
       await finish();
@@ -211,7 +235,7 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
           .update(tradeOrderRecoveries)
           .set({ state: "submitted", responseEnvelope: winner, claimedAt: new Date() })
           .where(eq(tradeOrderRecoveries.id, id));
-        return { status: "MATCHED", size_matched: "20", price: "0.5" };
+        return { id: IDENTITY, status: "MATCHED", size_matched: "20", price: "0.5" };
       });
       const cas = spyOn(recovery, "checkpointReconciledTradeResult");
       const before = await row();
@@ -233,26 +257,74 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
     });
   });
 
+  test("an error-shaped or mismatched lookup after a timeout never publishes a 200", async () => {
+    await inFlight("throw", async ({ post, row, finish, lookup, sessionAudit, submit }) => {
+      // D times out: the row is ambiguous, its lease released, spend held.
+      const direct = await finish();
+      expect(direct.status).toBe(502);
+      const ambiguous = await row();
+      expect(ambiguous.state).toBe("ambiguous");
+      const [{ spend }] = await getDb()
+        .select({ spend: tradeSessions.dailySpendUsd })
+        .from(tradeSessions)
+        .where(eq(tradeSessions.id, ambiguous.sessionId));
+      expect(Number(spend)).toBe(10);
+      const auditBefore = await sessionAudit();
+      const unproven: unknown[] = [
+        { error: "not found", status: 404 },
+        {},
+        [{ id: IDENTITY, status: "MATCHED" }],
+        { id: `0x${"8".repeat(64)}`, status: "MATCHED" },
+        { id: IDENTITY, status: "UNMATCHED" },
+        { id: IDENTITY },
+      ];
+      for (const body of unproven) {
+        lookup.mockResolvedValueOnce(body);
+        const replay = await post();
+        expect(replay.status).toBe(502);
+        expect(await replay.json()).toEqual(ambiguous.responseEnvelope?.body);
+        expect(await row()).toEqual(ambiguous);
+      }
+      expect(await sessionAudit()).toEqual(auditBefore);
+      // Matching evidence then settles it exactly once, still with one POST.
+      const settled = await post();
+      expect(settled.status).toBe(200);
+      expect(await settled.json()).toMatchObject({ data: { orderId: IDENTITY } });
+      expect((await row()).state).toBe("completed");
+      expect(submit).toHaveBeenCalledTimes(1);
+    });
+    // This schedule sends more requests than the per-agent 1 s order limit;
+    // let the window close so later schedules are not throttled.
+    await Bun.sleep(1100);
+  });
+
   for (const outcome of ["throw", "accept"] as const) {
     test(`late D (${outcome}) returns the reconciled 200 without completing idempotency`, async () => {
-      await inFlight(outcome, async ({ post, row, finish, checkStore }) => {
+      await inFlight(outcome, async ({ post, row, finish, checkStore, sessionAudit }) => {
         setSystemTime((await row()).claimedAt.getTime() + leaseMs + 1);
         const replay = await post();
         expect(replay.status).toBe(200);
         const stored = await row();
         const body = await replay.json();
-        expect(body).toMatchObject({ data: { orderId: IDENTITY, status: "MATCHED" } });
+        expect(body).toMatchObject({ data: { orderId: IDENTITY, status: "matched" } });
         expect(stored.responseEnvelope?.body).toEqual(body);
+        const before = await sessionAudit();
+        expect(before.audits).toContain("trade.order.submitted");
         const direct = await finish();
         expect(direct.status).toBe(200);
         expect(await direct.json()).toEqual(body);
         expect(await checkStore()).toEqual({ inProgress: true });
         expect(await row()).toEqual(stored);
+        // The loser writes nothing: no cancel diagnostic contradicting R's
+        // submitted order, and no second submitted audit or proxy row.
+        const after = await sessionAudit();
+        expect(after).toEqual(before);
+        expect(after.audits).not.toContain("trade.order.canceled");
       });
     });
 
     test(`D (${outcome}) losing to an unresolved token returns 409 without completing idempotency`, async () => {
-      await inFlight(outcome, async ({ row, finish, checkStore }) => {
+      await inFlight(outcome, async ({ row, finish, checkStore, sessionAudit }) => {
         // Fault injection: a new token exists, but there is no terminal proof.
         // An old ambiguous envelope must not be mistaken for a terminal reply.
         const { id } = await row();
@@ -265,11 +337,13 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
           })
           .where(eq(tradeOrderRecoveries.id, id));
         const before = await row();
+        const auditBefore = await sessionAudit();
         const direct = await finish();
         expect(direct.status).toBe(409);
         expect(direct.headers.get("Retry-After")).toBe("1");
         expect(await checkStore()).toEqual({ inProgress: true });
         expect(await row()).toEqual(before);
+        expect(await sessionAudit()).toEqual(auditBefore);
       });
     });
   }

@@ -909,9 +909,20 @@ shares the loser handling too. Both trading specs keep the pin `e22a53dcd8`.
   502 or throws `TRADE_RECOVERY_RESULT_CHECKPOINT_FAILED`. The loser writes
   nothing to idempotency, audit or webhook.
 - **Lease**: clob-client posts orders through axios with no timeout and no
-  retry. `submitSignedOrder` now bounds the POST at
-  `POLYMARKET_POST_ORDER_TIMEOUT_MS` (10 s), below the 30 s lease. A timeout is
-  an ambiguous post error (reservation held), not a pre-submit failure.
+  retry. `submitSignedOrder` now bounds the caller's wait at
+  `POLYMARKET_POST_ORDER_TIMEOUT_MS` (10 s), below the 30 s lease. The bound
+  does not cancel signing or the request, which may still land, so a timeout
+  is an ambiguous post error (reservation held), not a pre-submit failure.
+  10 s is a margin choice, not a measured latency bound.
+- **T6 audit order**: the late-throw path checkpoints `ambiguous` first. Only
+  the CAS winner writes its `trade.order.canceled` (`submit-status-unknown`)
+  diagnostic; a loser writes no audit that could contradict a submitted order.
+  The T8 after-revoke audit is shared with Hyperliquid and left for slice B.
+- **Lookup evidence**: `polymarketOrderStatusEvidence` admits a `getOrder`
+  body only when it is a plain object, carries no error, its `id` equals the
+  journal's signed-order hash and its status is `LIVE` or `MATCHED`. Error
+  bodies, missing or different ids and any other status leave the row
+  ambiguous with spend held, mirroring the Hyperliquid cloid check.
 
 Neither spec models Polymarket and replay does not run its route or adapter.
 This is fixed and covered by `trade-polymarket-loser.real-pg.test.ts`, not by

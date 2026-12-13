@@ -69,6 +69,7 @@ import {
   drainTradeRecoveryAudit,
   findTradeRecovery,
   hyperliquidOrderStatusEvidence,
+  polymarketOrderStatusEvidence,
   readTradeCheckpointAfterLoss,
   refreshTradeRecovery,
   tradeRecoveryEnvelope,
@@ -2454,23 +2455,28 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
         pendingPolymarketRecovery,
       ) as TradeIdempotencyResponse | null;
       let order: Record<string, unknown> | null = null;
-      if (pendingPolymarketRecovery.venueIdentity) {
+      let proof: ReturnType<typeof polymarketOrderStatusEvidence> = null;
+      const venueIdentity = pendingPolymarketRecovery.venueIdentity;
+      if (venueIdentity) {
         try {
-          const evidence = await adapter.getOrder(pendingPolymarketRecovery.venueIdentity);
-          if (evidence && typeof evidence === "object") order = evidence as Record<string, unknown>;
+          const evidence = await adapter.getOrder(venueIdentity);
+          // Only proven placement of THIS order (matching hash, affirmative
+          // status) advances the row. Error bodies and mismatches stay held.
+          proof = polymarketOrderStatusEvidence(evidence, venueIdentity);
+          if (proof) order = evidence as Record<string, unknown>;
         } catch {
           // Absence, timeout, or malformed evidence never authorizes a second
           // POST. Preserve the explicit ambiguous checkpoint for another poll.
         }
       }
-      if (order) {
+      if (order && proof) {
         const reconciledEnvelope: TradeIdempotencyResponse = {
           status: 200,
           body: responseData({
-            orderId: pendingPolymarketRecovery.venueIdentity,
-            status: String(order.status ?? "submitted"),
-            filledQty: Number(order.size_matched ?? order.matched_size ?? 0),
-            avgPrice: Number(order.price ?? price),
+            orderId: proof.orderId,
+            status: proof.status,
+            filledQty: proof.filledQty,
+            avgPrice: proof.avgPrice ?? price,
             notionalUsd,
           }),
         };
@@ -2773,16 +2779,8 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
             return envelope;
           }
           // Otherwise the POST was attempted and the order may have landed —
-          // status unknown, KEEP spend (mirrors HL's 502).
-          await auditTradeEvent(tenantId, agentId, "trade.order.canceled", {
-            sessionId: session.id,
-            venue: "polymarket",
-            tokenId: body.tokenId,
-            conditionId: verifiedConditionId ?? null,
-            notionalUsd,
-            reason: "submit-status-unknown",
-            ...redactedThrownDiagnostics(err),
-          });
+          // status unknown, KEEP spend (mirrors HL's 502). Checkpoint first:
+          // a loser writes no diagnostic that could contradict the winner.
           const envelope: TradeIdempotencyResponse = {
             status: 502,
             body: { ok: false, error: "Trade submission status unknown" },
@@ -2793,6 +2791,15 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
             envelope,
           });
           if (!owned) return lostTradeClaimResponse(c, recovery.row.id);
+          await auditTradeEvent(tenantId, agentId, "trade.order.canceled", {
+            sessionId: session.id,
+            venue: "polymarket",
+            tokenId: body.tokenId,
+            conditionId: verifiedConditionId ?? null,
+            notionalUsd,
+            reason: "submit-status-unknown",
+            ...redactedThrownDiagnostics(err),
+          });
           await idempotency.store?.(envelope);
           return envelope;
         }

@@ -1,5 +1,6 @@
 // covered_files: packages/plugin-trading/src/routes/trade.ts, packages/plugin-trading/src/routes/trade-recovery.ts, packages/trade-sessions/src/index.ts, packages/venue-hyperliquid/src/index.ts
 // last_checked_sha: e22a53dcd8
+// drift_reviewed: #765 Polymarket loser parity r1. T6 checkpoints before its winner-only cancel diagnostic; lookup evidence needs the matching order hash and a LIVE or MATCHED status. Polymarket stays unmodelled; covered by unit and real-PG tests.
 // drift_reviewed: #765 Polymarket loser parity. The Polymarket route now uses the slice C loser read for T6/T9/T13b and bounds its order POST below the lease. Polymarket is not modelled or replayed; real-PG tests cover it.
 // drift_reviewed: #765 slice C. D5/D7 are live in trading_session_policy; this target already abstracts reconcile as atomic and does not model leases or HTTP losers. Late rejection release remains a separate planned fix.
 // drift_reviewed: #765 slice A ships D1 (bare err and other unlisted bodies are unknown, held ambiguous) and D1b (lookup evidence requires a matching cloid). D1 is now live in trading_session_policy.qnt and replayed; this module's `venue(bareErr)` -> `unknown` already matches it, and no other planned transition changed.
