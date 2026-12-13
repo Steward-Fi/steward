@@ -212,9 +212,15 @@ The poller and the intent outbox seal a legacy secret in the delivery snapshot o
 
 For a deferred fan-out the delivery row is committed in its own unit before any network I/O, and the request's audit evidence is committed before that. What is not atomic: a process crash between the request commit and the delivery insert loses that event. That is the same guarantee inline dispatch had before (it was best effort and detached); events that need the atomic guarantee use the outbox (`enqueueWebhookDurablyWithinTx`), as the poller and intent finalization do.
 
+### Follow-up: bound deferred recording latency
+
+The request owner awaits the config read, sequential secret work and delivery recording for up to 50 endpoints per event, not the network sends. A long URL update or deletion can stall the legacy CAS or the delivery FK in a fresh unit after the business commit. There is no local deadline; optional driver timeouts are not a request budget.
+
+Add a shared recording deadline with transaction-local lock and statement limits, bounded pool admission and redacted diagnostics for unfinished endpoints. Test a held config and Workers lease cleanup through rollback. A timer race alone would let database work outlive its request handle; aborting best-effort recording also enlarges the loss window above. Keep the owner awaiting cleanup until cancellation and the treatment of unrecorded endpoints are defined and tested.
+
 ### Proofs
 
-`__tests__/protected-agent-quorum-claim.real-pg.test.ts`, restricted app role: three backends with retry Y paused before audit, worker terminalizing X, DELETE X waiting on the worker and retry Y waiting on DELETE, test send against update, test send against delete, audit-first fan-out against update and delete, two intent outboxes over legacy configs in opposite orders, two updates to one URL, durable dispatch against an exclusively locked config, poll against both update strengths. The lock-order checker cannot see row lock strengths or `SKIP LOCKED`; these schedules are the proof for the cases they cover, not for all schedules.
+`__tests__/protected-agent-quorum-claim.real-pg.test.ts`, restricted app role: three backends with retry Y paused before audit, worker terminalizing X, DELETE X waiting on the worker and retry Y waiting on DELETE, test send against update, test send against delete, audit-first fan-out against update and delete, two intent outboxes over legacy configs in opposite orders, two updates to one URL, durable dispatch and mounted Solana reconciliation against an exclusively locked config (409, then one recorded event on retry), poll against both update strengths. The lock-order checker cannot see row lock strengths or `SKIP LOCKED`; these schedules are the proof for the cases they cover, not for all schedules.
 
 ### Not covered
 
