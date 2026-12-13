@@ -41,7 +41,10 @@
 // - replace: /transactions/:txId/replace (routes/vault.ts:7139). From
 //   broadcast in `step`. Copies the payload snapshot, so the event key stays.
 // - operatorBroadcast: /lifecycle transaction.broadcasted from signed stages
-//   the envelope (routes/vault.ts:6929).
+//   the envelope and completes accounting (routes/vault.ts:6929, :7042).
+// - The route also calls `complete` right after a respond; the model keeps it
+//   a separate step because that call can fail (Redis outage -> 503, row
+//   stays pending) and be retried later by replay.
 //
 // Scope of `inv`: `step` runs every transition above without overlapping
 // writers. `gapStep` adds the current divergences and is checked against
@@ -60,6 +63,15 @@
 //   read before a concurrent accounting completion, so the envelope regresses
 //   complete -> pending (routes/vault.ts:7249). Redis NX still blocks a second
 //   charge while the marker lives (spend-tracker.ts:119, 32-day TTL).
+// - FINDING S5 (respondImpl late after complete): the route's terminal write
+//   rebuilds the payload, so an accounting completion by another writer
+//   between checkpoint and that write (e.g. /lifecycle completes accountable
+//   rows first, routes/vault.ts:6845) is reset to pending.
+// - FINDING S6 (racedPoll, liveness): /replace has no chain evidence and the
+//   poller only tracks the row's current hash. A replace that races (or
+//   follows) the mining of the predecessor leaves the row broadcast with a
+//   hash that can never mine (transaction-receipt-poller.ts:291-296,
+//   routes/vault.ts:7243). `inv` still holds; the row is never reconciled.
 module spend_recovery {
   pure val VALUE = 40
   pure val HELD = Set("approved", "signed", "outcome_unknown", "broadcast", "confirmed")
@@ -96,25 +108,29 @@ module spend_recovery {
   var regressed: bool
   var unstagedEver: bool
   var relabeled: bool
+  // Payload carries lifecycleOriginStatus = "signed" (set by /replace).
+  var originSigned: bool
   var lastOutcome: str
 
   def held: bool = HELD.contains(status)
 
-  // Write a new status/env and record a rank regression (FINDING S1, S4).
-  def regresses(s2: str, e2: str): bool =
+  // Write a new status/env/hash and record a regression (FINDING S1, S4, S5).
+  def regresses(s2: str, e2: str, h2: int): bool =
     (statusRank(s2) < statusRank(status))
     or (statusRank(status) == 4 and s2 != status)
     or (envRank(e2) < envRank(env))
+    or (h2 < hash)
 
   // Shared guards, so rejection witnesses check the same predicate the
   // transition uses.
   def checkpointFailEnabled: bool = status == "approved" and inflight == "none"
+  def respondNext(k: str): str = if (k == "accepted") "broadcast" else "outcome_unknown"
   def respondEnabled(k: str, late: bool): bool = {
     val ok =
       if (k == "accepted") inflight == "sent"
       else if (k == "lost") inflight == "sent"
       else inflight == "awaiting"
-    ok and (if (status == "outcome_unknown") true else late)
+    ok and (if (late) true else not(regresses(respondNext(k), "pending", 1)))
   }
   def replaceEnabled(fromSigned: bool): bool =
     status == (if (fromSigned) "signed" else "broadcast") and hash != 2
@@ -135,6 +151,7 @@ module spend_recovery {
     regressed' = false,
     unstagedEver' = false,
     relabeled' = false,
+    originSigned' = false,
     lastOutcome' = "init",
   }
 
@@ -142,7 +159,7 @@ module spend_recovery {
   action unchangedRedis = all { redisCharges' = redisCharges, redisMarker' = redisMarker }
   action unchangedGhost = all {
     checkpointed' = checkpointed, released' = released, regressed' = regressed,
-    unstagedEver' = unstagedEver, relabeled' = relabeled,
+    unstagedEver' = unstagedEver, relabeled' = relabeled, originSigned' = originSigned,
   }
 
   // Direct /sign admission: approved anchor with the staged envelope.
@@ -167,7 +184,7 @@ module spend_recovery {
     status' = "outcome_unknown", hash' = 1, env' = env, inflight' = "awaiting",
     unchangedRedis, unchangedChain,
     checkpointed' = true, released' = released, regressed' = regressed,
-    unstagedEver' = unstagedEver, relabeled' = relabeled,
+    unstagedEver' = unstagedEver, relabeled' = relabeled, originSigned' = originSigned,
     lastOutcome' = "checkpointed",
   }
 
@@ -178,7 +195,7 @@ module spend_recovery {
     status' = "failed", hash' = hash, env' = env, inflight' = inflight,
     unchangedRedis, unchangedChain,
     checkpointed' = checkpointed, released' = "pre_checkpoint", regressed' = regressed,
-    unstagedEver' = unstagedEver, relabeled' = relabeled,
+    unstagedEver' = unstagedEver, relabeled' = relabeled, originSigned' = originSigned,
     lastOutcome' = "checkpoint_failed",
   }
 
@@ -192,17 +209,21 @@ module spend_recovery {
     lastOutcome' = "sent",
   }
 
-  // RPC response. `late` allows the write after the poller already advanced
-  // the row (FINDING S1, gapStep only).
+  // RPC response and the route's terminal write. Both route writes rebuild
+  // the payload from scratch (`stageNonSolanaAccountingEffects` on a fresh
+  // `transactionActionPayload`, so the envelope is pending again) and write
+  // the prepared hash, with no status predicate (routes/vault.ts:3256-3290,
+  // :3394-3416). `late` allows the write after another writer advanced the
+  // row (FINDING S1, S5, gapStep only).
   action respondImpl(k: str, late: bool): bool = {
-    val nextStatus = if (k == "accepted") "broadcast" else "outcome_unknown"
+    val nextStatus = respondNext(k)
     all {
       respondEnabled(k, late),
-      status' = nextStatus, hash' = hash, env' = env, inflight' = "none",
+      status' = nextStatus, hash' = 1, env' = "pending", inflight' = "none",
       unchangedRedis, unchangedChain,
       checkpointed' = checkpointed, released' = released,
-      regressed' = if (regresses(nextStatus, env)) true else regressed,
-      unstagedEver' = unstagedEver, relabeled' = relabeled,
+      regressed' = if (regresses(nextStatus, "pending", 1)) true else regressed,
+      unstagedEver' = unstagedEver, relabeled' = relabeled, originSigned' = originSigned,
       lastOutcome' = if (k == "accepted") "accepted" else "outcome_unknown",
     }
   }
@@ -274,6 +295,7 @@ module spend_recovery {
       checkpointed' = checkpointed,
       released' = if (finalize and not(minedOk)) "receipt_revert" else released,
       regressed' = regressed, unstagedEver' = unstagedEver, relabeled' = relabeled,
+      originSigned' = originSigned,
       lastOutcome' =
         if (not(candidate)) "poll_skip"
         else if (finalize and minedOk) "poll_confirmed"
@@ -294,17 +316,20 @@ module spend_recovery {
       checkpointed' = checkpointed, released' = released, regressed' = regressed,
       unstagedEver' = if (env == "none") true else unstagedEver,
       relabeled' = relabeled,
+      originSigned' = if (fromSigned) true else originSigned,
       lastOutcome' = "replaced",
     }
   }
 
   action replace: bool = replaceImpl(false)
 
-  // /lifecycle transaction.broadcasted from signed: stages the envelope.
+  // /lifecycle transaction.broadcasted from signed: stages the envelope, then
+  // the route completes accounting in the same request (routes/vault.ts:7042).
   action operatorBroadcast = all {
     status == "signed",
-    status' = "broadcast", hash' = 1, env' = "pending", inflight' = inflight,
-    unchangedRedis,
+    status' = "broadcast", hash' = 1, env' = "complete", inflight' = inflight,
+    redisCharges' = if (redisMarker) redisCharges else redisCharges + 1,
+    redisMarker' = true,
     sent' = sent.union(Set(1)), minedHash' = minedHash, minedOk' = minedOk, deep' = deep,
     unchangedGhost,
     lastOutcome' = "operator_broadcast",
@@ -318,7 +343,7 @@ module spend_recovery {
       else status == "broadcast"
     val claim = env == "pending"
     all {
-      ok,
+      ok, if (k == "failed") not(originSigned) else true,
       status' = k, hash' = hash,
       env' = if (claim) "complete" else env,
       inflight' = inflight,
@@ -328,6 +353,7 @@ module spend_recovery {
       checkpointed' = checkpointed,
       released' = if (k == "failed") "operator" else released,
       regressed' = regressed, unstagedEver' = unstagedEver, relabeled' = true,
+      originSigned' = originSigned,
       lastOutcome' = if (k == "failed") "operator_failed" else "operator_confirmed",
     }
   }
@@ -340,8 +366,21 @@ module spend_recovery {
     unchangedRedis,
     sent' = sent.union(Set(2)), minedHash' = minedHash, minedOk' = minedOk, deep' = deep,
     checkpointed' = checkpointed, released' = released, regressed' = true,
-    unstagedEver' = unstagedEver, relabeled' = relabeled,
+    unstagedEver' = unstagedEver, relabeled' = relabeled, originSigned' = originSigned,
     lastOutcome' = "stale_replaced",
+  }
+
+  // The poller reads a broadcast row whose hash has a deep receipt, then a
+  // /replace commits a new hash before the poller's status/hash CAS. The CAS
+  // loses; the row keeps the replacement hash. The mined predecessor is no
+  // longer the row's hash, so no later poll can reconcile it (FINDING S6).
+  action racedPoll = all {
+    status == "broadcast", hash == 1, minedHash == 1, deep, replaceEnabled(false),
+    status' = status, hash' = 2, env' = env, inflight' = inflight,
+    unchangedRedis,
+    sent' = sent.union(Set(2)), minedHash' = minedHash, minedOk' = minedOk, deep' = deep,
+    unchangedGhost,
+    lastOutcome' = "poll_cas_lost",
   }
 
   action step = {
@@ -355,13 +394,33 @@ module spend_recovery {
       checkpointFail,
       send,
       respond(k),
-      complete,
-      crashAfterSpend,
+      all { inflight == "none", complete },
+      all { inflight == "none", crashAfterSpend },
       mine(h, ok),
       bury,
       poll,
-      replace,
+      all { inflight == "none", replace },
+      all { inflight == "none", racedPoll },
       operatorBroadcast,
+    }
+  }
+
+  // Replay-focused schedule: one accepted or ambiguous send, then receipts,
+  // replacement races and retries (`--step=raceStep`). Checked against `inv`.
+  action raceStep = {
+    nondet k = RESPONSES.oneOf()
+    nondet ok = Set(true, false).oneOf()
+    any {
+      admit,
+      checkpoint,
+      send,
+      respond(k),
+      all { inflight == "none", complete },
+      all { inflight == "none", crashAfterSpend },
+      mine(1, ok),
+      bury,
+      poll,
+      all { inflight == "none", racedPoll },
     }
   }
 
@@ -386,6 +445,7 @@ module spend_recovery {
       poll,
       replace,
       replaceImpl(true),
+      racedPoll,
       operatorBroadcast,
       operatorRelabel(r),
     }
@@ -466,7 +526,8 @@ module spend_recovery {
   run signedOperatorBroadcastReachableTest = init
     .then(admitSignedOnly).expect(status == "signed" and env == "none" and inv)
     .then(complete).expect(lastOutcome == "not_accountable" and redisCharges == 0 and inv)
-    .then(operatorBroadcast).then(complete).expect(redisCharges == 1 and inv)
+    .then(operatorBroadcast).expect(env == "complete" and redisCharges == 1 and inv)
+    .then(complete).expect(lastOutcome == "already_complete" and redisCharges == 1 and inv)
 
   run checkpointFailReachableTest = init
     .then(admit).then(checkpointFail)
@@ -533,4 +594,17 @@ module spend_recovery {
     .then(admit).then(checkpoint).then(send).then(respond("accepted")).then(complete)
     .then(staleReplace).expect(env == "pending" and not(inv) and noDoubleCharge)
     .then(complete).expect(lastOutcome == "completed_marker_hit" and redisCharges == 1)
+
+  run lateCompleteResetGapTest = init
+    .then(admit).then(checkpoint).then(send).then(complete)
+    .expect(env == "complete" and redisCharges == 1)
+    .then(respondImpl("accepted", true))
+    .expect(env == "pending" and regressed and not(inv) and invCurrentCode)
+    .then(complete).expect(lastOutcome == "completed_marker_hit" and redisCharges == 1 and invCurrentCode)
+
+  run racedPollStuckGapTest = init
+    .then(admit).then(checkpoint).then(send).then(respond("accepted")).then(complete)
+    .then(mine(1, true)).then(bury)
+    .then(racedPoll).expect(lastOutcome == "poll_cas_lost" and hash == 2 and inv)
+    .then(poll).expect(lastOutcome == "poll_no_receipt" and status == "broadcast" and inv)
 }
