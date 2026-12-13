@@ -22,6 +22,10 @@ function LoginLoading() {
   );
 }
 
+function hasSession(result: unknown): boolean {
+  return typeof result === "object" && result !== null && "token" in result;
+}
+
 export default function LoginPage() {
   const router = useRouter();
   // Same gate as dashboard: if the API is unreachable the public demo
@@ -59,7 +63,13 @@ export default function LoginPage() {
           onError={(err) => console.error("Login error:", err)}
         />
         <LoginWallets
-          onResult={() => router.push("/dashboard")}
+          // A successful wallet exchange writes the session before resolving,
+          // and the form's authenticated-state effect redirects exactly once.
+          // Only a result without a session (a second-factor challenge) is
+          // forwarded here, preserving the existing behaviour for it.
+          onResult={(result) => {
+            if (!hasSession(result)) router.push("/dashboard");
+          }}
           onError={(err) => console.error("Login error:", err)}
         />
       </div>

@@ -99,16 +99,21 @@ export function LoginWallets({
   onError,
   loadRuntime = resolveWalletRuntime,
 }: {
-  /** Receives every wallet exchange result, including MFA challenges, so the
-   *  page handles wallet sign-in exactly like the form's own results. */
+  /** Receives every wallet exchange result. A successful exchange has
+   *  already written the session, so the form's authenticated-state effect
+   *  performs the single redirect; hosts only need to act on results that
+   *  carry no session. */
   onResult?: (result: unknown) => void;
   onError?: (error: Error) => void;
   loadRuntime?: () => Promise<WalletRuntimeState>;
 }) {
-  const { providers } = useAuth();
+  const { providers, isAuthenticated, isLoading } = useAuth();
   const wantEvm = providers?.siwe === true;
   const wantSolana = providers?.siws === true;
-  const wanted = wantEvm || wantSolana;
+  // Like the inline panels this replaces (which `StewardLogin` hid once a
+  // session existed), no wallet sign-in can start once authenticated: the
+  // slot renders nothing and does not load the runtime.
+  const wanted = (wantEvm || wantSolana) && !isAuthenticated;
   const [walletRuntime, setWalletRuntime] = useState<WalletRuntimeState>({ status: "loading" });
   const settled = walletRuntime.status !== "loading";
 
@@ -147,7 +152,15 @@ export function LoginWallets({
   return (
     <Mounted.EVMWalletProvider config={Mounted.config}>
       <Mounted.SolanaWalletProvider endpoint={Mounted.rpc}>
-        <div className="mt-4" data-testid="stwd-login-wallets">
+        {/* While any first-factor exchange (form or wallet) is in flight,
+            the wallet controls are disabled in place rather than unmounted,
+            so a pending wallet signature keeps its providers. */}
+        <fieldset
+          className="mt-4 min-w-0 border-0 p-0 disabled:opacity-60"
+          data-testid="stwd-login-wallets"
+          disabled={isLoading}
+          aria-busy={isLoading}
+        >
           <Mounted.WalletLogin
             chains={chains}
             className="stwd-login__wallets"
@@ -165,7 +178,7 @@ export function LoginWallets({
               name ? `sign in with ${name}` : "sign in with solana wallet"
             }
           />
-        </div>
+        </fieldset>
       </Mounted.SolanaWalletProvider>
     </Mounted.EVMWalletProvider>
   );
