@@ -690,6 +690,14 @@ jobs:
           grep -Eq '^[[:space:]]*7 pass$' "$RUNNER_TEMP/trade-cas.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/trade-cas.log"
 
+      - name: Polymarket reconcile CAS and venue lease (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 NODE_ENV=test bun test ./packages/plugin-trading/src/__tests__/trade-polymarket-loser.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/trade-pm-cas.log"
+          grep -Eq '^[[:space:]]*6 pass$' "$RUNNER_TEMP/trade-pm-cas.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/trade-pm-cas.log"
+
       - name: Protected agent personal tenant deletion guard (restricted Postgres roles)
         env: *race_postgres_env
         run: |
