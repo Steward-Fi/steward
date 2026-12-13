@@ -6,6 +6,509 @@
  */
 
 export interface paths {
+    "/auth/sms/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Verify login code sent via SMS */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Unix seconds, Unix milliseconds, or HTTP/ISO timestamp. Sensitive mutating routes require this or X-Steward-Request-Expires-At when request-expiry or request signatures are enforced. */
+                    "X-Steward-Request-Timestamp"?: string;
+                    /** @description Unix seconds, Unix milliseconds, or HTTP/ISO expiry time. Sensitive mutating routes require this or X-Steward-Request-Timestamp when request-expiry or request signatures are enforced. */
+                    "X-Steward-Request-Expires-At"?: string;
+                    /** @description Authorization signature for sensitive mutating routes when STEWARD_REQUIRE_AUTH_SIGNATURE=true or production enforcement is enabled. Use v1=<hmac-sha256> or p256=<signature>. */
+                    "X-Steward-Signature"?: string;
+                    /** @description Tenant request-signing key id used to select a managed HMAC signing key. Required when signing with a managed tenant key; omit only for static or app-client signing secrets. */
+                    "X-Steward-Signing-Key-Id"?: string;
+                    /** @description Required for signed sensitive requests and recommended for all sensitive mutating requests. Replays are scoped to authenticated or explicitly signed contexts. */
+                    "Idempotency-Key"?: string;
+                };
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        phone: string;
+                        code: string;
+                        tenantId?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description JSON response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: true;
+                            token: string;
+                            refreshToken: string;
+                            expiresIn: number;
+                            user?: {
+                                [key: string]: unknown;
+                            };
+                        } | {
+                            /** @constant */
+                            ok: true;
+                            /** @constant */
+                            mfaRequired: true;
+                            mfa: {
+                                type: string;
+                                challengeId: string;
+                                /** Format: date-time */
+                                expiresAt: string;
+                            };
+                            user?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+                /** @description JSON response */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                408: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                            /**
+                             * @description Wait before retrying verification. Request a fresh OTP if needed. Omitted for generic throttling.
+                             * @enum {string}
+                             */
+                            code?: "mfa_code_attempts_exhausted";
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/auth/whatsapp/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Verify login code sent via WhatsApp */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Unix seconds, Unix milliseconds, or HTTP/ISO timestamp. Sensitive mutating routes require this or X-Steward-Request-Expires-At when request-expiry or request signatures are enforced. */
+                    "X-Steward-Request-Timestamp"?: string;
+                    /** @description Unix seconds, Unix milliseconds, or HTTP/ISO expiry time. Sensitive mutating routes require this or X-Steward-Request-Timestamp when request-expiry or request signatures are enforced. */
+                    "X-Steward-Request-Expires-At"?: string;
+                    /** @description Authorization signature for sensitive mutating routes when STEWARD_REQUIRE_AUTH_SIGNATURE=true or production enforcement is enabled. Use v1=<hmac-sha256> or p256=<signature>. */
+                    "X-Steward-Signature"?: string;
+                    /** @description Tenant request-signing key id used to select a managed HMAC signing key. Required when signing with a managed tenant key; omit only for static or app-client signing secrets. */
+                    "X-Steward-Signing-Key-Id"?: string;
+                    /** @description Required for signed sensitive requests and recommended for all sensitive mutating requests. Replays are scoped to authenticated or explicitly signed contexts. */
+                    "Idempotency-Key"?: string;
+                };
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        phone: string;
+                        code: string;
+                        tenantId?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description JSON response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: true;
+                            token: string;
+                            refreshToken: string;
+                            expiresIn: number;
+                            user?: {
+                                [key: string]: unknown;
+                            };
+                        } | {
+                            /** @constant */
+                            ok: true;
+                            /** @constant */
+                            mfaRequired: true;
+                            mfa: {
+                                type: string;
+                                challengeId: string;
+                                /** Format: date-time */
+                                expiresAt: string;
+                            };
+                            user?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+                /** @description JSON response */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                408: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                            /**
+                             * @description Wait before retrying verification. Request a fresh OTP if needed. Omitted for generic throttling.
+                             * @enum {string}
+                             */
+                            code?: "mfa_code_attempts_exhausted";
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/auth/mfa/totp/unenroll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Unenroll TOTP MFA
+         * @description Requires an authenticated user session. MFA factor enrollment and unenrollment require recent step-up where configured, write audit events, and revoke refresh sessions after factor state changes.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Unix seconds, Unix milliseconds, or HTTP/ISO timestamp. Sensitive mutating routes require this or X-Steward-Request-Expires-At when request-expiry or request signatures are enforced. */
+                    "X-Steward-Request-Timestamp"?: string;
+                    /** @description Unix seconds, Unix milliseconds, or HTTP/ISO expiry time. Sensitive mutating routes require this or X-Steward-Request-Timestamp when request-expiry or request signatures are enforced. */
+                    "X-Steward-Request-Expires-At"?: string;
+                    /** @description Authorization signature for sensitive mutating routes when STEWARD_REQUIRE_AUTH_SIGNATURE=true or production enforcement is enabled. Use v1=<hmac-sha256> or p256=<signature>. */
+                    "X-Steward-Signature"?: string;
+                    /** @description Tenant request-signing key id used to select a managed HMAC signing key. Required when signing with a managed tenant key; omit only for static or app-client signing secrets. */
+                    "X-Steward-Signing-Key-Id"?: string;
+                    /** @description Required for signed sensitive requests and recommended for all sensitive mutating requests. Replays are scoped to authenticated or explicitly signed contexts. */
+                    "Idempotency-Key"?: string;
+                };
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        code: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description JSON response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: true;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                408: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                            /**
+                             * @description Wait before retrying verification. Request a fresh OTP if needed. Omitted for generic throttling.
+                             * @enum {string}
+                             */
+                            code?: "mfa_code_attempts_exhausted";
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/auth/mfa/totp/enroll": {
         parameters: {
             query?: never;
@@ -445,6 +948,11 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
+                            /**
+                             * @description Start a new login challenge. Omitted for generic throttling.
+                             * @enum {string}
+                             */
+                            code?: "mfa_challenge_exhausted";
                         };
                     };
                 };
@@ -602,6 +1110,11 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
+                            /**
+                             * @description Wait before retrying verification. Request a fresh OTP if needed. Omitted for generic throttling.
+                             * @enum {string}
+                             */
+                            code?: "mfa_code_attempts_exhausted";
                         };
                     };
                 };
@@ -755,6 +1268,11 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
+                            /**
+                             * @description Wait before retrying verification. Request a fresh OTP if needed. Omitted for generic throttling.
+                             * @enum {string}
+                             */
+                            code?: "mfa_code_attempts_exhausted";
                         };
                     };
                 };
@@ -1078,6 +1596,11 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
+                            /**
+                             * @description Wait before retrying verification. Request a fresh OTP if needed. Omitted for generic throttling.
+                             * @enum {string}
+                             */
+                            code?: "mfa_code_attempts_exhausted";
                         };
                     };
                 };
@@ -1397,6 +1920,11 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
+                            /**
+                             * @description Start a new login challenge. Omitted for generic throttling.
+                             * @enum {string}
+                             */
+                            code?: "mfa_challenge_exhausted";
                         };
                     };
                 };
@@ -1553,6 +2081,11 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
+                            /**
+                             * @description Wait before retrying verification. Request a fresh OTP if needed. Omitted for generic throttling.
+                             * @enum {string}
+                             */
+                            code?: "mfa_code_attempts_exhausted";
                         };
                     };
                 };
@@ -1707,6 +2240,11 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
+                            /**
+                             * @description Wait before retrying verification. Request a fresh OTP if needed. Omitted for generic throttling.
+                             * @enum {string}
+                             */
+                            code?: "mfa_code_attempts_exhausted";
                         };
                     };
                 };

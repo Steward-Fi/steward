@@ -1465,3 +1465,15 @@ pending generic writes and refusal after consumption, not ordinary settlement;
 its quorum, claim and permit transitions are unchanged. No policy evaluation,
 approval or authorization consumption in `policy_approval_lifecycle` changes.
 Both pins remain `b182a534`.
+
+## MFA exhaustion codes on 6b49abf9 (response shape only)
+
+`packages/api/src/routes/auth.ts` adds a `mfaExhausted` helper and uses it at
+the eleven existing attempt-limit 429 returns (SMS/WhatsApp verify, TOTP and
+SMS login completion, step-up, recovery-code regeneration, SMS/TOTP unenroll).
+Each response gains a machine-readable `code` (`mfa_challenge_exhausted` or
+`mfa_code_attempts_exhausted`); status, message, attempt budgets, claim-first
+ordering and challenge deletion are unchanged. Neither
+`auth_factor_recovery` nor `auth_session_tenant_switch` models HTTP error
+bodies or attempt limits, so both transition relations are unaffected. Both
+pins move to `6b49abf9`, the base this diff was reviewed against.

@@ -193,6 +193,24 @@ describe("generated OpenAPI contract", () => {
     expect(
       totpEnroll.responses["200"].content["application/json"].schema.properties.data.properties,
     ).toHaveProperty("otpauthUri");
+    for (const path of [
+      "/auth/sms/verify",
+      "/auth/whatsapp/verify",
+      "/auth/mfa/totp/complete",
+      "/auth/mfa/totp/step-up",
+      "/auth/mfa/totp/unenroll",
+      "/auth/mfa/recovery-codes/regenerate",
+      "/auth/mfa/sms/verify",
+      "/auth/mfa/sms/complete",
+      "/auth/mfa/sms/step-up",
+      "/auth/mfa/sms/unenroll",
+    ]) {
+      const schema = spec.paths[path].post.responses["429"].content["application/json"].schema;
+      expect(schema.required).toEqual(["ok", "error"]);
+      expect(schema.properties.code.enum).toEqual([
+        path.endsWith("/complete") ? "mfa_challenge_exhausted" : "mfa_code_attempts_exhausted",
+      ]);
+    }
     const totpComplete = spec.paths["/auth/mfa/totp/complete"].post;
     expect(totpComplete.description).toContain("Consumes exactly one pending TOTP MFA challenge");
     expect(totpComplete.requestBody.content["application/json"].schema.oneOf).toEqual([

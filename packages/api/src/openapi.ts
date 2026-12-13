@@ -454,13 +454,14 @@ function apiResponse(dataSchema: JsonSchema): JsonSchema {
   };
 }
 
-function errorResponse(): JsonSchema {
+function errorResponse(code?: JsonSchema): JsonSchema {
   return {
     type: "object",
     required: ["ok", "error"],
     properties: {
       ok: { type: "boolean", const: false },
       error: stringSchema,
+      ...(code ? { code } : {}),
     },
   };
 }
@@ -4063,7 +4064,83 @@ function authPaths(): Record<string, unknown> {
     },
   };
 
+  // Ordinary request throttling shares 429 but omits the exhaustion code.
+  const challengeLimit = jsonResponse(
+    errorResponse({
+      type: "string",
+      enum: ["mfa_challenge_exhausted"],
+      description: "Start a new login challenge. Omitted for generic throttling.",
+    }),
+  );
+  const attemptLimit = jsonResponse(
+    errorResponse({
+      type: "string",
+      enum: ["mfa_code_attempts_exhausted"],
+      description:
+        "Wait before retrying verification. Request a fresh OTP if needed. Omitted for generic throttling.",
+    }),
+  );
+  const phoneLogin = (channel: string) => ({
+    post: {
+      tags: ["Auth"],
+      summary: `Verify login code sent via ${channel}`,
+      security: [],
+      requestBody: jsonRequestBody({
+        type: "object",
+        required: ["phone", "code"],
+        properties: { phone: stringSchema, code: stringSchema, tenantId: stringSchema },
+      }),
+      responses: {
+        "200": jsonResponse({
+          oneOf: [
+            authTokenResponseSchema,
+            {
+              type: "object",
+              required: ["ok", "mfaRequired", "mfa"],
+              properties: {
+                ok: { type: "boolean", const: true },
+                mfaRequired: { type: "boolean", const: true },
+                mfa: {
+                  type: "object",
+                  required: ["type", "challengeId", "expiresAt"],
+                  properties: {
+                    type: stringSchema,
+                    challengeId: stringSchema,
+                    expiresAt: dateTimeSchema,
+                  },
+                },
+                user: { type: "object", additionalProperties: true },
+              },
+            },
+          ],
+        }),
+        "429": attemptLimit,
+        ...errorResponses(),
+      },
+    },
+  });
+
   return {
+    "/auth/sms/verify": phoneLogin("SMS"),
+    "/auth/whatsapp/verify": phoneLogin("WhatsApp"),
+    "/auth/mfa/totp/unenroll": {
+      post: {
+        tags: ["Auth"],
+        summary: "Unenroll TOTP MFA",
+        description: mfaManagementDescription,
+        security: [{ bearerAuth: [] }],
+        requestBody: jsonRequestBody(mfaCodeBodySchema),
+        responses: {
+          "200": jsonResponse({
+            type: "object",
+            required: ["ok"],
+            properties: { ok: { type: "boolean", const: true } },
+          }),
+          "429": attemptLimit,
+          ...errorResponses(),
+        },
+      },
+    },
     "/auth/mfa/totp/enroll": {
       post: {
         tags: ["Auth"],
@@ -4121,7 +4198,7 @@ function authPaths(): Record<string, unknown> {
         requestBody: jsonRequestBody(mfaChallengeBodySchema),
         responses: {
           "200": jsonResponse(authTokenResponseSchema),
-          "429": jsonResponse(errorResponse()),
+          "429": challengeLimit,
           ...errorResponses(),
         },
       },
@@ -4143,7 +4220,7 @@ function authPaths(): Record<string, unknown> {
         }),
         responses: {
           "200": jsonResponse(authTokenResponseSchema),
-          "429": jsonResponse(errorResponse()),
+          "429": attemptLimit,
           ...errorResponses(),
         },
       },
@@ -4164,7 +4241,7 @@ function authPaths(): Record<string, unknown> {
               properties: { recoveryCodes: { type: "array", items: stringSchema } },
             }),
           ),
-          "429": jsonResponse(errorResponse()),
+          "429": attemptLimit,
           ...errorResponses(),
         },
       },
@@ -4197,7 +4274,7 @@ function authPaths(): Record<string, unknown> {
         requestBody: jsonRequestBody(mfaCodeBodySchema),
         responses: {
           "200": jsonResponse(maskedMfaPhoneResponseSchema),
-          "429": jsonResponse(errorResponse()),
+          "429": attemptLimit,
           ...errorResponses(),
         },
       },
@@ -4233,7 +4310,7 @@ function authPaths(): Record<string, unknown> {
         }),
         responses: {
           "200": jsonResponse(authTokenResponseSchema),
-          "429": jsonResponse(errorResponse()),
+          "429": challengeLimit,
           ...errorResponses(),
         },
       },
@@ -4248,7 +4325,7 @@ function authPaths(): Record<string, unknown> {
         requestBody: jsonRequestBody(mfaCodeBodySchema),
         responses: {
           "200": jsonResponse(authTokenResponseSchema),
-          "429": jsonResponse(errorResponse()),
+          "429": attemptLimit,
           ...errorResponses(),
         },
       },
@@ -4268,7 +4345,7 @@ function authPaths(): Record<string, unknown> {
               properties: { enabled: { type: "boolean", const: false } },
             }),
           ),
-          "429": jsonResponse(errorResponse()),
+          "429": attemptLimit,
           ...errorResponses(),
         },
       },

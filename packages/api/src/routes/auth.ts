@@ -606,6 +606,14 @@ const SMS_VERIFY_FAILED_ATTEMPT_TTL_MS = 10 * 60 * 1000;
 const TOTP_VERIFY_MAX_FAILED_ATTEMPTS = 5;
 const TOTP_VERIFY_FAILED_ATTEMPT_TTL_MS = 10 * 60 * 1000;
 
+function mfaExhausted(
+  c: Context,
+  code: "mfa_challenge_exhausted" | "mfa_code_attempts_exhausted",
+  error: string,
+) {
+  return c.json({ ok: false, code, error }, 429);
+}
+
 function smsVerifyAttemptKey(phone: string, purpose: string): string {
   return `sms-verify-attempts:${hashSha256Hex(`${purpose}:${phone}`)}`;
 }
@@ -6483,12 +6491,10 @@ auth.post("/sms/verify", async (c) => {
   // stretch the attempt budget (~2x under a race).
   const attemptClaim = await claimSmsVerifyAttempt(body.phone, otpPurpose);
   if (!attemptClaim) {
-    return c.json<ApiResponse>(
-      {
-        ok: false,
-        error: "Too many invalid codes. Request a new code and try again later.",
-      },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid codes. Request a new code and try again later.",
     );
   }
 
@@ -6662,12 +6668,10 @@ auth.post("/whatsapp/verify", async (c) => {
   // stretch the attempt budget (~2x under a race).
   const attemptClaim = await claimSmsVerifyAttempt(body.phone, otpPurpose);
   if (!attemptClaim) {
-    return c.json<ApiResponse>(
-      {
-        ok: false,
-        error: "Too many invalid codes. Request a new code and try again later.",
-      },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid codes. Request a new code and try again later.",
     );
   }
 
@@ -7751,9 +7755,10 @@ auth.post("/mfa/totp/complete", async (c) => {
   const attemptScope = `login:${challenge.userId}:${body.challengeId}`;
   if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
     await getMfaBackend().delete(challengeKey);
-    return c.json<ApiResponse>(
-      { ok: false, error: "Too many invalid codes. Start a new MFA challenge." },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_challenge_exhausted",
+      "Too many invalid codes. Start a new MFA challenge.",
     );
   }
   if (!(await isActiveTenantMember(challenge.userId, challenge.tenantId))) {
@@ -7858,9 +7863,10 @@ auth.post("/mfa/totp/step-up", async (c) => {
 
   const attemptScope = `step-up:${session.payload.userId}`;
   if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "Too many invalid codes. Please try again later." },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid codes. Please try again later.",
     );
   }
 
@@ -7923,9 +7929,10 @@ auth.post("/mfa/recovery-codes/regenerate", async (c) => {
 
   const attemptScope = `manage:${session.payload.userId}:recovery-regenerate`;
   if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "Too many invalid codes. Please try again later." },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid codes. Please try again later.",
     );
   }
   const verified = await verifyStoredTotp(session.payload.userId, body.code);
@@ -8086,9 +8093,10 @@ auth.post("/mfa/sms/verify", async (c) => {
   // concurrent requests cannot both pass a check-then-record boundary.
   const attemptClaim = await claimSmsVerifyAttempt(pending.phone, pendingPurpose);
   if (!attemptClaim) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "Too many invalid SMS verification attempts. Request a new code." },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid SMS verification attempts. Request a new code.",
     );
   }
 
@@ -8218,14 +8226,13 @@ auth.post("/mfa/sms/complete", async (c) => {
   const otpPurpose = smsMfaChallengePurpose(body.challengeId);
   // Claim-first: atomically consume one attempt slot BEFORE verifying, so
   // concurrent requests cannot both pass a check-then-record boundary.
+  // Challenge-specific slots live for ten minutes, longer than the five-minute challenge.
   const attemptClaim = await claimSmsVerifyAttempt(smsMfa.phone, otpPurpose);
   if (!attemptClaim) {
-    return c.json<ApiResponse>(
-      {
-        ok: false,
-        error: "Too many invalid codes. Request a new code and try again later.",
-      },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_challenge_exhausted",
+      "Too many invalid codes. Request a new code and try again later.",
     );
   }
 
@@ -8304,9 +8311,10 @@ auth.post("/mfa/sms/step-up", async (c) => {
   // concurrent requests cannot both pass a check-then-record boundary.
   const attemptClaim = await claimSmsVerifyAttempt(smsMfa.phone, otpPurpose);
   if (!attemptClaim) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "Too many invalid SMS verification attempts. Request a new code." },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid SMS verification attempts. Request a new code.",
     );
   }
 
@@ -8566,12 +8574,10 @@ auth.post("/mfa/sms/unenroll", async (c) => {
   // concurrent requests cannot both pass a check-then-record boundary.
   const attemptClaim = await claimSmsVerifyAttempt(smsMfa.phone, otpPurpose);
   if (!attemptClaim) {
-    return c.json<ApiResponse>(
-      {
-        ok: false,
-        error: "Too many invalid codes. Request a new code and try again later.",
-      },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid codes. Request a new code and try again later.",
     );
   }
   let verified: Awaited<ReturnType<PhoneAuth["verifyOtp"]>>;
@@ -8643,9 +8649,10 @@ auth.post("/mfa/totp/unenroll", async (c) => {
 
   const attemptScope = `manage:${session.payload.userId}:totp-unenroll`;
   if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "Too many invalid codes. Please try again later." },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid codes. Please try again later.",
     );
   }
   const verified = await verifyStoredTotp(session.payload.userId, body.code);
