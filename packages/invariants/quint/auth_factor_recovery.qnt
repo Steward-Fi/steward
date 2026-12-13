@@ -280,6 +280,15 @@ module auth_factor_recovery {
     .expect(not(inv) and invCurrentCode and acct.grant == "" and acct.hostile)
 
   // Mutated effects outside both step relations, checked against both oracles.
+  // Migration boundary: a live, fresh CURRENT email session presented to
+  // PLANNED enrollment must not be mistaken for a recent strong proof.
+  run legacySessionEnrollmentRejectTest = emailOnly
+    .then(send("login")).then(emailLogin("mail", true))
+    .expect(inv and acct.sessions.get("mail").fresh and not(strong(acct.sessions.get("mail"))))
+    .then(addFactor("mail", false, false).fail())
+  run bootstrapGuardRejectTest = newIdentity
+    .then(send("otp")).then(redeemGrant("mail")).expect(inv and acct.grant == "mail")
+    .then(bootstrap("mail", false).fail())
   run notifiedHostileBootstrapRejectTest = newIdentity
     .then(send("otp")).then(redeemGrant("mail")).expect(inv and acct.grant == "mail")
     .then(record("mail", "bootstrap", keyResponse(acct.with("keyCount", 1).with("bare", false)
