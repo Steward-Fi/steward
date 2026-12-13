@@ -126,6 +126,7 @@ export * from "./schema";
 export * from "./schema-auth";
 export {
   assertTenantRlsDriver,
+  deferUntilTenantTransactionsEnd,
   type TenantRlsDriver,
   type TenantTransactionCharacteristics,
   type TrustedTenantContext,

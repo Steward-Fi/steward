@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { is, sql } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 
@@ -115,6 +116,72 @@ function contextSettings(result: unknown): { tenantId: unknown; userId: unknown 
   return { tenantId: row?.tenant_id, userId: row?.user_id };
 }
 
+type TenantTransactionEndTask = () => void | Promise<void>;
+
+interface TenantTransactionEndScope {
+  parent: TenantTransactionEndScope | undefined;
+  open: boolean;
+  /** Registered by this unit; dropped when this unit rolls back. */
+  own: TenantTransactionEndTask[];
+  /** Inherited from nested units that already committed; always run. */
+  settled: TenantTransactionEndTask[];
+}
+
+const tenantTransactionEndScopes = new AsyncLocalStorage<TenantTransactionEndScope>();
+
+function liveEndScope(
+  scope: TenantTransactionEndScope | undefined,
+): TenantTransactionEndScope | undefined {
+  let current = scope;
+  while (current && !current.open) current = current.parent;
+  return current;
+}
+
+/**
+ * Run `task` once no tenant transaction of the current asynchronous context is
+ * open any more, provided the unit that registered it commits.
+ *
+ * - The task is dropped when the registering unit rolls back.
+ * - A unit nested in another one (an independent committed unit awaited by a
+ *   request transaction) hands its tasks to the enclosing unit when it
+ *   commits. They then run when the OUTERMOST unit ends, whether that one
+ *   commits or rolls back, because the nested commit is already durable.
+ * - The owner of the outermost unit awaits the tasks, after its transaction
+ *   has ended and released every lock. A task that throws is ignored; tasks
+ *   report their own failures.
+ *
+ * Returns false when no unit opened by `withTenantRlsTransaction` is active;
+ * the caller then decides what to do immediately.
+ */
+export function deferUntilTenantTransactionsEnd(task: TenantTransactionEndTask): boolean {
+  const scope = liveEndScope(tenantTransactionEndScopes.getStore());
+  if (!scope) return false;
+  scope.own.push(task);
+  return true;
+}
+
+async function closeTenantTransactionEndScope(
+  scope: TenantTransactionEndScope,
+  committed: boolean,
+): Promise<void> {
+  scope.open = false;
+  const ready = committed ? [...scope.settled, ...scope.own] : scope.settled;
+  scope.own = [];
+  scope.settled = [];
+  const parent = liveEndScope(scope.parent);
+  if (parent) {
+    parent.settled.push(...ready);
+    return;
+  }
+  for (const task of ready) {
+    try {
+      await task();
+    } catch {
+      // A deferred side effect can never change the outcome of the unit.
+    }
+  }
+}
+
 /**
  * Run one tenant unit of work on one checked-out connection. `set_config(...,
  * true)` is transaction-local, so commit, rollback, and pool reuse clear the
@@ -135,7 +202,31 @@ export async function withTenantRlsTransaction<Tx extends TenantTransactionExecu
   // callback until the unknown outer transaction ends.
   if (is(db, PgTransaction)) throw new Error("RLS_TENANT_TRANSACTION_NESTED");
 
-  const outcome = await db.transaction(async (tx) => {
+  const endScope: TenantTransactionEndScope = {
+    parent: tenantTransactionEndScopes.getStore(),
+    open: true,
+    own: [],
+    settled: [],
+  };
+  const outcome = await tenantTransactionEndScopes
+    .run(endScope, () => runTenantTransaction(db, driver, context, callback, characteristics))
+    .catch(async (error: unknown) => {
+      await closeTenantTransactionEndScope(endScope, false);
+      throw error;
+    });
+  await closeTenantTransactionEndScope(endScope, outcome.kind === "ok");
+  if (outcome.kind === "dirty") throw new Error("RLS_TENANT_CONTEXT_DIRTY");
+  return outcome.value;
+}
+
+function runTenantTransaction<Tx extends TenantTransactionExecutor, T>(
+  db: TenantTransactionalDatabase<Tx>,
+  driver: TenantRlsDriver,
+  context: TrustedTenantContext,
+  callback: (tx: Tx) => Promise<T>,
+  characteristics?: TenantTransactionCharacteristics,
+): Promise<{ kind: "dirty" } | { kind: "ok"; value: T }> {
+  return db.transaction(async (tx) => {
     if (driver !== "pglite" && characteristics?.isolationLevel === "repeatable read") {
       await tx.execute(
         characteristics.readOnly
@@ -186,6 +277,4 @@ export async function withTenantRlsTransaction<Tx extends TenantTransactionExecu
       throw new Error("RLS_TENANT_CONTEXT_NOT_BOUND");
     return { kind: "ok" as const, value: await callback(tx) };
   });
-  if (outcome.kind === "dirty") throw new Error("RLS_TENANT_CONTEXT_DIRTY");
-  return outcome.value;
 }
