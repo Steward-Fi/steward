@@ -336,6 +336,17 @@ export function StewardLogin({
   const solanaReady = siwsEnabled && !!solanaRegistered;
   const hasWallet = evmReady || solanaReady;
 
+  // A second-factor challenge ends this first-factor attempt without a
+  // session. Reset the local loading state so the form is usable again if
+  // the host abandons the challenge, then hand the result to the host.
+  const emitSuccess = (result: Parameters<NonNullable<StewardLoginProps["onSuccess"]>>[0]) => {
+    if ("mfaRequired" in result && result.mfaRequired) {
+      setStep("idle");
+      setLoadingBtn(null);
+    }
+    onSuccess?.(result);
+  };
+
   const handleError = (err: unknown) => {
     const error = err instanceof Error ? err : new Error(String(err));
     setErrorMsg(error.message);
@@ -354,7 +365,7 @@ export function StewardLogin({
         didFireSuccess.current = true;
         onSuccess?.({ token: result.token, user: result.user });
       } else {
-        onSuccess?.(result);
+        emitSuccess(result);
       }
     } catch (err) {
       handleError(err);
@@ -378,7 +389,7 @@ export function StewardLogin({
         didFireSuccess.current = true;
         onSuccess?.({ token: result.token, user: result.user });
       } else {
-        onSuccess?.(result);
+        emitSuccess(result);
       }
       setLoadingBtn(null);
       setStep("idle");
@@ -413,7 +424,7 @@ export function StewardLogin({
     setErrorMsg(null);
     try {
       const result = await ctx.signInWithPasskey(trimmedEmail);
-      onSuccess?.(result);
+      emitSuccess(result);
     } catch (err) {
       // The user might have an account whose passkey was registered against
       // a different relying party (e.g. they originally signed up on
@@ -503,7 +514,7 @@ export function StewardLogin({
         phoneOtpChannel === "whatsapp"
           ? await ctx.verifyWhatsAppOtp(trimmedPhone, trimmedCode)
           : await ctx.verifySmsOtp(trimmedPhone, trimmedCode);
-      onSuccess?.(result);
+      emitSuccess(result);
     } catch (err) {
       handleError(err);
     }
@@ -539,7 +550,7 @@ export function StewardLogin({
         throw new Error("OAuth unavailable. update @stwd/sdk");
       }
       const result = await ctx.signInWithOAuth(provider, tenantId ? { tenantId } : undefined);
-      onSuccess?.(result);
+      emitSuccess(result);
     } catch (err) {
       handleError(err);
     }
@@ -556,7 +567,7 @@ export function StewardLogin({
     try {
       const payload = await getTelegramLoginPayload();
       const result = await ctx.signInWithTelegram(payload, tenantId ? { tenantId } : undefined);
-      onSuccess?.(result);
+      emitSuccess(result);
     } catch (err) {
       handleError(err);
     }
@@ -573,7 +584,7 @@ export function StewardLogin({
     try {
       const payload = await getFarcasterLoginPayload();
       const result = await ctx.signInWithFarcaster(payload, tenantId ? { tenantId } : undefined);
-      onSuccess?.(result);
+      emitSuccess(result);
     } catch (err) {
       handleError(err);
     }

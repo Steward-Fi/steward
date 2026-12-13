@@ -51,7 +51,7 @@ export {
   GoogleIcon,
   PasskeyIcon,
 } from "./icons/index.js";
-export { StewardProvider } from "./provider.js";
+export { StewardAuthContext, StewardProvider } from "./provider.js";
 export type {
   AgentBalance,
   // Component data
@@ -75,6 +75,7 @@ export type {
   SecretRoutePreset,
   SpendDashboardProps,
   SpendStats,
+  StewardAuthContextValue,
   StewardAuthGuardProps,
   // Re-exported SDK types
   StewardClient,
