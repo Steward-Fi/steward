@@ -490,3 +490,13 @@ pre-rewrite branch. Record that check next to the bump. The helper needs full
 history: in a shallow or grafted checkout it exits 2 with "history too shallow
 to suggest a remap; fetch full history", because a shallow boundary looks like a
 root commit that introduced every covered file.
+
+## Squash remap after #985
+
+`onchain_protected_signer` and `policy_approval_lifecycle` move from
+`a4c6b750` to `b182a534`, the #985 squash commit on develop. `a4c6b750` was
+the publish rewrite of the reviewed pin and is not reachable from develop.
+This is a squash remap, not a new re-verification: every `covered_files` entry
+of both specs has a byte-identical blob at `b182a534` and at `e29c24b8`, the
+head that was reviewed and gated (pinned there at `42fc80ca`, itself
+byte-identical). The review recorded under "Re-pin at 0b117070" still applies.
