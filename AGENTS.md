@@ -37,8 +37,7 @@ This file is a router. Task-specific procedures live in [`docs/playbooks/`](docs
 
 ## Generated files
 
-- Run `bun scripts/generate-openapi.ts` to refresh `docs/openapi.json` and `docs/api-reference/openapi.json` from the runtime contract.
-- Run `cd packages/api && bun run openapi` to refresh both OpenAPI documents and generated SDK API types. Commit every generated output with its source change.
+- Run `cd packages/api && bun run openapi` (or the root wrapper `bun scripts/generate-openapi.ts`, which delegates to it) to refresh `docs/openapi.json`, `docs/api-reference/openapi.json`, and `packages/sdk/src/generated/api-types.ts` from the runtime contract. Commit every generated output with its source change.
 - Do not hand-edit lockfiles or generated API outputs; use the owning generator or package manager.
 
 ## Database migrations
