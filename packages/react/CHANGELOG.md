@@ -5,6 +5,7 @@ All notable changes to `@stwd/react` are documented here.
 ## Unreleased
 
 ### Fixed
+- `StewardLogin` clears its own loading state when a first factor returns a second-factor challenge, so the form is usable again if the host abandons the challenge. The challenge is still forwarded to `onSuccess` unchanged.
 - `WalletLogin` now catches a failed wallet panel chunk load: it removes that chain's panel instead of leaving a permanent loading placeholder or an unhandled rejection, and reports the failure through the new optional `onPanelLoadError(error, kind)` prop. The change is additive.
 - Back-merge synchronization keeps the linked-account and passkey autofill fixes together with their rendered-boundary test coverage.
 - `StewardLogin` no longer emits the `webauthn` autocomplete token on the email input, so browser passkey conditional-mediation autofill cannot hijack a brand-new-email signup. Explicit passkey button flow is unchanged.
@@ -15,6 +16,7 @@ All notable changes to `@stwd/react` are documented here.
 - Route approval, transaction-history, and spend-stat requests through the credentialed `StewardClient`; remove unauthenticated raw-fetch paths and derive pagination and spend aggregates from authenticated history (SEC-195).
 
 ### Added
+- Export `StewardAuthContext` and the `StewardAuthContextValue` type so hosts can wrap the auth context for composed sign-in surfaces (for example, to serialize first-factor attempts across a form and a wallet slot).
 - `StewardAuthConfig.authProxyUrl` on `StewardProvider`: forwarded to the SDK so the long-lived refresh token can be held by a same-origin HttpOnly-cookie proxy instead of JS-readable storage (SEC-018). Optional; previous behavior is unchanged when unset.
 
 ### Docs
