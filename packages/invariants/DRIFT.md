@@ -1211,3 +1211,49 @@ exercise this spec.
 CI must run `bun scripts/check-formal-vacuity.ts --pr-range "${BASE_SHA}..${MERGE_SHA}"`
 with full history. The full audit alone does not replace this pre-merge check;
 a shallow checkout cannot certify the PR range.
+
+## Slice 3b covered drift on b182a534 (no re-pin)
+
+`onchain_protected_signer`, `policy_approval_lifecycle`, `spend_recovery` and
+`spend_recovery_planned` keep `last_checked_sha: b182a534`. All four cover
+`packages/api/src/routes/vault.ts`, which slice 3b changes in one commit, the
+one that makes busy Solana recovery webhook claims retryable. That same commit
+adds a `drift_reviewed` header line to all four specs, so the PR guard and the
+full audit see the claim made where the change is.
+
+Changed covered lines (`routes/vault.ts` relative to `b182a534`):
+
+- the `../services/webhook-dispatch` import also takes
+  `WebhookConfigBusyError` (about line 171);
+- `completeSolanaRecoveryEffects`, in its catch block, after the existing
+  guarded release of the Solana recovery token: `if (error instanceof
+  WebhookConfigBusyError) return false;` (about line 12299).
+
+Signer and policy models: the change is limited to the Solana post-sign
+recovery effects path. It runs after signing, does not touch the EVM quorum
+vote, claim, permit handoff, consumption, finalization or the `genericWrite`
+refusal on a consumed claim, and it grants no new authority to sign. The
+claim token is released before the return, and the caller maps `false` to the
+existing retryable 409. It does not touch digest binding, current-policy
+evaluation or single-use execution. All other covered files of these two
+specs are byte-identical to `b182a534`, including `protected-claim-owned.ts`,
+`protected-claim-core.ts` and the policy engine.
+
+Spend models: `completeSolanaRecoveryEffects` is reached only through
+`tryCompleteSolanaRecoveryEffects` on the Solana native execution branch
+(`solanaNativeExecutionToken`) and from `/reconcile-solana`. The modeled
+non-Solana `/sign` row takes the `completeNonSolanaAccountingEffects` branch
+of the same `if`, and neither `/lifecycle`, `/replace` nor
+`vault-accounting-effects.ts` reaches the changed lines. Solana producers are
+out of scope for both spend specs. The typed import adds no behavior.
+
+Both spend specs also cover `services/transaction-receipt-poller.ts` and
+`spend_recovery` covers `db/tenant-rls-context.ts`; slice 3b changes those in
+other commits. That drift is recorded in "Slice 3b poller and tenant-context
+drift for the spend models" below.
+
+Evidence: slice 3b review round 1 found the covered paths of the signer and
+policy specs differ only at those two `routes/vault.ts` sites, and review
+round 2 found all of them unchanged by its delta. `check:quint`,
+`REPLAY_MUTANT=0` parity and `REPLAY_MUTANT=1` (all mutants killed) pass on
+this code.

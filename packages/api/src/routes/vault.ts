@@ -168,7 +168,11 @@ import {
   findUnsettledProtectedSpend,
   stageNonSolanaAccountingEffects,
 } from "../services/vault-accounting-effects";
-import { dispatchWebhook, dispatchWebhookDurably } from "../services/webhook-dispatch";
+import {
+  dispatchWebhook,
+  dispatchWebhookDurably,
+  WebhookConfigBusyError,
+} from "../services/webhook-dispatch";
 import {
   decryptImportSessionJson,
   encryptImportSessionJson,
@@ -12292,6 +12296,9 @@ async function completeSolanaRecoveryEffects(input: {
           sql`${transactions.actionPayload}->>'recoveryEffectsToken' = ${claimToken}`,
         ),
       );
+    // SKIP LOCKED refused before recording or sending. With the claim
+    // released, reconcile can return its retryable 409 without re-signing.
+    if (error instanceof WebhookConfigBusyError) return false;
     throw error;
   }
 }

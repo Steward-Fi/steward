@@ -1965,6 +1965,48 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       where id in (${first.id}::uuid, ${second.id}::uuid)`;
     expect(urls.filter((row) => row.url === contested)).toHaveLength(1);
   }, 30_000);
+  test("mounted Solana reconcile releases a busy config claim and records the event once on retry", async () => {
+    const f = await fixture(1);
+    const config = await seedWebhook(f.tenantId, "solana-busy", ["tx.signed"]);
+    const txId = crypto.randomUUID();
+    const signature = "1".repeat(64);
+    await inspector`insert into transactions
+      (id,agent_id,status,to_address,value,chain_id,tx_hash,action_type,action_payload)
+      values (${txId},${f.agentId},'broadcast',${target},'123',101,${signature},'solana_transaction',
+        '{"type":"solana_transaction","recoveryEffectsState":"pending"}'::jsonb)`;
+    const reconcile = () =>
+      f.client.request(
+        `/vault/${f.agentId}/transactions/${txId}/reconcile-solana`,
+        f.tokens[1]!,
+        f.tenantId,
+        {},
+      );
+    const state = async () => {
+      const [row] =
+        await inspector`select status, tx_hash, action_payload->>'recoveryEffectsState' as effects,
+        action_payload ? 'recoveryEffectsToken' as token, action_payload ? 'recoveryEffectsLeaseUntil' as lease,
+        (select count(*)::int from webhook_deliveries where webhook_config_id=${config.id} and event_type='tx.signed') as deliveries,
+        (select count(*)::int from audit_events where tenant_id=${f.tenantId} and resource_id=${txId} and action='vault.sign.solana.effects_completed') as audits
+        from transactions where id=${txId}`;
+      return { ...row };
+    };
+    const anchored = { status: "broadcast", tx_hash: signature, token: false, lease: false };
+    await inspector.begin(async (tx) => {
+      await tx`select id from webhook_configs where id=${config.id} for update`;
+      const busy = await reconcile();
+      expect(errorCodeOf(busy)).toEqual({ status: 409, code: null });
+      expect(await busy.json()).toEqual({
+        ok: false,
+        error: "Solana recovery accounting is being completed; retry",
+      });
+    });
+    expect(await state()).toEqual({ ...anchored, effects: "pending", deliveries: 0, audits: 0 });
+    expect(errorCodeOf(await reconcile())).toEqual({ status: 200, code: null });
+    expect(errorCodeOf(await reconcile())).toEqual({ status: 200, code: null });
+    expect(await state()).toEqual({ ...anchored, effects: "complete", deliveries: 1, audits: 1 });
+    expect(f.effects.calls).toBe(0);
+  }, 30_000);
+
   // A recovery path that records its delivery inside a tenant transaction may
   // already hold the audit chain, so it must never WAIT for a config row. It
   // key-shares the matching configs with SKIP LOCKED and refuses instead.
