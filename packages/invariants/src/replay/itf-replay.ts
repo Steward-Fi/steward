@@ -7,7 +7,8 @@
  *
  * - `auth_session_tenant_switch.qnt` -> `@stwd/auth` (JWT, claims, policy, memory store)
  * - `policy_approval_lifecycle.qnt`  -> `@stwd/policy-engine` (`PolicyEngine`)
- * - `trading_session_policy.qnt`     -> `@stwd/trade-sessions` (`checkOrderAllowed`)
+ * - `trading_session_policy.qnt`     -> `@stwd/trade-sessions` (`TradeSessionManager`) + the
+ *   plugin-trading recovery journal (in-memory PGLite)
  * - `credential_proxy_capability.qnt` -> `@stwd/proxy` + `@stwd/plugin-capabilities` (in-memory PGLite)
  * - `onchain_protected_signer.qnt` -> production officer decision + private handoff on an in-memory store
  *
@@ -106,8 +107,19 @@ const REQUIRED_TRADING_OUTCOMES = [
   "reserve:per-order-cap-exceeded",
   "reserve:daily-cap-exceeded",
   "reserve:session-not-active",
-  "settle:filled",
-  "settle:released",
+  "dispatch:submitting",
+  "dispatch:revoked-before-submit",
+  "preDispatchFail:pre-dispatch-failed",
+  "venue:filled",
+  "venue:submitted",
+  "venue:rejected",
+  "venue:pre-dispatch-failed",
+  "venue:ambiguous",
+  // Revoke or expiry while the order was in flight: audited.
+  "venue:filled_after_revoke",
+  "venue:submitted_after_revoke",
+  "reconcile:reconciled",
+  "reconcile:reconcile_noop",
 ];
 const REQUIRED_AUTH_OUTCOMES = [
   "verified",
@@ -199,6 +211,15 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         maxSteps: 12,
         step: "orderStep",
       }),
+      // Single-order step with the kill switch: reaches revoke and expiry while
+      // an order is in flight, and the reconcile CAS.
+      ...generateMbtTraces({
+        spec: "trading_session_policy.qnt",
+        seed,
+        traces: Math.ceil(tradingTraces / 2),
+        maxSteps: 10,
+        step: "inFlightStep",
+      }),
     ],
     credentialProxy: [
       // Full step: exercises tick/grant-expiry, readSecret, and mixed rejections.
@@ -267,7 +288,7 @@ export async function replayCorpus(
     });
   }
   if (isTradingMutant(mutant)) {
-    const res = replayTradingSession(corpus.trading, mutant);
+    const res = await replayTradingSession(corpus.trading, mutant);
     if (mutant === "none") {
       assertCoverage("trading_session_policy", res.outcomes, REQUIRED_TRADING_OUTCOMES);
     }

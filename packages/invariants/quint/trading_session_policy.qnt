@@ -269,19 +269,38 @@ module trading_session_policy {
     }
   }
 
-  // Order-focused step (no kill switch / expiry): drives traces deep into the
-  // rolling-cap and settlement paths for model-based replay (`--step=orderStep`).
+  // Order-focused step (no kill switch / expiry): only enabled transitions,
+  // so traces reach the rolling-cap, settlement and reconcile paths
+  // (`--step=orderStep`).
   action orderStep = {
     nondet o = ORDERS.oneOf()
     nondet a = ASSETS.oneOf()
     nondet n = NOTIONALS.oneOf()
     nondet k = VENUE_KINDS.oneOf()
     any {
-      reserve(o, a, n),
-      dispatch(o),
-      preDispatchFail(o),
-      venue(o, k),
-      reconcile(o),
+      all { orderState.get(o) == "none", reserve(o, a, n) },
+      all { orderState.get(o) == "reserved", dispatch(o) },
+      all { orderState.get(o) == "reserved", preDispatchFail(o) },
+      all { orderState.get(o) == "submitting", venue(o, k) },
+      all { orderState.get(o) == "submitting" or orderState.get(o) == "ambiguous", reconcile(o) },
+    }
+  }
+
+  // Kill-switch step: only enabled order transitions plus revoke and expiry,
+  // so traces reach revoke and expiry while an order is in flight
+  // (`--step=inFlightStep`).
+  action inFlightStep = {
+    nondet o = ORDERS.oneOf()
+    nondet a = Set(0, 1).oneOf()
+    nondet n = Set(20, 40).oneOf()
+    nondet k = VENUE_KINDS.oneOf()
+    any {
+      all { orderState.get(o) == "none", reserve(o, a, n) },
+      all { orderState.get(o) == "reserved", dispatch(o) },
+      all { orderState.get(o) == "submitting", venue(o, k) },
+      all { orderState.get(o) == "submitting" or orderState.get(o) == "ambiguous", reconcile(o) },
+      all { active, revoke },
+      all { not(expired), expire },
     }
   }
 
