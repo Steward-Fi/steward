@@ -21,6 +21,7 @@ const dispatchWebhookMock = mock(() => {});
 mock.module("../services/webhook-dispatch", () => ({
   dispatchWebhook: dispatchWebhookMock,
   dispatchWebhookDurably: mock(async () => {}),
+  WebhookConfigBusyError: class extends Error {},
 }));
 
 const TENANT_ID = `userop-tenant-${Date.now()}`;
