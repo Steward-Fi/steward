@@ -578,12 +578,19 @@ test("login is usable before the wallet runtime and keeps input when wallets loa
 test("login keeps one usable form and no wallet panels when wallet chunks fail", async ({
   browser,
 }) => {
-  const { context, page, pageErrors } = await openSignedOutLogin(browser, async () => "abort");
+  let abortedWalletChunks = 0;
+  const { context, page, pageErrors } = await openSignedOutLogin(browser, async () => {
+    abortedWalletChunks += 1;
+    return "abort";
+  });
 
   await page.goto("/login", { waitUntil: "domcontentloaded" });
   const email = page.getByLabel("email");
   await expect(email).toBeVisible();
   await email.fill("operator@example.test");
+  // Both negative checks below also hold before discovery finishes, so first
+  // wait until a wallet chunk request has actually been aborted.
+  await expect.poll(() => abortedWalletChunks).toBeGreaterThan(0);
   await expect(page.getByTestId("stwd-login-wallets-loading")).toHaveCount(0);
   await expect(page.getByTestId("stwd-login-wallets")).toHaveCount(0);
   await expect(email).toHaveValue("operator@example.test");
