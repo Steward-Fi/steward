@@ -444,27 +444,54 @@ function exactRowGuard(row: PollableTransaction) {
   );
 }
 
+/** The later of a stored ISO timestamp and `now`, so a delayed observation
+ * never moves a poller timestamp backwards. */
+function latestIso(stored: unknown, now: Date): string {
+  const parsed = typeof stored === "string" ? Date.parse(stored) : Number.NaN;
+  return Number.isFinite(parsed) && parsed > now.getTime()
+    ? new Date(parsed).toISOString()
+    : now.toISOString();
+}
+
+/**
+ * Emit the throttled still-pending reminder. The pre-RPC snapshot is only a
+ * hint: two schedulers can both read a due row, so the decision is re-made on
+ * the LIVE row under its lock (exact id, agent, status and hash). The loser,
+ * and any response older than the live reminder, emits nothing, and the
+ * stored timestamps only ever move forward.
+ */
 async function markStillPending(
   row: PollableTransaction,
   now: Date,
   options: ResolvedTransactionReceiptPollerOptions,
 ): Promise<boolean> {
   const notification = await runRowUnit(options, row, async (tx, appendRequiredAudit) => {
+    const [live] = await tx
+      .select({ actionPayload: transactions.actionPayload })
+      .from(transactions)
+      .where(exactRowGuard(row))
+      .for("update");
+    if (!live) return null;
+    if (
+      !shouldEmitStillPending(
+        { ...row, actionPayload: live.actionPayload },
+        now,
+        options.stillPendingAfterMs,
+        options.stillPendingIntervalMs,
+      )
+    ) {
+      return null;
+    }
+    const polling = pollingRecord(live.actionPayload);
     const [updated] = await tx
       .update(transactions)
       .set({
         actionPayload: mergeLivePollingMetadata({
-          lastCheckedAt: now.toISOString(),
-          lastStillPendingAt: now.toISOString(),
+          lastCheckedAt: latestIso(polling.lastCheckedAt, now),
+          lastStillPendingAt: latestIso(polling.lastStillPendingAt, now),
         }),
       })
-      .where(
-        and(
-          eq(transactions.id, row.id),
-          eq(transactions.agentId, row.agentId),
-          eq(transactions.status, "broadcast"),
-        ),
-      )
+      .where(exactRowGuard(row))
       .returning();
     if (!updated) return null;
     await appendRequiredAudit(
@@ -531,7 +558,7 @@ async function noteUnclassifiedReceipt(
       .update(transactions)
       .set({
         actionPayload: mergeLivePollingMetadata({
-          lastCheckedAt: now.toISOString(),
+          lastCheckedAt: latestIso(polling.lastCheckedAt, now),
           malformedReceiptCount: count,
           malformedReceiptFirstSeenAt: firstSeen.toISOString(),
           malformedReceiptLastSeenAt: now.toISOString(),

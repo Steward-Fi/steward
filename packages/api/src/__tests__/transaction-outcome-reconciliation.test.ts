@@ -845,4 +845,108 @@ describe("outcome_unknown receipt reconciliation", () => {
       expect((await getTransactionStats(AGENT_ID, 8453)).spentToday).toBe(1n);
     });
   });
+
+  describe("still-pending reminders are decided on the live row", () => {
+    const OLD = new Date(Date.now() - 86_400_000);
+    async function seedDueBroadcast(id: string) {
+      await getDb()
+        .insert(transactions)
+        .values({
+          id,
+          agentId: AGENT_ID,
+          status: "broadcast",
+          toAddress: "0x0000000000000000000000000000000000000002",
+          value: "1",
+          chainId: 8453,
+          txHash: HASH,
+          actionType: "transaction",
+          actionPayload: { type: "transaction", broadcast: true },
+          createdAt: OLD,
+        });
+    }
+    async function stillPendingAudits(id: string) {
+      return (
+        await getDb()
+          .select({ action: auditEvents.action })
+          .from(auditEvents)
+          .where(eq(auditEvents.resourceId, id))
+      ).filter((event) => event.action === "transaction.still_pending").length;
+    }
+    async function livePolling(id: string) {
+      const [row] = await getDb()
+        .select({ payload: transactions.actionPayload })
+        .from(transactions)
+        .where(eq(transactions.id, id));
+      return (row?.payload as { lifecyclePolling?: Record<string, unknown> }).lifecyclePolling;
+    }
+
+    it("two schedulers that both selected a due row emit exactly one reminder", async () => {
+      const id = "still-pending-race";
+      await seedDueBroadcast(id);
+      const dispatched: string[] = [];
+      const first = {
+        clientFactory: () => receiptClient("absent"),
+        dispatch: async (notification: { type: string }) => {
+          dispatched.push(notification.type);
+        },
+      };
+      const second = { ...first };
+      // Both schedulers hold the same pre-RPC snapshot (no reminder yet)
+      // before either row unit runs.
+      let arrived = 0;
+      let releaseBoth = () => {};
+      const bothSelected = new Promise<void>((resolve) => {
+        releaseBoth = resolve;
+      });
+      setReceiptPollerSeam(async (phase, detail) => {
+        if (phase !== "selected") return;
+        expect(detail.rowIds).toEqual([id]);
+        arrived += 1;
+        if (arrived === 2) releaseBoth();
+        await bothSelected;
+      });
+      const results = await Promise.all([
+        pollBroadcastTransactionReceipts(first),
+        pollBroadcastTransactionReceipts(second),
+      ]);
+      expect(results.map((result) => result.checked)).toEqual([1, 1]);
+      expect(results.reduce((sum, result) => sum + result.pending, 0)).toBe(1);
+      expect(results.reduce((sum, result) => sum + result.skipped, 0)).toBe(1);
+      expect(await stillPendingAudits(id)).toBe(1);
+      expect(dispatched).toEqual(["transaction.still_pending"]);
+    });
+
+    it("a late response older than the live reminder neither emits nor moves it back", async () => {
+      const id = "still-pending-late";
+      await seedDueBroadcast(id);
+      const newer = new Date(Date.now() + 60_000).toISOString();
+      const dispatched: string[] = [];
+      // After this scheduler selected (and read a due snapshot), another one
+      // recorded a newer reminder.
+      setReceiptPollerSeam(async (phase) => {
+        if (phase !== "selected") return;
+        await getDb()
+          .update(transactions)
+          .set({
+            actionPayload: sql`jsonb_set(${transactions.actionPayload}, '{lifecyclePolling}', ${JSON.stringify(
+              { lastStillPendingAt: newer, lastCheckedAt: newer },
+            )}::jsonb, true)`,
+          })
+          .where(eq(transactions.id, id));
+      });
+      const summary = await pollBroadcastTransactionReceipts({
+        clientFactory: () => receiptClient("absent"),
+        dispatch: async (notification) => {
+          dispatched.push(notification.type);
+        },
+      });
+      expect(summary).toMatchObject({ checked: 1, pending: 0, skipped: 1 });
+      expect(dispatched).toEqual([]);
+      expect(await stillPendingAudits(id)).toBe(0);
+      expect(await livePolling(id)).toMatchObject({
+        lastStillPendingAt: newer,
+        lastCheckedAt: newer,
+      });
+    });
+  });
 });
