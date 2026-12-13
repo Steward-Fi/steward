@@ -7072,6 +7072,10 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     return protectedClaimOwnedResponse(c);
   const lifecycleMetadata = readSolanaRecoveryMetadata(row.actionPayload);
 
+  const isFailure =
+    body.type === "transaction.failed" ||
+    body.type === "transaction.provider_error" ||
+    body.type === "transaction.execution_reverted";
   // A signed artifact remains independently broadcastable after Steward loses
   // custody of the response. Generic provider errors therefore cannot prove a
   // signed artifact is safe to abandon. Only the dedicated chain-authoritative
@@ -7080,9 +7084,7 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     (row.status === "signed" ||
       lifecycleMetadata.lifecycleOriginStatus === "signed" ||
       isNonEmptyString(lifecycleMetadata.artifactSignature)) &&
-    (body.type === "transaction.failed" ||
-      body.type === "transaction.provider_error" ||
-      body.type === "transaction.execution_reverted")
+    isFailure
   ) {
     return c.json<ApiResponse>(
       {
@@ -7092,6 +7094,19 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
       },
       409,
     );
+  }
+
+  const txHash = typeof body.txHash === "string" && body.txHash.trim() ? body.txHash.trim() : null;
+  // A generic failure is neither a reversal of settlement nor a replacement.
+  // Refuse it before attempting any pending accounting effects.
+  if (isFailure && row.status === "confirmed") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Confirmed transactions cannot be relabeled as failed" },
+      409,
+    );
+  }
+  if (isFailure && txHash && row.txHash && txHash !== row.txHash) {
+    return c.json<ApiResponse>({ ok: false, error: "txHash does not match transaction" }, 409);
   }
 
   if (
@@ -7143,7 +7158,6 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     }
   }
 
-  const txHash = typeof body.txHash === "string" && body.txHash.trim() ? body.txHash.trim() : null;
   const replacementTxHash =
     typeof body.replacementTxHash === "string" && body.replacementTxHash.trim()
       ? body.replacementTxHash.trim()

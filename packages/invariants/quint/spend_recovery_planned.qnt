@@ -2,6 +2,7 @@
 // covered_files: docs/design/701-spend-recovery-state-machine.md, packages/api/src/services/vault-accounting-effects.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts, packages/vault/src/local-evm-broadcast.ts, packages/api/src/services/transaction-receipt-poller.ts
 // last_checked_sha: b182a534
 // drift_reviewed: s3b routes/vault.ts typed WebhookConfigBusyError import + busy return in the Solana-only completeSolanaRecoveryEffects; non-Solana /sign, accounting, /lifecycle and /replace paths unchanged (slice 3b review)
+// drift_reviewed: failure refusals do not implement planned T5 receipt reconciliation or T6 verified replacement.
 //
 // PLANNED, NOT CURRENT. Target non-Solana spend recovery for #967 / #701,
 // Option B of docs/design/701-spend-recovery-state-machine.md (section 5, B1

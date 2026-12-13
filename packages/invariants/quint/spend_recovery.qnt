@@ -9,6 +9,7 @@
 // approval, intent (`routes/intents.ts:648-669,778-807`), external custody and
 // Solana producers are out of scope (DRIFT.md "Spend recovery model").
 // The Option B target (T1-T6) is `spend_recovery_planned.qnt`.
+// drift_reviewed: failure relabels now reject confirmed rows and hash conflicts; the pre-guard transitions below need alignment.
 //
 // Transaction visibility (review R1)
 // - `/vault/*` runs under tenantAuth (`app.ts:217`), which wraps the handler in

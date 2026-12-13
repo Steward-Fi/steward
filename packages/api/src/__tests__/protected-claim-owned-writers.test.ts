@@ -183,13 +183,13 @@ function successReceipt(): TransactionReceipt {
     type: "legacy",
   };
 }
-const pollSuccess = () =>
+const pollSuccess = (depth = 1) =>
   poller.pollBroadcastTransactionReceipts({
     clientFactory: () => ({
       getTransactionReceipt: async () => successReceipt(),
-      getBlockNumber: async () => 100n,
+      getBlockNumber: async () => 99n + BigInt(depth),
     }),
-    minConfirmations: 1,
+    minConfirmations: depth,
   });
 
 async function withInspection<T>(result: "landed_confirmed" | "landed_broadcast", fn: () => T) {
@@ -305,6 +305,72 @@ describe("a consumed protected proposal has one family of writers", () => {
     await expectOwned(await lifecycle(id, { type: "wallet.funds_withdrawn", txHash: HASH_B }));
     expect(await read(id)).toEqual(before);
     expect(await effects.findUnsettledProtectedSpend(getDb(), AGENT_ID)).toEqual({ id });
+  });
+
+  it("preserves ordinary poller-confirmed spend across all failure relabels", async () => {
+    const id = await seed("broadcast", { claimed: false });
+    expect(
+      await effects.completeNonSolanaAccountingEffects({
+        tenantId: TENANT_ID,
+        agentId: AGENT_ID,
+        txId: id,
+      }),
+    ).toBe(true);
+    await pollSuccess(64);
+    const before = await read(id);
+    expect(before).toMatchObject({
+      status: "confirmed",
+      txHash: HASH_A,
+      actionPayload: {
+        recoveryEffectsState: "complete",
+        lifecyclePolling: { receiptStatus: "success", receiptHash: HASH_A, confirmations: 64 },
+      },
+    });
+    const stats = await context.getTransactionStats(AGENT_ID, 1);
+    expect(stats.spentToday).toBe(1n);
+    await expectAccountingRecordedOnce(AGENT_ID, id, { spend: true });
+    const accounting = redisConfiguredForRun() ? await readAgentAccounting(AGENT_ID, id) : null;
+    for (const type of [
+      "transaction.failed",
+      "transaction.provider_error",
+      "transaction.execution_reverted",
+    ]) {
+      const response = await lifecycle(id, { type });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({
+        ok: false,
+        error: "Confirmed transactions cannot be relabeled as failed",
+      });
+      expect(await read(id)).toEqual(before);
+      expect(await context.getTransactionStats(AGENT_ID, 1)).toEqual(stats);
+      if (accounting) expect(await readAgentAccounting(AGENT_ID, id)).toEqual(accounting);
+    }
+  });
+
+  it("rejects failure of a confirmed row without receipt metadata before accounting", async () => {
+    const id = await seed("confirmed", { claimed: false });
+    const before = await read(id);
+    expect((await lifecycle(id, { type: "transaction.failed", txHash: HASH_A })).status).toBe(409);
+    expect(await read(id)).toEqual(before);
+  });
+
+  it("rejects a mismatched failure hash before accounting but accepts the broadcast hash", async () => {
+    const id = await seed("broadcast", { claimed: false });
+    const before = await read(id);
+    const response = await lifecycle(id, { type: "transaction.provider_error", txHash: HASH_B });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      ok: false,
+      error: "txHash does not match transaction",
+    });
+    expect(await read(id)).toEqual(before);
+    expect((await lifecycle(id, { type: "transaction.failed", txHash: HASH_A })).status).toBe(200);
+    expect(await read(id)).toMatchObject({
+      status: "failed",
+      txHash: HASH_A,
+      actionPayload: { recoveryEffectsState: "complete" },
+    });
+    await expectAccountingRecordedOnce(AGENT_ID, id, { spend: true });
   });
 
   it("refuses a generic failed relabel of a claimed outcome", async () => {

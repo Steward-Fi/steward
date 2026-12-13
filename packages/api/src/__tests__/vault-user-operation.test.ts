@@ -617,27 +617,29 @@ describe("vault user operation signing", () => {
     const txId = `userop-lifecycle-${Date.now()}`;
     const userOperationHash = `0x${"3".repeat(64)}`;
     const txHash = `0x${"4".repeat(64)}`;
-    await getDb()
-      .insert(transactions)
-      .values({
-        id: txId,
-        agentId: AGENT_ID,
-        status: "broadcast",
-        toAddress: ALLOWED,
-        value: "0",
-        data: "0x",
-        chainId: 8453,
-        txHash,
-        actionType: "user_operation",
-        actionPayload: {
-          type: "user_operation",
-          entryPoint: "0x0000000071727de22e5e9d8baf0edac6f37da032",
-          sender: ALLOWED,
-          userOperationHash,
-        },
-        policyResults: [],
-      });
+    const broadcast = (id: string, hash: string, operationHash: string) =>
+      getDb()
+        .insert(transactions)
+        .values({
+          id,
+          agentId: AGENT_ID,
+          status: "broadcast",
+          toAddress: ALLOWED,
+          value: "0",
+          data: "0x",
+          chainId: 8453,
+          txHash: hash,
+          actionType: "user_operation",
+          actionPayload: {
+            type: "user_operation",
+            entryPoint: "0x0000000071727de22e5e9d8baf0edac6f37da032",
+            sender: ALLOWED,
+            userOperationHash: operationHash,
+          },
+          policyResults: [],
+        });
 
+    await broadcast(txId, txHash, userOperationHash);
     const confirmedResponse = await app.request(
       `/vault/${AGENT_ID}/transactions/${txId}/lifecycle`,
       {
@@ -671,15 +673,25 @@ describe("vault user operation signing", () => {
     );
 
     dispatchWebhookMock.mockClear();
-    const failedResponse = await app.request(`/vault/${AGENT_ID}/transactions/${txId}/lifecycle`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        type: "transaction.provider_error",
-        txHash,
-        error: "bundler rejected receipt",
-      }),
-    });
+    const providerError = (id: string, hash: string) =>
+      app.request(`/vault/${AGENT_ID}/transactions/${id}/lifecycle`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          type: "transaction.provider_error",
+          txHash: hash,
+          error: "bundler rejected receipt",
+        }),
+      });
+    expect((await providerError(txId, txHash)).status).toBe(409);
+    expect(dispatchWebhookMock).not.toHaveBeenCalled();
+
+    // Failure and completion are alternative outcomes of distinct broadcasts.
+    const failedId = `${txId}-failed`;
+    const failedHash = `0x${"5".repeat(64)}`;
+    const failedOperationHash = `0x${"6".repeat(64)}`;
+    await broadcast(failedId, failedHash, failedOperationHash);
+    const failedResponse = await providerError(failedId, failedHash);
     expect(failedResponse.status).toBe(200);
     expect(dispatchWebhookMock).toHaveBeenCalledWith(
       TENANT_ID,
@@ -687,9 +699,9 @@ describe("vault user operation signing", () => {
       "user_operation.failed",
       expect.objectContaining({
         wallet_id: AGENT_ID,
-        transaction_id: txId,
-        transaction_hash: txHash,
-        user_operation_hash: userOperationHash,
+        transaction_id: failedId,
+        transaction_hash: failedHash,
+        user_operation_hash: failedOperationHash,
         caip2: "eip155:8453",
         status: "failed",
         error: "bundler rejected receipt",
