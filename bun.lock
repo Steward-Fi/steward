@@ -310,6 +310,7 @@
         "@polymarket/clob-client": "^4.22.7",
         "@stwd/auth": "workspace:*",
         "@types/node": "^25.5.0",
+        "viem": "^2.30.0",
       },
     },
     "packages/plugin-wxmr": {
@@ -610,11 +611,13 @@
       "dependencies": {
         "@polymarket/builder-signing-sdk": "^0.0.8",
         "@polymarket/clob-client": "^4.22.7",
+        "@polymarket/order-utils": "^2.1.0",
         "@stwd/shared": "workspace:*",
         "zod": "^4.6.7",
       },
       "devDependencies": {
         "@types/node": "^25.5.0",
+        "viem": "^2.30.0",
       },
     },
     "packages/webhooks": {

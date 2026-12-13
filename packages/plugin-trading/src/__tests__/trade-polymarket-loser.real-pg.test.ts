@@ -37,7 +37,6 @@ const suite =
 const TOKEN_ID = "71321045679252212594626385532706912750332728571942532289631379312455583992563";
 const IDENTITY = `0x${"7".repeat(64)}`;
 const tenantId = `pmcas-${crypto.randomUUID()}`;
-const agentId = `agent-${crypto.randomUUID()}`;
 const wallet = "0x1111111111111111111111111111111111111111";
 const leaseMs = recovery.EFFECT_LEASE_MS;
 const app = new Hono<{ Variables: AppVariables }>();
@@ -50,11 +49,8 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
     const { createTradeRoutes } = await import("../routes/trade");
     const { testCtx } = await import("./_ctx");
     await getDb().insert(tenants).values({ id: tenantId, name: tenantId, apiKeyHash: tenantId });
-    await getDb()
-      .insert(agents)
-      .values({ id: agentId, tenantId, name: agentId, walletAddress: wallet });
     const ctx = testCtx();
-    ctx.vault.getWallet = (async () => ({
+    ctx.vault.getWallet = (async ({ agentId }: { agentId: string }) => ({
       agentId,
       chainFamily: "evm",
       venue: "polymarket",
@@ -64,7 +60,9 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
     })) as unknown as typeof ctx.vault.getWallet;
     app.use("*", async (c, next) => {
       c.set("tenantId", tenantId);
-      c.set("agentScope", agentId);
+      // Each schedule is its own agent, so the per-agent order rate limit
+      // never couples schedules regardless of clock moves or request counts.
+      c.set("agentScope", c.req.header("x-test-agent") ?? "");
       c.set("authType", "agent");
       await next();
     });
@@ -95,6 +93,10 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
   ) {
     const sessionId = `ses_${crypto.randomUUID()}`;
     const key = crypto.randomUUID();
+    const agentId = `agent-${crypto.randomUUID()}`;
+    await getDb()
+      .insert(agents)
+      .values({ id: agentId, tenantId, name: agentId, walletAddress: wallet });
     await getDb()
       .insert(tradeSessions)
       .values({
@@ -121,7 +123,11 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
     const post = async () =>
       app.request("/v1/trade/polymarket/order", {
         method: "POST",
-        headers: { "content-type": "application/json", "Idempotency-Key": key },
+        headers: {
+          "content-type": "application/json",
+          "Idempotency-Key": key,
+          "x-test-agent": agentId,
+        },
         body: JSON.stringify({ sessionId, tokenId: TOKEN_ID, side: "buy", amount: 10, price: 0.5 }),
       });
     // Observe the real store directly: an HTTP replay would mask a stale 502
@@ -293,9 +299,6 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
       expect((await row()).state).toBe("completed");
       expect(submit).toHaveBeenCalledTimes(1);
     });
-    // This schedule sends more requests than the per-agent 1 s order limit;
-    // let the window close so later schedules are not throttled.
-    await Bun.sleep(1100);
   });
 
   for (const outcome of ["throw", "accept"] as const) {

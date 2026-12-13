@@ -924,6 +924,17 @@ shares the loser handling too. Both trading specs keep the pin `e22a53dcd8`.
   bodies, missing or different ids and any other status leave the row
   ambiguous with spend held, mirroring the Hyperliquid cloid check.
 
+- **Journal identity**: `orderIdentity` previously called hash methods that
+  clob-client's own `OrderBuilder` does not have, so every real order failed
+  before the journal existed. It now hashes the signed order with
+  order-utils' `ExchangeOrderBuilder` under the exchange clob-client signed
+  for (`getContractConfig(137)`, `negRiskExchange` when the order was built
+  with `negRisk`, else `exchange`). This is the EIP-712 digest the exchange's
+  `hashOrder` computes and the CLOB reports as the order `id`. Real-SDK
+  fixtures for both exchanges check it against an independent viem digest
+  and the signature's recovered signer; a route test checks the journal id
+  equals the digest of the POSTed order.
+
 Neither spec models Polymarket and replay does not run its route or adapter.
 This is fixed and covered by `trade-polymarket-loser.real-pg.test.ts`, not by
 replay. T7 late rejection and slice B items are unchanged.

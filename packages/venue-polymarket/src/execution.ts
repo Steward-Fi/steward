@@ -220,6 +220,31 @@ export function isPolymarketPostNotAttempted(err: unknown): err is PolymarketPos
   return err instanceof PolymarketPostNotAttemptedError;
 }
 
+/**
+ * The exchange domain each signed order was built for, keyed by the signed
+ * object `createOrder` returned. clob-client picks `negRiskExchange` or
+ * `exchange` from `getContractConfig(chainId)` using the `negRisk` option it
+ * was given, so the identity must be hashed under that same domain; replaying
+ * a guess could yield a hash the CLOB never reports.
+ */
+const signedOrderDomains = new WeakMap<object, { chainId: number; negRisk: boolean }>();
+
+/** Fields of an order-utils `SignedOrder` that enter its EIP-712 message. */
+type SignedOrderFields = {
+  salt: string;
+  maker: string;
+  signer: string;
+  taker: string;
+  tokenId: string;
+  makerAmount: string;
+  takerAmount: string;
+  expiration: string;
+  nonce: string;
+  feeRateBps: string;
+  side: number;
+  signatureType: number;
+};
+
 export class PolymarketExecutionAdapter {
   readonly venue = "polymarket" as const;
   private readonly clobUrl: string;
@@ -350,15 +375,43 @@ export class PolymarketExecutionAdapter {
     };
     if (req.feeRateBps !== undefined) order.feeRateBps = req.feeRateBps;
 
-    return client.createOrder(order, options);
+    const signed = await client.createOrder(order, options);
+    if (signed && typeof signed === "object") {
+      signedOrderDomains.set(signed, { chainId: POLYGON_CHAIN_ID, negRisk: options.negRisk });
+    }
+    return signed;
   }
 
-  /** Derive the exact CLOB order hash before POST for durable reconciliation. */
+  /**
+   * Derive the exact CLOB order hash before POST for durable reconciliation.
+   * The CLOB order id is the EIP-712 digest of the signed order under the CTF
+   * exchange domain it was signed for (the same digest the exchange contract's
+   * `hashOrder` returns). clob-client's own `OrderBuilder` exposes no hash, so
+   * this uses order-utils' `ExchangeOrderBuilder` with the exchange address
+   * clob-client chose at signing. Orders this adapter did not build fail closed.
+   */
   async orderIdentity(signed: unknown): Promise<string> {
-    const { client } = await this.createClobClient();
-    const builder = client.orderBuilder;
-    if (!builder) throw new Error("Polymarket client does not expose an order hash builder");
-    return builder.buildOrderHash(builder.buildOrderTypedData(signed));
+    const domain =
+      signed && typeof signed === "object" ? signedOrderDomains.get(signed) : undefined;
+    if (!domain) throw new Error("Polymarket order identity needs an order built by this adapter");
+    const [{ getContractConfig }, { ExchangeOrderBuilder }] = await Promise.all([
+      import("@polymarket/clob-client"),
+      import("@polymarket/order-utils"),
+    ]);
+    const contracts = getContractConfig(domain.chainId);
+    const exchange = domain.negRisk ? contracts.negRiskExchange : contracts.exchange;
+    // Hashing needs no signer; refuse any accidental signing through this builder.
+    const noSigner = {
+      getAddress: () => Promise.reject(new Error("order identity never signs")),
+      _signTypedData: () => Promise.reject(new Error("order identity never signs")),
+    };
+    const builder = new ExchangeOrderBuilder(
+      exchange,
+      domain.chainId,
+      noSigner as unknown as ConstructorParameters<typeof ExchangeOrderBuilder>[2],
+    );
+    const typed = builder.buildOrderTypedData(signed as SignedOrderFields);
+    return builder.buildOrderHash(typed);
   }
 
   /**
@@ -488,10 +541,6 @@ export function createPolymarketExecutionAdapter(
 // ---------------------------------------------------------------------------
 
 interface ClobClientLike {
-  orderBuilder?: {
-    buildOrderTypedData(order: unknown): unknown;
-    buildOrderHash(typedData: unknown): string;
-  };
   createOrder(
     order: {
       tokenID: string;
