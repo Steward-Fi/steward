@@ -1313,11 +1313,13 @@ commit and touches no `transactions` row.
 
 After slice 3b review round 1, the deferred webhook fan-out renews its exact
 processing claim before each send and skips the send when the retry worker
-owns or has finished the row (`services/webhook-dispatch.ts`). The receipt
-poller comment now states its per-unit lock order. Neither file, nor
-`packages/webhooks`, is a `covered_files` entry of any spec, so the
-`b182a534` pins on `onchain_protected_signer` and `policy_approval_lifecycle`
-and the covered drift recorded above are unchanged. The restricted-role
+owns or has finished the row (`services/webhook-dispatch.ts`). Neither that
+file nor `packages/webhooks` is a `covered_files` entry of any spec. The
+receipt poller comment now states its per-unit lock order. The poller is
+covered by `spend_recovery` and `spend_recovery_planned`, and that
+comment-only change is reviewed in both spend headers (see the poller drift
+section above). The `b182a534` pins on all four specs and the covered drift
+recorded above are unchanged. The restricted-role
 quorum-claim suite grows to 42 cases with the two lost-claim schedules.
 
 Slice 3b review round 2 found that the renewal read the time
