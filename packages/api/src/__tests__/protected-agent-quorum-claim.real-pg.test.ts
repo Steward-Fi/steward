@@ -2065,6 +2065,109 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     expect(sends.filter((send) => send.renewed)).toHaveLength(1);
   }, 30_000);
 
+  // The token is unchanged, but A's row is held by a plain row lock until its
+  // short lease has run out. Once released, the renewal must judge expiry on
+  // fresh database time and decline. The worker is then the only sender.
+  test("a deferred sender whose lease ran out behind a row lock declines and only the worker sends", async () => {
+    const dispatch = await import("../services/webhook-dispatch");
+    const { runInternalJobForTenant } = await import("../services/tenant-job");
+    const f = await fixture(1);
+    const hits: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        hits.push(new URL(req.url).pathname);
+        return new Response("ok");
+      },
+    });
+    const [aId, bId] = [crypto.randomUUID(), crypto.randomUUID()].sort();
+    const base = `http://127.0.0.1:${server.port}`;
+    await inspector`insert into webhook_configs (id,tenant_id,url,secret,events)
+      values (${aId!},${f.tenantId},${`${base}/a`},${encryptWebhookSecret("held-a")},'["intent.created"]'::jsonb),
+             (${bId!},${f.tenantId},${`${base}/b`},${encryptWebhookSecret("held-b")},'["intent.created"]'::jsonb)`;
+    const saved = {
+      insecure: process.env.STEWARD_ALLOW_INSECURE_WEBHOOK_URLS,
+      priv: process.env.STEWARD_ALLOW_PRIVATE_WEBHOOK_NETWORKS,
+    };
+    process.env.STEWARD_ALLOW_INSECURE_WEBHOOK_URLS = "true";
+    process.env.STEWARD_ALLOW_PRIVATE_WEBHOOK_NETWORKS = "true";
+    const aRecorded = barrier();
+    let firstRecorded: string | undefined;
+    let aDecided = (_renewed: boolean) => {};
+    const aDecision = new Promise<boolean>((resolve) => {
+      aDecided = resolve;
+    });
+    dispatch.__setWebhookDispatchSeamForTests(async (phase, detail) => {
+      if (detail.tenantId !== f.tenantId || !detail.deliveryId) return;
+      if (phase === "fan-out-recorded" && firstRecorded === undefined) {
+        firstRecorded = detail.deliveryId;
+        await aRecorded.hook();
+      }
+      if (phase === "fan-out-send" && detail.deliveryId === firstRecorded) {
+        aDecided(detail.renewed === true);
+      }
+    });
+    const holder = createPostgresClient(isolatedUrl.href, options);
+    let intent: Promise<Response> | undefined;
+    let aRenewed: boolean | undefined;
+    try {
+      intent = f.client.request("/intents", f.tokens[1]!, f.tenantId, {
+        intentType: "rpc",
+        agentId: f.agentId,
+        payload: {},
+      });
+      await aRecorded.reached;
+      // A short live lease, then a plain row lock that does not change A.
+      await inspector`update webhook_deliveries
+        set next_retry_at = clock_timestamp() + interval '1500 milliseconds'
+        where id=${firstRecorded!} and status='processing'`;
+      await holder.begin(async (tx) => {
+        const [held] = await tx`select pg_backend_pid()::int as pid from webhook_deliveries
+          where id=${firstRecorded!} for update`;
+        // The request drains its detached sends before it answers, so it
+        // is awaited only after the row is released.
+        aRecorded.release();
+        // The renewal of A is now waiting on the held row.
+        expect((await waitBlockedBy(Number(held?.pid))).locktype).toBe("transactionid");
+        // Hold the lock until the lease has passed on the database clock.
+        await tx`select pg_sleep(greatest(0, extract(epoch from next_retry_at - clock_timestamp())) + 0.05)
+          from webhook_deliveries where id=${firstRecorded!}`;
+      });
+      aRenewed = await aDecision;
+      expect(errorCodeOf(await intent)).toEqual({ status: 201, code: null });
+      const worked = await f.client.run(() =>
+        runInternalJobForTenant(f.tenantId, "webhook-retry", () =>
+          new PersistentQueue(
+            new WebhookDispatcher({
+              maxRetries: 0,
+              allowPrivateNetwork: true,
+              allowInsecureHttp: true,
+            }),
+          ).processQueue(),
+        ),
+      );
+      expect(worked).toHaveLength(1);
+      for (let attempt = 0; attempt < 500 && !hits.includes("/b"); attempt++) await Bun.sleep(10);
+    } finally {
+      aRecorded.release();
+      dispatch.__setWebhookDispatchSeamForTests(null);
+      await Promise.allSettled([intent]);
+      await holder.end({ timeout: 2 });
+      if (saved.insecure === undefined) delete process.env.STEWARD_ALLOW_INSECURE_WEBHOOK_URLS;
+      else process.env.STEWARD_ALLOW_INSECURE_WEBHOOK_URLS = saved.insecure;
+      if (saved.priv === undefined) delete process.env.STEWARD_ALLOW_PRIVATE_WEBHOOK_NETWORKS;
+      else process.env.STEWARD_ALLOW_PRIVATE_WEBHOOK_NETWORKS = saved.priv;
+      server.stop(true);
+    }
+    // One call to A, from the worker; B was sent by the fan-out.
+    expect([...hits].sort()).toEqual(["/a", "/b"]);
+    expect(aRenewed).toBe(false);
+    const [a] = await inspector`select status, attempts, claim_token from webhook_deliveries
+      where id=${firstRecorded!}`;
+    expect({ ...a }).toEqual({ status: "delivered", attempts: 1, claim_token: null });
+  }, 30_000);
+
   // Two completed intent recoveries reach two legacy plaintext configs in
   // opposite orders. An in-place secret upgrade would hold X while waiting on
   // Y and the reverse (40P01). The outbox takes only compatible key shares.
