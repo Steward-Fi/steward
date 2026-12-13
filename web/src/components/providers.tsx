@@ -169,13 +169,13 @@ function WalletProviderTree({ children }: { children: ReactNode }) {
   }, []);
 
   if (
+    pathname === "/accept-invitation" ||
     pathname?.startsWith("/dashboard/approvals") ||
     pathname === "/dashboard/webhooks" ||
     pathname?.startsWith("/dashboard/webhooks/")
   ) {
-    // Approval review and webhook administration do not use wallet capabilities.
-    // Keep them outside the optional wallet wrapper so a late load cannot remount
-    // either tenant-bound interface and duplicate requests.
+    // These routes do not use wallets. Inserting providers after a late load
+    // would remount them, losing in-flight request fences and completed actions.
     return children;
   }
 

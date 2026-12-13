@@ -42,6 +42,12 @@ mock.module("@stwd/react", () => ({
   useAuth: () => authState,
 }));
 mock.module("next/navigation", () => ({ usePathname: () => "/accept-invitation" }));
+const getWagmiConfig = mock(() => ({}));
+mock.module("@/lib/wagmi", () => ({ getWagmiConfig, SOLANA_RPC_URL: "" }));
+mock.module("@stwd/react/wallet", () => ({
+  EVMWalletProvider: ({ children }: React.PropsWithChildren) => children,
+  SolanaWalletProvider: ({ children }: React.PropsWithChildren) => children,
+}));
 mock.module("@/lib/api", () => ({
   clearAuthToken: () => {
     clearedTokens += 1;
@@ -93,6 +99,24 @@ afterAll(async () => {
 });
 
 describe("mounted AuthTokenSync epochs", () => {
+  test("wallet readiness does not remount the invitation or reset its acceptance fence", async () => {
+    const mounted = mock(() => {});
+    function Invitation() {
+      React.useEffect(mounted, []);
+      return null;
+    }
+
+    getWagmiConfig.mockClear();
+    await render(
+      <Providers>
+        <Invitation />
+      </Providers>,
+    );
+
+    expect(getWagmiConfig).toHaveBeenCalledTimes(1);
+    expect(mounted).toHaveBeenCalledTimes(1);
+  });
+
   test("installs the concrete session token before descendant passive loads", async () => {
     const observedByChild: string[][] = [];
     function Child() {
