@@ -15,6 +15,13 @@
  * - no reachability witness (`run *ReachableTest`) or no adversarial witness
  *   (`run *RejectTest`), or a witness without any `.expect(...)` assertion
  * - the invariants manifest stops checking `--invariant=inv` / `quint test`
+ *
+ * `--pr-range <base>..<head>` is the pre-merge drift guard: it fails when the
+ * range changes a covered file without touching the covering spec, and fails
+ * closed when either end of the range cannot be resolved.
+ *
+ * `--suggest-remap <spec>` is a report-only helper for a pin that a history
+ * rewrite left unreachable. It never edits the spec. See packages/invariants/DRIFT.md.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
@@ -320,6 +327,12 @@ export function auditInvariantsManifest(manifestPath: string, content: string): 
   return findings;
 }
 
+/** Formal spec locations shared by the full audit, the PR guard and the remap helper. */
+export const SPEC_DIRS = [
+  ["packages/invariants/quint", ".qnt"],
+  ["packages/invariants/dafny", ".dfy"],
+] as const;
+
 /** Audits every formal spec and the runner manifest. Zero specs is itself a finding. */
 export function checkFormalVacuity(root: string): {
   filesChecked: number;
@@ -344,10 +357,8 @@ export function checkFormalVacuity(root: string): {
     });
   }
 
-  for (const [dir, ext, audit] of [
-    ["packages/invariants/quint", ".qnt", auditQuintSpec],
-    ["packages/invariants/dafny", ".dfy", auditDafnySpec],
-  ] as const) {
+  for (const [dir, ext] of SPEC_DIRS) {
+    const audit = ext === ".qnt" ? auditQuintSpec : auditDafnySpec;
     const full = join(root, dir);
     if (!existsSync(full)) continue;
     for (const entry of readdirSync(full).sort()) {
@@ -369,8 +380,248 @@ export function checkFormalVacuity(root: string): {
   return { filesChecked, findings };
 }
 
+/** Outcome of a CLI mode: exit 0 ok, 1 findings, 2 could not decide (fail closed). */
+export interface ModeResult {
+  readonly exitCode: 0 | 1 | 2;
+  readonly out: readonly string[];
+  readonly err: readonly string[];
+}
+
+// Covered paths are file names, never pathspec magic (`*`, `?`, `[`, leading `:`).
+const LITERAL = "--literal-pathspecs";
+
+function gitBytes(root: string, args: readonly string[]): Uint8Array | null {
+  const res = Bun.spawnSync(["git", LITERAL, ...args], {
+    cwd: root,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return res.exitCode === 0 ? res.stdout : null;
+}
+
+function nulList(bytes: Uint8Array): string[] {
+  return new TextDecoder()
+    .decode(bytes)
+    .split("\0")
+    .filter((s) => s.length > 0);
+}
+
+/** Resolves a user-supplied revision to a full commit sha, or null. Option-shaped input is refused. */
+function resolveCommit(root: string, rev: string): string | null {
+  if (rev.length === 0 || rev.startsWith("-")) return null;
+  const res = git(root, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    "--end-of-options",
+    `${rev}^{commit}`,
+  ]);
+  const sha = res.out.trim();
+  return res.ok && /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+}
+
+/** Lists formal specs present in a commit's tree. */
+function specsAt(root: string, commit: string): string[] | null {
+  const bytes = gitBytes(root, [
+    "ls-tree",
+    "-r",
+    "-z",
+    "--name-only",
+    commit,
+    "--",
+    ...SPEC_DIRS.map(([dir]) => dir),
+  ]);
+  if (bytes === null) return null;
+  return nulList(bytes).filter((p) =>
+    SPEC_DIRS.some(([dir, ext]) => p.startsWith(`${dir}/`) && p.endsWith(ext)),
+  );
+}
+
+const SHALLOW =
+  "history too shallow to suggest a remap; fetch full history (git fetch --unshallow) and rerun";
+
+/** False for shallow or grafted repositories, where parent links are truncated or rewritten. */
+export function historyComplete(root: string): boolean {
+  const shallow = git(root, ["rev-parse", "--is-shallow-repository"]);
+  if (!shallow.ok || shallow.out.trim() !== "false") return false;
+  const grafts = git(root, ["rev-parse", "--git-path", "info/grafts"]);
+  return grafts.ok && !existsSync(resolve(root, grafts.out.trim()));
+}
+
+/**
+ * Pre-merge drift guard. For `<base>..<head>` (diffed from their merge base,
+ * like the PR view), every spec in the head tree whose covered file changed
+ * must itself be changed in the same range.
+ */
+export function checkPrRange(root: string, range: string): ModeResult {
+  const fail = (msg: string): ModeResult => ({
+    exitCode: 2,
+    out: [],
+    err: [`formal-drift-pr: ${msg}; refusing to pass without a resolvable PR range`],
+  });
+  const parts = range.split("..");
+  if (parts.length !== 2 || range.includes("...")) {
+    return fail(`expected <base>..<head>, got '${range}'`);
+  }
+  const [baseRev = "", headRev = ""] = parts;
+  // Truncated history can hide the true merge base, and a wrong base can hide a change.
+  if (!historyComplete(root)) {
+    return fail("history is shallow or grafted; fetch full history (git fetch --unshallow)");
+  }
+  const base = resolveCommit(root, baseRev);
+  if (base === null) return fail(`base '${baseRev}' does not resolve to a commit`);
+  const head = resolveCommit(root, headRev);
+  if (head === null) return fail(`head '${headRev}' does not resolve to a commit`);
+  const mb = git(root, ["merge-base", base, head]);
+  const mergeBase = mb.out.trim();
+  if (!mb.ok || !/^[0-9a-f]{40}$/.test(mergeBase))
+    return fail(`no merge base for ${base}..${head}`);
+
+  // --no-renames reports both sides of a rename, so moving a covered file counts as changing it.
+  const diff = gitBytes(root, ["diff", "--name-only", "--no-renames", "-z", mergeBase, head]);
+  if (diff === null) return fail(`git diff ${mergeBase}..${head} failed`);
+  const changed = new Set(nulList(diff));
+  const specs = specsAt(root, head);
+  if (specs === null) return fail(`cannot list specs at ${head}`);
+
+  const err: string[] = [];
+  for (const spec of specs) {
+    if (changed.has(spec)) continue;
+    const content = gitBytes(root, ["show", `${head}:${spec}`]);
+    if (content === null) return fail(`cannot read ${spec} at ${head}`);
+    const header = parseDriftHeader(new TextDecoder().decode(content));
+    const name = spec.slice(spec.lastIndexOf("/") + 1);
+    for (const covered of header.coveredFiles) {
+      if (!changed.has(covered)) continue;
+      err.push(
+        `${name} covers ${covered} (changed in this PR) but its header was not updated; re-verify the model against the diff and bump last_checked_sha, or remodel`,
+      );
+    }
+  }
+  const scope = `${String(changed.size)} changed file(s), ${String(specs.length)} spec(s), ${mergeBase.slice(0, 8)}..${head.slice(0, 8)}`;
+  if (err.length > 0) {
+    return {
+      exitCode: 1,
+      out: [],
+      err: [...err, `formal-drift-pr: ${String(err.length)} finding(s); ${scope}`],
+    };
+  }
+  return { exitCode: 0, out: [`formal-drift-pr: OK; ${scope}`], err: [] };
+}
+
+/**
+ * Report-only remap helper. Finds the commit on HEAD's first-parent history
+ * that last changed any covered file, i.e. the earliest commit after which
+ * every covered blob equals HEAD's. It never edits the spec: a pin is a claim
+ * that the operator re-verified the model, so the remap stays a human decision.
+ */
+export function suggestRemap(root: string, specArg: string): ModeResult {
+  const fail = (msg: string): ModeResult => ({
+    exitCode: 2,
+    out: [],
+    err: [`suggest-remap: ${msg}`],
+  });
+  // A shallow boundary looks like a root commit, so first-parent history would
+  // attribute every covered file to it. Refuse rather than guess.
+  if (!historyComplete(root)) return fail(SHALLOW);
+  const head = resolveCommit(root, "HEAD");
+  if (head === null) return fail("HEAD does not resolve to a commit");
+  const specs = specsAt(root, head) ?? [];
+  const spec = specs.find(
+    (p) =>
+      p === specArg ||
+      p.slice(p.lastIndexOf("/") + 1) === specArg ||
+      p.slice(p.lastIndexOf("/") + 1).replace(/\.(qnt|dfy)$/, "") === specArg,
+  );
+  if (spec === undefined) return fail(`no spec '${specArg}' at HEAD`);
+  const content = gitBytes(root, ["show", `${head}:${spec}`]);
+  if (content === null) return fail(`cannot read ${spec} at HEAD`);
+  const header = parseDriftHeader(new TextDecoder().decode(content));
+  if (header.coveredFiles.length === 0) return fail(`${spec} declares no covered_files`);
+
+  const blobs = (commit: string): string | null => {
+    const bytes = gitBytes(root, ["ls-tree", "-z", commit, "--", ...header.coveredFiles]);
+    return bytes === null ? null : nulList(bytes).sort().join("\n");
+  };
+  const headBlobs = blobs(head);
+  const lsCount = headBlobs === null || headBlobs === "" ? 0 : headBlobs.split("\n").length;
+  if (headBlobs === null || lsCount !== header.coveredFiles.length) {
+    return fail(`not every covered file of ${spec} exists at HEAD`);
+  }
+  const walk = git(root, [
+    LITERAL,
+    "rev-list",
+    "--first-parent",
+    "-n",
+    "1",
+    head,
+    "--",
+    ...header.coveredFiles,
+  ]);
+  const last = walk.out.trim();
+  if (!walk.ok || !/^[0-9a-f]{40}$/.test(last)) {
+    return fail(`git rev-list over the covered files of ${spec} failed`);
+  }
+  // A parentless candidate cannot be told apart from a graft or truncated root.
+  const parents = git(root, ["rev-list", "--parents", "-n", "1", last]);
+  if (!parents.ok || parents.out.trim().split(/\s+/).length < 2) return fail(SHALLOW);
+  if (blobs(last) !== headBlobs) {
+    return fail(
+      `could not find a first-parent commit whose covered blobs equal HEAD's for ${spec}`,
+    );
+  }
+  const pin = header.rawSha ?? "(none)";
+  const pinCommit =
+    header.lastCheckedSha === null ? null : resolveCommit(root, header.lastCheckedSha);
+  let pinState = "is not a commit in this repository";
+  if (pinCommit !== null) {
+    const anc = Bun.spawnSync(["git", LITERAL, "merge-base", "--is-ancestor", pinCommit, head], {
+      cwd: root,
+      stdout: "ignore",
+      stderr: "ignore",
+    }).exitCode;
+    if (anc !== 0 && anc !== 1) return fail(`git merge-base --is-ancestor failed for ${spec}`);
+    pinState =
+      anc === 0
+        ? `resolves to ${pinCommit.slice(0, 8)}, an ancestor of HEAD; no remap is needed`
+        : `resolves to ${pinCommit.slice(0, 8)}, which is not an ancestor of HEAD`;
+  }
+  const subject = git(root, ["log", "-1", "--format=%s", last]).out.trim();
+  return {
+    exitCode: 0,
+    out: [
+      `suggest-remap: ${spec} last_checked_sha ${pin} ${pinState}`,
+      `suggest-remap: candidate ${last} (${subject})`,
+      `suggest-remap: covered-file blobs at ${last.slice(0, 8)} are byte-identical to HEAD ${head.slice(0, 8)} for: ${header.coveredFiles.join(", ")}`,
+      "suggest-remap: report only, nothing was edited. Remap only after confirming the tree you reviewed has these same blobs; a pin bump is a claim.",
+    ],
+    err: [],
+  };
+}
+
+function runMode(result: ModeResult): never {
+  for (const line of result.out) console.log(line);
+  for (const line of result.err) console.error(line);
+  process.exit(result.exitCode);
+}
+
 if (import.meta.main) {
   const root = resolve(import.meta.dir, "..");
+  const [mode, arg, ...rest] = Bun.argv.slice(2);
+  if (mode !== undefined) {
+    if (arg === undefined || rest.length > 0) {
+      runMode({
+        exitCode: 2,
+        out: [],
+        err: [
+          `usage: check-formal-vacuity.ts [--pr-range <base>..<head> | --suggest-remap <spec>]`,
+        ],
+      });
+    }
+    if (mode === "--pr-range") runMode(checkPrRange(root, arg ?? ""));
+    if (mode === "--suggest-remap") runMode(suggestRemap(root, arg ?? ""));
+    runMode({ exitCode: 2, out: [], err: [`unknown option '${mode}'`] });
+  }
   const { filesChecked, findings } = checkFormalVacuity(root);
   for (const f of findings) console.error(`${f.file}:${String(f.line)} [${f.rule}] ${f.detail}`);
   if (findings.length > 0) {

@@ -443,3 +443,60 @@ head. #982 changes only `DRIFT.md` and the tenant-switch pin. The later
 commits on this branch change tests and generated API docs only, none of them
 covered. No model, replay adapter or covered source of either spec changed.
 The review recorded under "Re-pin at 0b117070" above still applies unchanged.
+
+## Drift guards and pin remaps
+
+A `last_checked_sha` bump is a claim: someone re-read the covered diff and the
+model still matches it, or the model was updated to match. Tooling can check
+that the claim was made. It cannot check that the claim is true.
+
+**PR guard.** `bun scripts/check-formal-vacuity.ts --pr-range <base>..<head>`
+runs in `pr.yml` (job `validate`, step "Check formal spec drift in this PR")
+with the event base SHA and the checked-out merge commit. It diffs from their
+merge base. For every spec under `packages/invariants/quint` (`.qnt`) and
+`packages/invariants/dafny` (`.dfy`) in the head tree, if a covered file changed
+and the spec did not change in the range, it prints:
+
+```
+<spec>.qnt covers <file> (changed in this PR) but its header was not updated; re-verify the model against the diff and bump last_checked_sha, or remodel
+```
+
+It exits 1 for findings and 2 when either end of the range does not resolve,
+the range is malformed, or the checkout is shallow or grafted, so a missing base
+never passes silently. Renames count as changes to the old path. Covered paths
+are passed to git as literal pathspecs.
+
+The guard checks that the spec file was touched, not that its pin moved: any
+edit to the spec, even a comment, satisfies it. It enforces that the claim is
+made in the same PR, not that the claim is true. The full audit
+(`bun scripts/check-formal-vacuity.ts`) is unchanged, but it is not a universal
+backstop either: it exempts a covered change in any commit that also touches the
+spec, including a squash merge. Reviewers still check the pin and the note.
+
+**Remap helper.** A squash or rebase can leave a pin pointing at a commit that
+no longer exists (`last-checked-sha-unknown`). Do not pick a new SHA by hand and
+do not teach the checker to accept unknown SHAs. Run:
+
+```sh
+bun scripts/check-formal-vacuity.ts --suggest-remap <spec>   # e.g. policy_approval_lifecycle
+```
+
+It reports the pin's state and the most recent commit on HEAD's first-parent
+history that changed a covered file. From that commit onward, every covered blob
+is byte-identical to HEAD's. It is report-only and never edits the spec. Remap
+to the candidate only after confirming that the tree you reviewed has the same
+covered blobs, for example by comparing `git ls-tree` output against the
+pre-rewrite branch. Record that check next to the bump. The helper needs full
+history: in a shallow or grafted checkout it exits 2 with "history too shallow
+to suggest a remap; fetch full history", because a shallow boundary looks like a
+root commit that introduced every covered file.
+
+## Squash remap after #985
+
+`onchain_protected_signer` and `policy_approval_lifecycle` move from
+`a4c6b750` to `b182a534`, the #985 squash commit on develop. `a4c6b750` was
+the publish rewrite of the reviewed pin and is not reachable from develop.
+This is a squash remap, not a new re-verification: every `covered_files` entry
+of both specs has a byte-identical blob at `b182a534` and at `e29c24b8`, the
+head that was reviewed and gated (pinned there at `42fc80ca`, itself
+byte-identical). The review recorded under "Re-pin at 0b117070" still applies.
