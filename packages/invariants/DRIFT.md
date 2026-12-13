@@ -1310,3 +1310,10 @@ poller comment now states its per-unit lock order. Neither file, nor
 `b182a534` pins on `onchain_protected_signer` and `policy_approval_lifecycle`
 and the covered drift recorded above are unchanged. The restricted-role
 quorum-claim suite grows to 42 cases with the two lost-claim schedules.
+
+Slice 3b review round 2 found that the renewal read the time
+before its row-lock wait. It now locks the delivery row first, then judges
+expiry and sets the new lease from `clock_timestamp()`, and declines a lease
+without a safety margin on return. The file is still not covered by any
+spec, so the `b182a534` pins stand. The quorum-claim suite now has 43 cases,
+adding a renewal held behind a row lock past its lease.
