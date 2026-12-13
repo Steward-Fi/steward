@@ -325,6 +325,7 @@ app.post("/webhooks/steward", (req, res) => {
 - Failed deliveries are retried up to `maxRetries` times with `retryBackoffMs` spacing
 - Your endpoint should respond `2xx` within 10 seconds or the attempt is counted as failed
 - Delivery history is kept for 30 days
+- Transaction lifecycle events from the receipt poller (`transaction.broadcasted`, `transaction.confirmed`, `transaction.execution_reverted`, `transaction.still_pending`, `user_operation.completed`, `user_operation.failed`) are recorded as pending deliveries in the same database transaction as the state change they report, and are sent only by the webhook retry worker. Keep that worker running (it is on unless `STEWARD_WEBHOOK_RETRY_WORKER=false`); with it disabled these events are stored but never sent, including the first attempt
 
 ---
 

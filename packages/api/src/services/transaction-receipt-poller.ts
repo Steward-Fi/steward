@@ -64,11 +64,14 @@ export interface TransactionReceiptPollerOptions {
   malformedEscalateAfterCount?: number;
   malformedEscalateAfterMs?: number;
   malformedEscalationIntervalMs?: number;
-  /** Lifecycle notification sink. Called only after the transition commits. */
+  /** Post-commit observer of each lifecycle notification. Durability never
+   * depends on it: the delivery intent is already persisted with the
+   * transition (see persistLifecycleIntents), and the webhook retry worker is
+   * the sender. Defaults to a no-op. */
   dispatch?: (notification: LifecycleNotification) => Promise<void>;
 }
 
-/** One webhook the poller emits after its transition committed. */
+/** One lifecycle webhook; its delivery intent commits with its transition. */
 export interface LifecycleNotification {
   tenantId: string;
   agentId: string;
@@ -297,8 +300,9 @@ function systemLifecycleAudit(
 }
 
 /**
- * Emit notifications for a transition that has already committed. A failed
- * send never undoes the committed transition and never fails the batch.
+ * Report notifications for a transition that has already committed. Their
+ * delivery rows were written in the same unit, so an observer failure (or a
+ * crash right here) loses nothing and never fails the batch.
  */
 async function dispatchCommitted(
   options: ResolvedTransactionReceiptPollerOptions,
@@ -427,6 +431,52 @@ function runRowUnit<T>(
   );
 }
 
+/**
+ * Durable delivery intent, written in the row unit AFTER the guarded row write
+ * (class 8) and BEFORE the first audit append (class 10), so the transition,
+ * its audit and its pending webhook deliveries commit or roll back together.
+ * A crash after commit leaves pending, due rows for the webhook retry worker.
+ *
+ * Locks taken here are class 9 (child rows), the same slot the intent
+ * finalization outbox uses: a plain read of the tenant's enabled webhook
+ * configs, a compare-and-set of a config row only to upgrade a legacy
+ * plaintext secret, and delivery INSERTs whose FK takes a key-share lock on
+ * the config row. No advisory or other class lock is taken. Webhook config
+ * routes lock a config row and then the audit chain (9 then 10), so this order
+ * cannot invert theirs.
+ *
+ * Delivery ids are deterministic in (config, event type, transition key) and
+ * the insert tolerates a conflict on that key, so a replayed transition never
+ * adds a second row. Each config is isolated in a savepoint: an unusable
+ * endpoint is skipped with a warning and never blocks chain reconciliation.
+ */
+async function persistLifecycleIntents(
+  tx: typeof db,
+  notifications: readonly LifecycleNotification[],
+): Promise<void> {
+  if (notifications.length === 0) return;
+  noteRowLock(tx, LockClass.childRows);
+  for (const notification of notifications) {
+    await enqueueWebhookDurablyWithinTx(
+      tx,
+      notification.tenantId,
+      notification.agentId,
+      notification.type,
+      notification.data,
+      notification.idempotencyKey,
+      {
+        idempotent: true,
+        onConfigFailure: (configId, error) => {
+          console.warn(
+            `[tx-poller] Lifecycle delivery intent skipped for webhook ${configId} on ${notification.data.transaction_id}`,
+            redactedThrownDiagnostics(error),
+          );
+        },
+      },
+    );
+  }
+}
+
 function pollingRecord(payload: unknown): Record<string, unknown> {
   if (!payload || typeof payload !== "object") return {};
   const polling = (payload as Record<string, unknown>).lifecyclePolling;
@@ -494,6 +544,13 @@ async function markStillPending(
       .where(exactRowGuard(row))
       .returning();
     if (!updated) return null;
+    const pending = lifecycleNotification(
+      { ...row, actionPayload: updated.actionPayload },
+      "transaction.still_pending",
+      `tx-poller:${row.id}:still_pending:${now.toISOString()}`,
+      { status: "broadcast", transactionRequest: transactionRequestPayload(row) },
+    );
+    await persistLifecycleIntents(tx, [pending]);
     await appendRequiredAudit(
       systemLifecycleAudit(row, "transaction.still_pending", {
         txHash: row.txHash,
@@ -501,12 +558,7 @@ async function markStillPending(
         chainId: row.chainId,
       }),
     );
-    return lifecycleNotification(
-      { ...row, actionPayload: updated.actionPayload },
-      "transaction.still_pending",
-      `tx-poller:${row.id}:still_pending:${now.toISOString()}`,
-      { status: "broadcast", transactionRequest: transactionRequestPayload(row) },
-    );
+    return pending;
   });
   if (!notification) return false;
   await dispatchCommitted(options, [notification]);
@@ -572,6 +624,15 @@ async function noteUnclassifiedReceipt(
       malformed_receipt_count: count,
       malformed_receipt_first_seen_at: firstSeen.toISOString(),
     };
+    // An operator alert: the identifiers and hash suffice, so the request
+    // body (recipient, value, calldata) is not repeated here.
+    const alert = lifecycleNotification(
+      row,
+      "transaction.still_pending",
+      `tx-poller:${row.id}:unclassified_receipt:${now.toISOString()}`,
+      { status: row.status, extra: evidence },
+    );
+    await persistLifecycleIntents(tx, [alert]);
     await appendRequiredAudit(
       systemLifecycleAudit(row, "transaction.still_pending", {
         txHash: row.txHash,
@@ -580,12 +641,7 @@ async function noteUnclassifiedReceipt(
         ...evidence,
       }),
     );
-    return lifecycleNotification(
-      row,
-      "transaction.still_pending",
-      `tx-poller:${row.id}:unclassified_receipt:${now.toISOString()}`,
-      { status: row.status, transactionRequest: transactionRequestPayload(row), extra: evidence },
-    );
+    return alert;
   });
   if (notification) await dispatchCommitted(options, [notification]);
 }
@@ -612,7 +668,8 @@ async function finalizeReceipt(
     gasUsed: receipt.gasUsed?.toString(),
   };
 
-  const updated = await runRowUnit(options, row, async (tx, appendRequiredAudit) => {
+  const key = `tx-poller:${row.id}:${row.status}:${nextStatus}`;
+  const notifications = await runRowUnit(options, row, async (tx, appendRequiredAudit) => {
     const result = await transitionPolledRow(
       tx,
       row,
@@ -624,6 +681,37 @@ async function finalizeReceipt(
     );
     if (!result) return null;
     const { transitioned, reservationSettled } = result;
+
+    const terminal = [
+      lifecycleNotification({ ...row, actionPayload: transitioned.actionPayload }, eventType, key, {
+        status: nextStatus,
+        blockNumber,
+        confirmations,
+      }),
+    ];
+    const userOperationPayload = userOperationEventPayload(row.agentId, transitioned, {
+      txHash: row.txHash,
+      status: eventType === "transaction.confirmed" ? "completed" : "failed",
+      error:
+        eventType === "transaction.execution_reverted"
+          ? "Transaction execution reverted"
+          : undefined,
+      blockNumber,
+      confirmations,
+    });
+    if (userOperationPayload) {
+      terminal.push({
+        tenantId: row.tenantId,
+        agentId: row.agentId,
+        type:
+          eventType === "transaction.confirmed"
+            ? "user_operation.completed"
+            : "user_operation.failed",
+        data: userOperationPayload,
+        idempotencyKey: key,
+      });
+    }
+    await persistLifecycleIntents(tx, terminal);
 
     if (row.status === "outcome_unknown") {
       await appendRequiredAudit(
@@ -647,38 +735,9 @@ async function finalizeReceipt(
         ...(reservationSettled ? { protectedSpendReservation: "settled" } : {}),
       }),
     );
-    return transitioned;
+    return terminal;
   });
-  if (!updated) return false;
-
-  const key = `tx-poller:${row.id}:${row.status}:${nextStatus}`;
-  const notifications = [
-    lifecycleNotification({ ...row, actionPayload: updated.actionPayload }, eventType, key, {
-      status: nextStatus,
-      blockNumber,
-      confirmations,
-    }),
-  ];
-  const userOperationPayload = userOperationEventPayload(row.agentId, updated, {
-    txHash: row.txHash,
-    status: eventType === "transaction.confirmed" ? "completed" : "failed",
-    error:
-      eventType === "transaction.execution_reverted" ? "Transaction execution reverted" : undefined,
-    blockNumber,
-    confirmations,
-  });
-  if (userOperationPayload) {
-    notifications.push({
-      tenantId: row.tenantId,
-      agentId: row.agentId,
-      type:
-        eventType === "transaction.confirmed"
-          ? "user_operation.completed"
-          : "user_operation.failed",
-      data: userOperationPayload,
-      idempotencyKey: key,
-    });
-  }
+  if (!notifications) return false;
   await dispatchCommitted(options, notifications);
   return true;
 }
@@ -708,6 +767,14 @@ async function reconcileOutcomeUnknownAsBroadcast(
     const result = await transitionPolledRow(tx, row, { status: "broadcast" }, polling);
     if (!result) return null;
     const { transitioned, reservationSettled } = result;
+    const reconciled = { ...transitioned, tenantId: row.tenantId } as PollableTransaction;
+    const notification = lifecycleNotification(
+      reconciled,
+      "transaction.broadcasted",
+      `tx-poller:${row.id}:outcome_unknown:broadcast`,
+      { status: "broadcast", transactionRequest: transactionRequestPayload(reconciled) },
+    );
+    await persistLifecycleIntents(tx, [notification]);
     await appendRequiredAudit(
       systemLifecycleAudit(row, "transaction.broadcast.reconciled", {
         txHash: row.txHash,
@@ -718,18 +785,11 @@ async function reconcileOutcomeUnknownAsBroadcast(
         ...(reservationSettled ? { protectedSpendReservation: "settled" } : {}),
       }),
     );
-    return { ...transitioned, tenantId: row.tenantId } as PollableTransaction;
+    return { reconciled, notification };
   });
   if (!updated) return null;
-  await dispatchCommitted(options, [
-    lifecycleNotification(
-      updated,
-      "transaction.broadcasted",
-      `tx-poller:${row.id}:outcome_unknown:broadcast`,
-      { status: "broadcast", transactionRequest: transactionRequestPayload(updated) },
-    ),
-  ]);
-  return updated;
+  await dispatchCommitted(options, [updated.notification]);
+  return updated.reconciled;
 }
 
 /** Runs with no database unit open: the receipt RPC never holds a lock. */
@@ -886,24 +946,9 @@ function resolvePollerOptions(
     clientFactory:
       options.clientFactory ??
       ((rpcUrl) => createPublicClient({ transport: http(rpcUrl) }) as TransactionReceiptClient),
-    // Persist the deliveries in their own short tenant unit after the
-    // transition committed; the durable webhook worker performs the send, so
-    // no network I/O ever runs inside a database transaction.
-    dispatch:
-      options.dispatch ??
-      ((notification) =>
-        unit(() =>
-          db.transaction((tx) =>
-            enqueueWebhookDurablyWithinTx(
-              tx as unknown as typeof db,
-              notification.tenantId,
-              notification.agentId,
-              notification.type,
-              notification.data,
-              notification.idempotencyKey,
-            ),
-          ),
-        )),
+    // Delivery intent is persisted inside each row unit; nothing to do after
+    // commit unless a caller observes notifications.
+    dispatch: options.dispatch ?? (async () => {}),
     source: options,
     tenantId,
     unit,

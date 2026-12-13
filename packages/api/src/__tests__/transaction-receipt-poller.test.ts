@@ -96,6 +96,7 @@ describe("transaction receipt poller", () => {
     expect(pollerSource).toContain("systemLifecycleAudit(");
     // Notifications are emitted only after the row unit commits.
     expect(pollerSource).toContain("await dispatchCommitted(options, notifications)");
+    expect(pollerSource).toContain("await persistLifecycleIntents(tx, terminal)");
   });
 
   it("starts and stops the scheduler from the long-lived API runtime", () => {

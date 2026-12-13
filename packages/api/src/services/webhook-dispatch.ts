@@ -1,5 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, waitUntilRequestDatabaseTask, webhookConfigs, webhookDeliveries } from "@stwd/db";
+import {
+  and,
+  eq,
+  markLockOrderSavepoint,
+  waitUntilRequestDatabaseTask,
+  webhookConfigs,
+  webhookDeliveries,
+} from "@stwd/db";
 import { redactedThrownDiagnostics, type WebhookEvent } from "@stwd/shared";
 import {
   currentWebhookRuntimeAuthority,
@@ -121,6 +128,14 @@ export async function enqueueWebhookDurablyWithinTx(
   idempotencyKey: string,
   options?: {
     predecessor?: { type: DispatchableWebhookEventType; idempotencyKey: string };
+    /** Replay-tolerant outbox: a delivery whose deterministic id already
+     * exists is left as it is instead of failing the caller's transaction. */
+    idempotent?: boolean;
+    /** When set, each matching config is written in its own savepoint and a
+     * failing config is reported here instead of rolling back the caller's
+     * transaction, so one unusable endpoint cannot block another or the
+     * caller's own state change. */
+    onConfigFailure?: (configId: string, error: unknown) => void;
   },
 ): Promise<void> {
   const configuredType = toConfiguredWebhookEventType(type);
@@ -132,12 +147,31 @@ export async function enqueueWebhookDurablyWithinTx(
   const timestamp = new Date();
 
   for (const config of configs) {
+    if (options?.onConfigFailure) {
+      const unwind = markLockOrderSavepoint(tx);
+      try {
+        await tx.transaction((savepoint) =>
+          persistConfiguredDelivery(savepoint as unknown as typeof db, config),
+        );
+      } catch (error) {
+        unwind();
+        options.onConfigFailure(config.id, error);
+      }
+    } else {
+      await persistConfiguredDelivery(tx, config);
+    }
+  }
+
+  async function persistConfiguredDelivery(
+    tx: typeof db,
+    config: typeof webhookConfigs.$inferSelect,
+  ): Promise<void> {
     const matches = isPluginEvent
       ? config.events.length === 0 || config.events.includes(type)
       : configuredType
         ? acceptsConfiguredWebhookEvent(config.events, configuredType)
         : config.events.length === 0;
-    if (!matches) continue;
+    if (!matches) return;
 
     const signingSecret = decryptWebhookSecret(config.secret);
     const encryptedSecret = isEncryptedWebhookSecret(config.secret)
@@ -182,7 +216,7 @@ export async function enqueueWebhookDurablyWithinTx(
       webhookConfigId: config.id,
       signedAt,
     };
-    await tx.insert(webhookDeliveries).values({
+    const insert = tx.insert(webhookDeliveries).values({
       id: deliveryId,
       tenantId,
       webhookConfigId: config.id,
@@ -198,6 +232,13 @@ export async function enqueueWebhookDurablyWithinTx(
       maxAttempts: config.maxRetries + 1,
       nextRetryAt: new Date(),
     });
+    // The deterministic id is the primary key, so a replayed intent conflicts
+    // on it and keeps the first row (and its delivery state) unchanged.
+    if (options?.idempotent) {
+      await insert.onConflictDoNothing({ target: webhookDeliveries.id });
+    } else {
+      await insert;
+    }
   }
 }
 

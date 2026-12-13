@@ -7,8 +7,11 @@ import {
   getDb,
   tenants,
   transactions,
+  webhookConfigs,
+  webhookDeliveries,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { PersistentQueue } from "@stwd/webhooks";
 import { eq, sql } from "drizzle-orm";
 import type { TransactionReceipt } from "viem";
 import type { TransactionReceiptClient } from "../services/transaction-receipt-poller";
@@ -211,6 +214,8 @@ describe("outcome_unknown receipt reconciliation", () => {
   afterEach(async () => {
     setReceiptPollerSeam(null);
     await clearAgentAccounting(AGENT_ID);
+    await getDb().delete(webhookDeliveries).where(eq(webhookDeliveries.tenantId, TENANT_ID));
+    await getDb().delete(webhookConfigs).where(eq(webhookConfigs.tenantId, TENANT_ID));
     await getDb().delete(approvalQueue).where(eq(approvalQueue.agentId, AGENT_ID));
     await getDb().delete(auditEvents).where(eq(auditEvents.tenantId, TENANT_ID));
     await getDb().delete(transactions).where(eq(transactions.agentId, AGENT_ID));
@@ -947,6 +952,147 @@ describe("outcome_unknown receipt reconciliation", () => {
         lastStillPendingAt: newer,
         lastCheckedAt: newer,
       });
+    });
+  });
+
+  describe("terminal delivery intent commits with the transition", () => {
+    async function seedConfirmable(id: string) {
+      await getDb()
+        .insert(transactions)
+        .values({
+          id,
+          agentId: AGENT_ID,
+          status: "broadcast",
+          toAddress: "0x0000000000000000000000000000000000000002",
+          value: "1",
+          chainId: 8453,
+          txHash: HASH,
+          actionType: "transaction",
+          actionPayload: { type: "transaction", broadcast: true },
+        });
+    }
+    async function subscribe(url: string, secret = "receipt-webhook-secret") {
+      const [config] = await getDb()
+        .insert(webhookConfigs)
+        .values({ tenantId: TENANT_ID, url, secret, events: ["transaction.confirmed"] })
+        .returning();
+      return config;
+    }
+    async function deliveries() {
+      return getDb()
+        .select()
+        .from(webhookDeliveries)
+        .where(eq(webhookDeliveries.tenantId, TENANT_ID));
+    }
+
+    it("survives a crash right after commit and is sent by the retry worker", async () => {
+      const id = "terminal-outbox";
+      await seedConfirmable(id);
+      const config = await subscribe("https://receiver.example.test/receipts");
+      // Everything after the commit fails, as if the process died there.
+      const summary = await pollBroadcastTransactionReceipts({
+        clientFactory: () => receiptClient("success"),
+        dispatch: async () => {
+          throw new Error("process died after commit");
+        },
+      });
+      expect(summary).toMatchObject({ checked: 1, confirmed: 1 });
+      expect(await reservationState(id)).toMatchObject({ status: "confirmed" });
+
+      const rows = await deliveries();
+      expect(rows).toHaveLength(1);
+      const [row] = rows;
+      expect(row).toMatchObject({
+        webhookConfigId: config?.id,
+        agentId: AGENT_ID,
+        eventType: "transaction.confirmed",
+        status: "pending",
+        attempts: 0,
+        url: "https://receiver.example.test/receipts",
+        events: ["transaction.confirmed"],
+      });
+      expect(row?.secret?.startsWith("stwd_whsec_v1:")).toBe(true);
+      expect(row?.nextRetryAt?.getTime()).toBeLessThanOrEqual(Date.now());
+      expect((row?.payload as { data?: Record<string, unknown> }).data).toMatchObject({
+        transaction_id: id,
+        status: "confirmed",
+      });
+
+      const sent: Array<{ type: string; deliveryId?: string }> = [];
+      const queue = new PersistentQueue(
+        {
+          async dispatch(event: { type: string; deliveryId?: string }) {
+            sent.push({ type: event.type, deliveryId: event.deliveryId });
+            return { success: true, attempts: 1, deliveredAt: new Date() };
+          },
+        } as never,
+        { batchSize: 10 },
+      );
+      expect(await queue.processQueue()).toHaveLength(1);
+      expect(sent).toEqual([{ type: "transaction.confirmed", deliveryId: row?.id }]);
+      const [delivered] = await deliveries();
+      expect(delivered?.status).toBe("delivered");
+    });
+
+    it("a replayed transition adds no second delivery and still commits", async () => {
+      const id = "terminal-replay";
+      await seedConfirmable(id);
+      await subscribe("https://receiver.example.test/replay");
+      const poll = () =>
+        pollBroadcastTransactionReceipts({ clientFactory: () => receiptClient("success") });
+      expect(await poll()).toMatchObject({ confirmed: 1 });
+      const [first] = await deliveries();
+      // Replay the same broadcast -> confirmed transition (same key).
+      await getDb()
+        .update(transactions)
+        .set({ status: "broadcast" })
+        .where(eq(transactions.id, id));
+      expect(await poll()).toMatchObject({ confirmed: 1, skipped: 0 });
+      const rows = await deliveries();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.id).toBe(first?.id);
+    });
+
+    it("an unusable endpoint is skipped without blocking another or the transition", async () => {
+      const id = "terminal-poisoned";
+      await seedConfirmable(id);
+      await subscribe("https://receiver.example.test/poisoned", "stwd_whsec_v1:not-json");
+      const healthy = await subscribe("https://receiver.example.test/healthy");
+      expect(
+        await pollBroadcastTransactionReceipts({ clientFactory: () => receiptClient("success") }),
+      ).toMatchObject({ confirmed: 1 });
+      expect(await reservationState(id)).toMatchObject({ status: "confirmed" });
+      const rows = await deliveries();
+      expect(rows.map((row) => row.webhookConfigId)).toEqual([healthy?.id]);
+    });
+
+    it("does not repeat the transaction request in an unclassified-receipt alert", async () => {
+      const id = "alert-minimal";
+      await seedProtectedUnknown(id, { status: "broadcast" });
+      await getDb()
+        .insert(webhookConfigs)
+        .values({
+          tenantId: TENANT_ID,
+          url: "https://receiver.example.test/alerts",
+          secret: "receipt-webhook-secret",
+          events: ["transaction.still_pending"],
+        });
+      await pollBroadcastTransactionReceipts({
+        clientFactory: () => ({
+          async getTransactionReceipt() {
+            return { ...receipt(), status: "0x0" } as unknown as TransactionReceipt;
+          },
+          async getBlockNumber() {
+            return 100n;
+          },
+        }),
+        malformedEscalateAfterCount: 1,
+      });
+      const rows = await deliveries();
+      expect(rows).toHaveLength(1);
+      const data = (rows[0]?.payload as { data: Record<string, unknown> }).data;
+      expect(data).toMatchObject({ transaction_id: id, reason: "unclassified_receipt" });
+      expect(data).not.toHaveProperty("transaction_request");
     });
   });
 });
