@@ -35,6 +35,7 @@ import {
   nondetPick,
   ReplayDivergence,
 } from "./itf";
+import { noteReplayStep } from "./replay-diagnostics";
 
 export const AUTH_MUTANTS = [
   // Carry source-tenant MFA and app-client claims into the destination token.
@@ -291,6 +292,7 @@ export async function replayAuth(traces: readonly ItfTrace[], mutant: AuthMutant
     const sut = new Lineage(initialAuthMethod(trace));
     try {
       for (const state of trace.states) {
+        noteReplayStep("auth_session_tenant_switch", trace, state);
         await sut.apply(state, mutant);
         const model = asRecord(state.vars.s, "session");
         const eq = (field: string, expected: unknown, observed: unknown) => {

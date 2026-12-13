@@ -88,6 +88,7 @@ import {
   nondetPick,
   ReplayDivergence,
 } from "./itf";
+import { noteReplayStep } from "./replay-diagnostics";
 
 export type SpendRecoveryMutant =
   | "none"
@@ -1115,6 +1116,7 @@ export async function replaySpendRecovery(
       let sendSteps = 0;
       const markerCursor = { spend: 0, agg: 0 };
       for (const state of trace.states) {
+        noteReplayStep("spend_recovery", trace, state);
         const action = asStr(state.vars["mbt::actionTaken"], "mbt::actionTaken");
         if (action === "send") sendSteps += 1;
         switch (action) {

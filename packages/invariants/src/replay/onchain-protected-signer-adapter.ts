@@ -33,6 +33,7 @@ import {
   type ItfValue,
   ReplayDivergence,
 } from "./itf";
+import { noteReplayStep } from "./replay-diagnostics";
 
 export const SIGNER_CORE_MUTANTS = [
   "signer_count_duplicate_person",
@@ -331,6 +332,7 @@ export function replaySigner(traces: readonly ItfTrace[], mutant: SignerMutant) 
   for (const trace of traces) {
     const sut = new ClaimAttempt(trace.states[0], mutant);
     for (const state of trace.states) {
+      noteReplayStep("onchain_protected_signer", trace, state);
       const e = asRecord(state.vars.event, "event");
       const op = asStr(e.op, "op");
       if (state.index === 0 && op !== "init") throw new Error("Missing signer init");
