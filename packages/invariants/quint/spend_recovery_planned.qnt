@@ -45,6 +45,20 @@
 // for the successor while already acknowledged records evidence only and
 // does not move the phase.
 //
+// Proof scope (review r2 finding 5)
+// - Dispatch ownership is checked with INDEPENDENT evidence: `handoffActor`
+//   records who actually handed the bytes off, separately from the guard, and
+//   `dispatchOwnership` requires it to equal the T2 `dispatchOwner`.
+//   `forgeForeignHandoff` (in no schedule) shows the invariant, not only the
+//   guard, rejects a foreign handoff.
+// - T1 is a GUARD-LEVEL check under a stated assumption: there is a single
+//   allocator reservation and it matches this attempt. T1 checks only the
+//   phase and version and then records `reservationHeld`. A mismatched
+//   reservation, a foreign nonce owner or a caller-supplied nonce cannot be
+//   represented here, so this module proves nothing about them. The B2 slice
+//   must model the allocator before it claims T1's "matching reservation".
+// - No production equivalence is claimed for any planned transition.
+//
 // handoff(actor): consumes the one-use permit; only the dispatch owner with a
 // valid lease may use it, and only for the hash the permit was minted for.
 // A successor hash is broadcast by the provider/operator outside Steward
@@ -74,6 +88,8 @@ module spend_recovery_planned {
   var permitHash: int
   var permitUsed: bool
   var handoffs: int
+  // Independent evidence: the actor that performed the handoff (0 none).
+  var handoffActor: int
   // Reservation / allocator nonce ownership (bound at T1, released at T3).
   var reservationHeld: bool
   var successorVerified: bool
@@ -97,7 +113,7 @@ module spend_recovery_planned {
     chargeId' = 0, chargeKeys' = Set(), charges' = 0,
     adapterOk' = adapter,
     leaseHolder' = 1, leaseLost' = false, dispatchOwner' = 0,
-    permitHash' = 0, permitUsed' = false, handoffs' = 0,
+    permitHash' = 0, permitUsed' = false, handoffs' = 0, handoffActor' = 0,
     reservationHeld' = false, successorVerified' = false,
     dispatchedEver' = false, reopened' = false, aged' = false, escalated' = false,
     sent' = Set(), steward_sent' = Set(), minedHash' = 0, minedOk' = false, deep' = false,
@@ -118,7 +134,10 @@ module spend_recovery_planned {
     chargeId' = chargeId, dispatchOwner' = dispatchOwner,
     reservationHeld' = reservationHeld, dispatchedEver' = dispatchedEver, reopened' = reopened,
   }
-  action keepPermit = all { permitHash' = permitHash, permitUsed' = permitUsed, handoffs' = handoffs }
+  action keepPermit = all {
+    permitHash' = permitHash, permitUsed' = permitUsed, handoffs' = handoffs,
+    handoffActor' = handoffActor,
+  }
   action keepAccounting = all { chargeKeys' = chargeKeys, charges' = charges }
   action keepOps = all {
     adapterOk' = adapterOk, aged' = aged, escalated' = escalated,
@@ -170,7 +189,7 @@ module spend_recovery_planned {
       lineage' = lineage, headHash' = headHash, ackKeys' = ackKeys, receiptKeys' = receiptKeys,
       chargeId' = 1, dispatchOwner' = a,
       reservationHeld' = reservationHeld, dispatchedEver' = true, reopened' = reopened,
-      permitHash' = headHash, permitUsed' = false, handoffs' = handoffs,
+      permitHash' = headHash, permitUsed' = false, handoffs' = handoffs, handoffActor' = handoffActor,
       keepAccounting, keepOps, keepChain,
       lastOutcome' = "T2:dispatch_committed",
     } else casLost(
@@ -239,7 +258,7 @@ module spend_recovery_planned {
   action handoff(a: int): bool =
     if (handoffOk(a)) all {
       keepAttempt, keepAccounting, keepOps,
-      permitHash' = permitHash, permitUsed' = true, handoffs' = handoffs + 1,
+      permitHash' = permitHash, permitUsed' = true, handoffs' = handoffs + 1, handoffActor' = a,
       sent' = sent.union(Set(permitHash)), steward_sent' = steward_sent.union(Set(permitHash)),
       minedHash' = minedHash, minedOk' = minedOk, deep' = deep,
       lastOutcome' = "handoff",
@@ -247,6 +266,17 @@ module spend_recovery_planned {
       if (DISPATCHED.contains(phase) and a != dispatchOwner) "handoff_foreign:refused"
       else if (DISPATCHED.contains(phase) and permitUsed) "handoff_reused:refused"
       else "handoff:refused")
+
+  // Unsupported write (in no schedule): a handoff that bypasses the guard
+  // and is performed by an actor other than the T2 owner.
+  action forgeForeignHandoff(a: int): bool = all {
+    DISPATCHED.contains(phase), a != dispatchOwner, not(permitUsed),
+    keepAttempt, keepAccounting, keepOps,
+    permitHash' = permitHash, permitUsed' = true, handoffs' = handoffs + 1, handoffActor' = a,
+    sent' = sent.union(Set(permitHash)), steward_sent' = steward_sent.union(Set(permitHash)),
+    minedHash' = minedHash, minedOk' = minedOk, deep' = deep,
+    lastOutcome' = "forged_foreign_handoff",
+  }
 
   // The provider/operator verifies and sends a successor externally.
   action verifySuccessor = all {
@@ -380,12 +410,15 @@ module spend_recovery_planned {
     and (lineage.contains(2) implies (lineage.contains(1) and chargeId == 1 and successorVerified))
     and chargeKeys.subseteq(Set(1))
   // Dispatch ownership: Steward hands off at most once, only the hash bound at
-  // T2, only by the T2 owner; a replacement never grants a Steward send.
+  // T2, only by the T2 owner (the recorded handoff actor equals the recorded
+  // dispatch owner); a replacement never grants a Steward send.
   val dispatchOwnership =
     handoffs <= 1
     and steward_sent.subseteq(Set(1))
     and (handoffs > 0 implies (dispatchedEver and dispatchOwner != 0 and permitHash == 1))
     and (dispatchedEver implies dispatchOwner != 0)
+    and (handoffs > 0 implies handoffActor == dispatchOwner)
+    and (handoffs == 0 implies handoffActor == 0)
   val casMonotonic = version == casCount and (casCount > 0 implies lastAppliedEv == version - 1)
   val escalationNotRelease = escalated implies (holdsCapacity and not(reopened) and dispatchedEver)
   val onlySupportedDispatch = dispatchedEver implies adapterOk
@@ -490,10 +523,19 @@ module spend_recovery_planned {
     .then(t1Prepare(0))
     .then(t2CommitDispatch(1, 2)).expect(lastOutcome == "T2_no_lease:cas_lost" and not(dispatchedEver) and inv)
     .then(t2CommitDispatch(1, 1)).expect(dispatchOwner == 1 and inv)
-    .then(handoff(2)).expect(lastOutcome == "handoff_foreign:refused" and handoffs == 0 and inv)
-    .then(handoff(1)).then(handoff(1)).expect(lastOutcome == "handoff_reused:refused" and handoffs == 1 and inv)
+    .then(handoff(2)).expect(lastOutcome == "handoff_foreign:refused" and handoffs == 0 and handoffActor == 0 and inv)
+    .then(handoff(1)).then(handoff(1)).expect(lastOutcome == "handoff_reused:refused" and handoffs == 1 and handoffActor == 1 and inv)
     .then(init).then(t1Prepare(0)).then(t2CommitDispatch(1, 1)).then(loseLease)
     .then(handoff(1)).expect(lastOutcome == "handoff:refused" and handoffs == 0 and inv)
+
+  // The ownership invariant is independent of the handoff guard: a handoff
+  // by a foreign actor that bypasses the guard violates `inv`, and the only
+  // conjunct it breaks is the recorded-actor equality.
+  run foreignHandoffViolatesOwnershipRejectTest = init
+    .then(t1Prepare(0)).then(t2CommitDispatch(1, 1)).expect(inv)
+    .then(forgeForeignHandoff(2))
+    .expect(handoffs == 1 and steward_sent == Set(1) and permitHash == 1 and dispatchOwner == 1
+      and handoffActor == 2 and not(dispatchOwnership) and not(inv))
 
   // Unauthorized or unverified replacement, and no new send after T6.
   run unauthorizedReplacementRejectTest = init
