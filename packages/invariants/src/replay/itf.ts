@@ -171,6 +171,8 @@ export interface GenerateOptions {
   readonly maxSteps: number;
   /** Step action to simulate (default `step`). */
   readonly step?: string;
+  /** Invariant checked during simulation (default `inv`). */
+  readonly invariant?: string;
 }
 
 /**
@@ -189,7 +191,7 @@ export function generateMbtTraces(opts: GenerateOptions): ItfTrace[] {
       `--max-steps=${String(opts.maxSteps)}`,
       `--seed=${opts.seed}`,
       `--step=${opts.step ?? "step"}`,
-      "--invariant=inv",
+      `--invariant=${opts.invariant ?? "inv"}`,
       join("quint", opts.spec),
     ]);
     const traces = readTraces(dir);

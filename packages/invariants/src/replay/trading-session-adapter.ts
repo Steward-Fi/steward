@@ -1,29 +1,33 @@
 /**
  * Replay adapter: `quint/trading_session_policy.qnt` against the real
- * `@stwd/trade-sessions` `TradeSessionManager` and the real trade recovery
- * journal (`plugin-trading/src/routes/trade-recovery.ts`) on in-memory PGLite.
+ * `@stwd/trade-sessions` `TradeSessionManager` (with an in-memory Redis), the
+ * real trade recovery journal (`plugin-trading/src/routes/trade-recovery.ts`)
+ * on in-memory PGLite, the real `evaluateTradeOrder` and the real Hyperliquid
+ * normalizer (`submitOrder` over a stub transport).
  *
- * Every model action is replayed through the production calls the order
- * routes (`plugin-trading/src/routes/trade.ts`) make, in route order:
+ * Each model action replays the production calls of the Hyperliquid order
+ * route (`plugin-trading/src/routes/trade.ts`), in route order:
  *
- * - `reserve`: `withActiveSubmissionFence`, then `checkOrderAllowed` on the
- *   fenced session, then the atomic `reserveSpend`.
- * - `dispatch`: the pre-POST `getActive` re-check; `releaseSpend` when it fails,
- *   otherwise `beginTradeRecovery` and `checkpointTradeSubmissionStart`.
+ * - `admit`: cache-first `getActive`, then `evaluateTradeOrder` on that
+ *   snapshot (route admission, before the fence).
+ * - `fence`: `withActiveSubmissionFence`, then the atomic `reserveSpend`.
+ * - `dispatch`: the pre-POST cache-first `getActive`; `releaseSpend` when it
+ *   fails, otherwise `beginTradeRecovery` and `checkpointTradeSubmissionStart`.
  * - `preDispatchFail`: `releaseSpend` before any venue call.
- * - `venue`: the route's classification of the venue result:
- *   `checkpointTradeResult` (submitted or rejected), `checkpointTradeAmbiguous`,
- *   `releaseSpend`, and the post-submit `getActive` re-check that decides the
- *   `trade.order.submitted-after-revoke` audit.
+ * - `venue`: a raw `/exchange` response is normalized by `submitOrder`; the
+ *   route then releases or re-checks `getActive` (audit decision) and only
+ *   then runs its token checkpoint CAS. A missed CAS (reconcile won) rolls
+ *   nothing back.
  * - `reconcile`: `checkpointReconciledTradeResult` (stale-claim CAS). The
- *   adapter ages a `submitting` claim past the lease first; time passing is the
- *   only thing it simulates.
+ *   adapter ages a `submitting` claim past the lease first.
  * - `revoke`: `revokeSession`. `expire`: the manager clock passes `expiresAt`.
+ * - `staleCacheWrite`: replays the manager's last active Redis snapshot after
+ *   revoke's delete (FINDING T1 schedule, `gapStep` corpus only).
  *
- * The venue, the vault signer and the audit sink are not called: the route's
- * decision about them is recorded by the adapter. The ledger is read from the
- * `trade_sessions` row, and the order state from the recovery row. Mutants are
- * adapter-side substitutions for one route or manager step.
+ * Boundary: the route handler, vault signer, Polymarket adapter and audit sink
+ * are not run; Polymarket admission (`checkActiveOrder`) is not replayed. The
+ * ledger is read from `trade_sessions`, the order state from the recovery row.
+ * Mutants are adapter-side substitutions for one route or manager step.
  */
 import {
   agents,
@@ -35,11 +39,13 @@ import {
   tradeSessions,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { evaluateTradeOrder } from "@stwd/policy-engine";
 import {
-  checkOrderAllowed,
   type TradeSession,
   TradeSessionManager,
+  type TradeSessionRedisLike,
 } from "@stwd/trade-sessions";
+import { submitOrder } from "@stwd/venue-hyperliquid";
 import { and, sql } from "drizzle-orm";
 import {
   beginTradeRecovery,
@@ -67,7 +73,10 @@ export type TradingMutant =
   | "trading_missing_pre_submit_recheck"
   | "trading_missing_post_submit_recheck"
   | "trading_fence_ignores_expiry"
-  | "trading_fill_after_revoke_unaudited";
+  | "trading_fill_after_revoke_unaudited"
+  | "trading_late_result_dropped"
+  | "trading_stale_cache_authoritative"
+  | "trading_bare_err_rejected";
 
 export const TRADING_MUTANTS: readonly TradingMutant[] = [
   "trading_ignore_revoke",
@@ -77,6 +86,9 @@ export const TRADING_MUTANTS: readonly TradingMutant[] = [
   "trading_missing_post_submit_recheck",
   "trading_fence_ignores_expiry",
   "trading_fill_after_revoke_unaudited",
+  "trading_late_result_dropped",
+  "trading_stale_cache_authoritative",
+  "trading_bare_err_rejected",
 ];
 
 const ORDERS = [0, 1, 2] as const;
@@ -87,7 +99,7 @@ const BASE_TIME = Date.parse("2026-01-01T00:00:00.000Z");
 const SESSION_TTL_SECONDS = 3600;
 const EFFECT_LEASE_MS = 30_000;
 
-type LocalState = "none" | "rejected" | "reserved" | "released";
+type LocalState = "none" | "rejected" | "admitted" | "reserved" | "released";
 
 interface OrderRow {
   readonly id: string;
@@ -96,28 +108,113 @@ interface OrderRow {
 
 const ENVELOPE = { status: 200, body: { ok: true } };
 
+/**
+ * Raw Hyperliquid `/exchange` responses per model venue kind. `submitOrder`
+ * (the real normalizer) classifies them; thrown and not-attempted are
+ * transport-level and do not reach the normalizer.
+ */
+const RAW_HL: Readonly<Record<string, { status: number; body: unknown }>> = {
+  filled: {
+    status: 200,
+    body: { status: "ok", response: { type: "order", data: { statuses: [{ filled: { oid: 7, totalSz: "1", avgPx: "40" } }] } } },
+  },
+  resting: {
+    status: 200,
+    body: { status: "ok", response: { type: "order", data: { statuses: [{ resting: { oid: 8 } }] } } },
+  },
+  bareErr: { status: 200, body: { status: "err", response: "Order could not be processed" } },
+  rejected: {
+    status: 200,
+    body: { status: "ok", response: { type: "order", data: { statuses: [{ error: "Insufficient margin" }] } } },
+  },
+  thrown: { status: 502, body: { error: "bad gateway" } },
+};
+
+const SIGNED = {
+  action: { type: "order" },
+  nonce: 1,
+  signature: { r: "0x1", s: "0x2", v: 27 },
+};
+
+/** Route classification of a normalized Hyperliquid result (`trade.ts` HL branch). */
+async function classifyHyperliquid(kind: string, mutant: TradingMutant): Promise<string> {
+  if (kind === "notAttempted") return "notAttempted";
+  const raw = RAW_HL[kind];
+  if (!raw) throw new Error(`No raw venue fixture for ${kind}`);
+  let result: Awaited<ReturnType<typeof submitOrder>>;
+  try {
+    result = await submitOrder(SIGNED as never, {
+      baseUrl: "http://replay.invalid",
+      transport: {
+        fetch: async () =>
+          new Response(JSON.stringify(raw.body), {
+            status: raw.status,
+            headers: { "content-type": "application/json" },
+          }),
+      },
+    });
+  } catch {
+    return "thrown";
+  }
+  // MUTANT: treat an HTTP 200 `{status:"err"}` as a definitive rejection.
+  if (mutant === "trading_bare_err_rejected" && result.status === "err") return "rejected";
+  if (result.status === "rejected") return "rejected";
+  if (result.status === "filled") return "filled";
+  if (result.status === "resting") return "resting";
+  return result.status === "err" ? "bareErr" : "resting";
+}
+
+/** In-memory Redis with a controllable stale write. */
+class ReplayRedis implements TradeSessionRedisLike {
+  readonly data = new Map<string, string>();
+  /** Value most recently written for the session key (the active snapshot). */
+  lastWrite: string | null = null;
+  async get(key: string): Promise<string | null> {
+    return this.data.get(key) ?? null;
+  }
+  async setex(key: string, _ttl: number, value: string): Promise<string> {
+    this.data.set(key, value);
+    if (key.startsWith("trade:session:") && !key.includes(":index:")) this.lastWrite = value;
+    return "OK";
+  }
+  async del(...keys: string[]): Promise<number> {
+    let n = 0;
+    for (const k of keys) if (this.data.delete(k)) n += 1;
+    return n;
+  }
+}
+
 /** One trace: one fresh session on the shared PGLite database. */
 class TradingSessionSut {
   active = true;
   expired = false;
   lastOutcome = "init";
   submitsAfterRevoke = 0;
+  cacheStale = false;
+  staleEver = false;
   readonly local = new Map<number, LocalState>(ORDERS.map((o) => [o, "none"]));
   readonly rows = new Map<number, OrderRow>();
+  readonly pending = new Set<number>();
   readonly filled = new Set<number>();
   readonly notional = new Map<number, number>(ORDERS.map((o) => [o, 0]));
   readonly acceptedAfterRevoke = new Set<number>();
   readonly afterRevokeAudit = new Set<number>();
   readonly reconciledAfterRevoke = new Set<number>();
+  readonly lateReleased = new Set<number>();
   private clock = BASE_TIME;
+  readonly redis = new ReplayRedis();
   readonly manager: TradeSessionManager;
+  /** SQL-only manager: what a D3 `getActiveAuthoritative` would read. */
+  readonly sqlManager: TradeSessionManager;
   sessionId = "";
 
   constructor(
     private readonly mutant: TradingMutant,
     private readonly traceNo: number,
   ) {
-    this.manager = new TradeSessionManager({ redis: null, now: () => new Date(this.clock) });
+    const now = () => new Date(this.clock);
+    this.manager = new TradeSessionManager({ redis: this.redis, now });
+    this.sqlManager = new TradeSessionManager({ redis: null, now });
   }
 
   async open(): Promise<void> {
@@ -139,14 +236,29 @@ class TradingSessionSut {
     return { tenantId: TENANT_ID, id: this.sessionId };
   }
 
+  /** Route activity check: cache-first `getActive` (MUTANT: SQL only). */
+  private async observedActive(): Promise<TradeSession | null> {
+    const m = this.mutant === "trading_stale_cache_authoritative" ? this.sqlManager : this.manager;
+    return m.getActive(TENANT_ID, this.sessionId);
+  }
+
   /** Authoritative row read with no expiry refresh side effect. */
   async row(): Promise<{ status: string; dailySpendUsd: number }> {
     const [r] = await getDb()
-      .select({ status: tradeSessions.status, dailySpendUsd: tradeSessions.dailySpendUsd })
+      .select({
+        status: tradeSessions.status,
+        revokedAt: tradeSessions.revokedAt,
+        dailySpendUsd: tradeSessions.dailySpendUsd,
+      })
       .from(tradeSessions)
       .where(and(eq(tradeSessions.id, this.sessionId), eq(tradeSessions.tenantId, TENANT_ID)));
     if (!r) throw new Error("replay session row vanished");
-    return { status: r.status, dailySpendUsd: Number(r.dailySpendUsd) };
+    // `revokedAt` is the revocation fact: `refreshExpiry` on a stale cached
+    // snapshot can overwrite status "revoked" with "expired" (FINDING T3).
+    return {
+      status: r.revokedAt !== null ? "revoked" : r.status,
+      dailySpendUsd: Number(r.dailySpendUsd),
+    };
   }
 
   /** MUTANT `trading_fence_ignores_expiry`: the fence query without `expiresAt > now`. */
@@ -165,7 +277,7 @@ class TradingSessionSut {
       return r !== undefined;
     });
     if (!ok) return null;
-    const session = await this.manager.getSession(this.key());
+    const session = await this.sqlManager.getSession(this.key());
     if (!session) return null;
     return cb({ ...session, status: "active" });
   }
@@ -174,30 +286,64 @@ class TradingSessionSut {
     await this.manager.releaseSpend({ ...this.key(), amountUsd: this.notional.get(o) ?? 0 });
   }
 
-  async reserve(o: number, asset: number, notional: number): Promise<void> {
+  /** HL route admission: cache-first `getActive`, then `evaluateTradeOrder`. */
+  async admit(o: number, asset: number, notional: number): Promise<void> {
     if (this.local.get(o) !== "none" || this.rows.has(o)) {
       this.lastOutcome = "duplicate_order";
       return;
     }
     const symbol = ASSETS[asset];
     if (symbol === undefined) throw new Error(`No asset fixture for ${String(asset)}`);
-    const admit = async (session: TradeSession): Promise<string> => {
-      const check = checkOrderAllowed(session, { asset: symbol, notionalUsd: notional });
-      if (!check.allowed) return check.reason;
+    const session = await this.observedActive();
+    if (!session) {
+      this.local.set(o, "rejected");
+      this.lastOutcome = "session-not-active";
+      return;
+    }
+    const policy = evaluateTradeOrder(
+      {
+        venue: session.venue,
+        allowedVenues: [session.venue],
+        leverageCap: session.leverageCap,
+        allowedAssets: session.allowedAssets,
+        allowBuilderPerps: false,
+        dailySpendUsd: session.dailySpendUsd,
+        dailyCapUsd: session.dailyCapUsd,
+        perOrderCapUsd: session.perOrderCapUsd,
+      },
+      { venue: "hyperliquid", asset: symbol, leverage: 1, estimatedOrderUsd: notional },
+    );
+    if (!policy.allow) {
+      this.local.set(o, "rejected");
+      this.lastOutcome = policyOutcome(policy.reason ?? "");
+      return;
+    }
+    this.local.set(o, "admitted");
+    this.notional.set(o, notional);
+    this.lastOutcome = "admitted";
+  }
+
+  /** Fence plus atomic reservation (route callback start). */
+  async fence(o: number): Promise<void> {
+    if (this.local.get(o) !== "admitted") {
+      this.lastOutcome = "fence_noop";
+      return;
+    }
+    const notional = this.notional.get(o) ?? 0;
+    const reserveInFence = async (): Promise<string> => {
       const reserved = await this.manager.reserveSpend({ ...this.key(), amountUsd: notional });
-      // The routes map a refused reservation to "Trade session cap exceeded".
       return reserved ? "reserved" : "daily-cap-exceeded";
     };
     const verdict =
       this.mutant === "trading_fence_ignores_expiry"
-        ? await this.fenceIgnoringExpiry(admit)
-        : await this.manager.withActiveSubmissionFence(this.key(), admit);
+        ? await this.fenceIgnoringExpiry(reserveInFence)
+        : await this.manager.withActiveSubmissionFence(this.key(), reserveInFence);
     const outcome = verdict ?? "session-not-active";
     if (outcome === "reserved") {
       this.local.set(o, "reserved");
-      this.notional.set(o, notional);
     } else {
       this.local.set(o, "rejected");
+      this.notional.set(o, 0);
     }
     this.lastOutcome = outcome;
   }
@@ -207,11 +353,9 @@ class TradingSessionSut {
       this.lastOutcome = "dispatch_noop";
       return;
     }
-    // Route: `activeAfterSign` / `activeAfterBuild`.
+    // Route: `activeAfterSign` / `activeAfterBuild` (cache-first).
     const live =
-      this.mutant === "trading_missing_pre_submit_recheck"
-        ? true
-        : (await this.manager.getActive(TENANT_ID, this.sessionId)) !== null;
+      this.mutant === "trading_missing_pre_submit_recheck" ? true : (await this.observedActive()) !== null;
     if (!live) {
       await this.release(o);
       this.local.set(o, "released");
@@ -235,6 +379,7 @@ class TradingSessionSut {
     if (!started) throw new Error("TRADE_RECOVERY_SUBMIT_CLAIM_LOST");
     if ((await this.row()).status === "revoked") this.submitsAfterRevoke += 1;
     this.rows.set(o, { id: recovery.row.id, claimToken: recovery.claimToken });
+    this.pending.add(o);
     this.local.set(o, "released"); // superseded by the recovery row from here on
     this.lastOutcome = "submitting";
   }
@@ -259,51 +404,74 @@ class TradingSessionSut {
     return r?.state ?? null;
   }
 
-  async venue(o: number, kind: string): Promise<void> {
+  /**
+   * The direct route consumes its outstanding venue result once, in route
+   * order: release or post-submit re-check, then the token checkpoint CAS,
+   * whose result decides ownership. Nothing is rolled back when it misses.
+   */
+  async venue(o: number, rawKind: string): Promise<void> {
     const handle = this.rows.get(o);
-    if (!handle || (await this.rowState(o)) !== "submitting") {
+    if (!handle || !this.pending.has(o)) {
       this.lastOutcome = "venue_noop";
       return;
     }
+    this.pending.delete(o);
+    // MUTANT: drop a direct result once reconcile has claimed the row.
+    if (this.mutant === "trading_late_result_dropped" && (await this.rowState(o)) !== "submitting") {
+      this.lastOutcome = "late_accepted";
+      return;
+    }
+    const kind = await classifyHyperliquid(rawKind, this.mutant);
     const db = getDb();
     if (kind === "thrown") {
-      // Possible send: keep the spend, ambiguous checkpoint.
       if (this.mutant === "trading_unknown_releases_spend") await this.release(o);
-      await checkpointTradeAmbiguous(db, { ...handle, envelope: { status: 502, body: {} } });
-      this.lastOutcome = "ambiguous";
+      const owned = await checkpointTradeAmbiguous(db, { ...handle, envelope: { status: 502, body: {} } });
+      this.lastOutcome = owned ? "ambiguous" : "late_ambiguous";
       return;
     }
     if (kind === "rejected" || kind === "notAttempted") {
       if (this.mutant !== "trading_release_leak") await this.release(o);
-      await checkpointTradeResult(db, {
+      const owned = await checkpointTradeResult(db, {
         ...handle,
-        venueResult:
-          kind === "rejected" ? { status: "rejected" } : { rejectedBeforePost: true },
+        venueResult: kind === "rejected" ? { status: "rejected" } : { rejectedBeforePost: true },
         envelope: { status: 400, body: {} },
         rejected: true,
       });
+      if (!owned) {
+        this.lateReleased.add(o);
+        this.lastOutcome = "late_rejected";
+        return;
+      }
       this.lastOutcome = kind === "rejected" ? "rejected" : "pre-dispatch-failed";
       return;
     }
     // filled, resting, or a bare {status:"err"}: any other returned result.
     const revokedNow = (await this.row()).status === "revoked";
     const activeAfterSubmit =
-      this.mutant === "trading_missing_post_submit_recheck"
-        ? true
-        : (await this.manager.getActive(TENANT_ID, this.sessionId)) !== null;
+      this.mutant === "trading_missing_post_submit_recheck" ? true : (await this.observedActive()) !== null;
     const audit =
       !activeAfterSubmit && !(this.mutant === "trading_fill_after_revoke_unaudited" && kind === "filled");
     if (revokedNow) this.acceptedAfterRevoke.add(o);
     if (audit) this.afterRevokeAudit.add(o);
-    const ok = await checkpointTradeResult(db, {
+    const owned = await checkpointTradeResult(db, {
       ...handle,
       venueResult: { status: kind === "bareErr" ? "err" : kind },
       envelope: ENVELOPE,
     });
-    if (!ok) throw new Error("TRADE_RECOVERY_RESULT_CHECKPOINT_FAILED");
+    if (!owned) {
+      // The route throws TRADE_RECOVERY_RESULT_CHECKPOINT_FAILED here; the
+      // audit above is already written.
+      if (audit && revokedNow) this.lastOutcome = "late_accepted_after_revoke";
+      else if (audit) this.lastOutcome = "late_accepted_after_expiry";
+      else this.lastOutcome = "late_accepted";
+      return;
+    }
     if (kind === "filled") this.filled.add(o);
-    if (kind === "filled") this.lastOutcome = audit ? "filled_after_revoke" : "filled";
-    else this.lastOutcome = audit ? "submitted_after_revoke" : "submitted";
+    if (audit && revokedNow) this.lastOutcome = kind === "filled" ? "filled_after_revoke" : "submitted_after_revoke";
+    else if (audit) this.lastOutcome = "submitted_after_expiry";
+    else if (kind === "filled") this.lastOutcome = "filled";
+    else if (kind === "bareErr") this.lastOutcome = "submitted_bare_err";
+    else this.lastOutcome = "submitted";
   }
 
   async reconcile(o: number): Promise<void> {
@@ -326,7 +494,7 @@ class TradingSessionSut {
       envelope: ENVELOPE,
     });
     if (reconciled && before === "revoked") this.reconciledAfterRevoke.add(o);
-    this.lastOutcome = reconciled ? "reconciled" : "reconcile_noop";
+    this.lastOutcome = reconciled ? "reconciled" : "reconcile_lost";
   }
 
   async revoke(): Promise<void> {
@@ -335,13 +503,29 @@ class TradingSessionSut {
       await this.manager.revokeSession({ ...this.key(), revokedBy: "replay" });
     }
     this.active = false;
+    this.cacheStale = false;
     this.lastOutcome = "revoked";
   }
 
   expire(): void {
     this.clock = BASE_TIME + (SESSION_TTL_SECONDS + 1) * 1000;
     this.expired = true;
+    this.cacheStale = false;
     this.lastOutcome = "expired";
+  }
+
+  /**
+   * FINDING T1 schedule: the most recent active snapshot the manager wrote
+   * (for example `reserveSpend`'s post-commit `writeRedis`) lands after
+   * revoke's `deleteRedis`. Replays the manager's own serialized value.
+   */
+  async staleCacheWrite(): Promise<void> {
+    const snapshot = this.redis.lastWrite;
+    if (!snapshot) throw new Error("no active snapshot was ever cached");
+    await this.redis.setex(`trade:session:${TENANT_ID}:${this.sessionId}`, 60, snapshot);
+    this.cacheStale = true;
+    this.staleEver = true;
+    this.lastOutcome = "stale_cache_active";
   }
 
   /** Model order state derived from the journal row, or the pre-journal state. */
@@ -352,6 +536,14 @@ class TradingSessionSut {
     if (state === "submitted" && this.filled.has(o)) return "filled";
     return state;
   }
+}
+
+/** Maps an `evaluateTradeOrder` refusal to the model's verdict. */
+function policyOutcome(reason: string): string {
+  if (reason.startsWith("asset-allowlist")) return "asset-not-allowed";
+  if (reason.startsWith("per-order-cap")) return "per-order-cap-exceeded";
+  if (reason.startsWith("daily-spend-cap")) return "daily-cap-exceeded";
+  return `policy:${reason}`;
 }
 
 function fail(trace: ItfTrace, state: ItfState, detail: string): never {
@@ -370,11 +562,15 @@ async function compare(trace: ItfTrace, state: ItfState, sut: TradingSessionSut)
   eq("expired", asBool(v.expired, "expired"), sut.expired);
   eq("reserved", asInt(v.reserved, "reserved"), (await sut.row()).dailySpendUsd);
   eq("submitsAfterRevoke", asInt(v.submitsAfterRevoke, "submitsAfterRevoke"), sut.submitsAfterRevoke);
+  eq("cacheStale", asBool(v.cacheStale, "cacheStale"), sut.cacheStale);
+  eq("staleEver", asBool(v.staleEver, "staleEver"), sut.staleEver);
   const st = asMap(v.orderState, "orderState");
   const nt = asMap(v.orderNotional, "orderNotional");
   const acc = asMap(v.acceptedAfterRevoke, "acceptedAfterRevoke");
   const aud = asMap(v.afterRevokeAudit, "afterRevokeAudit");
   const rec = asMap(v.reconciledAfterRevoke, "reconciledAfterRevoke");
+  const pend = asMap(v.pending, "pending");
+  const late = asMap(v.lateReleased, "lateReleased");
   for (const o of ORDERS) {
     const i = String(o);
     eq(`orderState[${i}]`, asStr(st.get(o), "orderState[o]"), await sut.orderState(o));
@@ -382,6 +578,8 @@ async function compare(trace: ItfTrace, state: ItfState, sut: TradingSessionSut)
     eq(`acceptedAfterRevoke[${i}]`, asBool(acc.get(o), "acc[o]"), sut.acceptedAfterRevoke.has(o));
     eq(`afterRevokeAudit[${i}]`, asBool(aud.get(o), "aud[o]"), sut.afterRevokeAudit.has(o));
     eq(`reconciledAfterRevoke[${i}]`, asBool(rec.get(o), "rec[o]"), sut.reconciledAfterRevoke.has(o));
+    eq(`pending[${i}]`, asBool(pend.get(o), "pending[o]"), sut.pending.has(o));
+    eq(`lateReleased[${i}]`, asBool(late.get(o), "late[o]"), sut.lateReleased.has(o));
   }
 }
 
@@ -446,8 +644,14 @@ export async function replayTradingSession(
         switch (action) {
           case "init":
             break;
-          case "reserve":
-            await sut.reserve(int("o"), int("a"), int("n"));
+          case "admit":
+            await sut.admit(int("o"), int("a"), int("n"));
+            break;
+          case "fence":
+            await sut.fence(int("o"));
+            break;
+          case "staleCacheWrite":
+            await sut.staleCacheWrite();
             break;
           case "dispatch":
             await sut.dispatch(int("o"));

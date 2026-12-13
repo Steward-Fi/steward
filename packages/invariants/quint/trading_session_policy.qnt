@@ -73,6 +73,10 @@ module trading_session_policy {
   var staleSpend: int
   // Ghost: a stale active cache entry existed at some point (latched).
   var staleEver: bool
+  // dailySpendUsd in the most recent active snapshot written to the cache
+  // (`writeRedis` after `createSession`, `reserveSpend`, or a `releaseSpend`
+  // while the session is active and unexpired).
+  var cacheSpend: int
   var reserved: int
   // none | rejected | reserved | submitting | ambiguous | submitted | filled | released
   var orderState: int -> str
@@ -123,6 +127,7 @@ module trading_session_policy {
     cacheStale' = false,
     staleSpend' = 0,
     staleEver' = false,
+    cacheSpend' = 0,
     reserved' = 0,
     orderState' = ORDERS.mapBy(_ => "none"),
     orderNotional' = ORDERS.mapBy(_ => 0),
@@ -154,6 +159,7 @@ module trading_session_policy {
       cacheStale' = cacheStale,
       staleSpend' = staleSpend,
       staleEver' = staleEver,
+      cacheSpend' = cacheSpend,
       reserved' = reserved,
       orderState' = if (ok) orderState.set(o, "admitted") else if (fresh) orderState.set(o, "rejected") else orderState,
       orderNotional' = if (ok) orderNotional.set(o, notional) else orderNotional,
@@ -187,6 +193,7 @@ module trading_session_policy {
       cacheStale' = cacheStale,
       staleSpend' = staleSpend,
       staleEver' = staleEver,
+      cacheSpend' = if (ok) reserved + orderNotional.get(o) else cacheSpend,
       reserved' = if (ok) reserved + orderNotional.get(o) else reserved,
       orderState' = if (ok) orderState.set(o, "reserved") else if (ready) orderState.set(o, "rejected") else orderState,
       orderNotional' = if (ready and not(ok)) orderNotional.set(o, 0) else orderNotional,
@@ -217,6 +224,7 @@ module trading_session_policy {
       cacheStale' = cacheStale,
       staleSpend' = staleSpend,
       staleEver' = staleEver,
+      cacheSpend' = cacheSpend,
       reserved' = if (abort) clampRelease(reserved, orderNotional.get(o)) else reserved,
       orderState' =
         if (start) orderState.set(o, "submitting")
@@ -244,6 +252,7 @@ module trading_session_policy {
       cacheStale' = cacheStale,
       staleSpend' = staleSpend,
       staleEver' = staleEver,
+      cacheSpend' = if (ready and active and not(expired)) clampRelease(reserved, orderNotional.get(o)) else cacheSpend,
       reserved' = if (ready) clampRelease(reserved, orderNotional.get(o)) else reserved,
       orderState' = if (ready) orderState.set(o, "released") else orderState,
       orderNotional' = orderNotional,
@@ -274,6 +283,7 @@ module trading_session_policy {
       cacheStale' = cacheStale,
       staleSpend' = staleSpend,
       staleEver' = staleEver,
+      cacheSpend' = if (releases and active and not(expired)) clampRelease(reserved, orderNotional.get(o)) else cacheSpend,
       reserved' = if (releases) clampRelease(reserved, orderNotional.get(o)) else reserved,
       orderState' =
         if (rowOwned and releases) orderState.set(o, "released")
@@ -318,6 +328,7 @@ module trading_session_policy {
       cacheStale' = cacheStale,
       staleSpend' = staleSpend,
       staleEver' = staleEver,
+      cacheSpend' = cacheSpend,
       reserved' = reserved,
       orderState' = if (claimable) orderState.set(o, "submitted") else orderState,
       orderNotional' = orderNotional,
@@ -343,6 +354,7 @@ module trading_session_policy {
     cacheStale' = false,
     staleSpend' = staleSpend,
     staleEver' = staleEver,
+    cacheSpend' = cacheSpend,
     reserved' = reserved,
     orderState' = orderState,
     orderNotional' = orderNotional,
@@ -362,6 +374,7 @@ module trading_session_policy {
     cacheStale' = false,
     staleSpend' = staleSpend,
     staleEver' = staleEver,
+    cacheSpend' = cacheSpend,
     reserved' = reserved,
     orderState' = orderState,
     orderNotional' = orderNotional,
@@ -385,8 +398,9 @@ module trading_session_policy {
     active' = active,
     expired' = expired,
     cacheStale' = true,
-    staleSpend' = reserved,
+    staleSpend' = cacheSpend,
     staleEver' = true,
+    cacheSpend' = cacheSpend,
     reserved' = reserved,
     orderState' = orderState,
     orderNotional' = orderNotional,
@@ -457,9 +471,11 @@ module trading_session_policy {
   // reconcile (`--step=gapStep`). Checked against `invCurrentCode`.
   action gapStep = {
     nondet o = Set(0, 1).oneOf()
+    nondet a = Set(0).oneOf()
+    nondet n = Set(40).oneOf()
     nondet k = VENUE_KINDS.oneOf()
     any {
-      all { orderState.get(o) == "none", admit(o, 0, 40) },
+      all { orderState.get(o) == "none", admit(o, a, n) },
       all { orderState.get(o) == "admitted", fence(o) },
       all { orderState.get(o) == "reserved", dispatch(o) },
       all { pending.get(o), venue(o, k) },
