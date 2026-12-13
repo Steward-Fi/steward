@@ -1,4 +1,4 @@
-// drift_reviewed_s3b_poller: last covered poller or tenant-context change: receiptHash bound in outbox payloads and escalation; status/hash CAS, live JSONB merge, hash binding, depth and promote unchanged (DRIFT.md slice 3b poller section)
+// drift_reviewed_s3b_poller: last covered poller or tenant-context change: slice 3b total: per-row units, outbox before audit, monotonic cursor, deferred tenant-context side effects; status/hash CAS, live JSONB merge, hash binding, depth and promote unchanged (DRIFT.md slice 3b poller section)
 // covered_files: docs/design/701-spend-recovery-state-machine.md, packages/api/src/services/vault-accounting-effects.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts, packages/vault/src/local-evm-broadcast.ts, packages/api/src/services/transaction-receipt-poller.ts
 // last_checked_sha: b182a534
 // drift_reviewed: s3b routes/vault.ts typed WebhookConfigBusyError import + busy return in the Solana-only completeSolanaRecoveryEffects; non-Solana /sign, accounting, /lifecycle and /replace paths unchanged (slice 3b review)

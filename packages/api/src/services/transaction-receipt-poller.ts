@@ -350,9 +350,11 @@ const liveReservationHeld = sql`coalesce(${transactions.actionPayload}->'protect
  * a concurrently updated row before writing it), so the settled bit and the
  * audit derive from the fresh value, not the pre-RPC snapshot.
  *
- * Lock order: the linked transaction row is the only row its unit locks; the
- * audit chain lock is deferred so it follows the row, never precedes it, and
- * both are released when that unit commits (see runRowUnit).
+ * Lock order: each unit locks exactly one linked transaction row (class 8).
+ * The unit may then take class 9 webhook config key shares and insert
+ * delivery rows (the outbox, see persistLifecycleIntents). The audit chain
+ * lock (class 10) is deferred so it follows both, never precedes them, and
+ * every lock is released when that unit commits (see runRowUnit).
  */
 async function transitionPolledRow(
   tx: typeof db,
@@ -411,9 +413,11 @@ const POLLER_SELECTION = {
 };
 
 /**
- * One short audited unit for one row: the guarded row write first (class 8),
- * then the audit chain (class 10), both released at commit. No unit ever holds
- * one row while waiting on another, so concurrent pollers cannot deadlock
+ * One short audited unit for one linked transaction: the guarded row write
+ * first (class 8), then the outbox's config key shares and delivery inserts
+ * (class 9), then the audit chain (class 10), all released at commit. No unit
+ * ever holds one transaction row while waiting on another, so concurrent
+ * pollers cannot deadlock
  * whatever order they visit rows in. Notifications are returned, not sent:
  * the caller emits them only after this unit commits.
  */

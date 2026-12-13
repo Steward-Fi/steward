@@ -1257,3 +1257,45 @@ policy specs differ only at those two `routes/vault.ts` sites, and review
 round 2 found all of them unchanged by its delta. `check:quint`,
 `REPLAY_MUTANT=0` parity and `REPLAY_MUTANT=1` (all mutants killed) pass on
 this code.
+
+## Slice 3b poller and tenant-context drift for the spend models
+
+`spend_recovery` and `spend_recovery_planned` cover
+`services/transaction-receipt-poller.ts`, and `spend_recovery` also covers
+`db/tenant-rls-context.ts`. Slice 3b changes both. Every commit that does
+also updates a `drift_reviewed_s3b_poller` header line in the affected spend
+specs. `last_checked_sha` stays `b182a534`.
+
+What changed in the poller: the batch runs as one short selection and cursor
+unit (`SKIP LOCKED`, id tie-breaker, a cursor that never moves backwards),
+then one short audited unit per row with the RPC outside any transaction.
+Each row unit writes the guarded row first, then the webhook delivery intent
+(class 9), then the audit (class 10). Still-pending reminders are decided on
+the locked live row. Unusable webhook secrets are skipped and configs are
+never rewritten. Outbox and escalation payloads bind `receiptHash` to the
+row hash.
+
+What did not change, and what the model replays: the per-write status/hash
+CAS in `transitionPolledRow`, the live JSONB merge of `lifecyclePolling`, the
+held-to-settled reservation flip, exact-hash receipt binding, the depth check
+and the promotion of shallow `outcome_unknown` rows. `spend_recovery` models
+each poller write as one committed step on `row`, which the per-row units now
+match more closely than the old single batch transaction did.
+
+One observable difference: when `/replace` wins the race, the old batch
+counted the lost CAS as `confirmed` or `reverted` in its summary. The per-row
+poller reports it as `skipped`, because the guarded UPDATE matched no row and
+nothing was finalized. The replay adapter's `racedPoll` verdict now maps a
+`skipped` summary to `poll_cas_lost`. `racedPoll` requires a deep classified
+receipt for the predecessor, so no other skip is reachable there, and state
+parity still checks the row.
+
+`tenant-rls-context.ts` gains `deferUntilTenantTransactionsEnd`. A task runs
+only after the outermost tenant unit of its async context ends, and is
+dropped if the registering unit rolls back. Transaction visibility is
+unchanged: the request is still one tenant RLS transaction with `getDb()`
+bound to it. The only user is the deferred webhook fan-out, which runs after
+commit and touches no `transactions` row.
+
+`REPLAY_MUTANT=0` parity holds for all adapters, including `spend_recovery`
+(160 traces), and `REPLAY_MUTANT=1` kills every mutant.
