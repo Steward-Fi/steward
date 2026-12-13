@@ -10,7 +10,7 @@ import {
   expireDueProtectedProposal,
   observeProtectedVoteForTests,
 } from "@stwd/vault/src/protected-claim";
-import { encryptWebhookSecret, PersistentQueue } from "@stwd/webhooks";
+import { encryptWebhookSecret, PersistentQueue, WebhookDispatcher } from "@stwd/webhooks";
 import { sql } from "drizzle-orm";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {
@@ -1914,6 +1914,155 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       await inspector`select id from webhook_deliveries
         where tenant_id=${f.tenantId} and event_type='intent.created'`,
     ).toHaveLength(1);
+  }, 30_000);
+
+  // A deferred fan-out records A, then B. B's recording can wait on its
+  // config past A's lease, and the retry worker may own A by then. The old
+  // sender must renew its exact claim before any HTTP, or leave A alone.
+  async function lostClaimSchedule(
+    mode: "config-deleted" | "worker-delivered",
+  ): Promise<{ hits: string[]; sends: Array<{ id: string; renewed: boolean }>; a: string }> {
+    const dispatch = await import("../services/webhook-dispatch");
+    const { runInternalJobForTenant } = await import("../services/tenant-job");
+    const f = await fixture(1);
+    const hits: string[] = [];
+    let bHit = () => {};
+    const bReceived = new Promise<void>((resolve) => {
+      bHit = resolve;
+    });
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        hits.push(path);
+        if (path === "/b") bHit();
+        return new Response("ok");
+      },
+    });
+    const [aId, bId] = [crypto.randomUUID(), crypto.randomUUID()].sort();
+    const base = `http://127.0.0.1:${server.port}`;
+    await inspector`insert into webhook_configs (id,tenant_id,url,secret,events,max_retries)
+      values (${aId!},${f.tenantId},${`${base}/a`},${encryptWebhookSecret("lost-a")},'["intent.created"]'::jsonb,
+              ${mode === "worker-delivered" ? 0 : 5}),
+             (${bId!},${f.tenantId},${`${base}/b`},${encryptWebhookSecret("lost-b")},'["intent.created"]'::jsonb,5)`;
+    const saved = {
+      insecure: process.env.STEWARD_ALLOW_INSECURE_WEBHOOK_URLS,
+      priv: process.env.STEWARD_ALLOW_PRIVATE_WEBHOOK_NETWORKS,
+    };
+    process.env.STEWARD_ALLOW_INSECURE_WEBHOOK_URLS = "true";
+    process.env.STEWARD_ALLOW_PRIVATE_WEBHOOK_NETWORKS = "true";
+    const aRecorded = barrier();
+    const sends: Array<{ id: string; renewed: boolean }> = [];
+    let bothDecided = () => {};
+    const decided = new Promise<void>((resolve) => {
+      bothDecided = resolve;
+    });
+    let firstRecorded: string | undefined;
+    dispatch.__setWebhookDispatchSeamForTests(async (phase, detail) => {
+      if (detail.tenantId !== f.tenantId || !detail.deliveryId) return;
+      if (phase === "fan-out-recorded" && firstRecorded === undefined) {
+        firstRecorded = detail.deliveryId;
+        await aRecorded.hook();
+      }
+      if (phase === "fan-out-send") {
+        sends.push({ id: detail.deliveryId, renewed: detail.renewed === true });
+        if (sends.length === 2) bothDecided();
+      }
+    });
+    // The worker really sends: in the delivered mode A gets exactly one call.
+    const workerDispatcher = new WebhookDispatcher({
+      maxRetries: 0,
+      allowPrivateNetwork: true,
+      allowInsecureHttp: true,
+    });
+    let intent: Promise<Response> | undefined;
+    try {
+      intent = f.client.request("/intents", f.tokens[1]!, f.tenantId, {
+        intentType: "rpc",
+        agentId: f.agentId,
+        payload: {},
+      });
+      await aRecorded.reached;
+      const [a] = await inspector`select id::text as id, webhook_config_id::text as config, status
+        from webhook_deliveries where tenant_id=${f.tenantId}`;
+      expect({ ...a }).toEqual({ id: firstRecorded, config: aId, status: "processing" });
+      // A's lease expires while B's recording is held.
+      await inspector`update webhook_deliveries set next_retry_at = now() - interval '1 second'
+        where id=${firstRecorded!}`;
+      if (mode === "config-deleted") {
+        const remove = await f.client.request(
+          `/webhooks/${aId}`,
+          f.tokens[2]!,
+          f.tenantId,
+          undefined,
+          {
+            method: "DELETE",
+          },
+        );
+        expect(errorCodeOf(remove)).toEqual({ status: 200, code: null });
+      }
+      const worked = await f.client.run(() =>
+        runInternalJobForTenant(f.tenantId, "webhook-retry", () =>
+          new PersistentQueue(workerDispatcher).processQueue(),
+        ),
+      );
+      expect(worked).toHaveLength(1);
+      const [terminal] = await inspector`select status, claim_token from webhook_deliveries
+        where id=${firstRecorded!}`;
+      expect(terminal?.status).toBe(mode === "config-deleted" ? "dead" : "delivered");
+      expect(terminal?.claim_token).toBeNull();
+      aRecorded.release();
+      expect(errorCodeOf(await intent)).toEqual({ status: 201, code: null });
+      await decided;
+      await bReceived;
+      for (let attempt = 0; attempt < 500; attempt++) {
+        const [b] = await inspector`select status from webhook_deliveries
+          where tenant_id=${f.tenantId} and id<>${firstRecorded!}`;
+        if (b && b.status !== "processing") break;
+        await Bun.sleep(10);
+      }
+    } finally {
+      aRecorded.release();
+      dispatch.__setWebhookDispatchSeamForTests(null);
+      await Promise.allSettled([intent]);
+      if (saved.insecure === undefined) delete process.env.STEWARD_ALLOW_INSECURE_WEBHOOK_URLS;
+      else process.env.STEWARD_ALLOW_INSECURE_WEBHOOK_URLS = saved.insecure;
+      if (saved.priv === undefined) delete process.env.STEWARD_ALLOW_PRIVATE_WEBHOOK_NETWORKS;
+      else process.env.STEWARD_ALLOW_PRIVATE_WEBHOOK_NETWORKS = saved.priv;
+      server.stop(true);
+    }
+    const rows = await inspector`select id::text as id, webhook_config_id::text as config, status,
+      attempts, last_error from webhook_deliveries where tenant_id=${f.tenantId}
+      order by (id=${firstRecorded!}) desc`;
+    const expectedA =
+      mode === "config-deleted"
+        ? {
+            config: null,
+            status: "dead",
+            attempts: 1,
+            last_error: "Webhook delivery is missing original configuration snapshot",
+          }
+        : { config: aId, status: "delivered", attempts: 1, last_error: null };
+    expect(rows.map((row) => ({ ...row }))).toEqual([
+      { id: firstRecorded, ...expectedA },
+      { id: expect.any(String), config: bId, status: "delivered", attempts: 1, last_error: null },
+    ]);
+    return { hits, sends, a: firstRecorded! };
+  }
+
+  test("a deferred sender whose claim the worker revoked after deletion never sends to the deleted config", async () => {
+    const { hits, sends, a } = await lostClaimSchedule("config-deleted");
+    expect(hits).toEqual(["/b"]);
+    expect(sends.find((send) => send.id === a)).toEqual({ id: a, renewed: false });
+    expect(sends.filter((send) => send.renewed)).toHaveLength(1);
+  }, 30_000);
+
+  test("a deferred sender never repeats a delivery the worker already made", async () => {
+    const { hits, sends, a } = await lostClaimSchedule("worker-delivered");
+    expect(hits).toEqual(["/a", "/b"]);
+    expect(sends.find((send) => send.id === a)).toEqual({ id: a, renewed: false });
+    expect(sends.filter((send) => send.renewed)).toHaveLength(1);
   }, 30_000);
 
   // Two completed intent recoveries reach two legacy plaintext configs in
