@@ -1,4 +1,4 @@
-// covered_files: packages/trade-sessions/src/index.ts, packages/policy-engine/src/evaluators.ts
+// covered_files: packages/trade-sessions/src/index.ts, packages/policy-engine/src/evaluators.ts, packages/plugin-trading/src/routes/trade.ts, packages/plugin-trading/src/routes/trade-recovery.ts
 // last_checked_sha: 9172115c
 //
 // Protocol: auto-trading session authority with a rolling multi-asset USD cap.
