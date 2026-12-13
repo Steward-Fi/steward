@@ -340,6 +340,31 @@ module spend_recovery_planned {
     }
   }
 
+  // Progress-biased schedule (`--step=progressStep`): commands carry the
+  // current version and the lease holder acts, so simulation reaches
+  // confirmed/reverted through replacement lineage. Checked against `inv`.
+  action progressStep = {
+    nondet h = Set(1, 2).oneOf()
+    nondet ok = Set(true, false).oneOf()
+    any {
+      t1Prepare(version),
+      t2CommitDispatch(version, leaseHolder),
+      t3Cancel(version),
+      t4Ack(version, h),
+      t4SuccessorAck(version),
+      t5Reconcile(version),
+      t6Replace(version, 1, dispatchOwner),
+      handoff(dispatchOwner),
+      verifySuccessor,
+      successorSentExternally,
+      chargeDrain,
+      age,
+      escalate,
+      mine(h, ok),
+      bury,
+    }
+  }
+
   // --- Safety ---
   val noDoubleCharge = charges <= 1 and chargeKeys.size() <= 1
   val chargeOnlyAfterT2 = charges > 0 implies (dispatchedEver and chargeKeys == Set(chargeId))
