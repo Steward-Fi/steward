@@ -852,6 +852,12 @@ describe("login wallet sign-in", () => {
           status: 429,
         }),
       ],
+      [
+        "exhausted SMS",
+        Object.assign(new Error("Too many invalid codes. Request a new code and try again later."), {
+          status: 429,
+        }),
+      ],
     ])("an %s challenge returns to the first factors", async (_name, failure) => {
       await startChallenge("mfa-dead");
       mfaFailure = failure;
