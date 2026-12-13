@@ -1,16 +1,7 @@
 "use client";
 
 import { StewardProvider, useAuth } from "@stwd/react";
-import { usePathname } from "next/navigation";
-import {
-  createElement,
-  type ReactNode,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { createElement, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { clearAuthToken, setAuthToken, steward } from "@/lib/api";
 import { STEWARD_API_URL } from "@/lib/steward-api-url";
 
@@ -18,53 +9,6 @@ import { STEWARD_API_URL } from "@/lib/steward-api-url";
 import "@simplewebauthn/browser";
 
 const API_URL = STEWARD_API_URL;
-
-interface WalletRuntime {
-  EVMWalletProvider: React.ComponentType<{ config: unknown; children: ReactNode }>;
-  SolanaWalletProvider: React.ComponentType<{ endpoint: string; children: ReactNode }>;
-  config: unknown;
-  rpc: string;
-}
-
-type WalletRuntimeState =
-  | { status: "loading" }
-  | { status: "ready"; runtime: WalletRuntime }
-  | { status: "failed" };
-
-type WalletRuntimeLoader = () => Promise<
-  readonly [typeof import("@stwd/react/wallet"), typeof import("@/lib/wagmi")]
->;
-
-export async function resolveWalletRuntime(
-  load: WalletRuntimeLoader = () =>
-    Promise.all([import("@stwd/react/wallet"), import("@/lib/wagmi")]),
-  timeoutMs = 10_000,
-): Promise<WalletRuntimeState> {
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const [wallet, wagmi] = await Promise.race([
-      load(),
-      new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => reject(new Error("Wallet runtime load timed out")), timeoutMs);
-      }),
-    ]);
-    return {
-      status: "ready",
-      runtime: {
-        EVMWalletProvider: wallet.EVMWalletProvider as never,
-        SolanaWalletProvider: wallet.SolanaWalletProvider as never,
-        config: wagmi.getWagmiConfig(),
-        rpc: wagmi.SOLANA_RPC_URL,
-      },
-    };
-  } catch {
-    // Wallet UI is optional for non-wallet pages such as the approval queue.
-    // A chunk/config failure must not leave those pages permanently blocked.
-    return { status: "failed" };
-  } finally {
-    if (timeout) clearTimeout(timeout);
-  }
-}
 
 /**
  * SECURITY (SEC-018): the long-lived Steward REFRESH token is no longer kept
@@ -137,64 +81,6 @@ export function AuthTokenSync({ children }: { children: ReactNode }) {
   return <>{children}</>;
 }
 
-/**
- * Client-only wallet provider tree.
- *
- * Mounted via `useEffect` so the wallet provider chunks (wagmi +
- * @solana/*) are NEVER evaluated during Next prerender. On the server
- * this component renders `children` directly (zero wallet code on
- * the prerendered HTML). On the client, after hydration, we swap in
- * the full provider tree.
- *
- * This is the SSR-safe alternative to wrapping the whole app in
- * `next/dynamic({ ssr: false })`, which would blank every prerendered
- * page until the wallet bundle loaded.
- */
-function WalletProviderTree({ children }: { children: ReactNode }) {
-  const pathname = usePathname();
-  const [walletRuntime, setWalletRuntime] = useState<WalletRuntimeState>({ status: "loading" });
-
-  useEffect(() => {
-    let cancelled = false;
-    void resolveWalletRuntime().then((runtime) => {
-      if (cancelled) return;
-      if (runtime.status === "failed") {
-        console.error("Wallet runtime unavailable; wallet features are disabled");
-      }
-      setWalletRuntime(runtime);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  if (
-    pathname === "/accept-invitation" ||
-    pathname?.startsWith("/dashboard/approvals") ||
-    pathname === "/dashboard/webhooks" ||
-    pathname?.startsWith("/dashboard/webhooks/")
-  ) {
-    // These routes do not use wallets. Inserting providers after a late load
-    // would remount them, losing in-flight request fences and completed actions.
-    return children;
-  }
-
-  if (walletRuntime.status !== "ready") {
-    // Server render and pre-hydration client render: pass children
-    // through unchanged. Wallet UI just won't be available until the
-    // dynamic chunks land. Pages without wallets render normally.
-    return children;
-  }
-
-  const Mounted = walletRuntime.runtime;
-
-  return (
-    <Mounted.EVMWalletProvider config={Mounted.config}>
-      <Mounted.SolanaWalletProvider endpoint={Mounted.rpc}>{children}</Mounted.SolanaWalletProvider>
-    </Mounted.EVMWalletProvider>
-  );
-}
-
 export function Providers({ children }: { children: ReactNode }) {
   const stewardAuthConfig = useMemo(
     () => ({ baseUrl: API_URL, storage: authStorage, authProxyUrl: "/api/auth" }),
@@ -211,6 +97,6 @@ export function Providers({ children }: { children: ReactNode }) {
       client: steward as any,
       auth: stewardAuthConfig,
     },
-    createElement(WalletProviderTree, null, createElement(AuthTokenSync, null, children)),
+    createElement(AuthTokenSync, null, children),
   ) as any;
 }

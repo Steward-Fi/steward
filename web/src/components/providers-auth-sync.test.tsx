@@ -41,12 +41,26 @@ mock.module("@stwd/react", () => ({
   },
   useAuth: () => authState,
 }));
-mock.module("next/navigation", () => ({ usePathname: () => "/accept-invitation" }));
+// The root tree must not depend on the pathname. The mock stays so a future
+// pathname-keyed provider switch would still be exercised per route.
+let currentPathname = "/accept-invitation";
+mock.module("next/navigation", () => ({ usePathname: () => currentPathname }));
 const getWagmiConfig = mock(() => ({}));
 mock.module("@/lib/wagmi", () => ({ getWagmiConfig, SOLANA_RPC_URL: "" }));
+const WalletProvidersMounted = React.createContext<string[]>([]);
+function MockWalletProvider(name: string) {
+  return ({ children }: React.PropsWithChildren) => {
+    const outer = React.useContext(WalletProvidersMounted);
+    return (
+      <WalletProvidersMounted.Provider value={[...outer, name]}>
+        {children}
+      </WalletProvidersMounted.Provider>
+    );
+  };
+}
 mock.module("@stwd/react/wallet", () => ({
-  EVMWalletProvider: ({ children }: React.PropsWithChildren) => children,
-  SolanaWalletProvider: ({ children }: React.PropsWithChildren) => children,
+  EVMWalletProvider: MockWalletProvider("evm"),
+  SolanaWalletProvider: MockWalletProvider("solana"),
 }));
 mock.module("@/lib/api", () => ({
   clearAuthToken: () => {
@@ -99,22 +113,71 @@ afterAll(async () => {
 });
 
 describe("mounted AuthTokenSync epochs", () => {
-  test("wallet readiness does not remount the invitation or reset its acceptance fence", async () => {
+  // Every route must mount exactly once across the late wallet runtime load.
+  // Inserting providers around already-rendered children would remount them,
+  // wiping in-flight request fences, form input, and completed actions.
+  async function settleWalletRuntime(): Promise<void> {
+    for (let i = 0; i < 5; i += 1) {
+      await React.act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+  }
+
+  test.each([
+    ["/accept-invitation"],
+    ["/auth/callback/email"],
+    ["/dashboard"],
+    ["/dashboard/agents"],
+    ["/dashboard/approvals"],
+  ])("non-wallet route %s mounts once and never sits under wallet providers", async (pathname) => {
+    currentPathname = pathname;
     const mounted = mock(() => {});
-    function Invitation() {
+    const observedProviders: string[][] = [];
+    function Route() {
+      observedProviders.push(React.useContext(WalletProvidersMounted));
       React.useEffect(mounted, []);
       return null;
+    }
+
+    await render(
+      <Providers>
+        <Route />
+      </Providers>,
+    );
+    await settleWalletRuntime();
+
+    expect(mounted).toHaveBeenCalledTimes(1);
+    expect(observedProviders.at(-1)).toEqual([]);
+  });
+
+  test("wallet route /login mounts once, under the wallet providers, after the late load", async () => {
+    currentPathname = "/login";
+    const { default: LoginLayout } = await import("../app/login/layout");
+    const mounted = mock(() => {});
+    const observedProviders: string[][] = [];
+    function LoginRoute() {
+      observedProviders.push(React.useContext(WalletProvidersMounted));
+      React.useEffect(mounted, []);
+      return <span data-testid="login-route" />;
     }
 
     getWagmiConfig.mockClear();
     await render(
       <Providers>
-        <Invitation />
+        <LoginLayout>
+          <LoginRoute />
+        </LoginLayout>
       </Providers>,
     );
+    await settleWalletRuntime();
 
     expect(getWagmiConfig).toHaveBeenCalledTimes(1);
     expect(mounted).toHaveBeenCalledTimes(1);
+    expect(new Set(observedProviders.map((providers) => providers.join(">")))).toEqual(
+      new Set(["evm>solana"]),
+    );
+    expect(container.querySelector('[data-testid="login-route"]')).not.toBeNull();
   });
 
   test("installs the concrete session token before descendant passive loads", async () => {
@@ -306,7 +369,6 @@ async function buildBrowserAuthSyncHarness(): Promise<string> {
         export function useAuth() { return window.__authState; }
       `,
     ],
-    ["next/navigation", 'export function usePathname() { return "/accept-invitation"; }'],
     [
       "@/lib/api",
       `
@@ -323,18 +385,6 @@ async function buildBrowserAuthSyncHarness(): Promise<string> {
     ],
     ["@/lib/steward-api-url", 'export const STEWARD_API_URL = "https://api.example.test";'],
     ["@simplewebauthn/browser", "export {};"],
-    [
-      "@stwd/react/wallet",
-      `
-        import React from "react";
-        export function EVMWalletProvider({ children }) { return React.createElement(React.Fragment, null, children); }
-        export function SolanaWalletProvider({ children }) { return React.createElement(React.Fragment, null, children); }
-      `,
-    ],
-    [
-      "@/lib/wagmi",
-      'export function getWagmiConfig() { return {}; } export const SOLANA_RPC_URL = "";',
-    ],
   ]);
   const result = await Bun.build({
     entrypoints: ["auth-sync-browser-entry"],
