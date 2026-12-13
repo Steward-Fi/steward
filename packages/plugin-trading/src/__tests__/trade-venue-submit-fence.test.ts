@@ -13,7 +13,7 @@
  * in-memory PGLite DB + the REAL TradeSessionManager and proves them by
  * execution:
  *
- *   (a) venue rejection (submitOrder resolves status:"rejected") → 400 carrying
+ *   (a) venue rejection (submitOrder resolves kind:"rejected") → 400 carrying
  *       the venue error, the reserved spend is RELEASED (dailySpendUsd back to 0),
  *       a trade.order.canceled audit is written, NO trade.order.submitted audit
  *       exists, and an idempotent replay returns the same 400 WITHOUT re-hitting
@@ -217,6 +217,7 @@ describe("Hyperliquid venue-submit spend-fence (real /hyperliquid/order path)", 
     );
     submitSpy = spyOn(HyperliquidAdapter.prototype, "submitOrder").mockResolvedValue({
       orderId: "hl-wallet-bound",
+      kind: "accepted",
       status: "filled",
       filledQty: 1,
       avgPrice: 10,
@@ -241,6 +242,7 @@ describe("Hyperliquid venue-submit spend-fence (real /hyperliquid/order path)", 
       {} as Awaited<ReturnType<HyperliquidAdapter["signOrder"]>>,
     );
     submitSpy = spyOn(HyperliquidAdapter.prototype, "submitOrder").mockResolvedValue({
+      kind: "rejected",
       orderId: "hl-rejected-1",
       status: "rejected",
       error: "insufficient margin",
@@ -323,6 +325,7 @@ describe("Hyperliquid venue-submit spend-fence (real /hyperliquid/order path)", 
       callOrder.push("submit");
       return {
         orderId: "hl-ok-1",
+        kind: "accepted",
         status: "filled",
         filledQty: 1,
         avgPrice: 10,
@@ -389,6 +392,7 @@ describe("Hyperliquid venue-submit spend-fence (real /hyperliquid/order path)", 
     );
     submitSpy = spyOn(HyperliquidAdapter.prototype, "submitOrder").mockResolvedValue({
       orderId: "hl-recovered-audit-1",
+      kind: "accepted",
       status: "filled",
       filledQty: 1,
       avgPrice: 10,
@@ -430,6 +434,7 @@ describe("Hyperliquid venue-submit spend-fence (real /hyperliquid/order path)", 
       callOrder.push("submit");
       return {
         orderId: "hl-builder-ok-1",
+        kind: "accepted",
         status: "filled",
         filledQty: 1,
         avgPrice: 10,

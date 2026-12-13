@@ -68,6 +68,7 @@ import {
   checkpointTradeSubmissionStart,
   drainTradeRecoveryAudit,
   findTradeRecovery,
+  hyperliquidOrderStatusEvidence,
   refreshTradeRecovery,
   tradeRecoveryEnvelope,
   tradeRecoveryHash,
@@ -1169,31 +1170,25 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
           const adapter = new HyperliquidAdapter(vaultClient, agentId, storedSession.walletId);
           try {
             const evidence = await adapter.getOrderStatus(recoveryRow.venueIdentity);
-            const candidate =
-              evidence && typeof evidence === "object"
-                ? (evidence as Record<string, unknown>)
-                : null;
-            const order =
-              candidate?.status === "order" &&
-              candidate.order &&
-              typeof candidate.order === "object"
-                ? (candidate.order as Record<string, unknown>)
-                : null;
-            if (order) {
+            // Only proven acceptance of THIS order (matching cloid) advances the
+            // row. A rejected lookup also stays ambiguous here: releasing spend
+            // needs the settlement transaction, so the reservation stays held.
+            const order = hyperliquidOrderStatusEvidence(evidence, recoveryRow.venueIdentity);
+            if (order?.kind === "accepted") {
               const reconciledEnvelope: TradeIdempotencyResponse = {
                 status: 200,
                 body: responseData({
-                  orderId: String(order.oid ?? recoveryRow.venueIdentity),
-                  status: String(order.status ?? "submitted"),
-                  filledQty: Number(order.filledSz ?? order.totalSz ?? 0),
-                  avgPrice: Number(order.avgPx ?? order.limitPx ?? 0),
+                  orderId: order.orderId,
+                  status: order.status,
+                  filledQty: order.filledQty,
+                  avgPrice: order.avgPrice,
                   txHash: null,
                   builderPerp: isBuilderPerpSymbol(body.coin ?? body.asset ?? ""),
                 }),
               };
               const reconciled = await checkpointReconciledTradeResult(db, {
                 id: recoveryRow.id,
-                venueResult: candidate ?? { order },
+                venueResult: evidence as Record<string, unknown>,
                 envelope: reconciledEnvelope,
               });
               if (reconciled) {
@@ -1600,10 +1595,11 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
           throw new Error("TRADE_RECOVERY_SUBMIT_CLAIM_LOST");
         }
 
-        let result: Awaited<ReturnType<HyperliquidAdapter["submitOrder"]>>;
-        try {
-          result = await adapter.submitOrder(signed);
-        } catch {
+        // Venue outcome unknown (the call threw, or the response is not an
+        // allow-listed acceptance or a documented rejection): the order may
+        // have landed, so the reservation stays held and the row stays
+        // ambiguous until a lookup proves the outcome. No submitted audit.
+        const holdAmbiguous = async (): Promise<TradeIdempotencyResponse> => {
           const envelope: TradeIdempotencyResponse = {
             status: 502,
             body: { ok: false, error: "Trade submission status unknown" },
@@ -1615,9 +1611,19 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
           });
           await idempotency.store?.(envelope);
           return envelope;
+        };
+        let result: Awaited<ReturnType<HyperliquidAdapter["submitOrder"]>>;
+        try {
+          result = await adapter.submitOrder(signed);
+        } catch {
+          return holdAmbiguous();
         }
 
-        if (result.status === "rejected") {
+        // Three-way classification by allow-list: only an explicit acceptance
+        // proceeds to the submitted checkpoint, only a documented rejection
+        // releases, and every other result (including a missing kind) is held.
+        if (result.kind !== "accepted" && result.kind !== "rejected") return holdAmbiguous();
+        if (result.kind === "rejected") {
           await getSessionManager().releaseSpend({
             tenantId,
             id: session.id,

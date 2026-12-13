@@ -14,10 +14,11 @@
  * - `dispatch`: the pre-POST cache-first `getActive`; `releaseSpend` when it
  *   fails, otherwise `beginTradeRecovery` and `checkpointTradeSubmissionStart`.
  * - `preDispatchFail`: `releaseSpend` before any venue call.
- * - `venue`: a raw `/exchange` response is normalized by `submitOrder`; the
- *   route then releases or re-checks `getActive` (audit decision) and only
- *   then runs its token checkpoint CAS. A missed CAS (reconcile won) rolls
- *   nothing back.
+ * - `venue`: a raw `/exchange` response is normalized by `submitOrder` and
+ *   classified by its `kind`: unknown (and thrown) is held `ambiguous`, a
+ *   rejection releases, an acceptance re-checks `getActive` (audit decision);
+ *   each then runs its token checkpoint CAS. A missed CAS (reconcile won)
+ *   rolls nothing back.
  * - `reconcile`: `checkpointReconciledTradeResult` (stale-claim CAS). The
  *   adapter ages a `submitting` claim past the lease first.
  * - `revoke`: `revokeSession`. `expire`: the manager clock passes `expiresAt`.
@@ -68,7 +69,8 @@ export type TradingMutant =
   | "trading_fill_after_revoke_unaudited"
   | "trading_late_result_dropped"
   | "trading_stale_cache_authoritative"
-  | "trading_bare_err_rejected";
+  | "trading_bare_err_rejected"
+  | "trading_unknown_result_accepted";
 
 export const TRADING_MUTANTS: readonly TradingMutant[] = [
   "trading_ignore_revoke",
@@ -81,6 +83,7 @@ export const TRADING_MUTANTS: readonly TradingMutant[] = [
   "trading_late_result_dropped",
   "trading_stale_cache_authoritative",
   "trading_bare_err_rejected",
+  "trading_unknown_result_accepted",
 ];
 
 const ORDERS = [0, 1, 2] as const;
@@ -124,6 +127,10 @@ const RAW_HL: Readonly<Record<string, { status: number; body: unknown }>> = {
     },
   },
   bareErr: { status: 200, body: { status: "err", response: "Order could not be processed" } },
+  okEmpty: {
+    status: 200,
+    body: { status: "ok", response: { type: "order", data: { statuses: [{}] } } },
+  },
   rejected: {
     status: 200,
     body: {
@@ -140,7 +147,12 @@ const SIGNED = {
   signature: { r: "0x1", s: "0x2", v: 27 },
 };
 
-/** Route classification of a normalized Hyperliquid result (`trade.ts` HL branch). */
+/**
+ * Route classification of a normalized Hyperliquid result (`trade.ts` HL
+ * branch): a thrown call or `kind: "unknown"` is held ambiguous, only
+ * `kind: "rejected"` releases, only `kind: "accepted"` is checkpointed. The
+ * returned label is the model venue kind the route behavior corresponds to.
+ */
 async function classifyHyperliquid(kind: string, mutant: TradingMutant): Promise<string> {
   if (kind === "notAttempted") return "notAttempted";
   const raw = RAW_HL[kind];
@@ -162,10 +174,12 @@ async function classifyHyperliquid(kind: string, mutant: TradingMutant): Promise
   }
   // MUTANT: treat an HTTP 200 `{status:"err"}` as a definitive rejection.
   if (mutant === "trading_bare_err_rejected" && result.status === "err") return "rejected";
-  if (result.status === "rejected") return "rejected";
-  if (result.status === "filled") return "filled";
-  if (result.status === "resting") return "resting";
-  return result.status === "err" ? "bareErr" : "resting";
+  // MUTANT (pre-D1 behavior, v6-1): every non-rejected result is accepted.
+  if (mutant === "trading_unknown_result_accepted" && result.kind === "unknown") return "resting";
+  if (result.kind === "rejected") return "rejected";
+  if (result.kind === "accepted") return result.status === "filled" ? "filled" : "resting";
+  // Unknown outcome: held exactly like a thrown call.
+  return "unknown";
 }
 
 /** In-memory Redis with a controllable stale write. */
@@ -432,7 +446,7 @@ class TradingSessionSut {
     }
     const kind = await classifyHyperliquid(rawKind, this.mutant);
     const db = getDb();
-    if (kind === "thrown") {
+    if (kind === "thrown" || kind === "unknown") {
       if (this.mutant === "trading_unknown_releases_spend") await this.release(o);
       const owned = await checkpointTradeAmbiguous(db, {
         ...handle,
@@ -457,7 +471,7 @@ class TradingSessionSut {
       this.lastOutcome = kind === "rejected" ? "rejected" : "pre-dispatch-failed";
       return;
     }
-    // filled, resting, or a bare {status:"err"}: any other returned result.
+    // An allow-listed acceptance: filled or resting.
     const revokedNow = (await this.row()).status === "revoked";
     const activeAfterSubmit =
       this.mutant === "trading_missing_post_submit_recheck"
@@ -470,7 +484,7 @@ class TradingSessionSut {
     if (audit) this.afterRevokeAudit.add(o);
     const owned = await checkpointTradeResult(db, {
       ...handle,
-      venueResult: { status: kind === "bareErr" ? "err" : kind },
+      venueResult: { status: kind },
       envelope: ENVELOPE,
     });
     if (!owned) {
@@ -486,7 +500,6 @@ class TradingSessionSut {
       this.lastOutcome = kind === "filled" ? "filled_after_revoke" : "submitted_after_revoke";
     else if (audit) this.lastOutcome = "submitted_after_expiry";
     else if (kind === "filled") this.lastOutcome = "filled";
-    else if (kind === "bareErr") this.lastOutcome = "submitted_bare_err";
     else this.lastOutcome = "submitted";
   }
 
