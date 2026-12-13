@@ -738,13 +738,18 @@ export async function signJwtPayload(
   // Always assign a jti so tokens can be individually revoked via the
   // revocation store. Callers may pre-set payload.jti to override.
   const jti = (typeof payload.jti === "string" && payload.jti) || randomUUID();
+  // jose reads the clock separately for implicit iat and relative exp. Anchor
+  // forward TTLs to one second, preserving jose's rounding and its handling
+  // of other explicit formats (for example, "-1s" for an expired token).
+  const issuedAt = Math.floor(Date.now() / 1000);
+  const seconds = expiresIn === expiresIn.trim() ? parseDurationSeconds(expiresIn) : null;
   return new SignJWT({ ...payload, jti })
     .setProtectedHeader({ alg: "HS256", typ: "JWT" })
-    .setIssuedAt()
+    .setIssuedAt(issuedAt)
     .setIssuer(issuer)
     .setAudience(audience)
     .setJti(jti)
-    .setExpirationTime(expiresIn as Parameters<SignJWT["setExpirationTime"]>[0])
+    .setExpirationTime(seconds === null ? expiresIn : issuedAt + Math.round(seconds))
     .sign(secretKey);
 }
 
