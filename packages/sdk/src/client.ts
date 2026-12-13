@@ -1454,9 +1454,13 @@ export class StewardApiError<TData = unknown> extends Error {
   readonly data?: TData;
   readonly mfaRequired: boolean;
 
-  constructor(message: string, status: number, data?: TData) {
+  /** Machine-readable API error code, when supplied by the endpoint. */
+  readonly code?: string;
+
+  constructor(message: string, status: number, data?: TData, code?: string) {
     super(message);
     this.name = "StewardApiError";
+    this.code = code;
     this.status = status;
     this.data = data;
     this.mfaRequired =
