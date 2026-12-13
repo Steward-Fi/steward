@@ -841,7 +841,7 @@ for Monero at `routes/vault.ts:8942`).
 
 | File | Classification |
 |---|---|
-| `packages/api/src/services/vault-accounting-effects.ts` | Modeled and replayed: stage (:30), complete (:67, claim :100-121, spend/aggregation :132-156, fault :143, release :178). Legacy rows return true with no charge (:89). Permissive posture with no Redis completes without a debit (:132-135); not modeled (Redis is configured in the model). |
+| `packages/api/src/services/vault-accounting-effects.ts` | Modeled and replayed: stage (:30), complete (:67, claim :100-120, spend/aggregation :132-154, fault :143, release :178). Legacy rows return true with no charge (:89). Permissive posture with no Redis completes without a debit (:132-135); not modeled (Redis is configured in the model). |
 | `packages/api/src/routes/vault.ts` | Modeled: /sign anchor (:3242), terminal writes (:3333-3376, :3478-3501), accounting in request (:3393), catch (:3545-3556), replay (:2861), /lifecycle (completion first :7099, broadcasted stages from the live row :7195, relabels :7204/:7216, replaced :7223, live write :7283, completion after :7320), /replace (:7413, live locked row :7523). Replayed via the router: /replace, /lifecycle `transaction.broadcasted`. /sign writes are emulated (see visibility). |
 | `packages/vault/src/vault.ts` | Modeled: `recordSignedTransaction` upsert by id with no status predicate (:1549-1630); local broadcast lifecycle (:2880-2960). |
 | `packages/vault/src/local-evm-broadcast.ts` | Replayed: the real `executeLocalEvmBroadcast` with an instrumented RPC (count, bytes, order relative to the checkpoint, typed error). |
