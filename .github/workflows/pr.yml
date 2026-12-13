@@ -703,7 +703,7 @@ jobs:
         run: |
           set -eo pipefail
           NO_COLOR=1 bun test ./packages/api/src/__tests__/protected-agent-quorum-claim.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/quorum-claim.log"
-          grep -Eq '^[[:space:]]*30 pass$' "$RUNNER_TEMP/quorum-claim.log"
+          grep -Eq '^[[:space:]]*31 pass$' "$RUNNER_TEMP/quorum-claim.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/quorum-claim.log"
 
       - name: X disable and recovery lineage concurrency (real Postgres)

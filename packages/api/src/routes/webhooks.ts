@@ -5,7 +5,12 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { tenantConfigs as tenantConfigsTable } from "@stwd/db";
+import {
+  LockClass,
+  noteRowLock,
+  tenantConfigs as tenantConfigsTable,
+  withOrderedAuditedTransaction,
+} from "@stwd/db";
 import { redactedThrownDiagnostics, type TenantAuthAbuseConfig } from "@stwd/shared";
 import { currentWebhookRuntimeAuthority, encryptWebhookSecret } from "@stwd/webhooks";
 import { and, count, desc, eq, or, type SQL, sql } from "drizzle-orm";
@@ -558,8 +563,12 @@ webhookRoutes.put("/:id", async (c) => {
   if (body.retryBackoffMs !== undefined) updates.retryBackoffMs = body.retryBackoffMs;
   let updated: typeof webhookConfigs.$inferSelect;
   try {
-    updated = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    // Config row (class 9) before the audit chain (class 10), the same order
+    // as the receipt poller's delivery intent, whose FK key share is also
+    // class 9. The chain is taken at the first append, never before the row.
+    updated = await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
+      noteRowLock(tx, LockClass.childRows);
       const [current] = await tx
         .select()
         .from(webhookConfigs)
@@ -632,8 +641,10 @@ webhookRoutes.delete("/:id", async (c) => {
   const webhookId = c.req.param("id");
 
   try {
-    await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    // Config row (class 9) before the audit chain (class 10); see update.
+    await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
+      noteRowLock(tx, LockClass.childRows);
       const [existing] = await tx
         .select()
         .from(webhookConfigs)
@@ -998,8 +1009,36 @@ webhookRoutes.post("/deliveries/:id/retry", async (c) => {
 
   let updated: typeof webhookDeliveries.$inferSelect;
   try {
-    updated = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    // Class 9 rows, config before delivery, then the audit chain (class 10).
+    // Config deletion locks the config and then (ON DELETE SET NULL) its
+    // deliveries, so locking the delivery first could close a cycle with it.
+    updated = await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
+      noteRowLock(tx, LockClass.childRows);
+      const [observed] = await tx
+        .select({ webhookConfigId: webhookDeliveries.webhookConfigId })
+        .from(webhookDeliveries)
+        .where(and(eq(webhookDeliveries.id, deliveryId), eq(webhookDeliveries.tenantId, tenantId)));
+      if (!observed) throw new WebhookConfigError("Delivery not found", 404);
+      if (!observed.webhookConfigId) {
+        throw new WebhookConfigError(
+          "Delivery cannot be retried because its original webhook is unknown",
+          409,
+        );
+      }
+
+      const [activeWebhook] = await tx
+        .select({ id: webhookConfigs.id, url: webhookConfigs.url, events: webhookConfigs.events })
+        .from(webhookConfigs)
+        .where(
+          and(
+            eq(webhookConfigs.tenantId, tenantId),
+            eq(webhookConfigs.id, observed.webhookConfigId),
+            eq(webhookConfigs.enabled, true),
+          ),
+        )
+        .for("share");
+
       const [delivery] = await tx
         .select()
         .from(webhookDeliveries)
@@ -1028,19 +1067,7 @@ webhookRoutes.post("/deliveries/:id/retry", async (c) => {
           409,
         );
       }
-
-      const [activeWebhook] = await tx
-        .select({ id: webhookConfigs.id, url: webhookConfigs.url, events: webhookConfigs.events })
-        .from(webhookConfigs)
-        .where(
-          and(
-            eq(webhookConfigs.tenantId, tenantId),
-            eq(webhookConfigs.id, delivery.webhookConfigId),
-            eq(webhookConfigs.enabled, true),
-          ),
-        )
-        .for("share");
-      if (!activeWebhook) {
+      if (!activeWebhook || delivery.webhookConfigId !== activeWebhook.id) {
         throw new WebhookConfigError(
           "Delivery cannot be retried because the webhook is disabled or deleted",
           409,

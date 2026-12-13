@@ -1360,6 +1360,88 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     expect(stored.map((row) => row.secret)).toEqual(["legacy-plaintext-a", "legacy-plaintext-b"]);
   }, 30_000);
 
+  // A config update concurrent with a subscribed poll. The poller holds its
+  // row (8) and the delivery FK key share on the config (9) and next needs
+  // the audit chain (10). The update must take the config row before the
+  // chain; taking the chain first closes a cycle with the poller.
+  test("a webhook config update concurrent with a subscribed poll commits both, config before audit", async () => {
+    const poller = await import("../services/transaction-receipt-poller");
+    const f = await fixture(1);
+    const rowId = `cfg-race-${suffix}`;
+    const { configIds } = await seedReceiptTenant(
+      [{ id: rowId, hash: `0x${"e5".repeat(32)}` }],
+      [
+        {
+          url: "https://receiver.example.test/config-race",
+          secret: encryptWebhookSecret("config-race-secret"),
+          events: ["transaction.confirmed"],
+        },
+      ],
+      { tenantId: f.tenantId, agentId: f.agentId },
+    );
+    const configId = configIds[0]!;
+    const options = { clientFactory: () => receiptClientFor({}) };
+    const held = barrier();
+    const rowFailures: Array<string | undefined> = [];
+    poller.__setReceiptPollerSeamForTests(async (phase, detail) => {
+      if (detail.tenantId !== f.tenantId) return;
+      if (phase === "row-failed") {
+        rowFailures.push(sqlState(detail.error));
+        return;
+      }
+      if (phase === "selected") return [rowId];
+      if (phase === "lifecycle-intent" && detail.stage === "after") await held.hook();
+    });
+    let update: Promise<Response> | undefined;
+    try {
+      const run = poller.pollTenantTransactionReceipts(f.tenantId, options);
+      const pollerPid = await held.reached;
+      update = f.client.request(
+        `/webhooks/${configId}`,
+        f.tokens[1]!,
+        f.tenantId,
+        { description: "rotated during a poll" },
+        { method: "PUT" },
+      );
+      // The update waits on the config row the poller key-shares, holding no
+      // audit chain lock yet: no advisory lock is held by its backend.
+      const { pid: updatePid, locktype } = await waitBlockedBy(pollerPid);
+      expect(locktype).not.toBe("advisory");
+      const [chain] = await inspector`select count(*)::int as n from pg_locks
+        where pid=${updatePid} and locktype='advisory' and granted`;
+      expect(chain?.n).toBe(0);
+      held.release();
+      expect(await run).toMatchObject({ checked: 1, confirmed: 1 });
+      expect((await update).status).toBe(200);
+      expect(rowFailures).toEqual([]);
+    } finally {
+      held.release();
+      poller.__setReceiptPollerSeamForTests(null);
+      await update?.catch(() => undefined);
+    }
+    const [config] = await inspector`select description from webhook_configs where id=${configId}`;
+    expect(config?.description).toBe("rotated during a poll");
+    const outcome = await receiptOutcome(f.tenantId, f.agentId);
+    expect(outcome.rows).toContainEqual({ id: rowId, status: "confirmed" });
+    expect(outcome.deliveries).toEqual([
+      {
+        config: configId,
+        event_type: "transaction.confirmed",
+        transaction_id: rowId,
+        sealed: true,
+      },
+    ]);
+    const audits = await inspector`select action from audit_events
+      where tenant_id=${f.tenantId} and (resource_id=${rowId} or resource_id=${configId})`;
+    expect(audits.map((row) => row.action)).toEqual(
+      expect.arrayContaining([
+        "transaction.confirmed",
+        "webhook.update.authorized",
+        "webhook.update",
+      ]),
+    );
+  }, 30_000);
+
   // A database failure while writing the delivery intent (here a lock
   // timeout on the config row) must not commit the transition without it.
   test("a lock timeout on the delivery intent rolls back the transition; the next poll commits it once", async () => {
