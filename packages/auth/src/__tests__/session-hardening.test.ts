@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import { decodeJwt, jwtVerify } from "jose";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
+import { decodeJwt, jwtVerify, SignJWT } from "jose";
 
 import { signAgentToken, validateAgentTokenExpiryEnv } from "../jwt";
 import { SessionManager } from "../session";
@@ -30,6 +30,30 @@ describe("validateAgentTokenExpiryEnv (SEC-134)", () => {
   it("rejects durations beyond the one-year bound", () => {
     for (const value of ["2y", "400d", "53 weeks"]) {
       expect(() => validateAgentTokenExpiryEnv(value)).toThrow(/one-year maximum/);
+    }
+  });
+
+  it("keeps the exact agent TTL when the second changes between claims", async () => {
+    process.env.STEWARD_JWT_SECRET = "boundary-expiry-test-secret-at-least-32-chars";
+    process.env.AGENT_TOKEN_EXPIRY = "1h";
+    const boundary = Date.UTC(2026, 0, 1);
+    const setExpirationTime = SignJWT.prototype.setExpirationTime;
+    const expiry = spyOn(SignJWT.prototype, "setExpirationTime").mockImplementation(function (
+      this: SignJWT,
+      value,
+    ) {
+      setSystemTime(boundary);
+      return setExpirationTime.call(this, value);
+    });
+    try {
+      setSystemTime(boundary - 1);
+      const token = await signAgentToken({ agentId: "agent-expiry", tenantId: "tenant-expiry" });
+      const { iat, exp } = decodeJwt(token);
+      expect(iat).toBe(boundary / 1000 - 1);
+      expect((exp ?? 0) - (iat ?? 0)).toBe(3600);
+    } finally {
+      expiry.mockRestore();
+      setSystemTime();
     }
   });
 
