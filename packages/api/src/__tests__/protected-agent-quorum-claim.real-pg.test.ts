@@ -1058,6 +1058,10 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
         await tx`insert into transactions (id,agent_id,status,to_address,value,chain_id,tx_hash,action_type,action_payload,created_at)
           values (${id},${agentId},'broadcast',${target},'1',8453,${hashes[index]!},'transaction','{"type":"transaction","broadcast":true}'::jsonb,${tied})`;
       }
+      // A subscribed endpoint: each row unit writes its delivery intent as
+      // the restricted app role, between the row lock and the audit chain.
+      await tx`insert into webhook_configs (tenant_id,url,secret,events)
+        values (${tenantId},'https://receiver.example.test/receipts','receipt-endpoint-secret','["transaction.confirmed"]'::jsonb)`;
     });
     const client = {
       async getTransactionReceipt({ hash }: { hash: `0x${string}` }) {
@@ -1088,8 +1092,18 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     const secondSelected = barrier();
     const holdFirstOnA = barrier();
     const holdSecondOnB = barrier();
+    // Every row-unit error, captured before the batch reports it as skipped:
+    // a lost compare-and-set returns normally, so this must stay empty.
+    const rowFailures: Array<{ rowId?: string; code?: string }> = [];
     poller.__setReceiptPollerSeamForTests(async (phase, detail) => {
       if (detail.tenantId !== tenantId) return;
+      if (phase === "row-failed") {
+        rowFailures.push({
+          rowId: detail.rowId,
+          code: (detail.error as { code?: string } | undefined)?.code,
+        });
+        return;
+      }
       if (phase === "selected") {
         expect([...(detail.rowIds ?? [])].sort()).toEqual([...ids].sort());
         if (detail.options === first) {
@@ -1123,9 +1137,12 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       holdFirstOnA.release();
       // First committed A and released row A and the chain before touching
       // row B, so second now holds row B and the chain while first waits on
-      // row B: one direction only, never a cycle.
+      // row B: one direction only, never a cycle. The waiter is whichever app
+      // backend PostgreSQL reports as blocked by second's backend; a new unit
+      // need not reuse first's connection.
       expect(await holdSecondOnB.reached).toBe(secondPid);
-      expect(await waiterBlockedBy(secondPid)).toBe(firstPid);
+      const firstWaiter = await waiterBlockedBy(secondPid);
+      expect(firstWaiter).not.toBe(secondPid);
       holdSecondOnB.release();
       const [one, two] = await Promise.all(runs);
       // No 40P01: both schedulers finish normally.
@@ -1137,7 +1154,13 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
         ok: true,
         value: { checked: 2, confirmed: 1, reverted: 0, pending: 0, skipped: 1 },
       });
+      // Each skip is a lost race, not a swallowed error (no 40P01 or other).
+      expect(rowFailures).toEqual([]);
     } finally {
+      // Never strand a paused production unit on an assertion failure.
+      for (const gate of [firstSelected, secondSelected, holdFirstOnA, holdSecondOnB]) {
+        gate.release();
+      }
       poller.__setReceiptPollerSeamForTests(null);
     }
     const rows =
@@ -1151,6 +1174,19 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       [...ids].sort().map((resource_id) => ({ resource_id, action: "transaction.confirmed" })),
     );
     expect(dispatched.sort()).toEqual([...ids].sort().map((id) => `${id}:transaction.confirmed`));
+    // Exactly one durable, due, unsent delivery per committed transition.
+    const deliveries = await inspector`select event_type, status, attempts,
+      payload->'data'->>'transaction_id' as transaction_id, secret like 'stwd_whsec_v1:%' as sealed
+      from webhook_deliveries where tenant_id=${tenantId} order by transaction_id`;
+    expect(deliveries.map((row) => ({ ...row }))).toEqual(
+      [...ids].sort().map((transaction_id) => ({
+        event_type: "transaction.confirmed",
+        status: "pending",
+        attempts: 0,
+        transaction_id,
+        sealed: true,
+      })),
+    );
     expect(
       await runInternalJobForTenant(tenantId, "receipt-chain-proof", () =>
         verifyAuditChain(tenantId, { requireHead: true }),

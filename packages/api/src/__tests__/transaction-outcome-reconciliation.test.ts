@@ -707,6 +707,38 @@ describe("outcome_unknown receipt reconciliation", () => {
       ]);
     });
 
+    it("reports a failed row unit to the test seam before counting it skipped", async () => {
+      await seedBroadcast("batch-row-reported", hashA);
+      const failures: Array<{ rowId?: string; message?: string }> = [];
+      setReceiptPollerSeam(async (phase, detail) => {
+        if (phase === "transition-audited") throw new Error("injected row unit failure");
+        if (phase === "row-failed") {
+          failures.push({ rowId: detail.rowId, message: (detail.error as Error).message });
+        }
+      });
+      const summary = await pollTenantTransactionReceipts(TENANT_ID, {
+        clientFactory: matchingClient,
+      });
+      expect(summary).toMatchObject({ checked: 1, skipped: 1, confirmed: 0 });
+      expect(failures).toEqual([
+        { rowId: "batch-row-reported", message: "injected row unit failure" },
+      ]);
+    });
+
+    it("refuses to install the test seam outside NODE_ENV=test", () => {
+      const previous = process.env.NODE_ENV;
+      process.env.NODE_ENV = "production";
+      try {
+        expect(() => setReceiptPollerSeam(async () => {})).toThrow(
+          "Test barriers can only be installed when NODE_ENV is test",
+        );
+        // Clearing is always allowed.
+        expect(() => setReceiptPollerSeam(null)).not.toThrow();
+      } finally {
+        process.env.NODE_ENV = previous;
+      }
+    });
+
     it("dispatches nothing when the transition does not commit", async () => {
       await seedBroadcast("batch-row-only", hashA);
       const dispatched: string[] = [];

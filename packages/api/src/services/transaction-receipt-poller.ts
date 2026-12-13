@@ -85,13 +85,16 @@ export interface LifecycleNotification {
 type ReceiptPollUnit = <T>(fn: () => Promise<T>) => Promise<T>;
 
 /** A test may return a visit order for the "selected" phase; ids outside the
- * selected batch are ignored, so it can only reorder or drop rows. */
+ * selected batch are ignored, so it can only reorder or drop rows. The
+ * "row-failed" phase reports a row unit's error before the batch counts it as
+ * skipped, so a test can tell a lost race from a failure. */
 type ReceiptPollerSeam = (
-  phase: "selected" | "transition-audited",
+  phase: "selected" | "transition-audited" | "row-failed",
   detail: {
     tenantId: string | null;
     rowId?: string;
     rowIds?: readonly string[];
+    error?: unknown;
     options: TransactionReceiptPollerOptions;
   },
 ) => Promise<void | readonly string[]>;
@@ -987,6 +990,16 @@ async function pollReceiptBatch(options: ResolvedTransactionReceiptPollerOptions
         `[tx-poller] Receipt unit failed for ${row.id}; left pollable`,
         redactedThrownDiagnostics(error),
       );
+      try {
+        await receiptPollerSeamForTests?.("row-failed", {
+          tenantId: options.tenantId,
+          rowId: row.id,
+          error,
+          options: options.source,
+        });
+      } catch {
+        // A test observer never changes the batch outcome.
+      }
       result = "skipped";
     }
     summary[result] += 1;
