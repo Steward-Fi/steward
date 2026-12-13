@@ -10,7 +10,7 @@ import {
   expireDueProtectedProposal,
   observeProtectedVoteForTests,
 } from "@stwd/vault/src/protected-claim";
-import { encryptWebhookSecret } from "@stwd/webhooks";
+import { encryptWebhookSecret, PersistentQueue } from "@stwd/webhooks";
 import { sql } from "drizzle-orm";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {
@@ -1552,6 +1552,102 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     status: response.status,
     code: response.headers.get(ERROR_CODE_HEADER),
   });
+
+  test("a worker skips a paused manual retry while DELETE waits on another config's dependent", async () => {
+    const { __setRetryLockedHookForTests } = await import("../routes/webhooks");
+    const { runInternalJobForTenant } = await import("../services/tenant-job");
+    const f = await fixture(1);
+    const seedChain = async (name: string) => {
+      const config = await seedWebhook(f.tenantId, name, [
+        "wallet_action.transfer.succeeded",
+        "intent.executed",
+      ]);
+      const predecessor = crypto.randomUUID();
+      const dependent = crypto.randomUUID();
+      await inspector`insert into webhook_deliveries
+        (id, tenant_id, webhook_config_id, event_type, payload, url, status, attempts, next_retry_at, predecessor_delivery_id)
+        values (${predecessor},${f.tenantId},${config.id},'wallet_action.transfer.succeeded','{}',${config.url},'dead',5,now(),null),
+               (${dependent},${f.tenantId},${config.id},'intent.executed','{}',${config.url},'pending',0,now(),${predecessor})`;
+      return { ...config, dependent };
+    };
+    const x = await seedChain("delete-x");
+    const y = await seedChain("retry-y");
+    const retryLocked = barrier();
+    const workerStarted = barrier();
+    let processed = false;
+    let finish = () => {};
+    const holdCommit = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const tick = (pause: boolean) =>
+      f.client.run(() =>
+        runInternalJobForTenant(f.tenantId, "webhook-retry", async () => {
+          if (pause) await workerStarted.hook();
+          const results = await new PersistentQueue().processQueue();
+          if (pause) {
+            processed = true;
+            await holdCommit;
+          }
+          return results;
+        }),
+      );
+    __setRetryLockedHookForTests(retryLocked.hook);
+    const retry = f.client.request(
+      `/webhooks/deliveries/${y.dependent}/retry`,
+      f.tokens[1]!,
+      f.tenantId,
+      {},
+    );
+    let worker: ReturnType<typeof tick> | undefined;
+    let remove: Promise<Response> | undefined;
+    try {
+      const retryPid = await retryLocked.reached;
+      expect(await grantedAdvisoryLocks(retryPid)).toBe(0);
+      worker = tick(true);
+      const workerPid = await workerStarted.reached;
+      workerStarted.release();
+      // On the old UPDATE the worker instead stalls on Y after taking X.
+      // Proceed in either case so the real three-way schedule runs on both.
+      const until = performance.now() + 5000;
+      while (!processed) {
+        const [row] =
+          await inspector`select ${retryPid}::int = any(pg_blocking_pids(${workerPid})) as blocked`;
+        if (row?.blocked) break;
+        if (performance.now() > until) throw new Error("Worker did not reach terminalization");
+        await Bun.sleep(10);
+      }
+      remove = f.client.request(`/webhooks/${x.id}`, f.tokens[2]!, f.tenantId, undefined, {
+        method: "DELETE",
+      });
+      const deletion = await waitBlockedBy(workerPid);
+      expect(new Set([retryPid, workerPid, deletion.pid]).size).toBe(3);
+      expect(deletion.locktype).toBe("transactionid");
+      expect(await grantedAdvisoryLocks(deletion.pid)).toBeGreaterThan(0);
+      retryLocked.release();
+      const waiting = await waitBlockedBy(deletion.pid);
+      expect(waiting).toEqual({ pid: retryPid, locktype: "advisory" });
+      finish();
+      const [sent, deleted, retried] = await Promise.all([worker, remove, retry]);
+      expect(sent).toEqual([]);
+      expect(errorCodeOf(deleted)).toEqual({ status: 200, code: null });
+      expect(errorCodeOf(retried)).toEqual({ status: 200, code: null });
+    } finally {
+      retryLocked.release();
+      workerStarted.release();
+      finish();
+      __setRetryLockedHookForTests(null);
+      await Promise.allSettled([worker, remove, retry]);
+    }
+    const state = async () =>
+      (
+        await inspector`select webhook_config_id as config, status, attempts
+      from webhook_deliveries where id in (${x.dependent},${y.dependent}) order by url`
+      ).map((row) => ({ ...row }));
+    const detached = { config: null, status: "dead", attempts: 0 };
+    expect(await state()).toEqual([detached, { config: y.id, status: "pending", attempts: 0 }]);
+    expect(await tick(false)).toEqual([]);
+    expect(await state()).toEqual([detached, { config: y.id, status: "dead", attempts: 0 }]);
+  }, 30_000);
 
   // The r5 schedule. Before the fix the test send appended its authorization
   // (chain held) and only then needed the config key share for its delivery

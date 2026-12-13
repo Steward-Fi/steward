@@ -136,6 +136,10 @@ export class PersistentQueue {
     // Atomically claim due deliveries before dispatch. The temporary
     // nextRetryAt push acts as a visibility timeout if a worker crashes mid-send.
     const claimed = (await db.transaction(async (tx) => {
+      // The tenant job holds D locks through settlement. Never wait on a
+      // second delivery: a retry can hold it while waiting for the audit
+      // chain behind a config deletion waiting on our first delivery.
+      // Like the claim below, both sweeps reconsider skipped rows next tick.
       // Claiming consumes an attempt. Once an abandoned claim has expired at
       // its durable limit, terminalize it without another external send.
       await tx.execute(sql`
@@ -144,27 +148,32 @@ export class PersistentQueue {
           "status" = 'dead',
           "claim_token" = NULL,
           "last_error" = COALESCE("last_error", 'Max attempts exceeded')
-        WHERE (
-          ${webhookDeliveries.status} in ('pending', 'failed')
-          OR ${webhookDeliveries.status} = 'processing'
+        WHERE "id" IN (
+          SELECT candidate."id" FROM ${webhookDeliveries} AS candidate
+          WHERE candidate."status" in ('pending', 'failed', 'processing')
+            AND candidate."next_retry_at" <= ${now.toISOString()}
+            AND candidate."attempts" >= candidate."max_attempts"
+          FOR UPDATE SKIP LOCKED
         )
-          AND ${webhookDeliveries.nextRetryAt} <= ${now.toISOString()}
-          AND ${webhookDeliveries.attempts} >= ${webhookDeliveries.maxAttempts}
       `);
 
       // A dependent success event must never overtake a predecessor that can
       // no longer be delivered. Resolve the chain terminally instead of
       // leaving an undeliverable row pending forever.
       await tx.execute(sql`
-        UPDATE ${webhookDeliveries} AS dependent
+        UPDATE ${webhookDeliveries}
         SET
           "status" = 'dead',
           "claim_token" = NULL,
           "last_error" = 'Predecessor webhook delivery is dead'
-        FROM ${webhookDeliveries} AS predecessor
-        WHERE dependent."predecessor_delivery_id" = predecessor."id"
-          AND predecessor."status" = 'dead'
-          AND dependent."status" in ('pending', 'failed', 'processing')
+        WHERE "id" IN (
+          SELECT dependent."id" FROM ${webhookDeliveries} AS dependent
+          JOIN ${webhookDeliveries} AS predecessor
+            ON dependent."predecessor_delivery_id" = predecessor."id"
+          WHERE predecessor."status" = 'dead'
+            AND dependent."status" in ('pending', 'failed', 'processing')
+          FOR UPDATE OF dependent SKIP LOCKED
+        )
       `);
       return tx.execute(sql`
         UPDATE ${webhookDeliveries}

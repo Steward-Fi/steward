@@ -42,6 +42,12 @@ import { validateWebhookUrlResolved } from "../services/webhook-url";
 
 export const webhookRoutes = new Hono<{ Variables: AppVariables }>();
 
+let retryLockedHookForTests: (() => Promise<void>) | null = null;
+export function __setRetryLockedHookForTests(hook: typeof retryLockedHookForTests): void {
+  if (hook && process.env.NODE_ENV !== "test") throw new Error("Test hook unavailable");
+  retryLockedHookForTests = hook;
+}
+
 webhookRoutes.use("*", async (c, next) => {
   setNoStoreHeaders(c);
   await next();
@@ -1135,6 +1141,7 @@ webhookRoutes.post("/deliveries/:id/retry", async (c) => {
         );
       }
 
+      await retryLockedHookForTests?.();
       await appendRequiredAudit(
         webhookAuditEvent(c, {
           action: "webhook_delivery.retry.authorized",

@@ -162,9 +162,9 @@ PostgreSQL has four row lock strengths. Only two pairs matter here:
 
 ### Rules
 
-1. A transaction never waits for a C or D row lock while it holds A.
-2. A transaction that will append takes every C lock it needs first, at the strength its later statements need, then D, then A.
-3. No path writes a C row after it has taken another lock. The in-place upgrade of a legacy plaintext secret runs only as a statement that is a transaction of its own.
+1. A webhook writer never waits for a C row lock while it holds A. The only D row lock wait after A is delete's FK action, analyzed below.
+2. A transaction that will append takes every C lock it needs first, at the strength its later statements need, then any existing D it must explicitly lock, then A.
+3. No dispatch path upgrades its lock on C. The in-place upgrade of a legacy plaintext secret runs only as a statement that is a transaction of its own.
 4. Events raised from inside a tenant transaction with `dispatchWebhook` take no lock in that transaction. The fan-out runs after the outermost tenant transaction of the request has ended (`deferUntilTenantTransactionsEnd`, `packages/db/src/tenant-rls-context.ts`), in fresh tenant units that never append.
 
 Chosen option for audit-first fan-out: (b), a fresh tenant unit after the authorizing commit with revalidation. Option (a), locking every matching config before the first append, was rejected: `dispatchWebhook` has about ninety call sites across eight route files, each with its own position relative to its appends, and every one would have to be reordered and kept that way. Option (b) is one change in `services/webhook-dispatch.ts` and holds for every present and future caller.
@@ -185,20 +185,22 @@ Chosen option for audit-first fan-out: (b), a fresh tenant unit after the author
 | Deferred fan-out of `dispatchWebhook` (all audit-first request and job callers) | per unit, one of: plain C read; C NO KEY UPDATE (secret upgrade, single statement); C KEY SHARE via FK plus D insert; D settle. Never A | not applicable: never holds A |
 | `dispatchWebhook` with no tenant transaction | the same statements, each auto-committed. Never A | not applicable |
 | `dispatchWebhookDurably` inside a tenant transaction (vault recovery effects) | whatever the caller holds (possibly A), then C KEY SHARE with `SKIP LOCKED` in ascending id, D insert, network, D settle | none: an exclusively locked C raises `WebhookConfigBusyError` instead of a wait; the recovery claim is released and retried |
-| Retry worker (`packages/webhooks/src/persistent-queue.ts`) | D bulk updates, D claim `FOR UPDATE SKIP LOCKED`, plain C read, D settle. Never C, never A | not applicable |
+| Retry worker (`packages/webhooks/src/persistent-queue.ts`) | Both D terminalization sweeps and D claim use `FOR UPDATE SKIP LOCKED`, plain C read, own claimed D settle. Never locks C or A | not applicable |
 | Rotation script (`scripts/rotate-master-password.ts`) | rotation advisory, C NO KEY UPDATE in ascending id, audit after commit | not applicable |
 | Tenant deletion (`routes/platform.ts`) | 1, 2, tenant parent UPDATE (3), ..., cascade C delete and D SET NULL (9), A | none |
 
-### Why no cycle exists
+### Why the webhook writers do not close a cycle
 
-Order the locks C (ascending id), then D, then A. A cycle needs a transaction that waits for a lock earlier in that order than one it holds.
+Order the locks C (ascending id), then any existing D it must explicitly lock, then A. A cycle needs a transaction that waits for a lock earlier in that order than one it holds.
 
 - A before C. No transaction waits for C while holding A. Create, update, delete, test send, replay, retry, the poller and the outbox hold their C locks before A by construction. The deferred fan-out and the worker never hold A. The durable in-transaction dispatch may hold A but uses `SKIP LOCKED` and refuses.
-- C before C. Multi-config holders (poller, outbox, durable dispatch) take only KEY SHARE, which is compatible with itself, so two of them never wait for each other in any order. The writers that take a conflicting strength on C (update, delete, secret upgrade, rotation per row) hold exactly one C row, or take rows in ascending id order (rotation, tenant deletion cascade under the tenant parent lock).
+- C before C. Multi-config holders (poller, outbox, durable dispatch) take only KEY SHARE, which is compatible with itself, so two of them never wait for each other in any order. The writers that take a conflicting strength on C (update, delete, secret upgrade, rotation per row) hold exactly one C row, or take rows in ascending id order (rotation).
 - A before A. A is one lock per tenant.
 - KEY SHARE holders against update. An update without `url` does not conflict with them at all. An update with `url` and delete do conflict, and wait for C while holding nothing later in the order.
 
-D rows. A transaction can wait for a D row lock while holding A in exactly one place: delete's `SET NULL` on the config's deliveries. The holders of a conflicting D lock are manual retry (holds C SHARE on the same config first, so delete is still waiting for C and has no A), the retry worker and the inline settle (hold only D rows, never request C or A), and test send or replay settling its own row (holds C KEY SHARE, so delete is again still waiting for C). None of them can be waiting for something delete holds.
+D rows. A transaction can wait for a D row lock while holding A in exactly one place: delete's `SET NULL` on the config's deliveries. The holders of a conflicting D lock are manual retry (holds C SHARE on the same config first, so delete is still waiting for C and has no A), the retry worker (below), inline settlement (only one D, no further waits), and test send or replay settling its own row (holds C KEY SHARE, so delete is again still waiting for C).
+
+A D-only worker is not automatically harmless: delete X could hold A and wait for D_X while the worker holds D_X and waits for D_Y and retry Y holds D_Y and waits for A. The expired/exhausted sweep, dead-predecessor sweep and claim now select only deliveries they can lock immediately. The predecessor is a plain snapshot read, not a second lock target. The tenant job retains its locks through settlement, which updates only its own claimed deliveries. Thus it cannot bridge D_X to a wait on D_Y. Skipped rows remain eligible for reconsideration next tick; the claim still excludes exhausted attempts and requires a delivered predecessor. This removes the worker edge without making DELETE prelock an unbounded delivery history before auditing.
 
 Savepoints do not change this: a released savepoint keeps its locks, and the argument is over the whole PostgreSQL transaction.
 
@@ -212,12 +214,12 @@ For a deferred fan-out the delivery row is committed in its own unit before any 
 
 ### Proofs
 
-`__tests__/protected-agent-quorum-claim.real-pg.test.ts`, restricted app role: test send against update, test send against delete, audit-first fan-out against update and delete, two intent outboxes over legacy configs in opposite orders, two updates to one URL, durable dispatch against an exclusively locked config, poll against both update strengths. The lock-order checker cannot see row lock strengths or `SKIP LOCKED`; these schedules are the proof for the cases they cover, not for all schedules.
+`__tests__/protected-agent-quorum-claim.real-pg.test.ts`, restricted app role: three backends with retry Y paused before audit, worker terminalizing X, DELETE X waiting on the worker and retry Y waiting on DELETE, test send against update, test send against delete, audit-first fan-out against update and delete, two intent outboxes over legacy configs in opposite orders, two updates to one URL, durable dispatch against an exclusively locked config, poll against both update strengths. The lock-order checker cannot see row lock strengths or `SKIP LOCKED`; these schedules are the proof for the cases they cover, not for all schedules.
 
 ### Not covered
 
 - Create against ordinary tenant deletion: create now takes the tenant parent KEY SHARE before A, which removes the edge the r5 review named. There is no real-PG schedule for it.
-- Unordered bulk D updates in the retry worker and retention are unchanged and have no deadlock-freedom claim against each other.
+- Retention and tenant deletion cascades are outside this argument. The parent fence does not establish an id order for the cascade against multirow maintenance.
 - A durable in-transaction dispatch inserts D by a deterministic id with `ON CONFLICT DO NOTHING`. If another transaction is inserting the same id at that moment the insert waits for it, possibly while holding A. The only other writer of that id is a second recovery of the same transaction, which the recovery claim token on the transaction row already excludes. Unchanged by this slice.
 
 ## S2b: pre-existing defects deferred
