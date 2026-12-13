@@ -1028,7 +1028,7 @@ which a stutter only approximates.
 - Corpus, seed `0x5157`: 30 `step` + 30 `raceStep` traces of 20 steps
   (simulated against `inv`), 60 `driftStep` + 40 `readmitStep` traces of 25
   steps (simulated against `invCurrentCode`). 36 required outcomes, with lost
-  and refused required separately, plus the derived
+  and refused required separately, including the derived
   `readmitted_after_orphan`, `charged_again_after_orphan` and
   `operator_failed_from_confirmed`.
 - Gate cache caveat (r2 R6): `scripts/gate.ts` cache globs do not list every
