@@ -59,7 +59,7 @@ export default function LoginPage() {
           onError={(err) => console.error("Login error:", err)}
         />
         <LoginWallets
-          onMfaRequired={() => router.push("/dashboard")}
+          onResult={() => router.push("/dashboard")}
           onError={(err) => console.error("Login error:", err)}
         />
       </div>
