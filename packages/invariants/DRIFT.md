@@ -776,8 +776,8 @@ code to mutate (the planned module has no adapter). Its rejection is the
 ## Spend recovery model at b182a534
 
 Specs for #967 / #701 (non-Solana spend recovery), re-derived at develop
-`b182a534` (#985, S3 core) after review r1 (astra) and corrected after review
-r2 (astra): lifecycle fidelity (S3) and rollback identity (S7). Design modeled:
+`b182a534` (#985, S3 core) after review r1 and corrected after review
+r2: lifecycle fidelity (S3) and rollback identity (S7). Design modeled:
 `docs/design/701-spend-recovery-state-machine.md` on develop; `ffffd4a5`
 differs only in the section 4 run label. The design's file:line citations
 describe the parked `8a999a9a`; every citation below is at `b182a534`.
