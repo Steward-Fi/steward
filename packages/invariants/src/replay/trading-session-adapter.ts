@@ -29,15 +29,7 @@
  * ledger is read from `trade_sessions`, the order state from the recovery row.
  * Mutants are adapter-side substitutions for one route or manager step.
  */
-import {
-  agents,
-  closeDb,
-  eq,
-  getDb,
-  tenants,
-  tradeOrderRecoveries,
-  tradeSessions,
-} from "@stwd/db";
+import { agents, closeDb, eq, getDb, tenants, tradeOrderRecoveries, tradeSessions } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { evaluateTradeOrder } from "@stwd/policy-engine";
 import {
@@ -116,16 +108,28 @@ const ENVELOPE = { status: 200, body: { ok: true } };
 const RAW_HL: Readonly<Record<string, { status: number; body: unknown }>> = {
   filled: {
     status: 200,
-    body: { status: "ok", response: { type: "order", data: { statuses: [{ filled: { oid: 7, totalSz: "1", avgPx: "40" } }] } } },
+    body: {
+      status: "ok",
+      response: {
+        type: "order",
+        data: { statuses: [{ filled: { oid: 7, totalSz: "1", avgPx: "40" } }] },
+      },
+    },
   },
   resting: {
     status: 200,
-    body: { status: "ok", response: { type: "order", data: { statuses: [{ resting: { oid: 8 } }] } } },
+    body: {
+      status: "ok",
+      response: { type: "order", data: { statuses: [{ resting: { oid: 8 } }] } },
+    },
   },
   bareErr: { status: 200, body: { status: "err", response: "Order could not be processed" } },
   rejected: {
     status: 200,
-    body: { status: "ok", response: { type: "order", data: { statuses: [{ error: "Insufficient margin" }] } } },
+    body: {
+      status: "ok",
+      response: { type: "order", data: { statuses: [{ error: "Insufficient margin" }] } },
+    },
   },
   thrown: { status: 502, body: { error: "bad gateway" } },
 };
@@ -355,7 +359,9 @@ class TradingSessionSut {
     }
     // Route: `activeAfterSign` / `activeAfterBuild` (cache-first).
     const live =
-      this.mutant === "trading_missing_pre_submit_recheck" ? true : (await this.observedActive()) !== null;
+      this.mutant === "trading_missing_pre_submit_recheck"
+        ? true
+        : (await this.observedActive()) !== null;
     if (!live) {
       await this.release(o);
       this.local.set(o, "released");
@@ -417,7 +423,10 @@ class TradingSessionSut {
     }
     this.pending.delete(o);
     // MUTANT: drop a direct result once reconcile has claimed the row.
-    if (this.mutant === "trading_late_result_dropped" && (await this.rowState(o)) !== "submitting") {
+    if (
+      this.mutant === "trading_late_result_dropped" &&
+      (await this.rowState(o)) !== "submitting"
+    ) {
       this.lastOutcome = "late_accepted";
       return;
     }
@@ -425,7 +434,10 @@ class TradingSessionSut {
     const db = getDb();
     if (kind === "thrown") {
       if (this.mutant === "trading_unknown_releases_spend") await this.release(o);
-      const owned = await checkpointTradeAmbiguous(db, { ...handle, envelope: { status: 502, body: {} } });
+      const owned = await checkpointTradeAmbiguous(db, {
+        ...handle,
+        envelope: { status: 502, body: {} },
+      });
       this.lastOutcome = owned ? "ambiguous" : "late_ambiguous";
       return;
     }
@@ -448,9 +460,12 @@ class TradingSessionSut {
     // filled, resting, or a bare {status:"err"}: any other returned result.
     const revokedNow = (await this.row()).status === "revoked";
     const activeAfterSubmit =
-      this.mutant === "trading_missing_post_submit_recheck" ? true : (await this.observedActive()) !== null;
+      this.mutant === "trading_missing_post_submit_recheck"
+        ? true
+        : (await this.observedActive()) !== null;
     const audit =
-      !activeAfterSubmit && !(this.mutant === "trading_fill_after_revoke_unaudited" && kind === "filled");
+      !activeAfterSubmit &&
+      !(this.mutant === "trading_fill_after_revoke_unaudited" && kind === "filled");
     if (revokedNow) this.acceptedAfterRevoke.add(o);
     if (audit) this.afterRevokeAudit.add(o);
     const owned = await checkpointTradeResult(db, {
@@ -467,7 +482,8 @@ class TradingSessionSut {
       return;
     }
     if (kind === "filled") this.filled.add(o);
-    if (audit && revokedNow) this.lastOutcome = kind === "filled" ? "filled_after_revoke" : "submitted_after_revoke";
+    if (audit && revokedNow)
+      this.lastOutcome = kind === "filled" ? "filled_after_revoke" : "submitted_after_revoke";
     else if (audit) this.lastOutcome = "submitted_after_expiry";
     else if (kind === "filled") this.lastOutcome = "filled";
     else if (kind === "bareErr") this.lastOutcome = "submitted_bare_err";
@@ -485,7 +501,10 @@ class TradingSessionSut {
       .update(tradeOrderRecoveries)
       .set({ claimedAt: new Date(Date.now() - 2 * EFFECT_LEASE_MS) })
       .where(
-        and(eq(tradeOrderRecoveries.id, handle.id), sql`${tradeOrderRecoveries.state} = 'submitting'`),
+        and(
+          eq(tradeOrderRecoveries.id, handle.id),
+          sql`${tradeOrderRecoveries.state} = 'submitting'`,
+        ),
       );
     const before = (await this.row()).status;
     const reconciled = await checkpointReconciledTradeResult(getDb(), {
@@ -561,7 +580,11 @@ async function compare(trace: ItfTrace, state: ItfState, sut: TradingSessionSut)
   eq("active", asBool(v.active, "active"), sut.active);
   eq("expired", asBool(v.expired, "expired"), sut.expired);
   eq("reserved", asInt(v.reserved, "reserved"), (await sut.row()).dailySpendUsd);
-  eq("submitsAfterRevoke", asInt(v.submitsAfterRevoke, "submitsAfterRevoke"), sut.submitsAfterRevoke);
+  eq(
+    "submitsAfterRevoke",
+    asInt(v.submitsAfterRevoke, "submitsAfterRevoke"),
+    sut.submitsAfterRevoke,
+  );
   eq("cacheStale", asBool(v.cacheStale, "cacheStale"), sut.cacheStale);
   eq("staleEver", asBool(v.staleEver, "staleEver"), sut.staleEver);
   const st = asMap(v.orderState, "orderState");
@@ -577,7 +600,11 @@ async function compare(trace: ItfTrace, state: ItfState, sut: TradingSessionSut)
     eq(`orderNotional[${i}]`, asInt(nt.get(o), "orderNotional[o]"), sut.notional.get(o));
     eq(`acceptedAfterRevoke[${i}]`, asBool(acc.get(o), "acc[o]"), sut.acceptedAfterRevoke.has(o));
     eq(`afterRevokeAudit[${i}]`, asBool(aud.get(o), "aud[o]"), sut.afterRevokeAudit.has(o));
-    eq(`reconciledAfterRevoke[${i}]`, asBool(rec.get(o), "rec[o]"), sut.reconciledAfterRevoke.has(o));
+    eq(
+      `reconciledAfterRevoke[${i}]`,
+      asBool(rec.get(o), "rec[o]"),
+      sut.reconciledAfterRevoke.has(o),
+    );
     eq(`pending[${i}]`, asBool(pend.get(o), "pending[o]"), sut.pending.has(o));
     eq(`lateReleased[${i}]`, asBool(late.get(o), "late[o]"), sut.lateReleased.has(o));
   }
