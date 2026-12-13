@@ -1,4 +1,4 @@
-// drift_reviewed_s3b_poller: last covered poller or tenant-context change: webhook delivery intent written in the row unit before audit; status/hash CAS, live JSONB merge, hash binding, depth and promote unchanged (DRIFT.md slice 3b poller section)
+// drift_reviewed_s3b_poller: last covered poller or tenant-context change: monotonic receipt_polled_at cursor; status/hash CAS, live JSONB merge, hash binding, depth and promote unchanged (DRIFT.md slice 3b poller section)
 // covered_files: packages/api/src/services/vault-accounting-effects.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts, packages/vault/src/local-evm-broadcast.ts, packages/api/src/services/transaction-receipt-poller.ts, packages/redis/src/spend-tracker.ts, packages/redis/src/aggregation-tracker.ts, packages/api/src/middleware/redis-enforcement.ts, packages/api/src/middleware/redis.ts, packages/api/src/services/context.ts, packages/api/src/services/tenant-job.ts, packages/api/src/services/execution-authorization.ts, packages/api/src/app.ts, packages/db/src/client.ts, packages/db/src/tenant-rls-context.ts
 // last_checked_sha: b182a534
 //

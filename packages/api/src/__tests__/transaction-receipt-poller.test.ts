@@ -50,7 +50,7 @@ describe("transaction receipt poller", () => {
   });
 
   it("rotates durable polling batches instead of pinning the oldest missing receipt", () => {
-    expect(pollerSource).toContain("receiptPolledAt: now");
+    expect(pollerSource).toContain("statement_timestamp()");
     expect(pollerSource).toContain("receiptPolledAt} ASC NULLS FIRST");
   });
 

@@ -953,6 +953,36 @@ describe("outcome_unknown receipt reconciliation", () => {
         lastCheckedAt: newer,
       });
     });
+
+    it("never moves the fairness cursor backwards", async () => {
+      const id = "cursor-monotonic";
+      await seedDueBroadcast(id);
+      // A later selection already advanced the cursor past this one's clock.
+      const later = new Date(Date.now() + 3_600_000);
+      await getDb()
+        .update(transactions)
+        .set({ receiptPolledAt: later })
+        .where(eq(transactions.id, id));
+      await pollBroadcastTransactionReceipts({ clientFactory: () => receiptClient("absent") });
+      const [row] = await getDb()
+        .select({ polledAt: transactions.receiptPolledAt })
+        .from(transactions)
+        .where(eq(transactions.id, id));
+      expect(row?.polledAt?.getTime()).toBe(later.getTime());
+
+      // An older cursor still advances to the database clock.
+      const before = Date.now();
+      await getDb()
+        .update(transactions)
+        .set({ receiptPolledAt: OLD })
+        .where(eq(transactions.id, id));
+      await pollBroadcastTransactionReceipts({ clientFactory: () => receiptClient("absent") });
+      const [advanced] = await getDb()
+        .select({ polledAt: transactions.receiptPolledAt })
+        .from(transactions)
+        .where(eq(transactions.id, id));
+      expect(advanced?.polledAt?.getTime()).toBeGreaterThanOrEqual(before - 1_000);
+    });
   });
 
   describe("terminal delivery intent commits with the transition", () => {

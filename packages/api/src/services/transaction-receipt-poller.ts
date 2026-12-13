@@ -883,7 +883,6 @@ async function pollOneTransaction(
  */
 async function selectReceiptBatch(
   options: ResolvedTransactionReceiptPollerOptions,
-  now: Date,
 ): Promise<PollableTransaction[]> {
   return options.unit(() =>
     db.transaction(async (rawTx) => {
@@ -911,9 +910,14 @@ async function selectReceiptBatch(
       // Advance the durable fairness cursor before validation or I/O. A
       // malformed hash, unsupported chain, or permanently absent receipt must
       // not monopolize the oldest fixed-size batch across scheduler ticks.
+      // Database time, never earlier than the stored cursor: a selection
+      // that was delayed (pool wait, row locks) and commits after a later one
+      // cannot move a row's cursor backwards and re-favor it.
       await tx
         .update(transactions)
-        .set({ receiptPolledAt: now })
+        .set({
+          receiptPolledAt: sql`greatest(coalesce(${transactions.receiptPolledAt}, '-infinity'::timestamptz), statement_timestamp())`,
+        })
         .where(
           inArray(
             transactions.id,
@@ -962,7 +966,7 @@ async function pollReceiptBatch(options: ResolvedTransactionReceiptPollerOptions
   pending: number;
   skipped: number;
 }> {
-  const selected = await selectReceiptBatch(options, new Date());
+  const selected = await selectReceiptBatch(options);
   const order = await receiptPollerSeamForTests?.("selected", {
     tenantId: options.tenantId,
     rowIds: selected.map((row) => row.id),
