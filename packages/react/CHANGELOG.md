@@ -5,6 +5,7 @@ All notable changes to `@stwd/react` are documented here.
 ## Unreleased
 
 ### Fixed
+- `WalletLogin` now catches a failed wallet panel chunk load: it removes that chain's panel instead of leaving a permanent loading placeholder or an unhandled rejection, and reports the failure through the new optional `onPanelLoadError(error, kind)` prop. The change is additive.
 - Back-merge synchronization keeps the linked-account and passkey autofill fixes together with their rendered-boundary test coverage.
 - `StewardLogin` no longer emits the `webauthn` autocomplete token on the email input, so browser passkey conditional-mediation autofill cannot hijack a brand-new-email signup. Explicit passkey button flow is unchanged.
 
