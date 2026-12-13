@@ -204,6 +204,29 @@ describe("check-formal-vacuity --suggest-remap", () => {
     expect(res.err.join("\n")).toContain("history too shallow");
   });
 
+  it("treats covered paths literally, not as pathspec magic", () => {
+    const r = repo();
+    const base = r.commit(
+      {
+        "src/[id].ts": "covered\n",
+        "src/i.ts": "sibling\n",
+        "src/x*.ts": "star\n",
+        "src/xy.ts": "sibling\n",
+        [QA]: spec(["src/[id].ts", "src/x*.ts"], "0000000"),
+      },
+      "base",
+    );
+    const touched = r.commit({ "src/[id].ts": "covered2\n" }, "covered change");
+    const siblings = r.commit({ "src/i.ts": "s2\n", "src/xy.ts": "s2\n" }, "siblings only");
+    expect(checkPrRange(r.root, `${touched}..${siblings}`).exitCode).toBe(0);
+    const res = checkPrRange(r.root, `${base}..${touched}`);
+    expect(res.err).toContain(msg("alpha.qnt", "src/[id].ts"));
+    expect(res.err.join("\n")).not.toContain("src/x*.ts");
+    const remap = suggestRemap(r.root, "alpha");
+    expect(remap.exitCode).toBe(0);
+    expect(remap.out.join("\n")).toContain(`candidate ${touched}`);
+  });
+
   it("refuses an unknown spec", () => {
     const r = seeded();
     expect(suggestRemap(r.root, "missing.qnt").exitCode).toBe(2);

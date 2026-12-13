@@ -387,8 +387,11 @@ export interface ModeResult {
   readonly err: readonly string[];
 }
 
+// Covered paths are file names, never pathspec magic (`*`, `?`, `[`, leading `:`).
+const LITERAL = "--literal-pathspecs";
+
 function gitBytes(root: string, args: readonly string[]): Uint8Array | null {
-  const res = Bun.spawnSync(["git", ...args], {
+  const res = Bun.spawnSync(["git", LITERAL, ...args], {
     cwd: root,
     stdout: "pipe",
     stderr: "pipe",
@@ -546,6 +549,7 @@ export function suggestRemap(root: string, specArg: string): ModeResult {
     return fail(`not every covered file of ${spec} exists at HEAD`);
   }
   const walk = git(root, [
+    LITERAL,
     "rev-list",
     "--first-parent",
     "-n",
@@ -571,7 +575,7 @@ export function suggestRemap(root: string, specArg: string): ModeResult {
     header.lastCheckedSha === null ? null : resolveCommit(root, header.lastCheckedSha);
   let pinState = "is not a commit in this repository";
   if (pinCommit !== null) {
-    const anc = Bun.spawnSync(["git", "merge-base", "--is-ancestor", pinCommit, head], {
+    const anc = Bun.spawnSync(["git", LITERAL, "merge-base", "--is-ancestor", pinCommit, head], {
       cwd: root,
       stdout: "ignore",
       stderr: "ignore",
