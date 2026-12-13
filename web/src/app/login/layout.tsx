@@ -1,4 +1,3 @@
-import type { ReactNode } from "react";
 import { WalletProviderTree } from "@/components/wallet-provider-tree";
 
 function WalletRuntimeLoading() {
@@ -12,6 +11,6 @@ function WalletRuntimeLoading() {
 // `/login` is the only route that uses wallets (`<StewardLogin showWallets>`).
 // Wallet providers live here instead of the root layout so no other route
 // ever sits under them or remounts when the wallet runtime loads late.
-export default function LoginLayout({ children }: { children: ReactNode }) {
+export default function LoginLayout({ children }: { children: React.ReactNode }) {
   return <WalletProviderTree fallback={<WalletRuntimeLoading />}>{children}</WalletProviderTree>;
 }

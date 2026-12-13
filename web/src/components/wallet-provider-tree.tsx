@@ -72,8 +72,8 @@ export function WalletProviderTree({
   fallback = null,
   loadRuntime = resolveWalletRuntime,
 }: {
-  children: ReactNode;
-  fallback?: ReactNode;
+  children: React.ReactNode;
+  fallback?: React.ReactNode;
   loadRuntime?: () => Promise<WalletRuntimeState>;
 }) {
   const [walletRuntime, setWalletRuntime] = useState<WalletRuntimeState>({ status: "loading" });
