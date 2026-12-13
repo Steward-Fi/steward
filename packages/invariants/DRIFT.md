@@ -1160,9 +1160,8 @@ with user ID); service principals are out of scope.
   Also, adding a first passkey does not retire an already issued email
   session (`auth.ts:9421-9472,7196-7210`). Impact extends beyond reads to
   device-code approval and downstream OIDC authorization as mapped above.
-  TOTP/SMS challenge paths and
-  privileged step-up are not exempt.
-- **P1 F2: silent first factor.** With no durable factor, email sign-in
+  TOTP/SMS challenge paths and privileged step-up are not exempt.
+- **P1 F2: silent first factor via session.** With no durable factor, email sign-in
   freshness can authorize enrollment of a new device or authenticator
   (`auth.ts:3384-3393,7640-7700,8081-8146,9289-9341`; `tenant-switch.ts:41-60`).
   The new credential proves possession by the enrollee, not the prior owner.
@@ -1173,9 +1172,11 @@ with user ID); service principals are out of scope.
   (`auth.ts:7666-7672`); subsequent SIWE and OAuth logins also face the new
   TOTP challenge (`auth.ts:6982,11653,3829-3848`), risking lockout. Whether
   linked identities should count as prior proof is an ADR decision.
-  Grant-based first registration on a new/bare identity also lacks independent
-  notice (`auth.ts:9359-9403,9455-9472`). This does not imply a grant can
-  overwrite an existing factor. An optional tenant webhook is insufficient.
+  An optional tenant webhook is insufficient as owner notification.
+- **P2 F2: silent first passkey via enrollment grant.** A new or pending
+  bare identity lacks independent notice (`auth.ts:9359-9403,9455-9472`).
+  This is a signup race, not displacement of a prior credential: the bare
+  check excludes existing verified identities and factors (`auth.ts:1795-1814`).
 
 ### Model boundary and checks
 
