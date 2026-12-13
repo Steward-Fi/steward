@@ -4026,12 +4026,17 @@ const userPhoneLinkVerify = (channel: string, article: string) => ({
     tags: ["Auth"],
     summary: `Verify ${article} ${channel} code and link the phone number to the authenticated user`,
     description:
-      "Requires a personal user session with a recent MFA step-up. Invalid codes count against the same temporary per-phone budget as phone login.",
+      channel === "WhatsApp"
+        ? "Requires a personal user session with a recent MFA step-up and an E.164 phone number. Returns 503 when WhatsApp OTP is not configured. Invalid codes count against a temporary limit for this user, channel and phone number, separate from phone login."
+        : "Requires a personal user session with a recent MFA step-up and an E.164 phone number. Invalid codes count against a temporary limit for this user, channel and phone number, separate from phone login.",
     security: [{ bearerAuth: [] }],
     requestBody: jsonRequestBody({
       type: "object",
       required: ["phone", "code"],
-      properties: { phone: stringSchema, code: { type: "string", pattern: "^\\d{6}$" } },
+      properties: {
+        phone: { type: "string", pattern: "^\\+[1-9]\\d{6,14}$" },
+        code: { type: "string", pattern: "^\\d{6}$" },
+      },
     }),
     responses: {
       "200": jsonResponse(
@@ -4055,6 +4060,7 @@ const userPhoneLinkVerify = (channel: string, article: string) => ({
       ),
       "429": mfaAttemptLimitResponse(),
       ...errorResponses(),
+      ...(channel === "WhatsApp" ? { "503": jsonResponse(errorResponse()) } : {}),
     },
   },
 });

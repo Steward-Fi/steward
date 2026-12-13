@@ -2301,6 +2301,7 @@ describe("HTTP request building", () => {
         code: typeof code === "string" ? code : undefined,
         data: { results: [] },
       });
+      expect(error).not.toHaveProperty("token");
       expect(JSON.stringify((error as StewardApiError).data)).not.toContain("not public");
     }
   });

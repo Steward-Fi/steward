@@ -106958,7 +106958,7 @@
           "Auth"
         ],
         "summary": "Verify an SMS code and link the phone number to the authenticated user",
-        "description": "Requires a personal user session with a recent MFA step-up. Invalid codes count against the same temporary per-phone budget as phone login.",
+        "description": "Requires a personal user session with a recent MFA step-up and an E.164 phone number. Invalid codes count against a temporary limit for this user, channel and phone number, separate from phone login.",
         "security": [
           {
             "bearerAuth": []
@@ -106976,7 +106976,8 @@
                 ],
                 "properties": {
                   "phone": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^\\+[1-9]\\d{6,14}$"
                   },
                   "code": {
                     "type": "string",
@@ -107296,7 +107297,7 @@
           "Auth"
         ],
         "summary": "Verify a WhatsApp code and link the phone number to the authenticated user",
-        "description": "Requires a personal user session with a recent MFA step-up. Invalid codes count against the same temporary per-phone budget as phone login.",
+        "description": "Requires a personal user session with a recent MFA step-up and an E.164 phone number. Returns 503 when WhatsApp OTP is not configured. Invalid codes count against a temporary limit for this user, channel and phone number, separate from phone login.",
         "security": [
           {
             "bearerAuth": []
@@ -107314,7 +107315,8 @@
                 ],
                 "properties": {
                   "phone": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^\\+[1-9]\\d{6,14}$"
                   },
                   "code": {
                     "type": "string",
@@ -107546,6 +107548,29 @@
                         "mfa_code_attempts_exhausted"
                       ],
                       "description": "Wait before retrying verification. Request a fresh OTP if needed. Omitted for generic throttling."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "error"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": false
+                    },
+                    "error": {
+                      "type": "string"
                     }
                   }
                 }

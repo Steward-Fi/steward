@@ -217,6 +217,11 @@ describe("generated OpenAPI contract", () => {
       const schema = verify.responses["429"].content["application/json"].schema;
       expect(schema.required).toEqual(["ok", "error"]);
       expect(schema.properties.code.enum).toEqual(["mfa_code_attempts_exhausted"]);
+      expect(verify.requestBody.content["application/json"].schema.properties.phone.pattern).toBe(
+        "^\\+[1-9]\\d{6,14}$",
+      );
+      expect(verify.description).toContain("separate from phone login");
+      expect(Boolean(verify.responses["503"])).toBe(channel === "whatsapp");
     }
     const totpComplete = spec.paths["/auth/mfa/totp/complete"].post;
     expect(totpComplete.description).toContain("Consumes exactly one pending TOTP MFA challenge");
