@@ -143,6 +143,83 @@ The agent token mint binds nothing to an earlier read: it applies the caller's r
 - Writers outside this slice that append with the eager `writeAuditEvent` on a request and take no agent, custody or tenant-parent lock afterwards (signing freeze, key export, signing) are unchanged.
 - Real-PG schedules exist for intent vs admin, reservation vs deletion, mint vs deletion and the custody races. There is no real-PG schedule for member writer vs tenant deletion, for failed-provision retirement vs tenant deletion, or for rotate vs reservation; those are covered on PGlite under the request-scope checker only.
 
+## Webhook writers (slice 3)
+
+Paths are relative to `packages/api/src/`. C is a `webhook_configs` row, D a `webhook_deliveries` row, A the tenant audit chain advisory lock. C and D are class 9, A is class 10. Within class 9 the order is C before D, and several C rows are taken in ascending id order.
+
+### Row lock strengths on C
+
+PostgreSQL has four row lock strengths. Only two pairs matter here:
+
+| Held or requested | KEY SHARE | SHARE | NO KEY UPDATE | UPDATE |
+|---|---|---|---|---|
+| KEY SHARE (FK of a D insert, test send, replay, durable dispatch) | ok | ok | ok | conflict |
+| SHARE (manual retry) | ok | ok | conflict | conflict |
+| NO KEY UPDATE (update of non-key columns, secret upgrade, rotation) | ok | conflict | conflict | conflict |
+| UPDATE (update of `url`, delete) | conflict | conflict | conflict | conflict |
+
+`url` is a key column: it belongs to the unique index `webhook_configs_tenant_url_idx (tenant_id, url)`, and PostgreSQL takes the full UPDATE strength for a change to any column of a unique index that could back a foreign key, whether or not one references it. So an update that changes `url` cannot be weakened. Every other update of C needs only NO KEY UPDATE, which is compatible with every KEY SHARE holder. `PUT /webhooks/:id` therefore locks C `FOR UPDATE` only when the body carries `url`, and `FOR NO KEY UPDATE` otherwise, and takes that lock at full strength before A so the later UPDATE statement never upgrades it.
+
+### Rules
+
+1. A transaction never waits for a C or D row lock while it holds A.
+2. A transaction that will append takes every C lock it needs first, at the strength its later statements need, then D, then A.
+3. No path writes a C row after it has taken another lock. The in-place upgrade of a legacy plaintext secret runs only as a statement that is a transaction of its own.
+4. Events raised from inside a tenant transaction with `dispatchWebhook` take no lock in that transaction. The fan-out runs after the outermost tenant transaction of the request has ended (`deferUntilTenantTransactionsEnd`, `packages/db/src/tenant-rls-context.ts`), in fresh tenant units that never append.
+
+Chosen option for audit-first fan-out: (b), a fresh tenant unit after the authorizing commit with revalidation. Option (a), locking every matching config before the first append, was rejected: `dispatchWebhook` has about ninety call sites across eight route files, each with its own position relative to its appends, and every one would have to be reordered and kept that way. Option (b) is one change in `services/webhook-dispatch.ts` and holds for every present and future caller.
+
+### Writer table
+
+| Writer | Lock sequence | Waits while holding A |
+|---|---|---|
+| Create `POST /webhooks` (`routes/webhooks.ts`) | tenant parent KEY SHARE (3), A, count and URL reads, C insert, A | none: the parent lock is already held; the (tenant, url) index entry cannot be in flight in another transaction because every writer of this tenant's entries holds A (create, and update of `url`) or holds the tenant parent FOR UPDATE (tenant deletion), which conflicts with the parent KEY SHARE |
+| Update `PUT /webhooks/:id` without `url` | C NO KEY UPDATE, A, C update (same strength), A | none |
+| Update with `url` | C UPDATE, unlocked URL read, A, URL read again (final under A, 409 on conflict), C update, A | none: see create for the index entry |
+| Delete `DELETE /webhooks/:id` | C UPDATE, A, C delete with `ON DELETE SET NULL` on its D rows, A | the SET NULL row locks on D, see "D rows" below |
+| Test send `POST /webhooks/:id/test` | C KEY SHARE, A, D insert (FK re-takes the held KEY SHARE), network, D settle, A | none |
+| Replay `POST /webhooks/deliveries/:id/replay` | plain D read, C KEY SHARE, A, D insert (as test send), network, D settle, A | none |
+| Manual retry `POST /webhooks/deliveries/:id/retry` | plain D read, C SHARE, D UPDATE lock, A, D update, A | none |
+| Receipt poller unit (`services/transaction-receipt-poller.ts`) | transaction row (8), C KEY SHARE via FK in ascending id per event, D insert, A | none |
+| Intent success outbox (`routes/intents.ts`, `enqueueWebhookDurablyWithinTx`) | intent CAS (9), C KEY SHARE via FK in ascending id per event, D insert, A | none |
+| Deferred fan-out of `dispatchWebhook` (all audit-first request and job callers) | per unit, one of: plain C read; C NO KEY UPDATE (secret upgrade, single statement); C KEY SHARE via FK plus D insert; D settle. Never A | not applicable: never holds A |
+| `dispatchWebhook` with no tenant transaction | the same statements, each auto-committed. Never A | not applicable |
+| `dispatchWebhookDurably` inside a tenant transaction (vault recovery effects) | whatever the caller holds (possibly A), then C KEY SHARE with `SKIP LOCKED` in ascending id, D insert, network, D settle | none: an exclusively locked C raises `WebhookConfigBusyError` instead of a wait; the recovery claim is released and retried |
+| Retry worker (`packages/webhooks/src/persistent-queue.ts`) | D bulk updates, D claim `FOR UPDATE SKIP LOCKED`, plain C read, D settle. Never C, never A | not applicable |
+| Rotation script (`scripts/rotate-master-password.ts`) | rotation advisory, C NO KEY UPDATE in ascending id, audit after commit | not applicable |
+| Tenant deletion (`routes/platform.ts`) | 1, 2, tenant parent UPDATE (3), ..., cascade C delete and D SET NULL (9), A | none |
+
+### Why no cycle exists
+
+Order the locks C (ascending id), then D, then A. A cycle needs a transaction that waits for a lock earlier in that order than one it holds.
+
+- A before C. No transaction waits for C while holding A. Create, update, delete, test send, replay, retry, the poller and the outbox hold their C locks before A by construction. The deferred fan-out and the worker never hold A. The durable in-transaction dispatch may hold A but uses `SKIP LOCKED` and refuses.
+- C before C. Multi-config holders (poller, outbox, durable dispatch) take only KEY SHARE, which is compatible with itself, so two of them never wait for each other in any order. The writers that take a conflicting strength on C (update, delete, secret upgrade, rotation per row) hold exactly one C row, or take rows in ascending id order (rotation, tenant deletion cascade under the tenant parent lock).
+- A before A. A is one lock per tenant.
+- KEY SHARE holders against update. An update without `url` does not conflict with them at all. An update with `url` and delete do conflict, and wait for C while holding nothing later in the order.
+
+D rows. A transaction can wait for a D row lock while holding A in exactly one place: delete's `SET NULL` on the config's deliveries. The holders of a conflicting D lock are manual retry (holds C SHARE on the same config first, so delete is still waiting for C and has no A), the retry worker and the inline settle (hold only D rows, never request C or A), and test send or replay settling its own row (holds C KEY SHARE, so delete is again still waiting for C). None of them can be waiting for something delete holds.
+
+Savepoints do not change this: a released savepoint keeps its locks, and the argument is over the whole PostgreSQL transaction.
+
+### Legacy plaintext secrets
+
+The poller and the intent outbox seal a legacy secret in the delivery snapshot only (the `upgradeLegacySecret` option is removed; there is no in-transaction upgrade left). The stored row is rewritten in two places: the single auto-committed compare-and-set of an inline dispatch that runs outside any tenant transaction (including the deferred fan-out, in a unit of its own), and the rotation script.
+
+### Evidence boundary
+
+For a deferred fan-out the delivery row is committed in its own unit before any network I/O, and the request's audit evidence is committed before that. What is not atomic: a process crash between the request commit and the delivery insert loses that event. That is the same guarantee inline dispatch had before (it was best effort and detached); events that need the atomic guarantee use the outbox (`enqueueWebhookDurablyWithinTx`), as the poller and intent finalization do.
+
+### Proofs
+
+`__tests__/protected-agent-quorum-claim.real-pg.test.ts`, restricted app role: test send against update, test send against delete, audit-first fan-out against update and delete, two intent outboxes over legacy configs in opposite orders, two updates to one URL, durable dispatch against an exclusively locked config, poll against both update strengths. The lock-order checker cannot see row lock strengths or `SKIP LOCKED`; these schedules are the proof for the cases they cover, not for all schedules.
+
+### Not covered
+
+- Create against ordinary tenant deletion: create now takes the tenant parent KEY SHARE before A, which removes the edge the r5 review named. There is no real-PG schedule for it.
+- Unordered bulk D updates in the retry worker and retention are unchanged and have no deadlock-freedom claim against each other.
+- A durable in-transaction dispatch inserts D by a deterministic id with `ON CONFLICT DO NOTHING`. If another transaction is inserting the same id at that moment the insert waits for it, possibly while holding A. The only other writer of that id is a second recovery of the same transaction, which the recovery claim token on the transaction row already excludes. Unchanged by this slice.
+
 ## S2b: pre-existing defects deferred
 
 These predate slice 2 (`872ca57c` has the same code shape) and sit outside the changes slice 2 made. They do not block slice 2. Token mint, configured-account provisioning and the pregenerated batch were also pre-existing, but their fixes are already committed on this branch and are described in the sequences above, so they are not listed here.
