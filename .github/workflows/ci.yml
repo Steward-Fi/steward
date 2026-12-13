@@ -570,6 +570,14 @@ jobs:
         env: &race_postgres_env
           DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"
 
+      - name: Trade reconciliation CAS and venue lease (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 NODE_ENV=test bun test ./packages/plugin-trading/src/__tests__/trade-reconcile-cas.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/trade-cas.log"
+          grep -Eq '^[[:space:]]*7 pass$' "$RUNNER_TEMP/trade-cas.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/trade-cas.log"
+
       - name: Protected agent personal tenant deletion guard (restricted Postgres roles)
         env: *race_postgres_env
         run: |
