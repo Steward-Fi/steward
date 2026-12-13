@@ -34,14 +34,14 @@
 //   Eligible statuses broadcast/confirmed/outcome_unknown; legacy rows without
 //   an envelope return true without a charge; claim, Redis spend (NX), then
 //   complete. crashAfterSpend: the deterministic fault after the spend write
-//   releases the claim to pending (vault-accounting-effects.ts:141, :178).
+//   releases the claim to pending (vault-accounting-effects.ts:143, :178).
 // - poll: receipt poller (transaction-receipt-poller.ts:455-505). No receipt
 //   leaves outcome_unknown alone; a shallow receipt promotes outcome_unknown to
 //   broadcast; a deep receipt finalizes confirmed or failed. Never charges.
 // - replace: /transactions/:txId/replace (routes/vault.ts:7139). From
 //   broadcast in `step`. Copies the payload snapshot, so the event key stays.
 // - operatorBroadcast: /lifecycle transaction.broadcasted from signed stages
-//   the envelope and completes accounting (routes/vault.ts:6929, :7042).
+//   the envelope and completes accounting (routes/vault.ts:6931, :7042).
 // - The route also calls `complete` right after a respond; the model keeps it
 //   a separate step because that call can fail (Redis outage -> 503, row
 //   stays pending) and be retried later by replay.
@@ -61,7 +61,7 @@
 //   receipt evidence (routes/vault.ts:6956, :6944).
 // - FINDING S4 (staleReplace, model-only): /replace writes a payload snapshot
 //   read before a concurrent accounting completion, so the envelope regresses
-//   complete -> pending (routes/vault.ts:7249). Redis NX still blocks a second
+//   complete -> pending (routes/vault.ts:7250). Redis NX still blocks a second
 //   charge while the marker lives (spend-tracker.ts:119, 32-day TTL).
 // - FINDING S5 (respondImpl late after complete): the route's terminal write
 //   rebuilds the payload, so an accounting completion by another writer
@@ -70,7 +70,7 @@
 // - FINDING S6 (racedPoll, liveness): /replace has no chain evidence and the
 //   poller only tracks the row's current hash. A replace that races (or
 //   follows) the mining of the predecessor leaves the row broadcast with a
-//   hash that can never mine (transaction-receipt-poller.ts:291-296,
+//   hash that can never mine (transaction-receipt-poller.ts:284-300,
 //   routes/vault.ts:7243). `inv` still holds; the row is never reconciled.
 module spend_recovery {
   pure val VALUE = 40

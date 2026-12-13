@@ -772,3 +772,167 @@ Killed against the full corpus: `trading_ignore_revoke`,
 `trading_bare_err_rejected`. The contradictory-evidence release has no live
 code to mutate (the planned module has no adapter). Its rejection is the
 `contradictoryEvidenceRejectTest` witness plus the planned `inv`.
+
+## Spend recovery model at 5da98315
+
+New specs for #967 / #701 (non-Solana spend recovery). Design version modeled:
+`docs/design/701-spend-recovery-state-machine.md` as merged on develop
+(`5da98315`). The design branch commit `ffffd4a5` differs only in the section 4
+run label (`v12, run 706da896`); sections 1, 2, 3, 5 and 6 are identical. The
+design's file:line citations describe the parked branch `8a999a9a`, so every
+transition below was re-derived against `5da98315` and cites lines at that
+commit. Nothing from `8a999a9a` was copied.
+
+### Current vs planned split
+
+- `quint/spend_recovery.qnt` models CURRENT behavior with a live ITF replay
+  (`src/replay/spend-recovery-adapter.ts`). `inv` holds on `step` and
+  `raceStep`. `gapStep` adds the current divergences and is checked against
+  `invCurrentCode`; divergence witnesses `*GapTest` show `not(inv)` with
+  `invCurrentCode` still true.
+- `quint/spend_recovery_planned.qnt` models TARGET Option B: a versioned
+  attempt record, the T1-T6 CAS table, immutable ACK and receipt event keys,
+  one charge identity minted at T2, hash lineage for replacements, a disabled
+  unsupported adapter, and aged-row escalation that never releases. Model-only:
+  `quint run --invariant=inv` and `quint test`, no replay.
+
+### Per-file classification (covered_files)
+
+| File | Classification |
+|---|---|
+| `packages/api/src/services/vault-accounting-effects.ts` | Modeled and replayed: `stage` (:30), `complete` (:66, claim CAS :101-125, spend :137, fault :143, release :178). Legacy rows without an envelope return true with no charge (:89). |
+| `packages/api/src/routes/vault.ts` | Modeled: /sign anchor (:3157), terminal write (:3256), outcome-unknown write (:3394), guarded catch (:3462), replay (:2778), /lifecycle (:6764, completion first :6845, broadcasted stage :6931, relabels :6944/:6956, replaced :6963, completion after :7042), /replace (:7139). Replayed through the real router: /replace, /lifecycle `transaction.broadcasted`. The /sign writes are reproduced in the adapter with the same columns and payload builder. |
+| `packages/vault/src/vault.ts` | Modeled: `recordSignedTransaction` upsert by id with no status predicate (:1326, :1366-1410); local broadcast lifecycle wiring (:2610-2685). Reproduced in the adapter. External custody `onPreparedBroadcast` (:2369) is not modeled (see boundary). |
+| `packages/vault/src/local-evm-broadcast.ts` | Replayed: the real `executeLocalEvmBroadcast` runs per trace, paused at the RPC so the model's `send` and `respond` steps interleave with other writers. |
+| `packages/api/src/services/transaction-receipt-poller.ts` | Replayed: the real `pollBroadcastTransactionReceipts` with a stub receipt client (no receipt :459, hash binding :474, depth :491, promote :497, finalize :263 with status/hash CAS :296). |
+| `packages/redis/src/spend-tracker.ts` | Modeled: the idempotent SET NX marker (:119). Replayed through the real `recordSpend` Lua call into a fake Upstash. |
+| `packages/api/src/services/context.ts` | Modeled: `getTransactionStats` counts approved, signed, broadcast, confirmed and outcome_unknown (:911), which is the model's `HELD` set. |
+
+The planned module covers the files the #967 implementation must change.
+
+### Invariants
+
+Current (`spend_recovery.qnt`, `inv`): `noDoubleCharge`, `chargeOnlyAccountable`,
+`noReopenWithoutProof` (only a pre-checkpoint failure or a deep revert receipt
+frees capacity), `ackNeverMined`, `chargeIdentity` (every accountable row
+carries the one `vault:<txId>` identity, which replacement keeps), and
+`casMonotonic` (status, envelope and hash never move backwards).
+
+Planned (`spend_recovery_planned.qnt`, `inv`): the same five properties in
+Option B terms, plus `escalationNotRelease` and `onlySupportedDispatch`.
+`casMonotonic` there is the versioned CAS: `version == casCount`, and each
+applied command carried exactly the version it replaced.
+
+### Findings (current code violates a target invariant)
+
+None of these is fixed here; each is encoded as a `gapStep` action and a
+`*GapTest` divergence witness. Severity is for the #967 owner to confirm.
+
+- **S1 (`casMonotonic`): unguarded terminal writes regress a status.** The
+  accepted write (`routes/vault.ts:3256-3290`), the outcome-unknown write
+  (`routes/vault.ts:3394-3416`) and `Vault.recordSignedTransaction`'s upsert
+  (`vault/src/vault.ts:1386-1410`) match only id/agent. If the poller reaches
+  `confirmed` (or `failed`) from the pre-RPC checkpoint before the route
+  returns, the route rewrites `broadcast` or `outcome_unknown`. Witness
+  `lateFinalizeGapTest`.
+- **S2 (`chargeIdentity`): replacement from `signed` has no charge identity.**
+  `/replace` (`routes/vault.ts:7187`, write :7243-7256) and lifecycle
+  `transaction.replaced` (`:6963-6976`) accept a `signed` row and write
+  `broadcast` without `stageNonSolanaAccountingEffects`. Accounting then treats
+  the row as legacy and never charges (`vault-accounting-effects.ts:89`), while
+  the lifecycle `transaction.broadcasted` path does stage (`:6931`). Witness
+  `replaceSignedGapTest`.
+- **S3 (`noReopenWithoutProof`, `ackNeverMined`): operator relabels without
+  evidence.** `/lifecycle` writes `failed` for `transaction.failed`,
+  `provider_error` or `execution_reverted` from `broadcast` or
+  `outcome_unknown` (`:6956`), and `confirmed` from `broadcast` (`:6944`), on an
+  owner/admin session with recent MFA, with no receipt. Both free or finalize
+  capacity on assertion alone. The design already says this (section 2,
+  "Do not treat an admin error as a reverted receipt"). Witnesses
+  `operatorFailGapTest`, `operatorConfirmGapTest`.
+- **S4 (`casMonotonic`): stale payload snapshot on replace.** `/replace` reads
+  the row (`:7182`), then writes `actionPayload` from that snapshot (`:7250`)
+  under a status/hash CAS only. A completion that lands in between is reset
+  from `complete` to `pending`. Redis NX prevents a second charge while the
+  marker lives (`spend-tracker.ts:119`, 32-day month TTL), but after the marker
+  expires a re-drive would charge again. This is design finding 9, still
+  present. Model-only witness `staleReplaceGapTest` (needs a mid-handler pause
+  to replay).
+- **S5 (`casMonotonic`): the route rebuilds the payload.** Both route terminal
+  writes build a fresh `transactionActionPayload` and stage it again
+  (`:3260`, `:3401`), which drops `recoveryEffectsState = complete` and any
+  `lifecyclePolling` the poller merged. Witness `lateCompleteResetGapTest`.
+- **S6 (liveness, `inv` still holds): replaced row can never reconcile.**
+  `/replace` needs no chain evidence. If the predecessor is already mined (or
+  mines while the poller is between its read and CAS), the poller's CAS loses
+  (`transaction-receipt-poller.ts:284-300`) and every later poll looks up the
+  replacement hash only. The row stays `broadcast` and charged forever.
+  Replayed by `racedPoll`; witness `racedPollStuckGapTest`.
+
+Design findings 1 and 2 (charge on a pre-send checkpoint, cancel vs claim) are
+conservative at `5da98315`: the only pre-send release after a checkpoint is
+none at all (the local path never releases after `checkpoint` succeeds,
+`local-evm-broadcast.ts:59-75`), so a refused RPC stays `outcome_unknown` and
+is charged. That is what the locked decision asks for, and `inv` holds on it.
+
+### Replay boundary
+
+- Real code: accounting effects (stage, complete, fault hook), the Redis
+  `recordVaultSpend` -> `recordSpend` Lua path and aggregation writer through
+  the real Upstash adapter, `executeLocalEvmBroadcast`, the receipt poller,
+  and the `/replace` and `/lifecycle` handlers via `vaultRoutes`.
+- Fakes: Redis is an in-process Upstash REST fake behind `fetch` that
+  implements ping and the two idempotent Lua scripts (the marker is honored;
+  bucket increments are counted). The price oracle fetch is unavailable, so
+  valuation takes the conservative native floor. The receipt client and RPC
+  are stubs driven by the ghost chain.
+- Not run end to end: the `/sign`, `/actions/transfer`, `/approve` and intent
+  handlers (key decryption, policy, sponsorship, approval queue). Their row
+  writes are reproduced in the adapter with the cited columns and the real
+  payload builder. External custody (`vault.ts:2369`) and Solana are out of
+  scope. Intents still call fire-and-forget `recordVaultSpend` without an
+  event id (`intents.ts:662`, `:800`); not modeled, see Q9.
+- Corpus: 30 `step` + 30 `raceStep` traces, 20 steps, seed `0x5157`; 17
+  required outcomes, including `poll_cas_lost`.
+
+Mutants (all killed with `REPLAY_MUTANT=1`):
+
+| Mutant | Seam | Killed by |
+|---|---|---|
+| `spend_replay_double_charge` | Replay re-derives the event key instead of the persisted `vault:<txId>` | `redisCharges` parity |
+| `spend_release_on_ambiguous` | Poller fails an `outcome_unknown` row with no receipt | `status` parity |
+| `spend_ack_as_final` | Accepted RPC writes `confirmed` | `status` parity |
+| `spend_skip_cas` | Receipt finalize drops its status/hash CAS | `status` parity on `racedPoll` |
+
+### What the #967 implementation must do
+
+- Introduce the versioned attempt record and route every writer (route
+  terminal writes, `recordSignedTransaction`, poller, replay, /lifecycle,
+  /replace) through T1-T6 with an expected version. This closes S1, S4, S5.
+- Mint the charge identity at T2 only, for every producer, so a promotion or
+  replacement can never create a broadcast row without it (S2).
+- Remove the evidence-free relabels from `/lifecycle`, or make them operator
+  reconciliation records that never free capacity or finalize (S3). Escalation
+  of aged ambiguous rows goes to an operator queue and is not cancellation.
+- Make T6 append to the lineage and let T5 match any lineage hash, so a mined
+  predecessor still reconciles (S6).
+- Move each transition from `spend_recovery_planned.qnt` into the live model
+  and replay in the same PR; keep the current `inv` properties at least as
+  strong; update `covered_files` and `last_checked_sha`.
+
+### Open questions for #967 (design section 6, sharpened by the model)
+
+- Q1 / Q7: aged `dispatch_committed` without evidence. The planned model holds
+  capacity and escalates; it does not define who may release and on what proof.
+- Q2: on a revert the model keeps the conservative charge. Which sponsor, audit
+  and webhook events are owed on revert, and under which key?
+- Q3: legacy rows without an envelope are never charged by the worker today.
+  The read-only legacy adapter must surface them, not guess.
+- Q5: external custody `onPreparedBroadcast` checkpoints before the provider
+  hands off; which providers can prove no send after a rejected callback?
+- Q8: the planned T4 accepts an ACK for a successor hash while already
+  acknowledged. Confirm whether a successor ACK should move the phase or only
+  record evidence.
+- Q9: intent transfer and send-calls still debit Redis fire-and-forget with no
+  event id (`intents.ts:662`, `:800`), outside the durable envelope. Bring
+  them under T2 or document why they stay out of #967.
