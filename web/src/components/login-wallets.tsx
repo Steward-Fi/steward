@@ -9,6 +9,7 @@ type WalletLoginComponent = React.ComponentType<{
   classes?: Record<string, string>;
   onSuccess?: (result: unknown, kind: "evm" | "solana") => void;
   onError?: (error: Error, kind: "evm" | "solana") => void;
+  onPanelLoadError?: (error: Error, kind: "evm" | "solana") => void;
   evmSignLabel?: (walletName: string | undefined) => string;
   solanaSignLabel?: (walletName: string | undefined) => string;
 }>;
@@ -62,14 +63,6 @@ export async function resolveWalletRuntime(
   }
 }
 
-function isMfaRequired(result: unknown): boolean {
-  return (
-    typeof result === "object" &&
-    result !== null &&
-    (result as { mfaRequired?: unknown }).mfaRequired === true
-  );
-}
-
 // Match the wallet panel styling `<StewardLogin showWallets>` used inline.
 const WALLET_CLASSES = {
   column: "stwd-login__wallet-col",
@@ -95,20 +88,20 @@ const WALLET_CLASSES = {
  * fully resolved within the deadline. Import failure, config failure, and
  * timeout all settle to `failed`, which is final: a module that finishes
  * loading after the deadline is ignored, so no panel can ever render outside
- * its providers.
+ * its providers. A panel chunk that fails after the runtime resolved also
+ * settles the slot to `failed`.
  *
  * The runtime is imported in an effect, never during prerender, and only
  * when provider discovery reports SIWE or SIWS.
  */
 export function LoginWallets({
-  onMfaRequired,
+  onResult,
   onError,
   loadRuntime = resolveWalletRuntime,
 }: {
-  /** Called when a wallet exchange needs a second factor. A completed
-   *  exchange writes the session into the auth context instead, and the
-   *  login form's authenticated-state effect performs the redirect once. */
-  onMfaRequired?: () => void;
+  /** Receives every wallet exchange result, including MFA challenges, so the
+   *  page handles wallet sign-in exactly like the form's own results. */
+  onResult?: (result: unknown) => void;
   onError?: (error: Error) => void;
   loadRuntime?: () => Promise<WalletRuntimeState>;
 }) {
@@ -159,10 +152,14 @@ export function LoginWallets({
             chains={chains}
             className="stwd-login__wallets"
             classes={WALLET_CLASSES}
-            onSuccess={(result) => {
-              if (isMfaRequired(result)) onMfaRequired?.();
-            }}
+            onSuccess={(result) => onResult?.(result)}
             onError={(error) => onError?.(error)}
+            onPanelLoadError={() => {
+              // A panel chunk failing after the runtime resolved is terminal
+              // too: remove the whole slot rather than half of it.
+              console.error("Wallet panel unavailable; wallet sign-in is disabled");
+              setWalletRuntime({ status: "failed" });
+            }}
             evmSignLabel={(name) => (name ? `sign in with ${name}` : "sign in with EVM wallet")}
             solanaSignLabel={(name) =>
               name ? `sign in with ${name}` : "sign in with solana wallet"
