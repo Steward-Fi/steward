@@ -157,17 +157,51 @@ describe("check-formal-vacuity --pr-range", () => {
 });
 
 describe("check-formal-vacuity --suggest-remap", () => {
-  it("reports the last first-parent commit that changed a covered file, without editing", () => {
+  it("reports the last first-parent commit that changed a covered file, without editing", async () => {
     const r = seeded();
     const last = r.commit({ "src/b.ts": "b2\n" }, "last covered change");
     r.commit({ "README.md": "later\n" }, "unrelated");
-    const before = Bun.file(join(r.root, DF)).text();
+    const before = await Bun.file(join(r.root, DF)).text();
     const res = suggestRemap(r.root, "gamma.dfy");
     expect(res.exitCode).toBe(0);
     expect(res.out.join("\n")).toContain("0000000 is not a commit in this repository");
     expect(res.out.join("\n")).toContain(`candidate ${last}`);
     expect(res.out.join("\n")).toContain("report only, nothing was edited");
-    return before.then(async (b) => expect(await Bun.file(join(r.root, DF)).text()).toBe(b));
+    expect(await Bun.file(join(r.root, DF)).text()).toBe(before);
+  });
+
+  it("refuses a shallow clone instead of naming the boundary commit; full history is the control", () => {
+    const r = seeded();
+    const last = r.commit({ "src/b.ts": "b2\n" }, "last covered change");
+    r.commit({ "README.md": "tip\n" }, "unrelated tip");
+    const full = suggestRemap(r.root, "gamma");
+    expect(full.exitCode).toBe(0);
+    expect(full.out.join("\n")).toContain(`candidate ${last}`);
+
+    const clone = mkdtempSync(join(tmpdir(), "formal-drift-shallow-"));
+    dirs.push(clone);
+    for (const depth of ["1", "2"]) {
+      rmSync(clone, { recursive: true, force: true });
+      r.git("clone", "-q", "--depth", depth, `file://${r.root}`, clone);
+      const res = suggestRemap(clone, "gamma");
+      expect(res.exitCode).toBe(2);
+      expect(res.out).toEqual([]);
+      expect(res.err.join("\n")).toContain(
+        "history too shallow to suggest a remap; fetch full history",
+      );
+      const pr = checkPrRange(clone, "HEAD~0..HEAD");
+      expect(pr.exitCode).toBe(2);
+      expect(pr.err.join("\n")).toContain("shallow");
+    }
+  });
+
+  it("refuses a parentless candidate even without a shallow marker", () => {
+    const r = repo();
+    r.commit({ "src/a.ts": "a\n", [QA]: spec(["src/a.ts"], "0000000") }, "root");
+    r.commit({ "README.md": "x\n" }, "tip");
+    const res = suggestRemap(r.root, "alpha");
+    expect(res.exitCode).toBe(2);
+    expect(res.err.join("\n")).toContain("history too shallow");
   });
 
   it("refuses an unknown spec", () => {

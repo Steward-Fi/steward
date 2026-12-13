@@ -388,7 +388,11 @@ export interface ModeResult {
 }
 
 function gitBytes(root: string, args: readonly string[]): Uint8Array | null {
-  const res = Bun.spawnSync(["git", ...args], { cwd: root, stdout: "pipe", stderr: "pipe" });
+  const res = Bun.spawnSync(["git", ...args], {
+    cwd: root,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   return res.exitCode === 0 ? res.stdout : null;
 }
 
@@ -430,6 +434,17 @@ function specsAt(root: string, commit: string): string[] | null {
   );
 }
 
+const SHALLOW =
+  "history too shallow to suggest a remap; fetch full history (git fetch --unshallow) and rerun";
+
+/** False for shallow or grafted repositories, where parent links are truncated or rewritten. */
+export function historyComplete(root: string): boolean {
+  const shallow = git(root, ["rev-parse", "--is-shallow-repository"]);
+  if (!shallow.ok || shallow.out.trim() !== "false") return false;
+  const grafts = git(root, ["rev-parse", "--git-path", "info/grafts"]);
+  return grafts.ok && !existsSync(resolve(root, grafts.out.trim()));
+}
+
 /**
  * Pre-merge drift guard. For `<base>..<head>` (diffed from their merge base,
  * like the PR view), every spec in the head tree whose covered file changed
@@ -446,12 +461,18 @@ export function checkPrRange(root: string, range: string): ModeResult {
     return fail(`expected <base>..<head>, got '${range}'`);
   }
   const [baseRev = "", headRev = ""] = parts;
+  // Truncated history can hide the true merge base, and a wrong base can hide a change.
+  if (!historyComplete(root)) {
+    return fail("history is shallow or grafted; fetch full history (git fetch --unshallow)");
+  }
   const base = resolveCommit(root, baseRev);
   if (base === null) return fail(`base '${baseRev}' does not resolve to a commit`);
   const head = resolveCommit(root, headRev);
   if (head === null) return fail(`head '${headRev}' does not resolve to a commit`);
-  const mergeBase = git(root, ["merge-base", base, head]).out.trim();
-  if (!/^[0-9a-f]{40}$/.test(mergeBase)) return fail(`no merge base for ${base}..${head}`);
+  const mb = git(root, ["merge-base", base, head]);
+  const mergeBase = mb.out.trim();
+  if (!mb.ok || !/^[0-9a-f]{40}$/.test(mergeBase))
+    return fail(`no merge base for ${base}..${head}`);
 
   // --no-renames reports both sides of a rename, so moving a covered file counts as changing it.
   const diff = gitBytes(root, ["diff", "--name-only", "--no-renames", "-z", mergeBase, head]);
@@ -497,6 +518,9 @@ export function suggestRemap(root: string, specArg: string): ModeResult {
     out: [],
     err: [`suggest-remap: ${msg}`],
   });
+  // A shallow boundary looks like a root commit, so first-parent history would
+  // attribute every covered file to it. Refuse rather than guess.
+  if (!historyComplete(root)) return fail(SHALLOW);
   const head = resolveCommit(root, "HEAD");
   if (head === null) return fail("HEAD does not resolve to a commit");
   const specs = specsAt(root, head) ?? [];
@@ -521,7 +545,7 @@ export function suggestRemap(root: string, specArg: string): ModeResult {
   if (headBlobs === null || lsCount !== header.coveredFiles.length) {
     return fail(`not every covered file of ${spec} exists at HEAD`);
   }
-  const last = git(root, [
+  const walk = git(root, [
     "rev-list",
     "--first-parent",
     "-n",
@@ -529,8 +553,15 @@ export function suggestRemap(root: string, specArg: string): ModeResult {
     head,
     "--",
     ...header.coveredFiles,
-  ]).out.trim();
-  if (!/^[0-9a-f]{40}$/.test(last) || blobs(last) !== headBlobs) {
+  ]);
+  const last = walk.out.trim();
+  if (!walk.ok || !/^[0-9a-f]{40}$/.test(last)) {
+    return fail(`git rev-list over the covered files of ${spec} failed`);
+  }
+  // A parentless candidate cannot be told apart from a graft or truncated root.
+  const parents = git(root, ["rev-list", "--parents", "-n", "1", last]);
+  if (!parents.ok || parents.out.trim().split(/\s+/).length < 2) return fail(SHALLOW);
+  if (blobs(last) !== headBlobs) {
     return fail(
       `could not find a first-parent commit whose covered blobs equal HEAD's for ${spec}`,
     );
@@ -538,12 +569,19 @@ export function suggestRemap(root: string, specArg: string): ModeResult {
   const pin = header.rawSha ?? "(none)";
   const pinCommit =
     header.lastCheckedSha === null ? null : resolveCommit(root, header.lastCheckedSha);
-  const pinState =
-    pinCommit === null
-      ? "is not a commit in this repository"
-      : git(root, ["merge-base", "--is-ancestor", pinCommit, head]).ok
+  let pinState = "is not a commit in this repository";
+  if (pinCommit !== null) {
+    const anc = Bun.spawnSync(["git", "merge-base", "--is-ancestor", pinCommit, head], {
+      cwd: root,
+      stdout: "ignore",
+      stderr: "ignore",
+    }).exitCode;
+    if (anc !== 0 && anc !== 1) return fail(`git merge-base --is-ancestor failed for ${spec}`);
+    pinState =
+      anc === 0
         ? `resolves to ${pinCommit.slice(0, 8)}, an ancestor of HEAD; no remap is needed`
         : `resolves to ${pinCommit.slice(0, 8)}, which is not an ancestor of HEAD`;
+  }
   const subject = git(root, ["log", "-1", "--format=%s", last]).out.trim();
   return {
     exitCode: 0,
