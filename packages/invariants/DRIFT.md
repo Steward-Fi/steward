@@ -1159,6 +1159,13 @@ with user ID); service principals are out of scope.
   freshness can authorize enrollment of a new device or authenticator
   (`auth.ts:3384-3393,7640-7700,8081-8146,9289-9341`; `tenant-switch.ts:41-60`).
   The new credential proves possession by the enrollee, not the prior owner.
+  **P1 also applies to linked-identity users** with a real email on file:
+  `hasAnyDurableFactor` counts only TOTP, SMS and passkeys (`auth.ts:3372-3382`),
+  not wallet or OAuth proofs. The model projects these accounts to `emailOnly`
+  for enrollment purposes. TOTP enrollment revokes the owner's sessions
+  (`auth.ts:7666-7672`); subsequent SIWE and OAuth logins also face the new
+  TOTP challenge (`auth.ts:6982,11653,3829-3848`), risking lockout. Whether
+  linked identities should count as prior proof is an ADR decision.
   Grant-based first registration on a new/bare identity also lacks independent
   notice (`auth.ts:9359-9403,9455-9472`). This does not imply a grant can
   overwrite an existing factor. An optional tenant webhook is insufficient.
