@@ -828,6 +828,28 @@ describe("login wallet sign-in", () => {
       expect(pending).toHaveLength(2);
     });
 
+    test.each([
+      "Too many requests. Please try again later.",
+      "Rate limited",
+    ])("a temporary 429 keeps the same challenge retryable: %s", async (message) => {
+      await startChallenge("mfa-retry");
+      mfaFailure = Object.assign(new Error(message), { status: 429 });
+      const consoleError = console.error;
+      console.error = () => {};
+      try {
+        await click("mfa-submit-123456");
+      } finally {
+        console.error = consoleError;
+      }
+      expect(query("mfa-error")?.textContent).toBe(message);
+      expect(routerPushes).toEqual([]);
+      mfaFailure = null;
+      await click("mfa-submit-123456");
+      expect(mfaCompletions).toEqual(["mfa-retry:123456", "mfa-retry:123456"]);
+      expect(sessions).toEqual(["session-after-mfa-retry"]);
+      expect(routerPushes).toEqual(["/dashboard"]);
+    });
+
     test("an ordinary wrong code does not restart the challenge", async () => {
       await startChallenge("mfa-keep");
       const consoleError = console.error;

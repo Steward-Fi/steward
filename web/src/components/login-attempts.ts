@@ -200,11 +200,9 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
 
 /** Expired, unknown, or attempt-exhausted challenges need a new first factor. */
 export function isTerminalChallengeError(error: Error): boolean {
-  const status = (error as { status?: unknown }).status;
-  return (
-    status === 429 ||
-    /invalid or expired mfa challenge|start a new mfa challenge|no longer active/i.test(
-      error.message,
-    )
-  );
+  // MFA completion exposes only status and message, not an exhaustion code.
+  // The API also returns 429 before even looking up the challenge.
+  if (error.message === "Too many invalid codes. Start a new MFA challenge.") return true;
+  if ((error as { status?: unknown }).status === 429) return false;
+  return /invalid or expired mfa challenge|no longer active/i.test(error.message);
 }
