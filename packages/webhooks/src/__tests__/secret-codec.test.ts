@@ -4,6 +4,8 @@ import {
   decryptWebhookSecret,
   encryptWebhookSecret,
   resolveWebhookSecretAuthority,
+  WebhookSecretAuthenticationError,
+  WebhookSecretFormatError,
 } from "../secret-codec";
 
 /**
@@ -204,5 +206,91 @@ describe("webhook secret-codec dev-key gate (SEC-102)", () => {
     expect(() =>
       withRuntimeEnvironment(authorityB, () => decryptWebhookSecret(encryptedA)),
     ).toThrow();
+  });
+});
+
+describe("webhook secret-codec typed failures", () => {
+  const KEYS = [
+    "NODE_ENV",
+    "STEWARD_WEBHOOK_SECRET_ENCRYPTION_KEY",
+    "STEWARD_WEBHOOK_SECRET_KDF_SALT",
+    "STEWARD_MASTER_PASSWORD",
+    "STEWARD_KDF_SALT",
+  ] as const;
+  let saved: Record<string, string | undefined>;
+  beforeEach(() => {
+    saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
+    for (const key of KEYS) delete process.env[key];
+    process.env.NODE_ENV = "test";
+    process.env.STEWARD_WEBHOOK_SECRET_ENCRYPTION_KEY = "codec-typed-failure-key";
+  });
+  afterEach(() => {
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+  const envelope = (fields: Record<string, unknown>) => `stwd_whsec_v1:${JSON.stringify(fields)}`;
+  const parts = (sealed: string) =>
+    JSON.parse(sealed.slice("stwd_whsec_v1:".length)) as Record<string, string>;
+
+  it("round-trips and reports a malformed envelope as a format error", () => {
+    const sealed = encryptWebhookSecret("tenant-secret");
+    expect(decryptWebhookSecret(sealed)).toBe("tenant-secret");
+    const good = parts(sealed);
+    for (const broken of [
+      "stwd_whsec_v1:not-json",
+      "stwd_whsec_v1:[]",
+      "stwd_whsec_v1:null",
+      envelope({ ...good, iv: undefined }),
+      envelope({ ...good, iv: "zz".repeat(16) }),
+      envelope({ ...good, iv: good.iv?.slice(2) }),
+      envelope({ ...good, tag: good.tag?.slice(2) }),
+      envelope({ ...good, salt: 7 }),
+      envelope({ ...good, ciphertext: "abc" }),
+    ]) {
+      expect(() => decryptWebhookSecret(broken)).toThrow(WebhookSecretFormatError);
+    }
+  });
+
+  it("reports a wrong key, a wrong salt and an altered record as authentication errors", () => {
+    const sealed = encryptWebhookSecret("tenant-secret");
+    const good = parts(sealed);
+    const flipped = good.ciphertext?.startsWith("0") ? "1" : "0";
+    expect(() =>
+      decryptWebhookSecret(envelope({ ...good, ciphertext: flipped + good.ciphertext?.slice(1) })),
+    ).toThrow(WebhookSecretAuthenticationError);
+    process.env.STEWARD_WEBHOOK_SECRET_KDF_SALT = "ab".repeat(16);
+    expect(() => decryptWebhookSecret(sealed)).toThrow(WebhookSecretAuthenticationError);
+    delete process.env.STEWARD_WEBHOOK_SECRET_KDF_SALT;
+    process.env.STEWARD_WEBHOOK_SECRET_ENCRYPTION_KEY = "a-different-key";
+    expect(() => decryptWebhookSecret(sealed)).toThrow(WebhookSecretAuthenticationError);
+  });
+
+  it("does not type a deployment fault: a missing key or malformed salt propagates as is", () => {
+    const sealed = encryptWebhookSecret("tenant-secret");
+    process.env.STEWARD_WEBHOOK_SECRET_KDF_SALT = "not-hex";
+    const malformedSalt = (() => {
+      try {
+        decryptWebhookSecret(sealed);
+      } catch (error) {
+        return error;
+      }
+    })();
+    expect(malformedSalt).toBeInstanceOf(Error);
+    expect(malformedSalt).not.toBeInstanceOf(WebhookSecretFormatError);
+    expect(malformedSalt).not.toBeInstanceOf(WebhookSecretAuthenticationError);
+    delete process.env.STEWARD_WEBHOOK_SECRET_KDF_SALT;
+    delete process.env.STEWARD_WEBHOOK_SECRET_ENCRYPTION_KEY;
+    const missingKey = (() => {
+      try {
+        decryptWebhookSecret(sealed);
+      } catch (error) {
+        return error;
+      }
+    })();
+    expect(missingKey).toBeInstanceOf(Error);
+    expect(missingKey).not.toBeInstanceOf(WebhookSecretFormatError);
+    expect(missingKey).not.toBeInstanceOf(WebhookSecretAuthenticationError);
   });
 });
