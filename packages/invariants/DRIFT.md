@@ -1083,3 +1083,38 @@ behaviors, not that production code was mutated:
   dispatch record in an independent unit before handoff while the route
   still runs inside tenantAuth; the B2/B3 slices must name that unit. Or
   (b) move the Redis debit after the PostgreSQL commit with an outbox.
+
+## Auth factor recovery at a311a00e (pre-ADR)
+
+### CURRENT surface map
+
+`auth.ts` and `user.ts` below are in `packages/api/src/routes/`. Assume an
+active member, a tenant allowing these methods, no mandatory SSO and valid,
+unexpired inputs. The email service can read every link and code and withhold
+mail. A usable ordinary user session counts as takeover, not necessarily access
+to MFA-gated operations (for example signing, `user.ts:6122-6124`).
+
+| Flow | Proof, result and notice |
+| --- | --- |
+| Email login | Send at `auth.ts:9689-9776`; link and sign-in code converge at `auth.ts:9921-9936,9980-10005,4572-4610`. The callback redirects with an exchange code or fails on MFA (`auth.ts:9813-9860`); polling is status only (`auth.ts:10009-10049`). The shared issuer stamps enrollment freshness, challenges TOTP first, else SMS, else returns access + refresh even with a passkey (`auth.ts:3563,3793-3883`). |
+| Separate email OTP | Send/verify yields a five-minute grant, not a session (`auth.ts:1688-1701,10060-10191`). First WebAuthn registration needs the grant, new or pending bare identity and tenant/RP intent; locked recheck and atomic marker consumption, not an existing-account reset (`auth.ts:1795-1814,9029-9100,9251-9268,9315-9341,9359-9403`). |
+| Enrollment | Session path checks both phases. Fresh MFA or fresh passkey auth suffices; fresh primary login alone suffices only without any TOTP, SMS or passkey (`auth.ts:3372-3393`; `packages/auth/src/tenant-switch.ts:4-60`, own timestamps aged 0 through 5 minutes inclusive). Passkey registration checks the new credential and goes through the shared issuer, without revoking prior sessions or a dedicated add notice (`auth.ts:9147,9289,9315-9341,9421-9472`). TOTP requires the pending secret's code, returns recovery codes; SMS requires new phone OTP. Both revoke sessions and dispatch tenant webhooks, not user mail (`auth.ts:1100-1109,7571-7700,7996-8146`). |
+| Passkey login and step-up | RP-bound assertion then same issuer, including TOTP if enabled (`auth.ts:9483-9519,9582-9633,9663-9678`). Primary login is not an MFA timestamp. With a session, passkey assertion, TOTP, unused recovery code or configured SMS proof can mint a new recent-MFA pair (`auth.ts:3746-3791,7830-7892,8279-8325,8328-8540`). Email is not step-up. |
+| Recovery | Five-minute TOTP login challenge + TOTP or a single-use offline recovery code mints recent MFA, not factor removal (`auth.ts:3563,7715-7827`). Regeneration requires session + stored TOTP and sends a recovery setup webhook (`auth.ts:7906-7971`). No email-only reset or delay path. Wallet restore is separate (`user.ts:5106-5108`). |
+| Removal | Session + current TOTP or SMS management OTP disables that factor, revokes sessions and emits a tenant webhook (`auth.ts:8542-8692`). Passkey unlink needs recent MFA (five minutes) and another login method; emits an unlink webhook (`user.ts:1134-1139,3809-3855,3900-3947,3987`). No guaranteed independent owner notice or user email on these changes. |
+| Session use | Bearer verification (`auth.ts:7196-7210`), logout and refresh rotation (`auth.ts:8695-8750,8786-8870`) are distinct from new factor proof. Tenant webhooks depend on configuration and can fail (`packages/api/src/services/webhook-dispatch.ts:27-79,283-306`); neither they nor audit records imply owner delivery. |
+
+### CURRENT findings under the delivery-provider threat model
+
+- **P1 F1: email still grants a session on a passkey-only account.**
+  `auth.ts:4599-4609,3829-3883` has no passkey challenge on this path.
+  Also, adding a first passkey does not retire an already issued email
+  session (`auth.ts:9421-9472,7196-7210`). TOTP/SMS challenge paths and
+  privileged step-up are not exempt.
+- **P1 F2: silent first factor.** With no durable factor, email sign-in
+  freshness can authorize enrollment of a new device or authenticator
+  (`auth.ts:3384-3393,7640-7700,8081-8146,9289-9341`; `tenant-switch.ts:41-60`).
+  The new credential proves possession by the enrollee, not the prior owner.
+  Grant-based first registration on a new/bare identity also lacks independent
+  notice (`auth.ts:9359-9403,9455-9472`). This does not imply a grant can
+  overwrite an existing factor. An optional tenant webhook is insufficient.
