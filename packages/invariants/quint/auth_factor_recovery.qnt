@@ -306,6 +306,19 @@ module auth_factor_recovery {
     .then(passkeyLogin("user")).then(expire)
     .then(record("user", "addTotp", acct.with("totp", true).with("sessions", emptySessions), "webhook"))
     .expect(not(noSilentFactorAdd) and not(inv) and not(invCurrentCode) and noEmailOnlyTakeover)
+  // Reach a second login challenge with the only offline code already spent.
+  // Check both the real admission guard and the oracle on a forced mint.
+  action secondRecovery = withTotp
+    .then(send("login")).then(emailLogin("user", true)).then(beginRecovery("user"))
+    .then(complete("user", true)).then(expire)
+    .then(send("login")).then(emailLogin("user", true)).then(beginRecovery("user"))
+  run spentLoginGuardRejectTest = secondRecovery
+    .expect(inv and invCurrentCode and not(acct.unusedCode) and acct.recovering == "user")
+    .then(complete("user", true).fail())
+  run spentLoginCodeRejectTest = secondRecovery
+    .expect(inv and not(acct.unusedCode) and acct.challenge == "user")
+    .then(record("user", "recover", issue(acct.with("challenge", "").with("recovering", ""), "user", "recover"), "none"))
+    .expect(not(sessionsOnlyViaModeledPaths) and not(inv) and not(invCurrentCode))
   run spentCodeRejectTest = withTotp
     .then(send("login")).then(emailLogin("user", false)).then(beginRecovery("user")).then(complete("user", true))
     .then(expire).then(record("user", "stepCode", issue(acct, "user", "stepCode"), "none"))
