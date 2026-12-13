@@ -550,6 +550,7 @@ describe("outcome_unknown receipt reconciliation", () => {
         expect(payload.recoveryEffectsToken).toBeUndefined();
         expect(payload.lifecyclePolling).toMatchObject({
           receiptStatus: outcome,
+          receiptHash: HASH,
           blockNumber: "100",
         });
         const [event] = await getDb()
@@ -795,6 +796,35 @@ describe("outcome_unknown receipt reconciliation", () => {
           event.action === "transaction.still_pending" &&
           (event.metadata as { reason?: string }).reason === "unclassified_receipt",
       );
+    }
+
+    for (const [label, binding] of [
+      ["legacy", undefined],
+      ["other hash", `0x${"cd".repeat(32)}`],
+      ["same hash", HASH],
+    ] as const) {
+      it(`does not manufacture or erase a verified binding on a malformed receipt: ${label}`, async () => {
+        const id = `binding-${label}`;
+        await seedProtectedUnknown(id, { status: "broadcast" });
+        const prior = { receiptStatus: "success", blockNumber: "100", receiptHash: binding };
+        await getDb()
+          .update(transactions)
+          .set({
+            actionPayload: sql`jsonb_set(${transactions.actionPayload}, '{lifecyclePolling}', ${JSON.stringify(prior)}::jsonb)`,
+          })
+          .where(eq(transactions.id, id));
+        await pollBroadcastTransactionReceipts({
+          clientFactory: unclassifiedClient,
+          malformedEscalateAfterCount: 1,
+        });
+        expect(await polling(id)).toMatchObject({
+          receiptHash: HASH,
+          receiptStatus: binding === HASH ? "success" : null,
+          blockNumber: binding === HASH ? "100" : null,
+        });
+        expect((await escalations(id))[0]?.metadata).toMatchObject({ receiptHash: HASH });
+        expect(await reservationState(id)).toEqual({ status: "broadcast", reservation: "held" });
+      });
     }
 
     it("escalates once at the count threshold, then rate-limits per window, never settling", async () => {
@@ -1077,6 +1107,7 @@ describe("outcome_unknown receipt reconciliation", () => {
       expect(row?.nextRetryAt?.getTime()).toBeLessThanOrEqual(Date.now());
       expect((row?.payload as { data?: Record<string, unknown> }).data).toMatchObject({
         transaction_id: id,
+        receiptHash: HASH,
         status: "confirmed",
       });
 
@@ -1153,7 +1184,11 @@ describe("outcome_unknown receipt reconciliation", () => {
       const rows = await deliveries();
       expect(rows).toHaveLength(1);
       const data = (rows[0]?.payload as { data: Record<string, unknown> }).data;
-      expect(data).toMatchObject({ transaction_id: id, reason: "unclassified_receipt" });
+      expect(data).toMatchObject({
+        transaction_id: id,
+        receiptHash: HASH,
+        reason: "unclassified_receipt",
+      });
       expect(data).not.toHaveProperty("transaction_request");
     });
   });

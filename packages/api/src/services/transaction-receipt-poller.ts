@@ -629,20 +629,27 @@ async function noteUnclassifiedReceipt(
       !Number.isFinite(parsedLast) ||
       now.getTime() - parsedLast >= options.malformedEscalationIntervalMs;
     const escalate = persistent && windowOpen;
-    await tx
+    // Bind the observation to the exact hash, but never attach a legacy
+    // success/block pair to a new hash. Only a previously classified receipt
+    // for this same hash can still prove a recorded outcome after this alert.
+    const [observed] = await tx
       .update(transactions)
       .set({
         actionPayload: mergeLivePollingMetadata({
           lastCheckedAt: latestIso(polling.lastCheckedAt, now),
+          receiptHash: row.txHash,
+          ...(polling.receiptHash === row.txHash ? {} : { receiptStatus: null, blockNumber: null }),
           malformedReceiptCount: count,
           malformedReceiptFirstSeenAt: firstSeen.toISOString(),
           malformedReceiptLastSeenAt: now.toISOString(),
           ...(escalate ? { malformedReceiptEscalatedAt: now.toISOString() } : {}),
         }),
       })
-      .where(exactRowGuard(row));
-    if (!escalate) return null;
+      .where(exactRowGuard(row))
+      .returning({ id: transactions.id });
+    if (!observed || !escalate) return null;
     const evidence = {
+      receiptHash: row.txHash,
       reason: "unclassified_receipt",
       malformed_receipt_count: count,
       malformed_receipt_first_seen_at: firstSeen.toISOString(),
@@ -708,6 +715,7 @@ async function finalizeReceipt(
     const terminal = [
       lifecycleNotification({ ...row, actionPayload: transitioned.actionPayload }, eventType, key, {
         status: nextStatus,
+        extra: { receiptHash: row.txHash },
         blockNumber,
         confirmations,
       }),
@@ -730,7 +738,7 @@ async function finalizeReceipt(
           eventType === "transaction.confirmed"
             ? "user_operation.completed"
             : "user_operation.failed",
-        data: userOperationPayload,
+        data: { ...userOperationPayload, receiptHash: row.txHash },
         idempotencyKey: key,
       });
     }
@@ -795,7 +803,11 @@ async function reconcileOutcomeUnknownAsBroadcast(
       reconciled,
       "transaction.broadcasted",
       `tx-poller:${row.id}:outcome_unknown:broadcast`,
-      { status: "broadcast", transactionRequest: transactionRequestPayload(reconciled) },
+      {
+        status: "broadcast",
+        transactionRequest: transactionRequestPayload(reconciled),
+        extra: { receiptHash: row.txHash },
+      },
     );
     await persistLifecycleIntents(options, tx, [notification]);
     await appendRequiredAudit(
