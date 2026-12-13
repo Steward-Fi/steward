@@ -476,6 +476,8 @@ made in the same PR, not that the claim is true. The full audit
 (`bun scripts/check-formal-vacuity.ts`) is unchanged, but it is not a universal
 backstop either: it exempts a covered change in any commit that also touches the
 spec, including a squash merge. Reviewers still check the pin and the note.
+A `drift_reviewed:` header comment records why a covered change falls outside
+the modeled behavior without moving or recertifying `last_checked_sha`.
 
 **Remap helper.** A squash or rebase can leave a pin pointing at a commit that
 no longer exists (`last-checked-sha-unknown`). Do not pick a new SHA by hand and
@@ -1417,9 +1419,10 @@ adding a renewal held behind a row lock past its lease.
 
 ## S3 failed-relabel guard on b182a534 (no re-pin)
 
-`packages/api/src/routes/vault.ts:7071-7083,7095-7107` shares the failure
-predicate and moves hash parsing up from old line 7142. After claim ownership
-and signed-origin checks, generic failures now reject confirmed rows and
+`packages/api/src/routes/vault.ts:7058-7079,7091-7104` uses the locked row for
+lifecycle preflight, shares the failure predicate and moves hash parsing up
+from old line 7142. After claim ownership and signed-origin checks, generic
+failures now reject confirmed rows and
 conflicting hashes before accounting. `onchain_protected_signer` models only
 pending generic writes and refusal after consumption, not ordinary settlement;
 its quorum, claim and permit transitions are unchanged. No policy evaluation,

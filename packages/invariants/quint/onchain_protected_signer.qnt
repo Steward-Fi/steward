@@ -1,7 +1,7 @@
 // covered_files: packages/vault/src/governed-vault.ts, packages/vault/src/protected-signer.ts, packages/vault/src/protected-claim-core.ts, packages/vault/src/protected-claim.ts, packages/vault/src/protected-admission.ts, packages/vault/src/vault.ts, packages/api/src/routes/vault.ts, packages/api/src/services/unclaimed-proposal.ts, packages/api/src/services/protected-claim-owned.ts, packages/api/src/services/execution-authorization.ts, packages/db/src/committed-unit.ts
 // last_checked_sha: b182a534
 // drift_reviewed: s3b routes/vault.ts typed WebhookConfigBusyError import + Solana busy return; EVM quorum/claim/permit/consume/policy-eval unchanged (slice 3b review)
-// drift_reviewed: lifecycle failed-relabel source and hash guards; no change to EVM quorum/claim/permit/consume/policy-eval
+// drift_reviewed: locked-row lifecycle failed-relabel source and hash guards; no change to EVM quorum/claim/permit/consume/policy-eval
 // Decision, one-shot handoff and outcome guards replay against production seams.
 // This pin does not certify the PostgreSQL schedules or provider behavior.
 // One fixed (tenant, agent, queue, linked primary EVM tx). Transitions linearize

@@ -470,13 +470,13 @@ function errorResponse(): JsonSchema {
  * consumed protected proposal. Other 409 conflicts on the same operation
  * (stale state, hash mismatch) omit `code`.
  */
-function protectedClaimOwnedErrorResponse(): JsonSchema {
+function protectedClaimOwnedErrorResponse(error: JsonSchema = stringSchema): JsonSchema {
   return {
     type: "object",
     required: ["ok", "error"],
     properties: {
       ok: { type: "boolean", const: false },
-      error: stringSchema,
+      error,
       code: {
         type: "string",
         enum: ["PROTECTED_CLAIM_OWNED"],
@@ -7527,7 +7527,7 @@ export function getOpenApiSpec() {
           tags: ["Vault"],
           summary: "Record a generic transaction lifecycle event",
           description:
-            "Requires an owner/admin browser session with recent MFA. Records an externally observed lifecycle event for an ordinary vault transaction. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing (no state change, audit, or webhook).",
+            "Requires an owner/admin browser session with recent MFA. Records an externally observed lifecycle event for an ordinary vault transaction. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing (no state change, audit, or webhook). For transaction.failed, transaction.provider_error, and transaction.execution_reverted, a confirmed transaction returns 409 (Confirmed transactions cannot be relabeled as failed), as does a supplied txHash that conflicts with the stored hash (txHash does not match transaction).",
           security: [{ bearerAuth: [] }],
           requestBody: jsonRequestBody({
             type: "object",
@@ -7563,7 +7563,15 @@ export function getOpenApiSpec() {
           responses: {
             "200": jsonResponse(apiResponse({ type: "object", additionalProperties: true })),
             ...errorResponses(),
-            "409": jsonResponse(protectedClaimOwnedErrorResponse()),
+            "409": jsonResponse(
+              protectedClaimOwnedErrorResponse({
+                ...stringSchema,
+                examples: [
+                  "Confirmed transactions cannot be relabeled as failed",
+                  "txHash does not match transaction",
+                ],
+              }),
+            ),
           },
         },
       },

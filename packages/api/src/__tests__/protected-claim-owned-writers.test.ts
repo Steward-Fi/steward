@@ -143,6 +143,14 @@ async function read(id: string) {
   return row;
 }
 
+async function tenantAuditIds() {
+  return getDb()
+    .select({ id: auditEvents.id })
+    .from(auditEvents)
+    .where(eq(auditEvents.tenantId, TENANT_ID))
+    .orderBy(auditEvents.id);
+}
+
 function post(path: string, body: unknown) {
   return app.request(path, {
     method: "POST",
@@ -318,6 +326,7 @@ describe("a consumed protected proposal has one family of writers", () => {
     ).toBe(true);
     await pollSuccess(64);
     const before = await read(id);
+    const audits = await tenantAuditIds();
     expect(before).toMatchObject({
       status: "confirmed",
       txHash: HASH_A,
@@ -342,6 +351,7 @@ describe("a consumed protected proposal has one family of writers", () => {
         error: "Confirmed transactions cannot be relabeled as failed",
       });
       expect(await read(id)).toEqual(before);
+      expect(await tenantAuditIds()).toEqual(audits);
       expect(await context.getTransactionStats(AGENT_ID, 1)).toEqual(stats);
       if (accounting) expect(await readAgentAccounting(AGENT_ID, id)).toEqual(accounting);
     }
@@ -350,13 +360,16 @@ describe("a consumed protected proposal has one family of writers", () => {
   it("rejects failure of a confirmed row without receipt metadata before accounting", async () => {
     const id = await seed("confirmed", { claimed: false });
     const before = await read(id);
+    const audits = await tenantAuditIds();
     expect((await lifecycle(id, { type: "transaction.failed", txHash: HASH_A })).status).toBe(409);
     expect(await read(id)).toEqual(before);
+    expect(await tenantAuditIds()).toEqual(audits);
   });
 
   it("rejects a mismatched failure hash before accounting but accepts the broadcast hash", async () => {
     const id = await seed("broadcast", { claimed: false });
     const before = await read(id);
+    const audits = await tenantAuditIds();
     const response = await lifecycle(id, { type: "transaction.provider_error", txHash: HASH_B });
     expect(response.status).toBe(409);
     expect(await response.json()).toEqual({
@@ -364,6 +377,7 @@ describe("a consumed protected proposal has one family of writers", () => {
       error: "txHash does not match transaction",
     });
     expect(await read(id)).toEqual(before);
+    expect(await tenantAuditIds()).toEqual(audits);
     expect((await lifecycle(id, { type: "transaction.failed", txHash: HASH_A })).status).toBe(200);
     expect(await read(id)).toMatchObject({
       status: "failed",

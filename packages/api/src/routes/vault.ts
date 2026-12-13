@@ -7059,17 +7059,13 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     );
   }
 
-  const [row] = await db
-    .select()
-    .from(transactions)
-    .where(and(eq(transactions.id, txId), eq(transactions.agentId, agentId)));
-  if (!row) return c.json<ApiResponse>({ ok: false, error: "Transaction not found" }, 404);
   // Take the linked row before any preflight effect or audit append, in the
   // canonical order (row, then audit chain). Inside a request transaction the
   // lock is held to the end; the write unit below re-checks under its own
   // lock for runtimes where this statement is its own transaction.
-  if ((await lockRowForNonClaimWrite(db, agentId, txId)).claimOwned)
-    return protectedClaimOwnedResponse(c);
+  const { row, claimOwned } = await lockRowForNonClaimWrite(db, agentId, txId);
+  if (!row) return c.json<ApiResponse>({ ok: false, error: "Transaction not found" }, 404);
+  if (claimOwned) return protectedClaimOwnedResponse(c);
   const lifecycleMetadata = readSolanaRecoveryMetadata(row.actionPayload);
 
   const isFailure =
@@ -7097,7 +7093,8 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
   }
 
   const txHash = typeof body.txHash === "string" && body.txHash.trim() ? body.txHash.trim() : null;
-  // A generic failure is neither a reversal of settlement nor a replacement.
+  // Spend recovery design #701: T5 makes settlement terminal and T6 reserves
+  // hash changes for replacements. A generic failure authorizes neither.
   // Refuse it before attempting any pending accounting effects.
   if (isFailure && row.status === "confirmed") {
     return c.json<ApiResponse>(
