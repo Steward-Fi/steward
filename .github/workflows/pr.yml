@@ -84,6 +84,20 @@ jobs:
           bun test scripts/__tests__/check-public-package-metadata.test.ts
           bun scripts/check-public-package-metadata.ts "$BASE_SHA" "$HEAD_SHA"
 
+      - name: Check formal spec drift in this PR
+        # Pre-merge form of the formal-vacuity drift check: a PR that changes a
+        # spec's covered_files must touch that spec (re-verify and bump
+        # last_checked_sha, or remodel). BASE_SHA is the immutable event base;
+        # MERGE_SHA is the checked-out pull_request merge commit (fetch-depth: 0
+        # above), so the diff is exactly what would land. An empty or unknown
+        # SHA exits non-zero: the guard fails closed and never skips.
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          bun scripts/check-formal-vacuity.ts --pr-range "${BASE_SHA}..${MERGE_SHA}"
+
       - name: Check PR title
         # PR title is attacker-controlled. Pass it through env (never inline into
         # the script) so a title like `$(cmd)` or `"; cmd; "` can't execute on the
