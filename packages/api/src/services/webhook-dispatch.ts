@@ -4,9 +4,9 @@ import {
   currentTenantTransactionScope,
   deferUntilTenantTransactionsEnd,
   eq,
-  gt,
   inArray,
   isNotNull,
+  sql,
   waitUntilRequestDatabaseTask,
   webhookConfigs,
   webhookDeliveries,
@@ -36,6 +36,8 @@ import { redactWebhookSecrets } from "./webhook-redaction";
 import { validateWebhookUrlResolved } from "./webhook-url";
 
 const INLINE_DELIVERY_VISIBILITY_TIMEOUT_MS = 5 * 60 * 1000;
+/** Least lease left on a renewed claim before a deferred send may start. */
+const RENEWAL_MARGIN_MS = 30 * 1000;
 
 export { redactWebhookSecrets } from "./webhook-redaction";
 
@@ -788,32 +790,53 @@ async function recordConfiguredDelivery(
    * token; one that terminalized it has left `processing`; a deleted config
    * has detached it. In each case no row matches and the sender must not
    * start the external effect.
+   *
+   * Time is read only after the row lock is held. The first statement locks
+   * D (it holds nothing else while it waits). The second evaluates expiry and
+   * writes the new deadline from `clock_timestamp()`, which is read at that
+   * statement and not at entry to the unit. A single UPDATE would not do:
+   * after waiting behind a holder that only locked the row, PostgreSQL does
+   * not re-evaluate the WHERE clause, so expiry would be judged at scan time.
+   * Returns the renewed deadline, or null when the claim is not ours.
    */
-  const renewClaim = async (): Promise<boolean> => {
-    const now = new Date();
-    const [renewed] = await unit(() =>
-      db
+  const renewClaim = async (): Promise<Date | null> => {
+    const [renewed] = await unit(async () => {
+      await db
+        .select({ id: webhookDeliveries.id })
+        .from(webhookDeliveries)
+        .where(eq(webhookDeliveries.id, delivery.id))
+        .for("update");
+      return db
         .update(webhookDeliveries)
-        .set({ nextRetryAt: new Date(now.getTime() + visibilityMs) })
+        .set({
+          nextRetryAt: sql`clock_timestamp() + ${visibilityMs} * interval '1 millisecond'`,
+        })
         .where(
           and(
             eq(webhookDeliveries.id, delivery.id),
             eq(webhookDeliveries.claimToken, claimToken),
             eq(webhookDeliveries.status, "processing"),
-            gt(webhookDeliveries.nextRetryAt, now),
+            sql`${webhookDeliveries.nextRetryAt} > clock_timestamp()`,
             isNotNull(webhookDeliveries.webhookConfigId),
           ),
         )
-        .returning({ id: webhookDeliveries.id }),
-    );
-    return renewed !== undefined;
+        .returning({ nextRetryAt: webhookDeliveries.nextRetryAt });
+    });
+    return renewed?.nextRetryAt ?? null;
   };
 
   return {
     deliveryId: delivery.id,
     async send() {
       if (options.renewClaimBeforeSend) {
-        const renewed = await renewClaim();
+        const deadline = await renewClaim();
+        // The retry worker judges expiry against its host clock, so the
+        // renewed lease must still have room on this host's clock after the
+        // unit committed. This assumes host and database clocks agree well
+        // within the margin, as every lease in this queue already does.
+        const renewed =
+          deadline !== null &&
+          deadline.getTime() > Date.now() + Math.min(RENEWAL_MARGIN_MS, visibilityMs / 2);
         await webhookDispatchSeamForTests?.("fan-out-send", {
           tenantId: event.tenantId,
           eventType: event.type,
