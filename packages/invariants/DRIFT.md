@@ -1207,3 +1207,7 @@ linked accounts, policy changes or wallet restore. Live ITF replay and handler
 mutant checks are follow-ups: drive the real delivery, challenge, WebAuthn,
 recovery store and session handlers together. Existing replay gates do not
 exercise this spec.
+
+CI must run `bun scripts/check-formal-vacuity.ts --pr-range "${BASE_SHA}..${MERGE_SHA}"`
+with full history. The full audit alone does not replace this pre-merge check;
+a shallow checkout cannot certify the PR range.
