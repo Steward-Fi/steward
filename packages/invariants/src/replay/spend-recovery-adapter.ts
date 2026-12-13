@@ -1156,6 +1156,14 @@ export async function replaySpendRecovery(
         if (orphans > 0 && asBool(state.vars.chargedNow, "chargedNow")) {
           outcomes.charged_again_after_orphan = (outcomes.charged_again_after_orphan ?? 0) + 1;
         }
+        // Derived coverage: the failure relabel of a row that was confirmed.
+        if (
+          outcome === "operator_failed" &&
+          asStr(asRecord(state.vars.prevRow, "prevRow").status, "prevRow.status") === "confirmed"
+        ) {
+          outcomes.operator_failed_from_confirmed =
+            (outcomes.operator_failed_from_confirmed ?? 0) + 1;
+        }
         await assertParity(sut, redis, trace, state, sendSteps, markerCursor);
         steps += 1;
       }

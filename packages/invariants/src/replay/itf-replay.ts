@@ -200,6 +200,8 @@ const REQUIRED_SPEND_RECOVERY_OUTCOMES = [
   "replaced_signed",
   "operator_failed",
   "operator_confirmed",
+  "operator_failed_from_confirmed",
+  "operator_failed_noop",
   "operator_failed_signed_origin",
   "operator_confirm_rejected",
   "operator_accounting_pending",
