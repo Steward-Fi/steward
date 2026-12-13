@@ -455,9 +455,7 @@ test("the approval queue loads once and exposes per-item decisions", async ({ pa
   expect(approvalRequests).toBe(1);
 });
 
-test("the approval queue remains actionable while optional wallet chunks never settle", async ({
-  page,
-}) => {
+function findWalletChunkPaths(): Set<string> {
   const chunkRoot = join(process.cwd(), ".next", "static", "chunks");
   const walletChunkPaths = new Set<string>();
   const inspectChunks = (directory: string) => {
@@ -479,6 +477,11 @@ test("the approval queue remains actionable while optional wallet chunks never s
     }
   };
   inspectChunks(chunkRoot);
+  return walletChunkPaths;
+}
+
+test("the approval queue never sits under the optional wallet providers", async ({ page }) => {
+  const walletChunkPaths = findWalletChunkPaths();
   expect(walletChunkPaths.size).toBeGreaterThan(0);
 
   let stalledOptionalChunks = 0;
@@ -503,7 +506,53 @@ test("the approval queue remains actionable while optional wallet chunks never s
   });
   await expect(page.getByRole("button", { name: "Approve", exact: true })).toBeEnabled();
   await expect(page.getByRole("button", { name: "Reject", exact: true })).toBeEnabled();
-  expect(stalledOptionalChunks).toBeGreaterThan(0);
+  // Wallet providers are mounted only by the login layout, so a late wallet
+  // runtime can never wrap (and remount) the approval queue.
+  expect(stalledOptionalChunks).toBe(0);
+});
+
+test("login mounts once after a late wallet runtime and keeps typed input", async ({ browser }) => {
+  // The suite seeds a session in every default page; /login needs a
+  // signed-out visitor, so use a fresh context.
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const walletChunkPaths = findWalletChunkPaths();
+  let releaseWalletChunks: () => void = () => {};
+  const walletChunksReleased = new Promise<void>((resolve) => {
+    releaseWalletChunks = resolve;
+  });
+  let delayedWalletChunks = 0;
+  await page.route("**/_next/static/chunks/*.js", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (walletChunkPaths.has(path)) {
+      delayedWalletChunks += 1;
+      await walletChunksReleased;
+    }
+    await route.continue();
+  });
+  // Signed-out visitor: only reachability and provider discovery are needed.
+  await page.route(`${API}/**`, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/health") return route.fulfill({ json: { ok: true, status: "ok" } });
+    if (path === "/auth/providers") {
+      return route.fulfill({ json: { ok: true, email: true, passkey: true, oauth: {} } });
+    }
+    return route.fulfill({ status: 401, json: { ok: false, error: "unauthenticated" } });
+  });
+
+  await page.goto("/login", { waitUntil: "domcontentloaded" });
+  await expect.poll(() => delayedWalletChunks).toBeGreaterThan(0);
+  // The login form is held behind the loading fallback until the wallet
+  // runtime settles, so it is never rendered once and then remounted.
+  await expect(page.getByLabel("email")).toHaveCount(0);
+
+  releaseWalletChunks();
+  const email = page.getByLabel("email");
+  await expect(email).toBeVisible();
+  await email.fill("operator@example.test");
+  await page.waitForTimeout(500);
+  await expect(email).toHaveValue("operator@example.test");
+  await context.close();
 });
 
 test("a later same-session remount refreshes the approval queue", async ({ page }) => {
