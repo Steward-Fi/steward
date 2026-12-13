@@ -1132,7 +1132,8 @@ not delivered by the email provider.
 
 CURRENT `stepCurrentCode` checks `invCurrentCode`: only `f1PasskeyEmailSession`
 relaxes `noEmailOnlyTakeover`, and only `f2SilentBootstrap` relaxes
-`noSilentFactorAdd`. Neither relaxes `noRecoveryDowngrade` or
+`noSilentFactorAdd` and `noHostileEnrollment`. A notice alone cannot authorize
+first enrollment by the email provider. Neither relaxes `noRecoveryDowngrade` or
 `sessionsOnlyViaModeledPaths`. The F1 and F2 witnesses require `inv` to fail;
 `unearnedSessionRejectTest` and `retainedAfterTotpRejectTest` require unrelated
 failures to remain visible even with the respective exemption active.

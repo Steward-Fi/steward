@@ -156,6 +156,8 @@ module auth_factor_recovery {
   // Observe deltas, not flags set by the enrollment or recovery handler.
   val old = prior.sessions.get(who)
   val added = acct.keyCount > prior.keyCount or (acct.totp and not(prior.totp))
+  // Delivery does not imply confirmation: even a notified hostile add fails.
+  val noHostileEnrollment = not(acct.hostile and not(prior.hostile))
   val noSilentFactorAdd = not(added) or strong(old) or notice == "independent"
   val noEmailOnlyTakeover = all {
     not(protectedAccount(prior) and added and who == "mail"),
@@ -196,7 +198,7 @@ module auth_factor_recovery {
     val after = acct.sessions.get(p)
     not(live(after)) or before == after or after == before.with("fresh", false) or (who == p and validMint)
   })
-  val inv = noEmailOnlyTakeover and noSilentFactorAdd and noRecoveryDowngrade and sessionsOnlyViaModeledPaths
+  val inv = noHostileEnrollment and noEmailOnlyTakeover and noSilentFactorAdd and noRecoveryDowngrade and sessionsOnlyViaModeledPaths
 
   // F1: only a plain email session alongside passkeys, never TOTP or a
   // stepped-up token. F2: only first enrollment, not replacement/addition.
@@ -214,6 +216,7 @@ module auth_factor_recovery {
   val invCurrentCode = all {
     noEmailOnlyTakeover or f1PasskeyEmailSession,
     noSilentFactorAdd or f2SilentBootstrap,
+    noHostileEnrollment or f2SilentBootstrap,
     noRecoveryDowngrade, sessionsOnlyViaModeledPaths
   }
 
@@ -277,6 +280,12 @@ module auth_factor_recovery {
     .expect(not(inv) and invCurrentCode and acct.grant == "" and acct.hostile)
 
   // Mutated effects outside both step relations, checked against both oracles.
+  run notifiedHostileBootstrapRejectTest = newIdentity
+    .then(send("otp")).then(redeemGrant("mail")).expect(inv and acct.grant == "mail")
+    .then(record("mail", "bootstrap", keyResponse(acct.with("keyCount", 1).with("bare", false)
+      .with("grant", "").with("hostile", true), "mail"), "independent"))
+    .expect(noSilentFactorAdd and noEmailOnlyTakeover and sessionsOnlyViaModeledPaths and noRecoveryDowngrade
+      and not(noHostileEnrollment) and not(inv) and not(invCurrentCode))
   run takeoverRejectTest = withTotp
     .then(send("login"))
     .then(record("mail", "email", issue(acct.with("delivery", ""), "mail", "email"), "none"))
