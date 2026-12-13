@@ -597,6 +597,14 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     return c.json(envelope.body, envelope.status);
   }
 
+  // T6/T9/T13b loser, shared by every venue route. The journal is
+  // authoritative: replay its terminal envelope or a 409 Retry-After, and
+  // write nothing to idempotency, audit or webhook from the loser's view.
+  async function lostTradeClaimResponse(c: Context<{ Variables: AppVariables }>, id: string) {
+    const stored = await readTradeCheckpointAfterLoss(db, id);
+    return tradeReplayResponse(c, stored as TradeIdempotencyResponse);
+  }
+
   async function completeTradeIdempotencyBestEffort(
     idempotency: Awaited<ReturnType<typeof getIdempotency>>,
     envelope: TradeIdempotencyResponse,
@@ -1147,11 +1155,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
         409,
       );
     }
-    // The journal is authoritative. No idempotency completion on a lost CAS.
-    const lostClaimResponse = async (id: string) => {
-      const stored = await readTradeCheckpointAfterLoss(db, id);
-      return tradeReplayResponse(c, stored as TradeIdempotencyResponse);
-    };
+    const lostClaimResponse = (id: string) => lostTradeClaimResponse(c, id);
     if (existingRecovery?.kind === "existing") {
       let currentClaimToken: string | undefined;
       let recoveryRow = existingRecovery.row;
@@ -2446,53 +2450,54 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     });
 
     if (pendingPolymarketRecovery) {
-      let envelope = tradeRecoveryEnvelope(
+      const envelope = tradeRecoveryEnvelope(
         pendingPolymarketRecovery,
       ) as TradeIdempotencyResponse | null;
+      let order: Record<string, unknown> | null = null;
       if (pendingPolymarketRecovery.venueIdentity) {
         try {
           const evidence = await adapter.getOrder(pendingPolymarketRecovery.venueIdentity);
-          if (evidence && typeof evidence === "object") {
-            const order = evidence as Record<string, unknown>;
-            const reconciledEnvelope: TradeIdempotencyResponse = {
-              status: 200,
-              body: responseData({
-                orderId: pendingPolymarketRecovery.venueIdentity,
-                status: String(order.status ?? "submitted"),
-                filledQty: Number(order.size_matched ?? order.matched_size ?? 0),
-                avgPrice: Number(order.price ?? price),
-                notionalUsd,
-              }),
-            };
-            const reconciled = await checkpointReconciledTradeResult(db, {
-              id: pendingPolymarketRecovery.id,
-              venueResult: order,
-              envelope: reconciledEnvelope,
-            });
-            if (reconciled) {
-              await drainTradeRecoveryAudit(db, {
-                row: reconciled.row,
-                currentClaimToken: reconciled.claimToken,
-                writeAuditEvent,
-                details: {
-                  sessionId: reconciled.row.sessionId,
-                  venue: "polymarket",
-                  tokenId: body.tokenId,
-                  conditionId: verifiedConditionId ?? null,
-                  side: body.side,
-                  amount,
-                  price,
-                  notionalUsd,
-                  orderId: pendingPolymarketRecovery.venueIdentity,
-                },
-              });
-              envelope = reconciledEnvelope;
-            }
-          }
+          if (evidence && typeof evidence === "object") order = evidence as Record<string, unknown>;
         } catch {
           // Absence, timeout, or malformed evidence never authorizes a second
           // POST. Preserve the explicit ambiguous checkpoint for another poll.
         }
+      }
+      if (order) {
+        const reconciledEnvelope: TradeIdempotencyResponse = {
+          status: 200,
+          body: responseData({
+            orderId: pendingPolymarketRecovery.venueIdentity,
+            status: String(order.status ?? "submitted"),
+            filledQty: Number(order.size_matched ?? order.matched_size ?? 0),
+            avgPrice: Number(order.price ?? price),
+            notionalUsd,
+          }),
+        };
+        const reconciled = await checkpointReconciledTradeResult(db, {
+          id: pendingPolymarketRecovery.id,
+          venueResult: order,
+          envelope: reconciledEnvelope,
+        });
+        // T13b: a lost CAS never echoes the pre-lookup snapshot.
+        if (!reconciled) return lostTradeClaimResponse(c, pendingPolymarketRecovery.id);
+        await drainTradeRecoveryAudit(db, {
+          row: reconciled.row,
+          currentClaimToken: reconciled.claimToken,
+          writeAuditEvent,
+          details: {
+            sessionId: reconciled.row.sessionId,
+            venue: "polymarket",
+            tokenId: body.tokenId,
+            conditionId: verifiedConditionId ?? null,
+            side: body.side,
+            amount,
+            price,
+            notionalUsd,
+            orderId: pendingPolymarketRecovery.venueIdentity,
+          },
+        });
+        return tradeReplayResponse(c, reconciledEnvelope);
       }
       if (envelope) return tradeReplayResponse(c, envelope);
       c.header("Retry-After", "1");
@@ -2782,11 +2787,12 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
             status: 502,
             body: { ok: false, error: "Trade submission status unknown" },
           };
-          await checkpointTradeAmbiguous(db, {
+          const owned = await checkpointTradeAmbiguous(db, {
             id: recovery.row.id,
             claimToken: recovery.claimToken,
             envelope,
           });
+          if (!owned) return lostTradeClaimResponse(c, recovery.row.id);
           await idempotency.store?.(envelope);
           return envelope;
         }
@@ -2885,7 +2891,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
             envelope,
           }))
         ) {
-          throw new Error("TRADE_RECOVERY_RESULT_CHECKPOINT_FAILED");
+          return lostTradeClaimResponse(c, recovery.row.id);
         }
         // The order HAS landed. The durable response is checkpointed before any
         // completion effect; a replay repairs a failed audit without a second POST.
@@ -2921,6 +2927,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
       await idempotency.store?.(envelope);
       return c.json(envelope.body, envelope.status);
     }
+    if (fenced instanceof Response) return fenced;
     return c.json(fenced.body, fenced.status as 200 | 400 | 403 | 409 | 502);
   });
 

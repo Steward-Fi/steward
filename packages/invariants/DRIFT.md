@@ -895,6 +895,28 @@ Hyperliquid T6/T9/T13b, not Polymarket or T7. T1/T3 and the missing
 reconciliation after-revoke audit remain for slice B. T2 is still reachable
 and replayed; this slice does not make rejection release transactional.
 
+## Trade settlement: Polymarket loser parity (#765, after slice C)
+
+The Polymarket order route shares the slice C journal primitives and now
+shares the loser handling too. Both trading specs keep the pin `e22a53dcd8`.
+
+- **T13b**: a lost `checkpointReconciledTradeResult` re-reads the row and
+  returns its terminal envelope, or 409 Retry-After. The pre-lookup ambiguous
+  snapshot is no longer echoed. Lookup failure stays evidence-only; the CAS
+  and the loser read run outside that catch.
+- **T6/T9**: a late throw or acceptance that loses the token CAS reads the
+  stored terminal envelope, or returns 409 Retry-After. It no longer stores a
+  502 or throws `TRADE_RECOVERY_RESULT_CHECKPOINT_FAILED`. The loser writes
+  nothing to idempotency, audit or webhook.
+- **Lease**: clob-client posts orders through axios with no timeout and no
+  retry. `submitSignedOrder` now bounds the POST at
+  `POLYMARKET_POST_ORDER_TIMEOUT_MS` (10 s), below the 30 s lease. A timeout is
+  an ambiguous post error (reservation held), not a pre-submit failure.
+
+Neither spec models Polymarket and replay does not run its route or adapter.
+This is fixed and covered by `trade-polymarket-loser.real-pg.test.ts`, not by
+replay. T7 late rejection and slice B items are unchanged.
+
 ## Spend recovery model at b182a534
 
 Specs for #967 / #701 (non-Solana spend recovery), re-derived at develop

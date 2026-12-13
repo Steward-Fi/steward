@@ -42,6 +42,29 @@ export interface PolymarketAdapterOptions {
   builder?: ResolvedBuilderConfig;
   /** Injected fetch for marketdata (tickSize/negRisk resolution) in tests. */
   fetch?: typeof fetch;
+  /** Tests only. Clamped to POLYMARKET_POST_ORDER_TIMEOUT_MS; never raises it. */
+  postOrderTimeoutMs?: number;
+}
+
+/**
+ * Upper bound on one order POST, including L2/builder header signing. The
+ * clob-client issues it through axios with no timeout and no retry, so without
+ * this bound a stalled POST could outlive the caller's 30 s submission lease.
+ * A timeout is thrown as an ambiguous post error: the order may still land, so
+ * callers hold the reservation and let a lookup decide.
+ */
+export const POLYMARKET_POST_ORDER_TIMEOUT_MS = 10_000;
+
+async function withPostOrderTimeout<T>(post: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Polymarket post timed out")), ms);
+  });
+  try {
+    return await Promise.race([post, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -199,6 +222,7 @@ export class PolymarketExecutionAdapter {
   private readonly rpcUrl: string;
   private readonly builderConfig: ResolvedBuilderConfig;
   private readonly injectedFetch?: typeof fetch;
+  private readonly postOrderTimeoutMs: number;
 
   constructor(
     private readonly account: PolymarketAccount,
@@ -209,6 +233,11 @@ export class PolymarketExecutionAdapter {
     this.rpcUrl = options.rpcUrl ?? DEFAULT_POLYGON_RPC_URL;
     this.builderConfig = options.builder ?? resolveBuilderConfig();
     this.injectedFetch = options.fetch;
+    const requested = options.postOrderTimeoutMs;
+    this.postOrderTimeoutMs =
+      typeof requested === "number" && Number.isFinite(requested) && requested > 0
+        ? Math.min(requested, POLYMARKET_POST_ORDER_TIMEOUT_MS)
+        : POLYMARKET_POST_ORDER_TIMEOUT_MS;
   }
 
   private signatureType(): number {
@@ -370,9 +399,9 @@ export class PolymarketExecutionAdapter {
     }
 
     const isMarketable = req.orderType === "market" || req.orderType === "FOK";
-    const raw = (await client.postOrder(
-      signed,
-      isMarketable ? OrderType.FOK : OrderType.GTC,
+    const raw = (await withPostOrderTimeout(
+      client.postOrder(signed, isMarketable ? OrderType.FOK : OrderType.GTC),
+      this.postOrderTimeoutMs,
     )) as RawPostOrderResult;
     if (isAmbiguousPostError(raw)) {
       const detail = [raw.error, raw.errorMsg, raw.status].find(
