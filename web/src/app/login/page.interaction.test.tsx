@@ -19,6 +19,56 @@ const formProps: Array<Record<string, unknown>> = [];
 let setFormEmail: (value: string) => void = () => {};
 
 type Challenge = { type: string; challengeId: string; expiresAt: string };
+
+// Fake SDK: every first-factor call returns a deferred promise the test
+// settles. Like the real SDK, a successful exchange writes the session
+// *before* resolving, so `sessions` records every session ever established.
+type Deferred = {
+  method: string;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+};
+const pending: Deferred[] = [];
+const sessions: string[] = [];
+const mfaCompletions: string[] = [];
+function deferredCall(method: string) {
+  return () =>
+    new Promise<unknown>((resolve, reject) => {
+      pending.push({
+        method,
+        resolve: (value) => {
+          const token = (value as { token?: string } | null)?.token;
+          if (token) sessions.push(token);
+          resolve(value);
+        },
+        reject,
+      });
+    });
+}
+// MFA completion: accepts `acceptedCode`; `mfaFailure` forces an error.
+let mfaFailure: Error | null = null;
+function completeMfa(challengeId: unknown, code: unknown) {
+  mfaCompletions.push(`${String(challengeId)}:${String(code)}`);
+  if (mfaFailure) return Promise.reject(mfaFailure);
+  if (code !== acceptedCode) return Promise.reject(new Error("Invalid code"));
+  const token = `session-after-${String(challengeId)}`;
+  sessions.push(token);
+  return Promise.resolve({ token, user: { id: "user-1" } });
+}
+const AuthContext = React.createContext<Record<string, unknown> | null>(null);
+function authValue(): Record<string, unknown> {
+  return {
+    providers,
+    isLoading: false,
+    signInWithPasskey: deferredCall("passkey"),
+    signInWithSIWE: deferredCall("siwe"),
+    signInWithSolana: deferredCall("siws"),
+    completeTotpMfa: completeMfa,
+    completeRecoveryCodeMfa: completeMfa,
+    completeSmsMfa: completeMfa,
+    completePasskeyMfa: () => completeMfa("passkey", acceptedCode),
+  };
+}
 const routerPushes: string[] = [];
 const challengeMounts: Challenge[] = [];
 // Mirrors StewardMfaChallenge: a rejected code stays retryable; an accepted
@@ -26,7 +76,10 @@ const challengeMounts: Challenge[] = [];
 let acceptedCode = "123456";
 
 mock.module("@stwd/react", () => ({
+  StewardAuthContext: AuthContext,
   StewardProvider: ({ children }: React.PropsWithChildren) => children,
+  // Mirrors StewardMfaChallenge: completes through the auth context; errors
+  // are shown and reported, and a rejected code stays retryable.
   StewardMfaChallenge: ({
     challenge,
     onSuccess,
@@ -36,6 +89,10 @@ mock.module("@stwd/react", () => ({
     onSuccess?: (result: unknown) => void;
     onError?: (error: Error) => void;
   }) => {
+    const auth = React.useContext(AuthContext) as Record<
+      string,
+      (...args: unknown[]) => Promise<unknown>
+    >;
     React.useEffect(() => {
       challengeMounts.push(challenge);
     }, [challenge]);
@@ -48,13 +105,13 @@ mock.module("@stwd/react", () => ({
             type="button"
             data-testid={`mfa-submit-${code}`}
             onClick={() => {
-              if (code !== acceptedCode) {
-                const error = new Error("invalid code");
-                setMessage(error.message);
-                onError?.(error);
-                return;
-              }
-              onSuccess?.({ token: "session-after-mfa", user: { id: "user-1" } });
+              auth.completeTotpMfa(challenge.challengeId, code).then(
+                (result) => onSuccess?.(result),
+                (error: Error) => {
+                  setMessage(error.message);
+                  onError?.(error);
+                },
+              );
             }}
           />
         ))}
@@ -62,11 +119,15 @@ mock.module("@stwd/react", () => ({
       </form>
     );
   },
-  useAuth: () => ({ providers }),
+  // The login page reads the auth context through useAuth; the wallet slot
+  // reads discovery from it too.
+  useAuth: () => React.useContext(AuthContext) ?? { providers },
   StewardLogin: (props: Record<string, unknown>) => {
     formProps.push(props);
     React.useEffect(formMounts, []);
+    const auth = React.useContext(AuthContext) as Record<string, unknown> | null;
     const [email, setEmail] = React.useState("");
+    const [error, setError] = React.useState<string | null>(null);
     // Typed input lives in React state, so a remount or reset would lose it.
     setFormEmail = setEmail;
     if (props.showWallets) {
@@ -74,13 +135,29 @@ mock.module("@stwd/react", () => ({
       // any wallet provider, and their hooks would throw.
       throw new Error("wallet panels rendered inside the login form");
     }
+    const onSuccess = props.onSuccess as (result: unknown) => void;
     return (
-      <input
-        aria-label="email"
-        data-testid="email"
-        value={email}
-        onChange={(event) => setEmail(event.currentTarget.value)}
-      />
+      <>
+        <input
+          aria-label="email"
+          data-testid="email"
+          value={email}
+          onChange={(event) => setEmail(event.currentTarget.value)}
+        />
+        <button
+          type="button"
+          data-testid="form-passkey"
+          data-disabled={String(Boolean(auth?.isLoading))}
+          onClick={() => {
+            setError(null);
+            (auth?.signInWithPasskey as (e: string) => Promise<unknown>)(email).then(
+              onSuccess,
+              (err: Error) => setError(err.message),
+            );
+          }}
+        />
+        {error && <p data-testid="form-error">{error}</p>}
+      </>
     );
   },
 }));
@@ -105,8 +182,7 @@ function MockWalletProvider(name: string) {
     return <WalletProviders.Provider value={[...outer, name]}>{children}</WalletProviders.Provider>;
   };
 }
-// Result each wallet kind's sign-in returns when its button is clicked.
-let walletResults: Record<"evm" | "solana", unknown>;
+const walletErrors: string[] = [];
 // When set, the mock reports a failed panel chunk instead of rendering.
 let failPanelChunk: "evm" | "solana" | null = null;
 function MockWalletLogin({
@@ -120,6 +196,7 @@ function MockWalletLogin({
 }) {
   const mounted = React.useContext(WalletProviders);
   if (mounted.join(">") !== "evm>solana") throw new Error("wallet hook outside its provider");
+  const auth = React.useContext(AuthContext) as Record<string, () => Promise<unknown>> | null;
   React.useEffect(() => {
     if (failPanelChunk) onPanelLoadError?.(new Error("panel chunk failed"), failPanelChunk);
   }, [onPanelLoadError]);
@@ -130,7 +207,13 @@ function MockWalletLogin({
           key={kind}
           type="button"
           data-testid={`wallet-sign-in-${kind}`}
-          onClick={() => onSuccess?.(walletResults[kind], kind)}
+          onClick={() => {
+            const signIn = kind === "evm" ? auth?.signInWithSIWE : auth?.signInWithSolana;
+            signIn?.().then(
+              (result) => onSuccess?.(result, kind),
+              (error: Error) => walletErrors.push(error.message),
+            );
+          }}
         />
       ))}
     </div>
@@ -170,8 +253,31 @@ class Boundary extends React.Component<React.PropsWithChildren, { failed: boolea
 }
 
 async function render(node: React.ReactNode): Promise<void> {
-  await React.act(async () => root?.render(<Boundary>{node}</Boundary>));
+  const value = authValue();
+  await React.act(async () =>
+    root?.render(
+      <AuthContext.Provider value={value}>
+        <Boundary>{node}</Boundary>
+      </AuthContext.Provider>,
+    ),
+  );
 }
+
+async function settle(index: number, value: unknown): Promise<void> {
+  const call = pending[index];
+  if (!call) throw new Error(`no pending call ${index}`);
+  await React.act(async () => {
+    call.resolve(value);
+  });
+  await flush(2);
+}
+
+const challengeResult = (challengeId: string) => ({
+  ok: true,
+  mfaRequired: true,
+  mfa: { type: "totp" as const, challengeId, expiresAt: "2099-01-01" },
+  user: { id: "u" },
+});
 
 async function flush(times = 5): Promise<void> {
   for (let i = 0; i < times; i += 1) {
@@ -216,10 +322,11 @@ beforeEach(async () => {
   challengeMounts.length = 0;
   acceptedCode = "123456";
   failPanelChunk = null;
-  walletResults = {
-    evm: { token: "session-evm", user: { id: "user-1" } },
-    solana: { token: "session-solana", user: { id: "user-1" } },
-  };
+  pending.length = 0;
+  sessions.length = 0;
+  mfaCompletions.length = 0;
+  walletErrors.length = 0;
+  mfaFailure = null;
 });
 
 afterAll(async () => {
@@ -372,36 +479,38 @@ describe("login wallet sign-in", () => {
   });
 
   test.each([
-    ["evm"],
-    ["solana"],
+    ["evm", "siwe"],
+    ["solana", "siws"],
   ] as const)("a %s wallet MFA challenge is completed on the login page, then redirects once", async (kind) => {
-    const challenge = { type: "totp", challengeId: `mfa-${kind}`, expiresAt: "2099-01-01" };
-    walletResults[kind] = { ok: true, mfaRequired: true, mfa: challenge, user: { id: "u" } };
+    await render(<LoginPage />);
+    await typeEmail("operator@example.test");
+    await flush();
+    await click(`wallet-sign-in-${kind}`);
+    await settle(0, challengeResult(`mfa-${kind}`));
+
+    // The exact server challenge is shown; no session, no navigation yet.
+    expect(query("mfa-challenge")?.getAttribute("data-challenge-id")).toBe(`mfa-${kind}`);
+    expect(challengeMounts.map((c) => c.challengeId)).toEqual([`mfa-${kind}`]);
+    expect(routerPushes).toEqual([]);
+    expect(sessions).toEqual([]);
+
+    // A rejected code is retryable and still does not navigate.
     const consoleError = console.error;
     console.error = () => {};
     try {
-      await render(<LoginPage />);
-      await typeEmail("operator@example.test");
-      await flush();
-      await click(`wallet-sign-in-${kind}`);
-
-      // The challenge is shown with the exact server challenge; no
-      // navigation happens before a session exists.
-      expect(query("mfa-challenge")?.getAttribute("data-challenge-id")).toBe(`mfa-${kind}`);
-      expect(challengeMounts).toEqual([challenge]);
-      expect(routerPushes).toEqual([]);
-
-      // A rejected code is retryable and still does not navigate.
       await click("mfa-submit-000000");
-      expect(query("mfa-error")?.textContent).toBe("invalid code");
-      expect(query("mfa-challenge")).not.toBeNull();
-      expect(routerPushes).toEqual([]);
-
-      await click("mfa-submit-123456");
+      await flush(2);
     } finally {
       console.error = consoleError;
     }
+    expect(query("mfa-error")?.textContent).toBe("Invalid code");
+    expect(query("mfa-challenge")).not.toBeNull();
+    expect(routerPushes).toEqual([]);
 
+    await click("mfa-submit-123456");
+    await flush(2);
+
+    expect(sessions).toEqual([`session-after-mfa-${kind}`]);
     expect(routerPushes).toEqual(["/dashboard"]);
     // The form was hidden, not unmounted, and kept its input.
     expectSingleUsableForm("operator@example.test");
@@ -411,29 +520,221 @@ describe("login wallet sign-in", () => {
     await render(<LoginPage />);
     await flush();
     await click("wallet-sign-in-evm");
-    await click("wallet-sign-in-evm");
+    await settle(0, { token: "session-evm", user: { id: "user-1" } });
 
     expect(query("mfa-challenge")).toBeNull();
+    expect(sessions).toEqual(["session-evm"]);
     expect(routerPushes).toEqual(["/dashboard"]);
   });
 
   test("the form's own MFA result uses the same challenge flow", async () => {
     await render(<LoginPage />);
     await flush();
-    const challenge = { type: "totp", challengeId: "mfa-form", expiresAt: "2099-01-01" };
-    await React.act(async () => {
-      (formProps.at(-1)?.onSuccess as (result: unknown) => void)({
-        ok: true,
-        mfaRequired: true,
-        mfa: challenge,
-        user: { id: "u" },
-      });
-    });
+    await click("form-passkey");
+    await settle(0, challengeResult("mfa-form"));
 
     expect(query("mfa-challenge")?.getAttribute("data-challenge-id")).toBe("mfa-form");
     expect(routerPushes).toEqual([]);
     await click("mfa-submit-123456");
+    await flush(2);
     expect(routerPushes).toEqual(["/dashboard"]);
+  });
+
+  describe("attempt identity", () => {
+    test("rapid competing attempts never reach the SDK; only the first counts", async () => {
+      await render(<LoginPage />);
+      await flush();
+      await click("wallet-sign-in-evm");
+      // Second wallet kind and the form while the first is pending.
+      await click("wallet-sign-in-solana");
+      await click("form-passkey");
+      await flush(2);
+
+      expect(pending.map((call) => call.method)).toEqual(["siwe"]);
+      expect(walletErrors).toEqual(["another sign-in is already in progress"]);
+      expect(query("form-error")?.textContent).toBe("another sign-in is already in progress");
+      // The form's controls report busy while the attempt is in flight.
+      expect(query("form-passkey")?.getAttribute("data-disabled")).toBe("true");
+
+      await settle(0, challengeResult("mfa-evm"));
+      expect(query("mfa-challenge")?.getAttribute("data-challenge-id")).toBe("mfa-evm");
+      expect(sessions).toEqual([]);
+      expect(routerPushes).toEqual([]);
+    });
+
+    test("no new first factor can start while a challenge is active", async () => {
+      await render(<LoginPage />);
+      await flush();
+      await click("form-passkey");
+      await settle(0, challengeResult("mfa-form"));
+
+      // A wallet click (the controls are hidden, but a late or scripted
+      // click must still be refused) does not reach the SDK.
+      await click("wallet-sign-in-evm");
+      await click("wallet-sign-in-solana");
+      await flush(2);
+
+      expect(pending).toHaveLength(1);
+      expect(walletErrors).toEqual([
+        "another sign-in is already in progress",
+        "another sign-in is already in progress",
+      ]);
+      expect(query("mfa-challenge")?.getAttribute("data-challenge-id")).toBe("mfa-form");
+      expect(challengeMounts.map((c) => c.challengeId)).toEqual(["mfa-form"]);
+      expect(sessions).toEqual([]);
+      expect(routerPushes).toEqual([]);
+    });
+
+    test("a late wallet success after restart cannot navigate or replace the next challenge", async () => {
+      await render(<LoginPage />);
+      await flush();
+      await click("form-passkey");
+      await settle(0, challengeResult("mfa-form-1"));
+      // Restart, then a stale result for the old attempt is delivered again.
+      await click("login-restart");
+      const stale = challengeResult("mfa-form-1");
+      await click("form-passkey");
+      await settle(1, challengeResult("mfa-form-2"));
+      expect(query("mfa-challenge")?.getAttribute("data-challenge-id")).toBe("mfa-form-2");
+
+      // A late success or challenge object from an earlier attempt that the
+      // page sees again (e.g. a duplicated callback) is ignored.
+      const onSuccess = formProps.at(-1)?.onSuccess as (result: unknown) => void;
+      await React.act(async () => {
+        onSuccess(stale);
+        onSuccess({ token: "late-session", user: { id: "other" } });
+      });
+
+      expect(query("mfa-challenge")?.getAttribute("data-challenge-id")).toBe("mfa-form-2");
+      expect(routerPushes).toEqual([]);
+    });
+
+    test("the fence pins the owning attempt and refuses foreign completions and busy restarts", async () => {
+      const { useLoginAttemptFence } = await import("@/components/login-attempts");
+      let fence: ReturnType<typeof useLoginAttemptFence> | null = null;
+      const upstream = authValue();
+      function Probe() {
+        fence = useLoginAttemptFence(upstream as never);
+        return null;
+      }
+      await render(<Probe />);
+      const api = () => fence as unknown as ReturnType<typeof useLoginAttemptFence>;
+      const ctx = () =>
+        api().fenced as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+
+      // Attempt 1 in flight: a restart is refused, a second attempt too.
+      let first: Promise<unknown> = Promise.resolve();
+      await React.act(async () => {
+        first = ctx().signInWithSIWE();
+      });
+      expect(api().restart()).toBe(false);
+      await expect(ctx().signInWithSolana()).rejects.toThrow("already in progress");
+
+      const resultA = challengeResult("mfa-a");
+      await React.act(async () => {
+        pending[0]?.resolve(resultA);
+        await first;
+      });
+      await React.act(async () => {
+        expect(api().claimChallenge(resultA, resultA.mfa)).toBe(true);
+      });
+      // A different result object (not produced by the fenced SDK call, or
+      // from an older attempt) can never take over the active challenge.
+      const foreign = challengeResult("mfa-b");
+      expect(api().claimChallenge(foreign, foreign.mfa)).toBe(false);
+      expect(api().activeChallenge?.challenge.challengeId).toBe("mfa-a");
+
+      // Only the active challenge id may be completed.
+      await expect(ctx().completeTotpMfa("mfa-b", "123456")).rejects.toThrow("no longer active");
+      expect(mfaCompletions).toEqual([]);
+
+      // After a restart, the old attempt's result is stale and cannot be
+      // claimed, and the old challenge cannot be completed.
+      await React.act(async () => {
+        expect(api().restart()).toBe(true);
+      });
+      expect(api().claimChallenge(resultA, resultA.mfa)).toBe(false);
+      await expect(ctx().completeTotpMfa("mfa-a", "123456")).rejects.toThrow("no longer active");
+      expect(mfaCompletions).toEqual([]);
+      expect(sessions).toEqual([]);
+    });
+  });
+
+  describe("challenge restart", () => {
+    async function startChallenge(challengeId: string): Promise<void> {
+      await render(<LoginPage />);
+      await typeEmail("operator@example.test");
+      await flush();
+      await click("wallet-sign-in-evm");
+      await settle(pending.length - 1, challengeResult(challengeId));
+      expect(query("mfa-challenge")?.getAttribute("data-challenge-id")).toBe(challengeId);
+    }
+
+    function expectFormRestored(): void {
+      expect(query("login-mfa")).toBeNull();
+      const formContainer = (query("email") as unknown as HTMLElement).closest("[hidden]");
+      expect(formContainer).toBeNull();
+      expectSingleUsableForm("operator@example.test");
+    }
+
+    test("the back action restores the form and a new attempt gets a new challenge", async () => {
+      await startChallenge("mfa-1");
+      await click("login-restart");
+      expectFormRestored();
+
+      await click("wallet-sign-in-evm");
+      expect(pending).toHaveLength(2);
+      await settle(1, challengeResult("mfa-2"));
+      expect(query("mfa-challenge")?.getAttribute("data-challenge-id")).toBe("mfa-2");
+      expect(challengeMounts.map((c) => c.challengeId)).toEqual(["mfa-1", "mfa-2"]);
+
+      await click("mfa-submit-123456");
+      await flush(2);
+      expect(mfaCompletions).toEqual(["mfa-2:123456"]);
+      expect(routerPushes).toEqual(["/dashboard"]);
+    });
+
+    test.each([
+      ["expired", Object.assign(new Error("Invalid or expired MFA challenge"), { status: 401 })],
+      [
+        "exhausted",
+        Object.assign(new Error("Too many invalid codes. Start a new MFA challenge."), {
+          status: 429,
+        }),
+      ],
+    ])("an %s challenge returns to the first factors", async (_name, failure) => {
+      await startChallenge("mfa-dead");
+      mfaFailure = failure;
+      const consoleError = console.error;
+      console.error = () => {};
+      try {
+        await click("mfa-submit-123456");
+        await flush(2);
+      } finally {
+        console.error = consoleError;
+      }
+
+      expectFormRestored();
+      expect(routerPushes).toEqual([]);
+      expect(sessions).toEqual([]);
+
+      mfaFailure = null;
+      await click("wallet-sign-in-evm");
+      expect(pending).toHaveLength(2);
+    });
+
+    test("an ordinary wrong code does not restart the challenge", async () => {
+      await startChallenge("mfa-keep");
+      const consoleError = console.error;
+      console.error = () => {};
+      try {
+        await click("mfa-submit-000000");
+        await flush(2);
+      } finally {
+        console.error = consoleError;
+      }
+      expect(query("mfa-challenge")?.getAttribute("data-challenge-id")).toBe("mfa-keep");
+    });
   });
 
   test("wallet runtime is not requested when discovery reports no wallet sign-in", async () => {

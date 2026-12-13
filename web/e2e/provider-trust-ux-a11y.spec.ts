@@ -599,7 +599,7 @@ test("login keeps one usable form and no wallet panels when wallet chunks fail",
   await context.close();
 });
 
-test("a wallet sign-in that needs a second factor completes on login, then redirects once", async ({
+test("a wallet second factor can be restarted, then completes on login and redirects once", async ({
   browser,
 }) => {
   const account = privateKeyToAccount(generatePrivateKey());
@@ -663,9 +663,18 @@ test("a wallet sign-in that needs a second factor completes on login, then redir
   await page.route(`${API}/auth/nonce`, (route) =>
     route.fulfill({ json: { ok: true, nonce: "walletmfanonce1234" } }),
   );
+  let currentChallengeId = challenge.challengeId;
   await page.route(`${API}/auth/verify`, async (route) => {
     verifyRequests.push(route.request().postData() ?? "");
-    await route.fulfill({ json: { ok: true, mfaRequired: true, mfa: challenge, user } });
+    currentChallengeId = `${challenge.challengeId}-${verifyRequests.length}`;
+    await route.fulfill({
+      json: {
+        ok: true,
+        mfaRequired: true,
+        mfa: { ...challenge, challengeId: currentChallengeId },
+        user,
+      },
+    });
   });
   await page.route(`${API}/auth/mfa/totp/complete`, async (route) => {
     const body = JSON.parse(route.request().postData() ?? "{}") as {
@@ -673,7 +682,7 @@ test("a wallet sign-in that needs a second factor completes on login, then redir
       code?: string;
     };
     mfaCodes.push(body.code ?? "");
-    expect(body.challengeId).toBe(challenge.challengeId);
+    expect(body.challengeId).toBe(currentChallengeId);
     if (body.code !== "123456") {
       await route.fulfill({ status: 401, json: { ok: false, error: "invalid code" } });
       return;
@@ -711,6 +720,18 @@ test("a wallet sign-in that needs a second factor completes on login, then redir
   await page.getByRole("button", { name: "verify", exact: true }).click();
   await expect(page.locator(".stwd-mfa-error")).toBeVisible();
   expect(new URL(page.url()).pathname).toBe("/login");
+
+  // Abandon this challenge, then sign in again for a fresh one.
+  await page.getByRole("button", { name: "use a different sign-in method" }).click();
+  await expect(page.getByLabel("email")).toHaveValue("operator@example.test");
+  await page
+    .getByRole("button", { name: /sign in with/i })
+    .first()
+    .click();
+  await expect(page.getByRole("heading", { name: "multi-factor verification" })).toBeVisible();
+  expect(verifyRequests).toHaveLength(2);
+  // The challenge UI is keyed by challenge, so the earlier code is gone.
+  await expect(code).toHaveValue("");
 
   await code.fill("123456");
   await page.getByRole("button", { name: "verify", exact: true }).click();
