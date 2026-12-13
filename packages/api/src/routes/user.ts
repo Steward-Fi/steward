@@ -3454,9 +3454,11 @@ for (const channel of ["sms", "whatsapp"] as const) {
     const linkPurpose = phoneLinkPurpose(channel, userId);
     const attemptClaim = await claimSmsVerifyAttempt(body.phone, linkPurpose);
     if (!attemptClaim) {
-      return c.json<ApiResponse>(
+      // Same policy and code as /auth/sms/verify; the counter is scoped to this link purpose.
+      return c.json<ApiResponse & { code: "mfa_code_attempts_exhausted" }>(
         {
           ok: false,
+          code: "mfa_code_attempts_exhausted",
           error: "Too many invalid codes. Request a new code and try again later.",
         },
         429,
