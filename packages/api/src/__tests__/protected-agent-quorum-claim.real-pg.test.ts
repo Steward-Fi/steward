@@ -1368,8 +1368,12 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
 
   // A config update concurrent with a subscribed poll. The poller holds its
   // row (8) and the delivery FK key share on the config (9) and next needs
-  // the audit chain (10). The update must take the config row before the
-  // chain; taking the chain first closes a cycle with the poller.
+  // the audit chain (10).
+  // - An update of non-key columns locks the row FOR NO KEY UPDATE, which is
+  //   compatible with that key share: it commits while the poll is paused.
+  // - An update of the url (a unique index column) needs FOR UPDATE. It must
+  //   take the config row before the chain; taking the chain first closes a
+  //   cycle with the poller.
   test("a webhook config update concurrent with a subscribed poll commits both, config before audit", async () => {
     const poller = await import("../services/transaction-receipt-poller");
     const f = await fixture(1);
@@ -1399,18 +1403,27 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       if (phase === "lifecycle-intent" && detail.stage === "after") await held.hook();
     });
     let update: Promise<Response> | undefined;
+    const movedUrl = `https://93.184.216.34/config-race-moved-${suffix}`;
     try {
       const run = poller.pollTenantTransactionReceipts(f.tenantId, options);
       const pollerPid = await held.reached;
-      update = f.client.request(
+      const described = await f.client.request(
         `/webhooks/${configId}`,
         f.tokens[1]!,
         f.tenantId,
         { description: "rotated during a poll" },
         { method: "PUT" },
       );
-      // The update waits on the config row the poller key-shares, holding no
-      // audit chain lock yet: no advisory lock is held by its backend.
+      expect(described.status).toBe(200);
+      update = f.client.request(
+        `/webhooks/${configId}`,
+        f.tokens[1]!,
+        f.tenantId,
+        { url: movedUrl },
+        { method: "PUT" },
+      );
+      // The url update waits on the config row the poller key-shares, holding
+      // no audit chain lock yet: no advisory lock is held by its backend.
       const { pid: updatePid, locktype } = await waitBlockedBy(pollerPid);
       expect(locktype).not.toBe("advisory");
       const [chain] = await inspector`select count(*)::int as n from pg_locks
@@ -1425,8 +1438,9 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       poller.__setReceiptPollerSeamForTests(null);
       await update?.catch(() => undefined);
     }
-    const [config] = await inspector`select description from webhook_configs where id=${configId}`;
-    expect(config?.description).toBe("rotated during a poll");
+    const [config] =
+      await inspector`select description, url from webhook_configs where id=${configId}`;
+    expect({ ...config }).toEqual({ description: "rotated during a poll", url: movedUrl });
     const outcome = await receiptOutcome(f.tenantId, f.agentId);
     expect(outcome.rows).toContainEqual({ id: rowId, status: "confirmed" });
     expect(outcome.deliveries).toEqual([
@@ -1464,7 +1478,7 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       ],
     );
     const configId = configIds[0]!;
-    const options = { clientFactory: () => receiptClientFor({}) };
+    const pollOptions = { clientFactory: () => receiptClientFor({}) };
     const rowFailures: Array<string | undefined> = [];
     let shortenLockTimeout = true;
     poller.__setReceiptPollerSeamForTests(async (phase, detail) => {
@@ -1482,7 +1496,7 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       await holder.begin(async (tx) => {
         // A conflicting lock on the config row: the FK key share must wait.
         await tx`select id from webhook_configs where id=${configId} for update`;
-        expect(await poller.pollTenantTransactionReceipts(tenantId, options)).toMatchObject({
+        expect(await poller.pollTenantTransactionReceipts(tenantId, pollOptions)).toMatchObject({
           checked: 1,
           confirmed: 0,
           skipped: 1,
@@ -1495,11 +1509,11 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
         deliveries: [],
       });
       shortenLockTimeout = false;
-      expect(await poller.pollTenantTransactionReceipts(tenantId, options)).toMatchObject({
+      expect(await poller.pollTenantTransactionReceipts(tenantId, pollOptions)).toMatchObject({
         checked: 1,
         confirmed: 1,
       });
-      expect(await poller.pollTenantTransactionReceipts(tenantId, options)).toMatchObject({
+      expect(await poller.pollTenantTransactionReceipts(tenantId, pollOptions)).toMatchObject({
         checked: 0,
       });
     } finally {
@@ -1519,5 +1533,340 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
         },
       ],
     });
+  }, 30_000);
+  // ── Webhook writers: config row (class 9) before the audit chain (10) ──
+  // docs/design/966-s2-lock-inventory.md, "Webhook writers".
+  async function seedWebhook(tenantId: string, name: string, events: string[], secret?: string) {
+    const [row] = await inspector`insert into webhook_configs (tenant_id,url,secret,events)
+      values (${tenantId},${`https://${name}-${suffix}.example.invalid/hook`},
+        ${secret ?? encryptWebhookSecret(`${name}-secret`)},${JSON.stringify(events)}::text::jsonb)
+      returning id::text as id, url`;
+    return { id: String(row?.id), url: String(row?.url) };
+  }
+  async function grantedAdvisoryLocks(pid: number) {
+    const [row] = await inspector`select count(*)::int as n from pg_locks
+      where pid=${pid} and locktype='advisory' and granted`;
+    return Number(row?.n);
+  }
+  const errorCodeOf = (response: Response) => ({
+    status: response.status,
+    code: response.headers.get(ERROR_CODE_HEADER),
+  });
+
+  // The r5 schedule. Before the fix the test send appended its authorization
+  // (chain held) and only then needed the config key share for its delivery
+  // row, while the update held the config row and waited for the chain:
+  // 40P01. Now the send holds its key share before the chain, and an update
+  // that changes no key column takes a lock compatible with that key share.
+  test("a test send paused after its authorization and a config update both commit", async () => {
+    const dispatch = await import("../services/webhook-dispatch");
+    const f = await fixture(1);
+    const config = await seedWebhook(f.tenantId, "test-vs-put", ["tx.signed"]);
+    const authorized = barrier();
+    dispatch.__setWebhookDispatchSeamForTests(async (phase, detail) => {
+      if (phase === "authorized-send" && detail.tenantId === f.tenantId) await authorized.hook();
+    });
+    let send: Promise<Response> | undefined;
+    let update: Promise<Response> | undefined;
+    try {
+      send = f.client.request(`/webhooks/${config.id}/test`, f.tokens[1]!, f.tenantId, {});
+      const sendPid = await authorized.reached;
+      // The paused send holds the chain and the key share on the sealed config.
+      expect(await grantedAdvisoryLocks(sendPid)).toBe(1);
+      update = f.client.request(
+        `/webhooks/${config.id}`,
+        f.tokens[2]!,
+        f.tenantId,
+        { description: "updated during a test send" },
+        { method: "PUT" },
+      );
+      // The update is not blocked by the key share: its only wait is the chain.
+      const waiting = await waitBlockedBy(sendPid);
+      expect(waiting.locktype).toBe("advisory");
+      authorized.release();
+      expect(errorCodeOf(await send)).toEqual({ status: 202, code: null });
+      expect(errorCodeOf(await update)).toEqual({ status: 200, code: null });
+    } finally {
+      authorized.release();
+      dispatch.__setWebhookDispatchSeamForTests(null);
+      await Promise.allSettled([send, update]);
+    }
+    const [stored] = await inspector`select description from webhook_configs where id=${config.id}`;
+    expect(stored?.description).toBe("updated during a test send");
+    const deliveries = await inspector`select webhook_config_id::text as config, event_type,
+      secret like 'stwd_whsec_v1:%' as sealed from webhook_deliveries where tenant_id=${f.tenantId}`;
+    expect(deliveries.map((row) => ({ ...row }))).toEqual([
+      { config: config.id, event_type: "webhook.test", sealed: true },
+    ]);
+    const audits = await inspector`select action from audit_events
+      where tenant_id=${f.tenantId} and action like 'webhook.%' order by seq`;
+    expect(audits.map((row) => row.action)).toEqual([
+      "webhook.test_send.authorized",
+      "webhook.test_send",
+      "webhook.update.authorized",
+      "webhook.update",
+    ]);
+  }, 30_000);
+
+  // Deletion must conflict with the key share. It waits for the config row
+  // while holding no chain lock, so the send finishes first and neither fails.
+  test("a config deletion waits for a paused test send on the config row, holding no chain lock", async () => {
+    const dispatch = await import("../services/webhook-dispatch");
+    const f = await fixture(1);
+    const config = await seedWebhook(f.tenantId, "test-vs-delete", ["tx.signed"]);
+    const authorized = barrier();
+    dispatch.__setWebhookDispatchSeamForTests(async (phase, detail) => {
+      if (phase === "authorized-send" && detail.tenantId === f.tenantId) await authorized.hook();
+    });
+    let send: Promise<Response> | undefined;
+    let remove: Promise<Response> | undefined;
+    try {
+      send = f.client.request(`/webhooks/${config.id}/test`, f.tokens[1]!, f.tenantId, {});
+      const sendPid = await authorized.reached;
+      remove = f.client.request(`/webhooks/${config.id}`, f.tokens[2]!, f.tenantId, undefined, {
+        method: "DELETE",
+      });
+      const waiting = await waitBlockedBy(sendPid);
+      expect(waiting.locktype).not.toBe("advisory");
+      expect(await grantedAdvisoryLocks(waiting.pid)).toBe(0);
+      authorized.release();
+      expect(errorCodeOf(await send)).toEqual({ status: 202, code: null });
+      expect(errorCodeOf(await remove)).toEqual({ status: 200, code: null });
+    } finally {
+      authorized.release();
+      dispatch.__setWebhookDispatchSeamForTests(null);
+      await Promise.allSettled([send, remove]);
+    }
+    expect(await inspector`select id from webhook_configs where id=${config.id}`).toHaveLength(0);
+    // The committed test delivery survives the deletion, detached from it.
+    const deliveries = await inspector`select webhook_config_id, event_type
+      from webhook_deliveries where tenant_id=${f.tenantId}`;
+    expect(deliveries.map((row) => ({ ...row }))).toEqual([
+      { webhook_config_id: null, event_type: "webhook.test" },
+    ]);
+  }, 30_000);
+
+  // An audit-first request (intent creation appends, then raises its event)
+  // takes no config lock at all: the fan-out runs after the request commits,
+  // in a unit of its own that reads the configs again.
+  test("an audit-first fan-out runs after its request commits and revalidates against update and deletion", async () => {
+    const dispatch = await import("../services/webhook-dispatch");
+    const f = await fixture(1);
+    const config = await seedWebhook(f.tenantId, "fan-out", ["intent.created"]);
+    const movedUrl = `https://93.184.216.34/fan-out-moved-${suffix}`;
+    let gate = barrier();
+    dispatch.__setWebhookDispatchSeamForTests(async (phase, detail) => {
+      if (phase === "fan-out" && detail.tenantId === f.tenantId) await gate.hook();
+    });
+    const createIntent = () =>
+      f.client.request("/intents", f.tokens[1]!, f.tenantId, {
+        intentType: "rpc",
+        agentId: f.agentId,
+        payload: {},
+      });
+    const committedIntents = async () =>
+      Number(
+        (
+          await inspector`select count(*)::int as n from audit_events
+            where tenant_id=${f.tenantId} and action='intent.create'`
+        )[0]?.n,
+      );
+    const pending: Array<Promise<Response>> = [];
+    try {
+      const first = createIntent();
+      pending.push(first);
+      const fanOutPid = await gate.reached;
+      // The request transaction has committed and released the chain; no
+      // delivery exists yet and the fan-out backend holds no chain lock.
+      expect(await committedIntents()).toBe(1);
+      expect(await grantedAdvisoryLocks(fanOutPid)).toBe(0);
+      expect(
+        await inspector`select id from webhook_deliveries where tenant_id=${f.tenantId}`,
+      ).toHaveLength(0);
+      const update = await f.client.request(
+        `/webhooks/${config.id}`,
+        f.tokens[2]!,
+        f.tenantId,
+        { url: movedUrl },
+        { method: "PUT" },
+      );
+      expect(errorCodeOf(update)).toEqual({ status: 200, code: null });
+      gate.release();
+      expect(errorCodeOf(await first)).toEqual({ status: 201, code: null });
+      // The delivery was recorded against the configuration as committed.
+      const deliveries = await inspector`select webhook_config_id::text as config, event_type, url
+        from webhook_deliveries where tenant_id=${f.tenantId}`;
+      expect(deliveries.map((row) => ({ ...row }))).toEqual([
+        { config: config.id, event_type: "intent.created", url: movedUrl },
+      ]);
+
+      gate = barrier();
+      const second = createIntent();
+      pending.push(second);
+      await gate.reached;
+      expect(await committedIntents()).toBe(2);
+      const remove = await f.client.request(
+        `/webhooks/${config.id}`,
+        f.tokens[2]!,
+        f.tenantId,
+        undefined,
+        { method: "DELETE" },
+      );
+      expect(errorCodeOf(remove)).toEqual({ status: 200, code: null });
+      gate.release();
+      expect(errorCodeOf(await second)).toEqual({ status: 201, code: null });
+    } finally {
+      gate.release();
+      dispatch.__setWebhookDispatchSeamForTests(null);
+      await Promise.allSettled(pending);
+    }
+    // The deleted endpoint received nothing for the second event.
+    expect(
+      await inspector`select id from webhook_deliveries
+        where tenant_id=${f.tenantId} and event_type='intent.created'`,
+    ).toHaveLength(1);
+  }, 30_000);
+
+  // Two completed intent recoveries reach two legacy plaintext configs in
+  // opposite orders. An in-place secret upgrade would hold X while waiting on
+  // Y and the reverse (40P01). The outbox takes only compatible key shares.
+  test("two intent success outboxes over legacy configs in opposite orders never deadlock", async () => {
+    const dispatch = await import("../services/webhook-dispatch");
+    const { __enqueueIntentSuccessWebhooksForTests } = await import("../routes/intents");
+    const { runInternalJobForTenant } = await import("../services/tenant-job");
+    const f = await fixture(1);
+    const x = await seedWebhook(
+      f.tenantId,
+      "outbox-x",
+      ["wallet_action.transfer.succeeded", "intent.executed"],
+      "legacy-plaintext-x",
+    );
+    const y = await seedWebhook(
+      f.tenantId,
+      "outbox-y",
+      ["wallet_action.send_calls.succeeded", "intent.executed"],
+      "legacy-plaintext-y",
+    );
+    const transferFirst = barrier();
+    const callsFirst = barrier();
+    dispatch.__setWebhookDispatchSeamForTests(async (phase, detail) => {
+      if (phase !== "outbox-event" || detail.tenantId !== f.tenantId) return;
+      if (detail.eventType === "wallet_action.transfer.succeeded") await transferFirst.hook();
+      if (detail.eventType === "wallet_action.send_calls.succeeded") await callsFirst.hook();
+    });
+    const outbox = (handler: string, intentId: string) =>
+      runInternalJobForTenant(f.tenantId, "intent-outbox-proof", () =>
+        __enqueueIntentSuccessWebhooksForTests(
+          getDb(),
+          f.tenantId,
+          f.agentId,
+          { handler, actionId: intentId },
+          { id: intentId, intentType: "wallet_action", status: "executed" } as never,
+        ),
+      );
+    const ids = [`ob-transfer-${suffix}`, `ob-calls-${suffix}`] as const;
+    const runs: Array<Promise<void>> = [];
+    try {
+      runs.push(outbox("wallet_action.transfer", ids[0]));
+      await transferFirst.reached;
+      runs.push(outbox("wallet_action.send_calls", ids[1]));
+      await callsFirst.reached;
+      // Each unit holds its first config; each now needs the other's.
+      transferFirst.release();
+      callsFirst.release();
+      expect(await Promise.allSettled(runs)).toEqual([
+        { status: "fulfilled", value: undefined },
+        { status: "fulfilled", value: undefined },
+      ]);
+    } finally {
+      transferFirst.release();
+      callsFirst.release();
+      dispatch.__setWebhookDispatchSeamForTests(null);
+      await Promise.allSettled(runs);
+    }
+    const deliveries = await inspector`select webhook_config_id::text as config, event_type,
+      payload->'data'->>'intent_id' as intent, secret like 'stwd_whsec_v1:%' as sealed,
+      predecessor_delivery_id is not null as ordered
+      from webhook_deliveries where tenant_id=${f.tenantId} order by intent, event_type, config`;
+    const expected = [
+      { config: x.id, event_type: "intent.executed", intent: ids[1], ordered: false },
+      { config: y.id, event_type: "intent.executed", intent: ids[1], ordered: true },
+      {
+        config: y.id,
+        event_type: "wallet_action.send_calls.succeeded",
+        intent: ids[1],
+        ordered: false,
+      },
+      { config: x.id, event_type: "intent.executed", intent: ids[0], ordered: true },
+      { config: y.id, event_type: "intent.executed", intent: ids[0], ordered: false },
+      {
+        config: x.id,
+        event_type: "wallet_action.transfer.succeeded",
+        intent: ids[0],
+        ordered: false,
+      },
+    ].map((row) => ({ ...row, sealed: true }));
+    const key = (row: { intent: string; event_type: string; config: string }) =>
+      `${row.intent}|${row.event_type}|${row.config}`;
+    expect(
+      deliveries
+        .map((row) => ({ ...row }))
+        .sort((a, b) => key(a as never).localeCompare(key(b as never))),
+    ).toEqual(expected.sort((a, b) => key(a).localeCompare(key(b))) as never);
+    // The outbox never rewrote a config row; only the snapshots are sealed.
+    const stored = await inspector`select secret from webhook_configs
+      where id in (${x.id}::uuid, ${y.id}::uuid) order by secret`;
+    expect(stored.map((row) => row.secret)).toEqual(["legacy-plaintext-x", "legacy-plaintext-y"]);
+  }, 30_000);
+
+  // Two updates move two different configs to the same unused URL. Both pass
+  // the unlocked check; the loser must get the 409, not the unique violation.
+  test("concurrent updates to the same URL answer one 200 and one 409", async () => {
+    const f = await fixture(1);
+    const first = await seedWebhook(f.tenantId, "url-a", ["tx.signed"]);
+    const second = await seedWebhook(f.tenantId, "url-b", ["tx.signed"]);
+    const contested = `https://93.184.216.34/url-contested-${suffix}`;
+    const holder = createPostgresClient(isolatedUrl.href, options);
+    const updates: Array<Promise<Response>> = [];
+    try {
+      await holder.begin(async (tx) => {
+        // Hold the tenant chain so both updates lock their own row, pass the
+        // first URL check and then queue on the chain.
+        await tx`select pg_advisory_xact_lock(hashtextextended(${`steward_audit_${f.tenantId}`}, 0))`;
+        const holderPid = Number((await tx`select pg_backend_pid() as pid`)[0]?.pid);
+        for (const [index, config] of [first, second].entries()) {
+          updates.push(
+            f.client.request(
+              `/webhooks/${config.id}`,
+              f.tokens[index + 1]!,
+              f.tenantId,
+              { url: contested },
+              { method: "PUT" },
+            ),
+          );
+        }
+        const until = performance.now() + 6000;
+        let waiters = 0;
+        while (waiters < 2 && performance.now() < until) {
+          const [row] = await inspector`select count(*)::int as n from pg_locks l
+            where not l.granted and l.locktype='advisory'
+              and ${holderPid}::int = any(pg_blocking_pids(l.pid))`;
+          waiters = Number(row?.n);
+          if (waiters < 2) await Bun.sleep(15);
+        }
+        expect(waiters).toBe(2);
+      });
+      const outcomes = (await Promise.all(updates)).map(errorCodeOf);
+      expect(outcomes.sort((a, b) => a.status - b.status)).toEqual([
+        { status: 200, code: null },
+        { status: 409, code: null },
+      ]);
+    } finally {
+      await Promise.allSettled(updates);
+      await holder.end({ timeout: 2 });
+    }
+    const urls = await inspector`select url from webhook_configs
+      where id in (${first.id}::uuid, ${second.id}::uuid)`;
+    expect(urls.filter((row) => row.url === contested)).toHaveLength(1);
   }, 30_000);
 });

@@ -66,11 +66,13 @@ export async function protectedQuorumPgClient(
     { vaultRoutes },
     { agentRoutes },
     { webhookRoutes },
+    { intentRoutes },
   ] = await Promise.all([
     import("../services/context"),
     import("../routes/vault"),
     import("../routes/agents"),
     import("../routes/webhooks"),
+    import("../routes/intents"),
   ]);
   const account = privateKeyToAccount(privateKey);
   const raw = new Vault({
@@ -124,6 +126,7 @@ export async function protectedQuorumPgClient(
   mounted.route("/vault", vaultRoutes);
   mounted.route("/agents", agentRoutes);
   mounted.route("/webhooks", webhookRoutes);
+  mounted.route("/intents", intentRoutes);
   const run = <T>(fn: () => Promise<T>) =>
     withRequestDatabase(requestScopedHandle(db), () => _withVaultOverrideForTests(raw, fn));
   return {
