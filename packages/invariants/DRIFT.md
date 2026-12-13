@@ -1422,8 +1422,8 @@ adding a renewal held behind a row lock past its lease.
 `packages/api/src/routes/vault.ts:7058-7079,7091-7104` uses the locked row for
 lifecycle preflight, shares the failure predicate and moves hash parsing up
 from old line 7142. After claim ownership and signed-origin checks, generic
-failures now reject confirmed rows and
-conflicting hashes before accounting. `onchain_protected_signer` models only
+failures now reject confirmed rows and conflicting hashes before accounting.
+`onchain_protected_signer` models only
 pending generic writes and refusal after consumption, not ordinary settlement;
 its quorum, claim and permit transitions are unchanged. No policy evaluation,
 approval or authorization consumption in `policy_approval_lifecycle` changes.
