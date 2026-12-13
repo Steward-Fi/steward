@@ -136,6 +136,15 @@ mock.module("@stwd/react", () => ({
       throw new Error("wallet panels rendered inside the login form");
     }
     const onSuccess = props.onSuccess as (result: unknown) => void;
+    // Mirror the form's independent authenticated-state callback.
+    const didFireSuccess = React.useRef(false);
+    React.useEffect(() => {
+      if (auth?.isAuthenticated && auth.session && onSuccess && !didFireSuccess.current) {
+        didFireSuccess.current = true;
+        onSuccess(auth.session);
+      }
+    }, [auth?.isAuthenticated, auth?.session, onSuccess]);
+    if (auth?.isAuthenticated) return null;
     return (
       <>
         <input
@@ -513,6 +522,42 @@ describe("login wallet sign-in", () => {
     expect(routerPushes).toEqual(["/dashboard"]);
     // The form was hidden, not unmounted, and kept its input.
     expectSingleUsableForm("operator@example.test");
+  });
+
+  test("once authenticated, no wallet controls remain and no second exchange can start", async () => {
+    await render(<LoginPage />);
+    await flush();
+    const secondWallet = query("wallet-sign-in-solana") as unknown as HTMLButtonElement;
+    await click("wallet-sign-in-evm");
+    const slot = query("stwd-login-wallets") as unknown as HTMLFieldSetElement;
+    expect(slot.disabled).toBe(true);
+    expect(slot.getAttribute("aria-busy")).toBe("true");
+    expect(query("wallet-panels")).not.toBeNull();
+
+    // Publish the SDK session before resolving the exchange. The form also
+    // reports success, but navigation must still happen exactly once.
+    const session = { token: "session-siwe", user: { id: "user-1" } };
+    await render(<LoginPage />, { ...authValue(), isAuthenticated: true, session });
+    expect(query("stwd-login-wallets")).toBeNull();
+    expect(query("wallet-panels")).toBeNull();
+    await settle(0, session);
+    await React.act(async () => secondWallet.click());
+    expect(pending.map((call) => call.method)).toEqual(["siwe"]);
+    expect(sessions).toEqual(["session-siwe"]);
+    expect(formMounts).toHaveBeenCalledTimes(1);
+    expect(routerPushes).toEqual(["/dashboard"]);
+  });
+
+  test("an authenticated visit never loads the wallet runtime", async () => {
+    const loadRuntime = mock(async () => ({ status: "failed" as const }));
+    await render(<LoginWallets loadRuntime={loadRuntime} />, {
+      ...authValue(),
+      isAuthenticated: true,
+      session: { token: "existing" },
+    });
+    await flush();
+    expect(loadRuntime).not.toHaveBeenCalled();
+    expect(container.innerHTML).toBe("");
   });
 
   test("an ordinary wallet sign-in redirects once", async () => {

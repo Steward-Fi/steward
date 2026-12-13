@@ -35,8 +35,7 @@ function mfaChallengeOf(result: unknown): MfaChallenge | null {
 
 export default function LoginPage() {
   const router = useRouter();
-  const auth = useAuth();
-  const fence = useLoginAttemptFence(auth);
+  const fence = useLoginAttemptFence(useAuth());
   const { claimChallenge, restart } = fence;
   const navigated = useRef(false);
   // Only the fence can confirm a session. A duplicate or stale UI callback
@@ -149,9 +148,7 @@ export default function LoginPage() {
               onSuccess={handleSignInResult}
               onError={logError}
             />
-            {!auth.isAuthenticated && (
-              <LoginWallets onResult={handleSignInResult} onError={logError} />
-            )}
+            <LoginWallets onResult={handleSignInResult} onError={logError} />
           </StewardAuthContext.Provider>
         </div>
         {fence.busy && !fence.succeeded && (

@@ -100,9 +100,8 @@ export function LoginWallets({
   loadRuntime = resolveWalletRuntime,
 }: {
   /** Receives every wallet exchange result. A successful exchange has
-   *  already written the session, so the form's authenticated-state effect
-   *  performs the single redirect; hosts only need to act on results that
-   *  carry no session. */
+   *  already written the session, so the login fence owns the redirect.
+   *  Hosts only need to act on results that carry no session. */
   onResult?: (result: unknown) => void;
   onError?: (error: Error) => void;
   loadRuntime?: () => Promise<WalletRuntimeState>;
