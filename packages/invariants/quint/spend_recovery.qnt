@@ -1,4 +1,4 @@
-// covered_files: packages/api/src/services/vault-accounting-effects.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts, packages/vault/src/local-evm-broadcast.ts, packages/api/src/services/transaction-receipt-poller.ts, packages/redis/src/spend-tracker.ts, packages/redis/src/aggregation-tracker.ts, packages/api/src/middleware/redis-enforcement.ts, packages/api/src/middleware/redis.ts, packages/api/src/services/context.ts, packages/api/src/services/tenant-job.ts, packages/api/src/app.ts, packages/db/src/client.ts, packages/db/src/tenant-rls-context.ts
+// covered_files: packages/api/src/services/vault-accounting-effects.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts, packages/vault/src/local-evm-broadcast.ts, packages/api/src/services/transaction-receipt-poller.ts, packages/redis/src/spend-tracker.ts, packages/redis/src/aggregation-tracker.ts, packages/api/src/middleware/redis-enforcement.ts, packages/api/src/middleware/redis.ts, packages/api/src/services/context.ts, packages/api/src/services/tenant-job.ts, packages/api/src/services/execution-authorization.ts, packages/api/src/app.ts, packages/db/src/client.ts, packages/db/src/tenant-rls-context.ts
 // last_checked_sha: b182a534
 //
 // Protocol: non-Solana spend recovery for ONE direct EVM `/sign` broadcast row
@@ -20,9 +20,25 @@
 // - So the model keeps the request's view (`priv`) separate from the
 //   committed row (`row`). Other writers (poller, /replace, /lifecycle,
 //   accounting from another request) only see `row`. `commit` publishes
-//   `priv`; `rollback` discards it. A rollback after the bytes were handed off
-//   loses the anchor entirely (FINDING S7).
+//   `priv`; a rollback discards it together with the row IDENTITY.
 // - Redis writes from `complete` inside the request are NOT rolled back.
+//
+// Attempt identity (review r2 finding 2, FINDING S7)
+// - Every admission mints a fresh transaction id (`routes/vault.ts:3134`,
+//   `crypto.randomUUID()`); the accounting event key is `vault:<txId>`
+//   (`vault-accounting-effects.ts:38,51`). `txId` counts admissions; the
+//   Redis marker/charge, the prepared hash and the chain ghosts below belong
+//   to the CURRENT id only.
+// - A rollback removes the anchor and the execution-authorization nonce that
+//   backs the idempotency lookup (`routes/vault.ts:2818-2854`, minted and
+//   consumed on the request handle, `execution-authorization.ts:160-163,
+//   196-213,227-243`). Nothing of the attempt survives in PostgreSQL, so the
+//   same request can be admitted again under a NEW id with fresh evidence.
+// - What does survive is outside PostgreSQL: bytes already handed to the RPC
+//   (`lostSent`) and the Redis debit and marker of the rolled-back id
+//   (`orphanDebits`). Both are ledger entries with no row. No invariant
+//   refers to a row surviving a rollback.
+// - Scope bound: at most MAX_ATTEMPTS admissions per trace.
 // - Poller (`tenant-job.ts`) and /replace, /lifecycle each run their own
 //   tenant transaction and commit as one unit, modeled as one step.
 //
@@ -58,18 +74,36 @@
 //   payload derived from the live locked row (S4 fixed at this sha).
 // - operatorBroadcast: /lifecycle `transaction.broadcasted` from signed stages
 //   from the live row (`routes/vault.ts:7195`) and completes (`:7320`).
+// - operatorRelabel: /lifecycle `transaction.failed` / `transaction.confirmed`
+//   in handler order (review r2 finding 1):
+//   1. signed-origin guard (`routes/vault.ts:7075-7091`): a failure relabel of
+//      a `signed` row or a row stamped `lifecycleOriginStatus=signed` (written
+//      by /replace from signed, `:7535-7538`) is refused with 409, before any
+//      accounting.
+//   2. MANDATORY accounting completion (`:7093-7102`) for broadcast,
+//      confirmed and outcome_unknown rows. A false return is a 503 with no
+//      relabel (`operatorRelabelBlocked`).
+//   3. source guard: confirmed only from broadcast (`:7117-7122`, 409 AFTER
+//      step 2 already ran). The failure case has NO source-status guard
+//      (`:7216-7222`), so it also relabels a confirmed row.
+//   4. status write under a status/hash CAS (`:7283-7305`).
 //
 // `inv` holds on `step` and `raceStep`. `gapStep` adds the current-code
 // divergences and is checked against `invCurrentCode`, which is `inv` with one
-// narrow, named exemption per divergence. `staleCompleteRebuild` (S5) and
-// rollback-after-handoff (S7) are in gapStep; see DRIFT.md for S1-S7.
+// narrow, named exemption per divergence. `driftStep` is the replayed subset
+// of `gapStep` (S2, S3, S7 on the real handlers; no latent S1/S5 ordering).
+// See DRIFT.md for S1-S7.
 module spend_recovery {
-  type Row = { status: str, hash: int, env: str }
+  // `signedOrigin` is the payload stamp `lifecycleOriginStatus == "signed"`.
+  type Row = { status: str, hash: int, env: str, signedOrigin: bool }
 
-  pure val NONE: Row = { status: "none", hash: 0, env: "none" }
+  pure val NONE: Row = { status: "none", hash: 0, env: "none", signedOrigin: false }
   pure val HELD = Set("approved", "signed", "outcome_unknown", "broadcast", "confirmed")
   pure val ACCOUNTABLE = Set("outcome_unknown", "broadcast", "confirmed")
   pure val RESPONSES = Set("accepted", "lost", "refused")
+  pure val MAX_ATTEMPTS = 3
+  // An id no admission ever mints (used by a forged write only).
+  pure val FOREIGN_ID = 99
 
   pure def statusRank(s: str): int =
     if (s == "none") 0
@@ -91,15 +125,25 @@ module spend_recovery {
   var row: Row
   var priv: Row
   var reqOpen: bool
+  // Current transaction id: the number of admissions so far (0 before the
+  // first). Everything below up to `deep` is evidence for THIS id only.
+  var txId: int
   var redisCharges: int
   var redisMarker: bool
   // none | awaiting (checkpoint written, RPC not called) | sent
   var inflight: str
-  // Ghost chain.
+  // Ghost chain for the current id's hashes.
   var sent: Set[int]
   var minedHash: int
   var minedOk: bool
   var deep: bool
+  // Ledger entries with no row: ids whose request rolled back.
+  // `rolledBack`: every id discarded by a rollback write.
+  // `lostSent`: rolled-back ids whose bytes had been handed to the RPC.
+  // `orphanDebits`: rolled-back ids whose Redis debit and marker remain.
+  var rolledBack: Set[int]
+  var lostSent: Set[int]
+  var orphanDebits: Set[int]
   // Per-step ghosts (reset every step): the committed row before this step,
   // the write label, the charge delta and the row it was charged against.
   var prevRow: Row
@@ -107,11 +151,12 @@ module spend_recovery {
   var writeKind: str
   var chargedNow: bool
   var chargedRow: Row
-  // Monotone ghosts.
-  var checkpointedEver: bool
   // The committed confirmed status came from an operator relabel (S3) and
   // has not changed since.
   var labeledConfirm: bool
+  // The committed row is the unstaged lineage created by a replacement from
+  // signed (S2) and no other writer has rewritten it since.
+  var s2Lineage: bool
   var released: str
   var lastOutcome: str
 
@@ -122,16 +167,22 @@ module spend_recovery {
     and (if (k == "refused") inflight == "awaiting" else inflight == "sent")
   def checkpointFailEnabled: bool = reqOpen and priv.status == "approved" and inflight == "none"
   def replaceEnabled: bool = not(reqOpen) and row.status == "broadcast" and row.hash == 1
+  def admitEnabled: bool = row.status == "none" and not(reqOpen) and txId < MAX_ATTEMPTS
+  // /lifecycle signed-origin guard (`routes/vault.ts:7075-7091`).
+  def signedOriginRow: bool = row.status == "signed" or row.signedOrigin
 
   // Effect of one accounting run on a row, as `complete` decides it.
   pure def claimable(r: Row): bool = ACCOUNTABLE.contains(r.status) and r.env == "pending"
 
+  val totalDebits = redisCharges + orphanDebits.size()
+
   action init = all {
-    row' = NONE, priv' = NONE, reqOpen' = false,
+    row' = NONE, priv' = NONE, reqOpen' = false, txId' = 0,
     redisCharges' = 0, redisMarker' = false, inflight' = "none",
     sent' = Set(), minedHash' = 0, minedOk' = false, deep' = false,
+    rolledBack' = Set(), lostSent' = Set(), orphanDebits' = Set(),
     prevRow' = NONE, prevPriv' = NONE, writeKind' = "init", chargedNow' = false, chargedRow' = NONE,
-    checkpointedEver' = false, released' = "none", labeledConfirm' = false, lastOutcome' = "init",
+    released' = "none", labeledConfirm' = false, s2Lineage' = false, lastOutcome' = "init",
   }
 
   action keepChain = all { sent' = sent, minedHash' = minedHash, minedOk' = minedOk, deep' = deep }
@@ -140,8 +191,18 @@ module spend_recovery {
     chargedNow' = false, chargedRow' = NONE,
   }
   action stepGhost(kind: str): bool = all { prevRow' = row, prevPriv' = priv, writeKind' = kind }
+  // Identity, rollback ledger and the sticky ghosts. Only admission changes
+  // the id and only a rollback changes the ledger.
+  action keepLedger = all {
+    txId' = txId, rolledBack' = rolledBack, lostSent' = lostSent, orphanDebits' = orphanDebits,
+  }
+  action other(lc: bool, rel: str, s2: bool): bool = all {
+    keepLedger, labeledConfirm' = lc, released' = rel, s2Lineage' = s2,
+  }
+  action keepOther = other(labeledConfirm, released, s2Lineage)
 
-  // Charge against row `r` if claimable. Redis NX dedups on the marker.
+  // Charge against row `r` if claimable. Redis NX dedups on the marker of
+  // the current id.
   action chargeAgainst(r: Row): bool = all {
     redisCharges' = if (claimable(r) and not(redisMarker)) redisCharges + 1 else redisCharges,
     redisMarker' = if (claimable(r)) true else redisMarker,
@@ -150,14 +211,17 @@ module spend_recovery {
   }
 
   // --- Request-private /sign path ---
+  // Admission mints a FRESH id (`routes/vault.ts:3134`). After a rollback the
+  // previous id is gone from PostgreSQL, so this is also the readmission.
   action admitImpl(signedOnly: bool): bool = all {
-    row.status == "none", not(reqOpen),
+    admitEnabled,
     row' = row,
-    priv' = if (signedOnly) { status: "signed", hash: 0, env: "none" }
-            else { status: "approved", hash: 0, env: "pending" },
+    priv' = if (signedOnly) { status: "signed", hash: 0, env: "none", signedOrigin: false }
+            else { status: "approved", hash: 0, env: "pending", signedOrigin: false },
     reqOpen' = true, inflight' = "none",
-    noCharge, keepChain, stepGhost("private"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
+    txId' = txId + 1, rolledBack' = rolledBack, lostSent' = lostSent, orphanDebits' = orphanDebits,
+    noCharge, keepChain, stepGhost("admit"),
+    labeledConfirm' = labeledConfirm, released' = released, s2Lineage' = s2Lineage,
     lastOutcome' = if (signedOnly) "signed_only" else "admitted",
   }
   action admit: bool = admitImpl(false)
@@ -167,8 +231,7 @@ module spend_recovery {
     reqOpen, priv.status == "approved", inflight == "none",
     row' = row, priv' = { ...priv, status: "outcome_unknown", hash: 1 },
     reqOpen' = true, inflight' = "awaiting",
-    noCharge, keepChain, stepGhost("private"),
-    checkpointedEver' = true, labeledConfirm' = labeledConfirm, released' = released,
+    noCharge, keepChain, stepGhost("private"), keepOther,
     lastOutcome' = "checkpointed",
   }
 
@@ -179,7 +242,7 @@ module spend_recovery {
     row' = { ...priv, status: "failed" }, priv' = NONE,
     reqOpen' = false, inflight' = "none",
     noCharge, keepChain, stepGhost("commit"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = "pre_checkpoint",
+    other(labeledConfirm, "pre_checkpoint", s2Lineage),
     lastOutcome' = "checkpoint_failed",
   }
 
@@ -188,8 +251,7 @@ module spend_recovery {
     row' = row, priv' = priv, reqOpen' = true, inflight' = "sent",
     noCharge,
     sent' = sent.union(Set(1)), minedHash' = minedHash, minedOk' = minedOk, deep' = deep,
-    stepGhost("private"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
+    stepGhost("private"), keepOther,
     lastOutcome' = "sent",
   }
 
@@ -197,21 +259,21 @@ module spend_recovery {
   action respond(k: str): bool = all {
     respondEnabled(k),
     row' = row,
-    priv' = { status: respondNext(k), hash: 1, env: "pending" },
+    priv' = { status: respondNext(k), hash: 1, env: "pending", signedOrigin: false },
     reqOpen' = true, inflight' = "none",
-    noCharge, keepChain, stepGhost("private"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
+    noCharge, keepChain, stepGhost("private"), keepOther,
     lastOutcome' = if (k == "accepted") "accepted" else if (k == "lost") "outcome_unknown_lost" else "outcome_unknown_refused",
   }
 
-  // The route's own accounting call reads the request-private row.
+  // The route's own accounting call reads the request-private row. A commit
+  // without this step abstracts a pre-debit accounting outage (the 503
+  // path), not the normal success path.
   action completeInRequest = all {
     reqOpen, inflight == "none", ACCOUNTABLE.contains(priv.status),
     row' = row,
     priv' = if (claimable(priv)) { ...priv, env: "complete" } else priv,
     reqOpen' = true, inflight' = "none",
-    chargeAgainst(priv), keepChain, stepGhost("private"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
+    chargeAgainst(priv), keepChain, stepGhost("private"), keepOther,
     lastOutcome' = if (claimable(priv)) "completed_in_request" else "already_complete",
   }
 
@@ -222,30 +284,53 @@ module spend_recovery {
     reqOpen, inflight == "none", priv.status != "approved", row.status == "none",
     row' = priv, priv' = NONE, reqOpen' = false, inflight' = "none",
     noCharge, keepChain, stepGhost("commit"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = false, released' = released,
+    other(false, released, s2Lineage),
     lastOutcome' = "committed",
   }
 
-  // Request rolled back before any handoff (e.g. a pre-RPC error that is not
-  // caught): nothing becomes visible.
-  action rollbackBeforeSend = all {
-    reqOpen, inflight != "sent", not(sent.contains(1)), row.status == "none",
+  // End of a request transaction that never commits. PostgreSQL forgets the
+  // anchor, checkpoint, terminal write and idempotency nonce, so the row
+  // identity is DISCARDED: the current id's Redis and chain evidence leaves
+  // the live variables and, where it has an external effect, stays in the
+  // ledger (`lostSent`, `orphanDebits`). The next admission starts clean.
+  action rollbackImpl(kind: str, outcome: str): bool = all {
+    reqOpen, row.status == "none",
     row' = row, priv' = NONE, reqOpen' = false, inflight' = "none",
-    noCharge, keepChain, stepGhost("rollback"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = "rolled_back_unsent",
-    lastOutcome' = "rolled_back",
+    redisCharges' = 0, redisMarker' = false, chargedNow' = false, chargedRow' = NONE,
+    sent' = Set(), minedHash' = 0, minedOk' = false, deep' = false,
+    txId' = txId,
+    rolledBack' = rolledBack.union(Set(txId)),
+    lostSent' = if (sent.contains(1)) lostSent.union(Set(txId)) else lostSent,
+    orphanDebits' = if (redisMarker) orphanDebits.union(Set(txId)) else orphanDebits,
+    stepGhost(kind),
+    labeledConfirm' = labeledConfirm, released' = released, s2Lineage' = s2Lineage,
+    lastOutcome' = outcome,
   }
 
-  // FINDING S7 (gapStep): request rolled back AFTER the bytes were handed off
-  // (process crash, connection loss, uncaught error after send). The anchor,
-  // checkpoint and terminal write are lost; Redis debits from
-  // completeInRequest remain.
+  // Rollback with no external effect (a pre-RPC error that is not caught):
+  // nothing was handed off and Redis was not debited.
+  action rollbackBeforeSend = all {
+    not(sent.contains(1)), not(redisMarker),
+    rollbackImpl("rollback", "rolled_back"),
+  }
+
+  // FINDING S7 (gapStep, driftStep): the request rolls back AFTER the bytes
+  // were handed off (process or DB-session failure before PostgreSQL
+  // receives COMMIT). With `completeInRequest` before it this is the window
+  // after RPC acceptance and the Redis debit
+  // (`vault-accounting-effects.ts:131-170`): the anchor and the idempotency
+  // record are lost, the debit is kept. Without it the crash is earlier and
+  // leaves neither row nor debit, only the handed-off bytes.
   action rollbackAfterSend = all {
-    reqOpen, sent.contains(1), row.status == "none",
-    row' = row, priv' = NONE, reqOpen' = false, inflight' = "none",
-    noCharge, keepChain, stepGhost("rollback_after_send"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = "rolled_back_sent",
-    lastOutcome' = "rolled_back_after_send",
+    sent.contains(1),
+    rollbackImpl("rollback_lost", "rolled_back_after_send"),
+  }
+
+  // FINDING S7, unsent variant: the RPC refused the bytes, the request still
+  // debited Redis for the outcome_unknown row, then rolled back.
+  action rollbackAfterDebit = all {
+    not(sent.contains(1)), redisMarker,
+    rollbackImpl("rollback_lost", "rolled_back_after_debit"),
   }
 
   // --- Other writers on the committed row ---
@@ -254,8 +339,7 @@ module spend_recovery {
   action complete = all {
     row' = if (claimable(row)) { ...row, env: "complete" } else row,
     priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
-    chargeAgainst(row), keepChain, stepGhost("complete"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
+    chargeAgainst(row), keepChain, stepGhost("complete"), keepOther,
     lastOutcome' =
       if (not(ACCOUNTABLE.contains(row.status))) "not_accountable"
       else if (row.env == "none") "legacy_skip"
@@ -268,8 +352,7 @@ module spend_recovery {
   action crashAfterSpend = all {
     claimable(row),
     row' = row, priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
-    chargeAgainst(row), keepChain, stepGhost("complete"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
+    chargeAgainst(row), keepChain, stepGhost("complete"), keepOther,
     lastOutcome' = "fault_released",
   }
 
@@ -278,7 +361,7 @@ module spend_recovery {
     row' = row, priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
     noCharge, stepGhost("chain"),
     sent' = sent, minedHash' = h, minedOk' = ok, deep' = false,
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
+    keepOther,
     lastOutcome' = "mined",
   }
 
@@ -287,7 +370,7 @@ module spend_recovery {
     row' = row, priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
     noCharge, stepGhost("chain"),
     sent' = sent, minedHash' = minedHash, minedOk' = minedOk, deep' = true,
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
+    keepOther,
     lastOutcome' = "buried",
   }
 
@@ -304,8 +387,7 @@ module spend_recovery {
       row' = { ...row, status: nextStatus },
       priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
       noCharge, keepChain, stepGhost("poll"),
-      checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm,
-      released' = if (finalize and not(minedOk)) "receipt_revert" else released,
+      other(labeledConfirm, if (finalize and not(minedOk)) "receipt_revert" else released, s2Lineage),
       lastOutcome' =
         if (not(candidate)) "poll_skip"
         else if (finalize and minedOk) "poll_confirmed"
@@ -316,17 +398,21 @@ module spend_recovery {
     }
   }
 
-  // /replace from broadcast: new hash from the live locked row (S4 fixed).
+  // /replace: new hash from the live locked row (S4 fixed). It stamps
+  // `lifecycleOriginStatus` with the source status if not already set
+  // (`routes/vault.ts:7535-7538`), so a replacement from signed marks the
+  // row signed-origin. From signed it stages no envelope (FINDING S2) and is
+  // the ONLY writer that starts the unstaged lineage.
   action replaceImpl(fromSigned: bool): bool = all {
     not(reqOpen),
     if (fromSigned) row.status == "signed" else replaceEnabled,
-    row' = { ...row, status: "broadcast", hash: 2 },
+    row' = { ...row, status: "broadcast", hash: 2, signedOrigin: row.signedOrigin or fromSigned },
     priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
     noCharge,
     sent' = sent.union(Set(2)), minedHash' = minedHash, minedOk' = minedOk, deep' = deep,
     stepGhost(if (fromSigned) "replace_signed" else "replace"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
-    lastOutcome' = "replaced",
+    other(labeledConfirm, released, if (fromSigned) true else s2Lineage),
+    lastOutcome' = if (fromSigned) "replaced_signed" else "replaced",
   }
   action replace: bool = replaceImpl(false)
 
@@ -339,38 +425,72 @@ module spend_recovery {
     priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
     noCharge,
     sent' = sent.union(Set(2)), minedHash' = minedHash, minedOk' = minedOk, deep' = deep,
-    stepGhost("replace"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
+    stepGhost("replace"), keepOther,
     lastOutcome' = "poll_cas_lost",
   }
 
   // /lifecycle broadcasted from signed: stages from the live row, completes.
+  // Non-Solana `broadcasted` does not stamp the origin.
   action operatorBroadcast = all {
     not(reqOpen), row.status == "signed",
-    val staged = { status: "broadcast", hash: 1, env: "pending" }
+    val staged = { ...row, status: "broadcast", hash: 1, env: "pending" }
     all {
       row' = { ...staged, env: "complete" },
       priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
       chargeAgainst(staged),
       sent' = sent.union(Set(1)), minedHash' = minedHash, minedOk' = minedOk, deep' = deep,
-      stepGhost("operator_broadcast"),
-      checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
+      stepGhost("operator_broadcast"), keepOther,
       lastOutcome' = "operator_broadcast",
     },
   }
 
-  // FINDING S3 (gapStep): /lifecycle relabels with no receipt.
-  action operatorRelabel(k: str): bool = all {
-    not(reqOpen),
-    if (k == "failed") (row.status == "broadcast" or row.status == "outcome_unknown")
-    else row.status == "broadcast",
-    row' = { ...row, status: k },
-    priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
-    noCharge, keepChain,
-    stepGhost(if (k == "failed") "operator_failed" else "operator_confirmed"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = (k == "confirmed"),
-    released' = if (k == "failed") "operator" else released,
-    lastOutcome' = if (k == "failed") "operator_failed" else "operator_confirmed",
+  // /lifecycle `transaction.failed` / `transaction.confirmed`, in handler
+  // order (see the header). FINDING S3: the write needs no receipt.
+  // - rejectSigned: 409 before any accounting.
+  // - otherwise the accounting completion runs FIRST and here succeeds: a
+  //   pending envelope is completed and Redis is debited (or the marker
+  //   hits). A legacy or complete row passes without a debit.
+  // - rejectSource: confirmed from a non-broadcast row is a 409, but only
+  //   after the completion above already took effect.
+  // - noop: failed on an already failed row writes the same status (200).
+  action operatorRelabel(k: str): bool = {
+    val rejectSigned = k == "failed" and signedOriginRow
+    val rejectSource = k == "confirmed" and row.status != "broadcast"
+    val noop = k == "failed" and row.status == "failed"
+    val written = not(rejectSigned) and not(rejectSource) and not(noop)
+    val accounted = if (not(rejectSigned) and claimable(row)) { ...row, env: "complete" } else row
+    all {
+      not(reqOpen), row.status != "none",
+      row' = if (written) { ...accounted, status: k } else accounted,
+      priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
+      if (rejectSigned) noCharge else chargeAgainst(row),
+      keepChain,
+      stepGhost(
+        if (not(written)) "operator_rejected"
+        else if (k == "failed") "operator_failed"
+        else "operator_confirmed"
+      ),
+      other(
+        if (written) k == "confirmed" else labeledConfirm,
+        if (written and k == "failed") "operator" else released,
+        s2Lineage
+      ),
+      lastOutcome' =
+        if (rejectSigned) "operator_failed_signed_origin"
+        else if (rejectSource) "operator_confirm_rejected"
+        else if (noop) "operator_failed_noop"
+        else if (k == "failed") "operator_failed"
+        else "operator_confirmed",
+    }
+  }
+
+  // The mandatory completion fails (injected fault after the spend write):
+  // 503 and NO relabel (`routes/vault.ts:7099-7101`). The Redis debit stays.
+  action operatorRelabelBlocked(k: str): bool = all {
+    not(reqOpen), claimable(row), not(k == "failed" and signedOriginRow),
+    row' = row, priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
+    chargeAgainst(row), keepChain, stepGhost("complete"), keepOther,
+    lastOutcome' = "operator_accounting_pending",
   }
 
   // FINDING S1 (gapStep, latent): the request's unguarded terminal write
@@ -382,7 +502,7 @@ module spend_recovery {
     row.status != "none",
     row' = priv, priv' = NONE, reqOpen' = false, inflight' = "none",
     noCharge, keepChain, stepGhost("late_commit"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = false, released' = released,
+    other(false, released, false),
     lastOutcome' = "late_committed",
   }
 
@@ -392,8 +512,7 @@ module spend_recovery {
   action independentCheckpoint = all {
     reqOpen, inflight == "awaiting", row.status == "none",
     row' = priv, priv' = priv, reqOpen' = true, inflight' = inflight,
-    noCharge, keepChain, stepGhost("commit"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
+    noCharge, keepChain, stepGhost("commit"), keepOther,
     lastOutcome' = "independent_checkpoint",
   }
 
@@ -429,10 +548,26 @@ module spend_recovery {
     nondet r = Set("failed", "confirmed").oneOf()
     any {
       admit, admitSignedOnly, checkpoint, checkpointFail, send, respond(k),
-      completeInRequest, commit, rollbackBeforeSend, rollbackAfterSend,
+      completeInRequest, commit, rollbackBeforeSend, rollbackAfterSend, rollbackAfterDebit,
       independentCheckpoint, lateCommit,
       complete, crashAfterSpend, mine(h, ok), bury, poll, replace, racedPoll,
-      replaceImpl(true), operatorBroadcast, operatorRelabel(r),
+      replaceImpl(true), operatorBroadcast, operatorRelabel(r), operatorRelabelBlocked(r),
+    }
+  }
+
+  // The divergences the code at this sha really exhibits on the mounted
+  // handlers, without the latent S1/S5 precondition (`--step=driftStep`):
+  // S2, S3 and S7. Replayed live and checked against `invCurrentCode`.
+  action driftStep = {
+    nondet k = RESPONSES.oneOf()
+    nondet h = Set(1, 2).oneOf()
+    nondet ok = Set(true, false).oneOf()
+    nondet r = Set("failed", "confirmed").oneOf()
+    any {
+      admit, admitSignedOnly, checkpoint, send, respond(k),
+      completeInRequest, commit, rollbackBeforeSend, rollbackAfterSend, rollbackAfterDebit,
+      complete, mine(h, ok), bury, poll, replace,
+      replaceImpl(true), operatorBroadcast, operatorRelabel(r), operatorRelabelBlocked(r),
     }
   }
 
@@ -450,12 +585,42 @@ module spend_recovery {
   val chargeIdentity = ACCOUNTABLE.contains(row.status) implies row.env != "none"
   // No committed write moves status, envelope or hash backwards.
   val casMonotonic = not(regression(prevRow, row))
-  // A row that was handed off is never lost (S7 breaks this).
-  val sentRowDurable = (sent.contains(1) and not(reqOpen)) implies row.status != "none"
+  // Bytes handed to the RPC always keep a row (S7 breaks this). Stated on
+  // the ledger, not on a surviving row.
+  val sentRowDurable = lostSent == Set()
+  // A Redis debit always keeps a row (S7 breaks this).
+  val debitHasRow = orphanDebits == Set()
+  // An operator relabel is written only after the accounting completion, so
+  // it never leaves a pending envelope behind.
+  val relabelAccounted =
+    (writeKind == "operator_failed" or writeKind == "operator_confirmed") implies row.env != "pending"
+  // A rolled-back id is never live again, and an admission starts with no
+  // Redis or chain evidence. Never exempted.
+  val freshIdentity = and {
+    rolledBack.contains(txId) implies (not(reqOpen) and row == NONE),
+    writeKind == "admit" implies and {
+      not(rolledBack.contains(txId)),
+      redisCharges == 0, not(redisMarker), sent == Set(), minedHash == 0,
+    },
+  }
 
-  val inv =
-    noDoubleCharge and chargeEligible and noReopenWithoutProof and ackNeverMined
-    and chargeIdentity and casMonotonic and sentRowDurable
+  // `inv` with a switch per named exemption. `inv` passes false for all.
+  def invWith(
+    eS1S5: bool, eS2: bool, eS3Fail: bool, eS3Confirm: bool, eS3Flip: bool, eS7: bool
+  ): bool = and {
+    noDoubleCharge,
+    chargeEligible,
+    noReopenWithoutProof or eS3Fail,
+    ackNeverMined or eS3Confirm,
+    chargeIdentity or eS2,
+    casMonotonic or eS1S5 or eS3Flip,
+    sentRowDurable or eS7,
+    debitHasRow or eS7,
+    relabelAccounted,
+    freshIdentity,
+  }
+
+  val inv = invWith(false, false, false, false, false, false)
 
   // --- Narrow exemptions, one per divergence ---
   // S1 / S5: only the request's late commit may regress, and only by
@@ -463,47 +628,49 @@ module spend_recovery {
   // (`prevPriv` is the private row it published).
   def s1s5Exempt: bool =
     writeKind == "late_commit" and row == prevPriv and row.hash == 1
-  // S2: only a replacement from signed may produce an accountable row with
-  // no envelope, and the row keeps the replacement hash.
-  def s2Exempt: bool = ACCOUNTABLE.contains(row.status) and row.env == "none" and row.hash == 2
-  // S3: only the operator relabel may reach failed or confirmed without
-  // evidence, and only as the label it wrote.
-  def s3FailExempt: bool = released == "operator" and row.status == "failed"
-  def s3ConfirmExempt: bool = row.status == "confirmed" and labeledConfirm
-  // S7: a rollback after send loses the row; the committed row stays none.
-  def s7Exempt: bool = released == "rolled_back_sent" and row == NONE
+  // S2: only the lineage started by a replacement from signed, while no
+  // other writer has rewritten it: accountable, no envelope, the
+  // replacement hash and the signed-origin stamp that write leaves.
+  def s2Exempt: bool =
+    s2Lineage and ACCOUNTABLE.contains(row.status) and row.env == "none" and row.hash == 2
+    and row.signedOrigin
+  // S3 after the mandatory completion and the signed-origin guard. What
+  // stays divergent is the evidence-free STATUS only:
+  // - failed with no receipt, never on a signed-origin row, never with a
+  //   pending envelope;
+  def s3FailExempt: bool =
+    released == "operator" and row.status == "failed" and not(row.signedOrigin)
+    and row.env != "pending"
+  // - confirmed with no receipt, as the label it wrote, never pending;
+  def s3ConfirmExempt: bool =
+    row.status == "confirmed" and labeledConfirm and row.env != "pending"
+  // - the failure relabel has no source guard, so this one write may flip a
+  //   confirmed row to failed. Hash and envelope may not move backwards.
+  def s3FlipExempt: bool = and {
+    writeKind == "operator_failed", prevRow.status == "confirmed", row.status == "failed",
+    row.hash == prevRow.hash, envRank(row.env) >= envRank(prevRow.env),
+    not(row.signedOrigin),
+  }
+  // S7: only ids discarded by a rollback write may be in the ledger.
+  def s7Exempt: bool = lostSent.subseteq(rolledBack) and orphanDebits.subseteq(rolledBack)
 
   val invCurrentCode =
-    noDoubleCharge
-    and chargeEligible
-    and (noReopenWithoutProof or s3FailExempt)
-    and (ackNeverMined or s3ConfirmExempt)
-    and (chargeIdentity or s2Exempt)
-    and (casMonotonic or s1s5Exempt)
-    and (sentRowDurable or s7Exempt)
+    invWith(s1s5Exempt, s2Exempt, s3FailExempt, s3ConfirmExempt, s3FlipExempt, s7Exempt)
 
   // Each exemption is load-bearing: dropping it makes the matching gap
-  // witness violate (asserted in the `s*GapTest` runs below).
+  // witness violate (asserted in `exemptionsLoadBearingTest`).
   val invNoS1S5Exempt =
-    noDoubleCharge and chargeEligible and (noReopenWithoutProof or s3FailExempt)
-    and (ackNeverMined or s3ConfirmExempt) and (chargeIdentity or s2Exempt)
-    and casMonotonic and (sentRowDurable or s7Exempt)
+    invWith(false, s2Exempt, s3FailExempt, s3ConfirmExempt, s3FlipExempt, s7Exempt)
   val invNoS2Exempt =
-    noDoubleCharge and chargeEligible and (noReopenWithoutProof or s3FailExempt)
-    and (ackNeverMined or s3ConfirmExempt) and chargeIdentity
-    and (casMonotonic or s1s5Exempt) and (sentRowDurable or s7Exempt)
+    invWith(s1s5Exempt, false, s3FailExempt, s3ConfirmExempt, s3FlipExempt, s7Exempt)
   val invNoS3FailExempt =
-    noDoubleCharge and chargeEligible and noReopenWithoutProof
-    and (ackNeverMined or s3ConfirmExempt) and (chargeIdentity or s2Exempt)
-    and (casMonotonic or s1s5Exempt) and (sentRowDurable or s7Exempt)
+    invWith(s1s5Exempt, s2Exempt, false, s3ConfirmExempt, s3FlipExempt, s7Exempt)
   val invNoS3ConfirmExempt =
-    noDoubleCharge and chargeEligible and (noReopenWithoutProof or s3FailExempt)
-    and ackNeverMined and (chargeIdentity or s2Exempt)
-    and (casMonotonic or s1s5Exempt) and (sentRowDurable or s7Exempt)
+    invWith(s1s5Exempt, s2Exempt, s3FailExempt, false, s3FlipExempt, s7Exempt)
+  val invNoS3FlipExempt =
+    invWith(s1s5Exempt, s2Exempt, s3FailExempt, s3ConfirmExempt, false, s7Exempt)
   val invNoS7Exempt =
-    noDoubleCharge and chargeEligible and (noReopenWithoutProof or s3FailExempt)
-    and (ackNeverMined or s3ConfirmExempt) and (chargeIdentity or s2Exempt)
-    and (casMonotonic or s1s5Exempt) and sentRowDurable
+    invWith(s1s5Exempt, s2Exempt, s3FailExempt, s3ConfirmExempt, s3FlipExempt, false)
 
   // Unsupported writes (in no schedule). Used only by the tests that show a
   // permitted divergence does not excuse an unrelated violation.
@@ -512,7 +679,7 @@ module spend_recovery {
     row' = { ...row, status: "failed" },
     priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
     noCharge, keepChain, stepGhost("forged"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = false, released' = "forged",
+    other(false, "forged", false),
     lastOutcome' = "forged_release",
   }
   action forgeRegress = all {
@@ -520,17 +687,48 @@ module spend_recovery {
     row' = { ...row, status: "outcome_unknown" },
     priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
     noCharge, keepChain, stepGhost("forged"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
+    other(labeledConfirm, released, false),
     lastOutcome' = "forged_regress",
   }
+  // A debit against a row the worker would not charge.
   action forgeCharge = all {
-    not(reqOpen), row.status == "signed",
+    not(reqOpen), row.status != "none", not(claimable(row)),
     row' = row, priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
     redisCharges' = redisCharges + 1, redisMarker' = true,
     chargedNow' = true, chargedRow' = row,
-    keepChain, stepGhost("forged"),
-    checkpointedEver' = checkpointedEver, labeledConfirm' = labeledConfirm, released' = released,
+    keepChain, stepGhost("forged"), keepOther,
     lastOutcome' = "forged_charge",
+  }
+  // Review r2 finding 3: a non-replacement writer produces the S2 shape
+  // (signed -> broadcast, replacement hash, no envelope, even the stamp).
+  action forgeUnstaged = all {
+    not(reqOpen), row.status == "signed",
+    row' = { ...row, status: "broadcast", hash: 2, signedOrigin: true },
+    priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
+    noCharge, keepChain, stepGhost("forged"),
+    other(labeledConfirm, released, false),
+    lastOutcome' = "forged_unstaged",
+  }
+  // A debit with no row under an id that no rollback discarded.
+  action forgeOrphan = all {
+    row' = row, priv' = priv, reqOpen' = reqOpen, inflight' = inflight,
+    noCharge, keepChain, stepGhost("forged"),
+    txId' = txId, rolledBack' = rolledBack, lostSent' = lostSent,
+    orphanDebits' = orphanDebits.union(Set(FOREIGN_ID)),
+    labeledConfirm' = labeledConfirm, released' = released, s2Lineage' = s2Lineage,
+    lastOutcome' = "forged_orphan",
+  }
+  // Readmission that REUSES the rolled-back id and inherits its marker.
+  action forgeReadmitReuse = all {
+    not(reqOpen), row.status == "none", rolledBack.contains(txId),
+    row' = row,
+    priv' = { status: "approved", hash: 0, env: "pending", signedOrigin: false },
+    reqOpen' = true, inflight' = "none",
+    redisCharges' = if (orphanDebits.contains(txId)) 1 else 0,
+    redisMarker' = orphanDebits.contains(txId),
+    chargedNow' = false, chargedRow' = NONE,
+    keepChain, stepGhost("admit"), keepOther,
+    lastOutcome' = "forged_readmit_reuse",
   }
 
   // --- Reachability witnesses ---
@@ -565,23 +763,31 @@ module spend_recovery {
 
   run replaceReachableTest = init
     .then(admit).then(checkpoint).then(send).then(respond("accepted")).then(completeInRequest).then(commit)
-    .then(replace).expect(row.hash == 2 and row.env == "complete" and inv)
+    .then(replace).expect(row.hash == 2 and row.env == "complete" and not(row.signedOrigin) and inv)
     .then(complete).expect(lastOutcome == "already_complete" and redisCharges == 1 and inv)
     .then(mine(2, true)).then(bury).then(poll).expect(row.status == "confirmed" and inv)
 
   run signedOperatorBroadcastReachableTest = init
     .then(admitSignedOnly).then(commit).expect(row.status == "signed" and row.env == "none" and inv)
     .then(complete).expect(lastOutcome == "not_accountable" and redisCharges == 0 and inv)
-    .then(operatorBroadcast).expect(row.env == "complete" and redisCharges == 1 and inv)
+    .then(operatorBroadcast).expect(row.env == "complete" and redisCharges == 1 and not(row.signedOrigin) and inv)
     .then(complete).expect(lastOutcome == "already_complete" and redisCharges == 1 and inv)
 
   run checkpointFailReachableTest = init
     .then(admit).then(checkpointFail)
     .expect(row.status == "failed" and released == "pre_checkpoint" and redisCharges == 0 and inv)
+    .expect(not(admitEnabled))
 
+  // A clean rollback leaves no ledger entry, and the readmission is a new
+  // id with its own evidence.
   run rollbackBeforeSendReachableTest = init
-    .then(admit).then(checkpoint).then(rollbackBeforeSend)
-    .expect(row.status == "none" and redisCharges == 0 and inv)
+    .then(admit).expect(txId == 1 and inv)
+    .then(checkpoint).then(rollbackBeforeSend)
+    .expect(row == NONE and rolledBack == Set(1) and lostSent == Set() and orphanDebits == Set() and inv)
+    .then(admit).expect(txId == 2 and sent == Set() and not(redisMarker) and inv)
+    .then(checkpoint).then(send).then(respond("accepted")).then(completeInRequest)
+    .expect(lastOutcome == "completed_in_request" and redisCharges == 1 and inv)
+    .then(commit).expect(row.status == "broadcast" and totalDebits == 1 and inv)
 
   // --- Adversarial rejection witnesses ---
   run doubleChargeRejectTest = init
@@ -611,7 +817,34 @@ module spend_recovery {
   run staleCasRejectTest = init
     .then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit)
     .then(mine(1, true)).then(bury).then(poll).expect(row.status == "confirmed" and inv)
-    .expect(not(respondEnabled("accepted")) and not(replaceEnabled))
+    .expect(not(respondEnabled("accepted")) and not(replaceEnabled) and not(admitEnabled))
+
+  // /lifecycle refuses a failure relabel of a signed-origin row (409) before
+  // any accounting: on a signed row, and on the row a replacement from
+  // signed stamped. The same row still accepts the confirmed relabel.
+  run signedOriginFailureRejectTest = init
+    .then(admitSignedOnly).then(commit)
+    .then(operatorRelabel("failed"))
+    .expect(lastOutcome == "operator_failed_signed_origin" and row.status == "signed" and inv)
+    .then(replaceImpl(true)).expect(row.signedOrigin and row.status == "broadcast" and invCurrentCode)
+    .then(operatorRelabel("failed"))
+    .expect(lastOutcome == "operator_failed_signed_origin" and row.status == "broadcast" and row.hash == 2
+      and released == "none" and redisCharges == 0 and invCurrentCode)
+    .then(operatorRelabel("confirmed"))
+    .expect(lastOutcome == "operator_confirmed" and row.status == "confirmed" and row.env == "none"
+      and redisCharges == 0 and invCurrentCode)
+
+  // The mandatory completion gates the relabel: a failed completion is a
+  // 503 with the debit kept and no relabel; a rejected confirmation has
+  // still completed the accounting.
+  run relabelCompletionOrderRejectTest = init
+    .then(admit).then(checkpoint).then(send).then(respond("lost")).then(commit)
+    .then(operatorRelabelBlocked("failed"))
+    .expect(lastOutcome == "operator_accounting_pending" and row.status == "outcome_unknown"
+      and row.env == "pending" and redisCharges == 1 and inv)
+    .then(operatorRelabel("confirmed"))
+    .expect(lastOutcome == "operator_confirm_rejected" and row.status == "outcome_unknown"
+      and row.env == "complete" and redisCharges == 1 and inv)
 
   // --- Divergence witnesses (gapStep) ---
   run s1LateCommitGapTest = init
@@ -629,18 +862,37 @@ module spend_recovery {
 
   run s2ReplaceSignedGapTest = init
     .then(admitSignedOnly).then(commit).then(replaceImpl(true))
-    .expect(row.status == "broadcast" and row.env == "none" and not(inv) and invCurrentCode)
+    .expect(row.status == "broadcast" and row.env == "none" and s2Lineage and not(inv) and invCurrentCode)
     .then(complete).expect(lastOutcome == "legacy_skip" and redisCharges == 0 and invCurrentCode)
 
+  // S3: the pending row is completed and debited BEFORE the relabel; only
+  // the evidence-free status remains divergent.
   run s3OperatorFailGapTest = init
     .then(admit).then(checkpoint).then(respond("refused")).then(commit)
+    .expect(row.env == "pending" and redisCharges == 0 and inv)
     .then(operatorRelabel("failed"))
-    .expect(row.status == "failed" and released == "operator" and not(inv) and invCurrentCode)
+    .expect(lastOutcome == "operator_failed" and row.status == "failed" and released == "operator"
+      and row.env == "complete" and redisCharges == 1 and redisMarker
+      and relabelAccounted and not(noReopenWithoutProof) and not(inv) and invCurrentCode)
 
   run s3OperatorConfirmGapTest = init
     .then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit)
+    .expect(row.env == "pending" and redisCharges == 0 and inv)
     .then(operatorRelabel("confirmed"))
-    .expect(row.status == "confirmed" and minedHash == 0 and not(inv) and invCurrentCode)
+    .expect(lastOutcome == "operator_confirmed" and row.status == "confirmed" and minedHash == 0
+      and row.env == "complete" and redisCharges == 1 and redisMarker
+      and relabelAccounted and not(ackNeverMined) and not(inv) and invCurrentCode)
+
+  // S3: the failure relabel has no source guard. It flips a row the poller
+  // confirmed with a deep success receipt, and keeps the charge.
+  run s3OperatorFlipConfirmedGapTest = init
+    .then(admit).then(checkpoint).then(send).then(respond("accepted")).then(completeInRequest).then(commit)
+    .then(mine(1, true)).then(bury).then(poll).expect(row.status == "confirmed" and inv)
+    .then(operatorRelabel("failed"))
+    .expect(lastOutcome == "operator_failed" and row.status == "failed" and minedOk and deep
+      and redisCharges == 1 and not(casMonotonic) and s3FlipExempt and not(inv) and invCurrentCode)
+    .then(operatorRelabel("failed"))
+    .expect(lastOutcome == "operator_failed_noop" and row.status == "failed" and invCurrentCode)
 
   run s6RacedPollStuckGapTest = init
     .then(admit).then(checkpoint).then(send).then(respond("accepted")).then(completeInRequest).then(commit)
@@ -648,10 +900,51 @@ module spend_recovery {
     .then(racedPoll).expect(lastOutcome == "poll_cas_lost" and row.hash == 2 and inv)
     .then(poll).expect(lastOutcome == "poll_no_receipt" and row.status == "broadcast" and inv)
 
+  // S7: RPC accepted, Redis debited, then the request never commits. No
+  // row, the handed-off bytes and the debit remain as ledger entries.
   run s7RollbackAfterSendGapTest = init
     .then(admit).then(checkpoint).then(send).then(respond("accepted")).then(completeInRequest)
+    .expect(redisCharges == 1 and inv)
     .then(rollbackAfterSend)
-    .expect(row.status == "none" and redisCharges == 1 and sent.contains(1) and not(inv) and invCurrentCode)
+    .expect(row == NONE and not(reqOpen) and lostSent == Set(1) and orphanDebits == Set(1)
+      and redisCharges == 0 and not(redisMarker) and sent == Set() and totalDebits == 1
+      and not(sentRowDurable) and not(debitHasRow) and not(inv) and invCurrentCode)
+
+  // S7, earlier crash: handed off, no response processed, no debit.
+  run s7RollbackInFlightGapTest = init
+    .then(admit).then(checkpoint).then(send)
+    .then(rollbackAfterSend)
+    .expect(row == NONE and lostSent == Set(1) and orphanDebits == Set() and totalDebits == 0
+      and not(inv) and invCurrentCode)
+
+  // S7, unsent: refused by the RPC, debited as outcome_unknown, rolled back.
+  run s7OrphanDebitUnsentGapTest = init
+    .then(admit).then(checkpoint).then(respond("refused")).then(completeInRequest)
+    .then(rollbackAfterDebit)
+    .expect(row == NONE and lostSent == Set() and orphanDebits == Set(1) and totalDebits == 1
+      and sentRowDurable and not(debitHasRow) and not(inv) and invCurrentCode)
+
+  // S7 end to end (review r2 finding 2): rollback, then readmission of the
+  // same request. The idempotency record went with the rollback, so the
+  // readmission is a NEW id: it sends again, is charged again under its own
+  // marker and commits, while the first attempt's debit and handed-off
+  // bytes are still visible with no row. The new row confirms only on its
+  // own receipt.
+  run s7ReadmitFreshIdentityGapTest = init
+    .then(admit).then(checkpoint).then(send).then(respond("accepted")).then(completeInRequest)
+    .then(rollbackAfterSend).expect(orphanDebits == Set(1) and lostSent == Set(1) and invCurrentCode)
+    .then(admit)
+    .expect(txId == 2 and redisCharges == 0 and not(redisMarker) and sent == Set() and minedHash == 0
+      and freshIdentity and invCurrentCode)
+    .then(checkpoint).then(send).then(respond("accepted")).then(completeInRequest)
+    .expect(lastOutcome == "completed_in_request" and chargedNow and redisCharges == 1
+      and orphanDebits == Set(1) and totalDebits == 2 and invCurrentCode)
+    .then(commit)
+    .expect(row.status == "broadcast" and row.env == "complete" and lostSent == Set(1)
+      and orphanDebits == Set(1) and totalDebits == 2 and not(inv) and invCurrentCode)
+    .then(poll).expect(lastOutcome == "poll_no_receipt" and row.status == "broadcast")
+    .then(mine(1, true)).then(bury).then(poll)
+    .expect(lastOutcome == "poll_confirmed" and row.status == "confirmed" and totalDebits == 2 and invCurrentCode)
 
   // --- Exemptions are load-bearing (review R2) ---
   // Each divergence state satisfies invCurrentCode but violates it with its
@@ -667,23 +960,45 @@ module spend_recovery {
     .expect(invCurrentCode and not(invNoS3FailExempt))
     .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit).then(operatorRelabel("confirmed"))
     .expect(invCurrentCode and not(invNoS3ConfirmExempt))
+    .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit)
+    .then(mine(1, true)).then(bury).then(poll).then(operatorRelabel("failed"))
+    .expect(invCurrentCode and not(invNoS3FlipExempt))
     .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(rollbackAfterSend)
     .expect(invCurrentCode and not(invNoS7Exempt))
+    .then(init).then(admit).then(checkpoint).then(respond("refused")).then(completeInRequest).then(rollbackAfterDebit)
+    .expect(invCurrentCode and not(invNoS7Exempt))
 
-  // A permitted divergence does not excuse an unrelated violation: after S2
-  // and after an S3 relabel, a forged release, regression or charge still
-  // fails invCurrentCode.
+  // A permitted divergence does not excuse an unrelated violation. Every
+  // forged write below is applied to the divergence state itself (the
+  // `init` calls only separate the scenarios).
   run unrelatedViolationStillFailsRejectTest = init
+    // S2 state, then an unsupported release / regression.
     .then(admitSignedOnly).then(commit).expect(inv)
     .then(replaceImpl(true)).expect(invCurrentCode and not(inv))
-    .then(forgeRelease).expect(not(invCurrentCode))
+    .then(forgeRelease).expect(not(noReopenWithoutProof) and not(invCurrentCode))
     .then(init).then(admitSignedOnly).then(commit).then(replaceImpl(true)).expect(invCurrentCode)
-    .then(forgeRegress).expect(not(invCurrentCode))
-    .then(init).then(admitSignedOnly).then(commit).expect(invCurrentCode)
-    .then(forgeCharge).expect(not(chargeEligible) and not(invCurrentCode))
-    .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit)
-    .then(operatorRelabel("failed")).expect(invCurrentCode)
-    // A later forged regression of an unrelated committed row still fails.
-    .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit)
     .then(forgeRegress).expect(not(casMonotonic) and not(invCurrentCode))
+    // The S2 shape written by anything but the replacement from signed.
+    .then(init).then(admitSignedOnly).then(commit).expect(inv)
+    .then(forgeUnstaged)
+    .expect(row.status == "broadcast" and row.hash == 2 and row.env == "none" and casMonotonic
+      and not(chargeIdentity) and not(s2Exempt) and not(invCurrentCode))
+    // S3 failed state (kept), then a debit against the relabeled row.
+    .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit)
+    .then(operatorRelabel("failed")).expect(row.status == "failed" and invCurrentCode and not(inv))
+    .then(forgeCharge).expect(row.status == "failed" and not(chargeEligible) and not(invCurrentCode))
+    // S3 confirmed state (kept), then an unsupported release of it.
+    .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(commit)
+    .then(operatorRelabel("confirmed")).expect(row.status == "confirmed" and invCurrentCode and not(inv))
+    .then(forgeRelease)
+    .expect(released == "forged" and not(noReopenWithoutProof) and not(casMonotonic) and not(invCurrentCode))
+    // S7 state (kept), then a debit with no row under an id that was never
+    // rolled back, and a readmission that reuses the rolled-back id.
+    .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(completeInRequest)
+    .then(rollbackAfterSend).expect(invCurrentCode and not(inv))
+    .then(forgeOrphan).expect(not(s7Exempt) and not(invCurrentCode))
+    .then(init).then(admit).then(checkpoint).then(send).then(respond("accepted")).then(completeInRequest)
+    .then(rollbackAfterSend).expect(invCurrentCode)
+    .then(forgeReadmitReuse)
+    .expect(redisMarker and s7Exempt and not(freshIdentity) and not(invCurrentCode))
 }
