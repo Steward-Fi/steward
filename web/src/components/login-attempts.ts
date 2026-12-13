@@ -2,7 +2,7 @@
 
 import type { StewardAuthContextValue } from "@stwd/react";
 import type { StewardMfaRequiredResult } from "@stwd/sdk";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 export const SIGN_IN_IN_PROGRESS = "another sign-in is already in progress";
 
@@ -50,10 +50,21 @@ export interface ActiveChallenge {
  *   latest attempt may become the active challenge; the owning attempt is
  *   pinned until completion or an explicit restart.
  * - Second-factor completions are accepted only for the active challenge id.
+ * - Success closes admission synchronously, even if routing takes time.
  * - A restart is refused while any exchange is in flight, then bumps the
  *   attempt id so any result still tagged with the old id is ignored.
  */
 export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
+  const closed = useRef(false);
+  const [succeeded, setSucceeded] = useState(false);
+  const close = useCallback(() => {
+    closed.current = true;
+    setSucceeded(true);
+  }, []);
+  // Session notifications can precede the exchange promise settling.
+  useLayoutEffect(() => {
+    if (upstream?.isAuthenticated && upstream.session?.token) close();
+  }, [upstream?.isAuthenticated, upstream?.session?.token, close]);
   const latestAttempt = useRef(0);
   const inFlight = useRef<"first" | "mfa" | null>(null);
   const active = useRef<ActiveChallenge | null>(null);
@@ -78,7 +89,7 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
       const original = upstream[name] as AnyAsync | undefined;
       if (typeof original !== "function") continue;
       wrapped[name] = async (...args: unknown[]) => {
-        if (inFlight.current !== null || active.current !== null) {
+        if (closed.current || inFlight.current !== null || active.current !== null) {
           throw new Error(SIGN_IN_IN_PROGRESS);
         }
         const attempt = ++latestAttempt.current;
@@ -86,7 +97,8 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
         try {
           const result = await original(...args);
           if (typeof result === "object" && result !== null) {
-            owners.current.set(result, attempt);
+            if ("token" in result && result.token) close();
+            else owners.current.set(result, attempt);
           }
           return result;
         } finally {
@@ -100,6 +112,7 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
         const current = active.current;
         const challengeId = challengeIdOf(args);
         if (
+          closed.current ||
           inFlight.current !== null ||
           !current ||
           (challengeId !== null && challengeId !== current.challenge.challengeId) ||
@@ -109,7 +122,9 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
         }
         begin("mfa");
         try {
-          return await original(...args);
+          const result = await original(...args);
+          close();
+          return result;
         } finally {
           end();
         }
@@ -123,7 +138,7 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
       wrapped.completePasskeyMfa = completion(upstream.completePasskeyMfa as AnyAsync, () => null);
     }
     return wrapped as unknown as StewardAuthContextValue;
-  }, [upstream, busy, begin, end]);
+  }, [upstream, busy, begin, end, close]);
 
   /**
    * Pin a challenge result. Returns false (and changes nothing) unless the
@@ -131,7 +146,12 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
    */
   const claimChallenge = useCallback((result: object, challenge: MfaChallenge): boolean => {
     const attempt = owners.current.get(result);
-    if (attempt === undefined || attempt !== latestAttempt.current || active.current) {
+    if (
+      closed.current ||
+      attempt === undefined ||
+      attempt !== latestAttempt.current ||
+      active.current
+    ) {
       return false;
     }
     const next = { attempt, challenge };
@@ -142,29 +162,20 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
 
   /** Abandon the active challenge. Refused while an exchange is in flight. */
   const restart = useCallback((): boolean => {
-    if (inFlight.current !== null) return false;
+    if (closed.current || inFlight.current !== null) return false;
     latestAttempt.current += 1;
     active.current = null;
     setActiveChallenge(null);
     return true;
   }, []);
 
-  /** True when `attempt` still owns the active challenge. */
-  const ownsActiveChallenge = useCallback(
-    (attempt: number) => active.current?.attempt === attempt,
-    [],
-  );
-
-  const hasActiveChallenge = useCallback(() => active.current !== null, []);
-
   return {
     fenced,
+    succeeded,
     busy,
     activeChallenge,
     claimChallenge,
     restart,
-    ownsActiveChallenge,
-    hasActiveChallenge,
   };
 }
 

@@ -4,7 +4,7 @@ import { StewardAuthContext, StewardLogin, StewardMfaChallenge, useAuth } from "
 import type { StewardMfaRequiredResult } from "@stwd/sdk";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
-import { useCallback, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { isTerminalChallengeError, useLoginAttemptFence } from "@/components/login-attempts";
 import { LoginWallets } from "@/components/login-wallets";
 import { SelfHostPrompt } from "@/components/self-host-prompt";
@@ -35,39 +35,27 @@ function mfaChallengeOf(result: unknown): MfaChallenge | null {
 
 export default function LoginPage() {
   const router = useRouter();
-  const fence = useLoginAttemptFence(useAuth());
-  const { claimChallenge, ownsActiveChallenge, hasActiveChallenge, restart } = fence;
+  const auth = useAuth();
+  const fence = useLoginAttemptFence(auth);
+  const { claimChallenge, restart } = fence;
   const navigated = useRef(false);
-  const goToDashboard = useCallback(() => {
-    if (navigated.current) return;
+  // Only the fence can confirm a session. A duplicate or stale UI callback
+  // must never navigate on its own.
+  useEffect(() => {
+    if (!fence.succeeded || navigated.current) return;
     navigated.current = true;
     router.push("/dashboard");
-  }, [router]);
-  // One handler for every first-factor result (form or wallet). The fence
-  // admits only one attempt at a time, so a result here belongs to the
-  // latest attempt; it still refuses to replace an active challenge or to
-  // navigate while one is active.
+  }, [fence.succeeded, router]);
   const handleSignInResult = useCallback(
     (result: unknown) => {
       if (typeof result !== "object" || result === null) return;
       const challenge = mfaChallengeOf(result);
-      if (challenge) {
-        claimChallenge(result, challenge);
-        return;
-      }
-      if (hasActiveChallenge()) return;
-      goToDashboard();
+      if (challenge) claimChallenge(result, challenge);
     },
-    [claimChallenge, goToDashboard, hasActiveChallenge],
+    [claimChallenge],
   );
   const logError = useCallback((err: Error) => console.error("Login error:", err), []);
   const active = fence.activeChallenge;
-  const completeChallenge = useCallback(
-    (attempt: number) => {
-      if (ownsActiveChallenge(attempt)) goToDashboard();
-    },
-    [goToDashboard, ownsActiveChallenge],
-  );
   const handleChallengeError = useCallback(
     (err: Error) => {
       logError(err);
@@ -96,21 +84,20 @@ export default function LoginPage() {
     <div className="min-h-screen bg-bg flex items-center justify-center px-4 sm:px-6">
       <div className="w-full max-w-sm">
         {active && (
-          <div data-testid="login-mfa">
+          <div data-testid="login-mfa" hidden={fence.succeeded}>
             <StewardAuthContext.Provider value={fence.fenced}>
               <StewardMfaChallenge
                 // Keyed by challenge so entered codes, mode, and errors never
                 // carry over to a different challenge.
                 key={active.challenge.challengeId}
                 challenge={active.challenge}
-                onSuccess={() => completeChallenge(active.attempt)}
                 onError={handleChallengeError}
               />
             </StewardAuthContext.Provider>
             <button
               type="button"
               className="mt-4 w-full text-center text-xs text-text-tertiary underline disabled:opacity-50"
-              disabled={fence.busy}
+              disabled={fence.busy || fence.succeeded}
               data-testid="login-restart"
               onClick={() => restart()}
             >
@@ -120,7 +107,7 @@ export default function LoginPage() {
         )}
         {/* Hidden, not unmounted, during a challenge so the form keeps its
             state (including typed input) and never remounts. */}
-        <div hidden={active !== null}>
+        <div hidden={active !== null || fence.succeeded}>
           {/* The fenced auth context serializes first-factor attempts across
               the form and the wallet slot before they reach the SDK. */}
           <StewardAuthContext.Provider value={fence.fenced}>
@@ -140,7 +127,9 @@ export default function LoginPage() {
               onSuccess={handleSignInResult}
               onError={logError}
             />
-            <LoginWallets onResult={handleSignInResult} onError={logError} />
+            {!auth.isAuthenticated && (
+              <LoginWallets onResult={handleSignInResult} onError={logError} />
+            )}
           </StewardAuthContext.Provider>
         </div>
       </div>

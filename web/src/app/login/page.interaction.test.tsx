@@ -252,8 +252,7 @@ class Boundary extends React.Component<React.PropsWithChildren, { failed: boolea
   }
 }
 
-async function render(node: React.ReactNode): Promise<void> {
-  const value = authValue();
+async function render(node: React.ReactNode, value = authValue()): Promise<void> {
   await React.act(async () =>
     root?.render(
       <AuthContext.Provider value={value}>
@@ -541,6 +540,51 @@ describe("login wallet sign-in", () => {
   });
 
   describe("attempt identity", () => {
+    test("a token closes admission while dashboard navigation is pending", async () => {
+      await render(<LoginPage />);
+      await flush();
+      await click("wallet-sign-in-evm");
+      await settle(0, { token: "first" });
+      await click("wallet-sign-in-solana");
+      await click("form-passkey");
+      expect(pending.map((call) => call.method)).toEqual(["siwe"]);
+      expect(sessions).toEqual(["first"]);
+      expect(routerPushes).toEqual(["/dashboard"]);
+    });
+
+    test("an authenticated visitor never gets wallet controls", async () => {
+      await render(<LoginPage />, {
+        ...authValue(),
+        isAuthenticated: true,
+        session: { token: "existing" },
+      });
+      await flush();
+      expect(query("wallet-panels")).toBeNull();
+      expect(routerPushes).toEqual(["/dashboard"]);
+    });
+
+    test("MFA success refuses verification, restart and another wallet during navigation", async () => {
+      await render(<LoginPage />);
+      await flush();
+      await click("wallet-sign-in-evm");
+      await settle(0, challengeResult("a"));
+      await click("mfa-submit-123456");
+      const consoleError = console.error;
+      console.error = () => {};
+      try {
+        await click("mfa-submit-123456");
+        await click("login-restart");
+        await click("wallet-sign-in-solana");
+      } finally {
+        console.error = consoleError;
+      }
+      expect(mfaCompletions).toEqual(["a:123456"]);
+      expect(query("mfa-challenge")).not.toBeNull();
+      expect(pending).toHaveLength(1);
+      expect(sessions).toEqual(["session-after-a"]);
+      expect(routerPushes).toEqual(["/dashboard"]);
+    });
+
     test("rapid competing attempts never reach the SDK; only the first counts", async () => {
       await render(<LoginPage />);
       await flush();
