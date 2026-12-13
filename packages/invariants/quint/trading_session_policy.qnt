@@ -136,26 +136,26 @@ module trading_session_policy {
     lastOutcome' = "init",
   }
 
-  // Cache-first admission (`getActive`, `evaluateTradeOrder`), then the SQL
-  // fence and the atomic `reserveSpend`.
-  action reserve(o: int, asset: int, notional: int): bool = {
+  // Route admission: cache-first `getActive`, then `evaluateTradeOrder` on
+  // that snapshot (venue, asset, leverage, per-order cap, daily cap against
+  // the snapshot's spend). Holds no spend. Price resolution I/O separates it
+  // from the fence, so revoke or expiry can land in between.
+  action admit(o: int, asset: int, notional: int): bool = {
     val fresh = orderState.get(o) == "none"
     val seenLive = observedLive
     val assetOk = allowed(asset)
     val perOrderOk = notional > 0 and notional <= PER_ORDER_CAP
     val policySpend = if (cacheStale) staleSpend else reserved
     val policyCapOk = policySpend + notional <= DAILY_CAP
-    val fenceOk = active and not(expired)
-    val capOk = reserved + notional <= DAILY_CAP
-    val ok = fresh and seenLive and assetOk and perOrderOk and policyCapOk and fenceOk and capOk
+    val ok = fresh and seenLive and assetOk and perOrderOk and policyCapOk
     all {
       active' = active,
       expired' = expired,
       cacheStale' = cacheStale,
       staleSpend' = staleSpend,
       staleEver' = staleEver,
-      reserved' = if (ok) reserved + notional else reserved,
-      orderState' = if (ok) orderState.set(o, "reserved") else if (fresh) orderState.set(o, "rejected") else orderState,
+      reserved' = reserved,
+      orderState' = if (ok) orderState.set(o, "admitted") else if (fresh) orderState.set(o, "rejected") else orderState,
       orderNotional' = if (ok) orderNotional.set(o, notional) else orderNotional,
       journaled' = journaled,
       pending' = pending,
@@ -170,6 +170,35 @@ module trading_session_policy {
         else if (not(assetOk)) "asset-not-allowed"
         else if (not(perOrderOk)) "per-order-cap-exceeded"
         else if (not(policyCapOk)) "daily-cap-exceeded"
+        else "admitted",
+    }
+  }
+
+  // SQL fence (active and unexpired under the advisory lock), then the atomic
+  // conditional `reserveSpend` (active, unexpired, aggregate cap).
+  action fence(o: int): bool = {
+    val ready = orderState.get(o) == "admitted"
+    val fenceOk = active and not(expired)
+    val capOk = reserved + orderNotional.get(o) <= DAILY_CAP
+    val ok = ready and fenceOk and capOk
+    all {
+      active' = active,
+      expired' = expired,
+      cacheStale' = cacheStale,
+      staleSpend' = staleSpend,
+      staleEver' = staleEver,
+      reserved' = if (ok) reserved + orderNotional.get(o) else reserved,
+      orderState' = if (ok) orderState.set(o, "reserved") else if (ready) orderState.set(o, "rejected") else orderState,
+      orderNotional' = if (ready and not(ok)) orderNotional.set(o, 0) else orderNotional,
+      journaled' = journaled,
+      pending' = pending,
+      submitsAfterRevoke' = submitsAfterRevoke,
+      acceptedAfterRevoke' = acceptedAfterRevoke,
+      afterRevokeAudit' = afterRevokeAudit,
+      reconciledAfterRevoke' = reconciledAfterRevoke,
+      lateReleased' = lateReleased,
+      lastOutcome' =
+        if (not(ready)) "fence_noop"
         else if (not(fenceOk)) "session-not-active"
         else if (not(capOk)) "daily-cap-exceeded"
         else "reserved",
@@ -378,7 +407,8 @@ module trading_session_policy {
     nondet n = NOTIONALS.oneOf()
     nondet k = VENUE_KINDS.oneOf()
     any {
-      reserve(o, a, n),
+      admit(o, a, n),
+      fence(o),
       dispatch(o),
       preDispatchFail(o),
       all { not(lateRelease(o, k)), venue(o, k) },
@@ -396,7 +426,8 @@ module trading_session_policy {
     nondet n = NOTIONALS.oneOf()
     nondet k = VENUE_KINDS.oneOf()
     any {
-      all { orderState.get(o) == "none", reserve(o, a, n) },
+      all { orderState.get(o) == "none", admit(o, a, n) },
+      all { orderState.get(o) == "admitted", fence(o) },
       all { orderState.get(o) == "reserved", dispatch(o) },
       all { orderState.get(o) == "reserved", preDispatchFail(o) },
       all { pending.get(o), not(lateRelease(o, k)), venue(o, k) },
@@ -412,7 +443,8 @@ module trading_session_policy {
     nondet n = Set(20, 40).oneOf()
     nondet k = VENUE_KINDS.oneOf()
     any {
-      all { orderState.get(o) == "none", reserve(o, a, n) },
+      all { orderState.get(o) == "none", admit(o, a, n) },
+      all { orderState.get(o) == "admitted", fence(o) },
       all { orderState.get(o) == "reserved", dispatch(o) },
       all { pending.get(o), not(lateRelease(o, k)), venue(o, k) },
       all { journaled.get(o), reconcile(o) },
@@ -427,7 +459,8 @@ module trading_session_policy {
     nondet o = Set(0, 1).oneOf()
     nondet k = VENUE_KINDS.oneOf()
     any {
-      all { orderState.get(o) == "none", reserve(o, 0, 40) },
+      all { orderState.get(o) == "none", admit(o, 0, 40) },
+      all { orderState.get(o) == "admitted", fence(o) },
       all { orderState.get(o) == "reserved", dispatch(o) },
       all { pending.get(o), venue(o, k) },
       all { journaled.get(o), reconcile(o) },
@@ -465,32 +498,32 @@ module trading_session_policy {
     and (staleEver or fillsAudited(acceptedAfterRevoke, afterRevokeAudit))
 
   run tradingSessionReachableTest = init
-    .then(reserve(0, 0, 40)).expect(reserved == 40 and inv)
-    .then(reserve(1, 1, 40)).expect(reserved == 80 and inv)
+    .then(admit(0, 0, 40)).then(fence(0)).expect(reserved == 40 and inv)
+    .then(admit(1, 1, 40)).then(fence(1)).expect(reserved == 80 and inv)
     .then(dispatch(0)).expect(orderState.get(0) == "submitting" and inv)
     .then(venue(0, "filled")).expect(orderState.get(0) == "filled" and reserved == 80 and inv)
     .then(dispatch(1))
     .then(venue(1, "rejected")).expect(orderState.get(1) == "released" and reserved == 40 and inv)
-    .then(reserve(2, 1, 40)).expect(reserved == 80 and inv)
+    .then(admit(2, 1, 40)).then(fence(2)).expect(reserved == 80 and inv)
     .then(preDispatchFail(2)).expect(orderState.get(2) == "released" and reserved == 40 and inv)
 
   // Unknown outcome (thrown after a possible send) keeps the spend and is
   // reconciled to submitted without a release.
   run unknownReconciledReachableTest = init
-    .then(reserve(0, 0, 40))
+    .then(admit(0, 0, 40)).then(fence(0))
     .then(dispatch(0))
     .then(venue(0, "thrown")).expect(orderState.get(0) == "ambiguous" and reserved == 40 and inv)
     .then(reconcile(0)).expect(lastOutcome == "reconciled" and orderState.get(0) == "submitted" and reserved == 40 and inv)
 
   // A bare `{status:"err"}` is checkpointed as submitted and keeps its spend.
   run bareErrSubmittedReachableTest = init
-    .then(reserve(0, 0, 20))
+    .then(admit(0, 0, 20)).then(fence(0))
     .then(dispatch(0))
     .then(venue(0, "bareErr")).expect(lastOutcome == "submitted_bare_err" and orderState.get(0) == "submitted" and reserved == 20 and inv)
 
   // Revoke while the order is in flight: the fill lands and is audited.
   run revokeInFlightReachableTest = init
-    .then(reserve(0, 0, 40))
+    .then(admit(0, 0, 40)).then(fence(0))
     .then(dispatch(0))
     .then(revoke).expect(orderState.get(0) == "submitting" and not(active) and inv)
     .then(venue(0, "filled")).expect(
@@ -500,7 +533,7 @@ module trading_session_policy {
 
   // Expiry while in flight: the post-submit re-check also audits it.
   run expireInFlightReachableTest = init
-    .then(reserve(0, 0, 40))
+    .then(admit(0, 0, 40)).then(fence(0))
     .then(dispatch(0))
     .then(expire)
     .then(venue(0, "resting")).expect(
@@ -510,37 +543,44 @@ module trading_session_policy {
   // Adversarial rejection: unlisted asset, per-order overshoot, concurrent orders
   // that would jointly overshoot the daily cap, and reserve after revoke.
   run tradingSessionRejectTest = init
-    .then(reserve(0, 2, 20)).expect(lastOutcome == "asset-not-allowed" and reserved == 0 and inv)
+    .then(admit(0, 2, 20)).expect(lastOutcome == "asset-not-allowed" and reserved == 0 and inv)
     .then(init)
-    .then(reserve(0, 0, 60)).expect(lastOutcome == "per-order-cap-exceeded" and reserved == 0 and inv)
+    .then(admit(0, 0, 60)).expect(lastOutcome == "per-order-cap-exceeded" and reserved == 0 and inv)
     .then(init)
-    .then(reserve(0, 0, 40))
-    .then(reserve(1, 1, 40))
-    .then(reserve(2, 0, 40)).expect(lastOutcome == "daily-cap-exceeded" and reserved == 80 and inv)
+    .then(admit(0, 0, 40)).then(fence(0))
+    .then(admit(1, 1, 40)).then(fence(1))
+    .then(admit(2, 0, 40)).expect(lastOutcome == "daily-cap-exceeded" and reserved == 80 and inv)
     .then(init)
     .then(revoke)
-    .then(reserve(0, 0, 20)).expect(lastOutcome == "session-not-active" and reserved == 0 and inv)
+    .then(admit(0, 0, 20)).expect(lastOutcome == "session-not-active" and reserved == 0 and inv)
     .then(init)
     .then(expire)
-    .then(reserve(0, 0, 20)).expect(lastOutcome == "session-not-active" and reserved == 0 and inv)
+    .then(admit(0, 0, 20)).expect(lastOutcome == "session-not-active" and reserved == 0 and inv)
+
+  // Revoke between admission and the fence: the SQL fence refuses and holds
+  // no spend.
+  run fenceAfterRevokeRejectTest = init
+    .then(admit(0, 0, 40)).expect(lastOutcome == "admitted" and reserved == 0 and inv)
+    .then(revoke)
+    .then(fence(0)).expect(lastOutcome == "session-not-active" and orderState.get(0) == "rejected" and reserved == 0 and inv)
 
   // Submit after revoke (or expiry) is refused at the pre-POST re-check and
   // the reservation is released.
   run submitAfterRevokeRejectTest = init
-    .then(reserve(0, 0, 40))
+    .then(admit(0, 0, 40)).then(fence(0))
     .then(revoke)
     .then(dispatch(0)).expect(
       lastOutcome == "revoked-before-submit" and orderState.get(0) == "released"
       and reserved == 0 and submitsAfterRevoke == 0 and inv)
     .then(init)
-    .then(reserve(0, 0, 40))
+    .then(admit(0, 0, 40)).then(fence(0))
     .then(expire)
     .then(dispatch(0)).expect(lastOutcome == "revoked-before-submit" and reserved == 0 and inv)
 
   // An ambiguous outcome cannot be released: no current transition releases it,
   // and a ledger that dropped its notional would violate conservation.
   run ambiguousReleaseRejectTest = init
-    .then(reserve(0, 0, 40))
+    .then(admit(0, 0, 40)).then(fence(0))
     .then(dispatch(0))
     .then(venue(0, "thrown"))
     .then(preDispatchFail(0)).expect(lastOutcome == "prefail_noop" and reserved == 40 and inv)
@@ -551,7 +591,7 @@ module trading_session_policy {
 
   // A second reconcile finds no claimable row and changes nothing.
   run doubleReconcileRejectTest = init
-    .then(reserve(0, 0, 40))
+    .then(admit(0, 0, 40)).then(fence(0))
     .then(dispatch(0))
     .then(venue(0, "thrown"))
     .then(reconcile(0)).expect(lastOutcome == "reconciled" and inv)
@@ -559,7 +599,7 @@ module trading_session_policy {
 
   // A fill observed after revoke without its audit is rejected by `inv`.
   run unauditedFillRejectTest = init
-    .then(reserve(0, 0, 40))
+    .then(admit(0, 0, 40)).then(fence(0))
     .then(dispatch(0))
     .then(revoke)
     .then(venue(0, "filled")).expect(
@@ -569,7 +609,7 @@ module trading_session_policy {
   // Late accepted result after reconcile (P1 r1): the direct route still runs
   // its post-submit re-check and writes the audit, then loses the checkpoint.
   run lateAcceptedAfterReconcileReachableTest = init
-    .then(reserve(0, 0, 40))
+    .then(admit(0, 0, 40)).then(fence(0))
     .then(dispatch(0))
     .then(revoke)
     .then(reconcile(0)).expect(reconciledAfterRevoke.get(0) and pending.get(0) and inv)
@@ -582,7 +622,7 @@ module trading_session_policy {
   // the submitted row still holds. Reachable in the current code; it breaks
   // `inv` (conservation) and is accounted for by `invCurrentCode`.
   run lateRejectionAfterReconcileReachableTest = init
-    .then(reserve(0, 0, 40))
+    .then(admit(0, 0, 40)).then(fence(0))
     .then(dispatch(0))
     .then(reconcile(0))
     .then(venue(0, "rejected")).expect(
@@ -594,7 +634,7 @@ module trading_session_policy {
   // pass, so a submission starts after revoke, and the post-submit re-check
   // skips the audit. Breaks `inv`; accounted for by `invCurrentCode`.
   run staleCacheSubmitReachableTest = init
-    .then(reserve(0, 0, 40))
+    .then(admit(0, 0, 40)).then(fence(0))
     .then(revoke)
     .then(staleCacheWrite)
     .then(dispatch(0)).expect(
@@ -603,14 +643,15 @@ module trading_session_policy {
       lastOutcome == "filled" and acceptedAfterRevoke.get(0) and not(afterRevokeAudit.get(0))
       and invCurrentCode)
 
-  // With a coherent cache the same schedule is refused, and a stale entry is
-  // bounded by expiry: the expired snapshot is inactive.
+  // With a coherent cache the same schedule is refused; a stale entry is
+  // bounded by expiry (the expired snapshot is inactive); and a stale entry
+  // passes cache-first admission but the SQL fence still refuses new spend.
   run staleCacheRejectTest = init
-    .then(reserve(0, 0, 40))
+    .then(admit(0, 0, 40)).then(fence(0))
     .then(revoke)
     .then(dispatch(0)).expect(lastOutcome == "revoked-before-submit" and submitsAfterRevoke == 0 and inv)
     .then(init)
-    .then(reserve(0, 0, 40))
+    .then(admit(0, 0, 40)).then(fence(0))
     .then(revoke)
     .then(staleCacheWrite)
     .then(expire)
@@ -618,5 +659,6 @@ module trading_session_policy {
     .then(init)
     .then(revoke)
     .then(staleCacheWrite)
-    .then(reserve(0, 0, 20)).expect(lastOutcome == "session-not-active" and reserved == 0 and invCurrentCode)
+    .then(admit(0, 0, 20)).expect(lastOutcome == "admitted" and invCurrentCode)
+    .then(fence(0)).expect(lastOutcome == "session-not-active" and reserved == 0 and invCurrentCode)
 }
