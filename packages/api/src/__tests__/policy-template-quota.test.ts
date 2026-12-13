@@ -45,8 +45,18 @@ async function makeApp() {
   return app;
 }
 
-async function waitForAdvisoryWaiters(observer: Sql, holderPid: number, count: number) {
+// Diagnostics carry only the racer name, the HTTP status, and a fixed marker
+// for a rejected request; response bodies and error messages are never echoed.
+type RequestOutcome = { name: string; status?: number; rejected?: true };
+
+async function waitForAdvisoryWaiters(
+  observer: Sql,
+  holderPid: number,
+  count: number,
+  outcomes: RequestOutcome[],
+) {
   const deadline = Date.now() + 10_000;
+  let lastWaiters: number | undefined;
   while (Date.now() < deadline) {
     const [row] = await observer<[{ waiters: number }]>`
       select count(*)::integer as waiters
@@ -62,10 +72,31 @@ async function waitForAdvisoryWaiters(observer: Sql, holderPid: number, count: n
         and held.granted
         and not waiting.granted
     `;
-    if (row?.waiters === count) return;
+    lastWaiters = row?.waiters;
+    if (lastWaiters === count) return;
     await Bun.sleep(10);
   }
-  throw new Error(`Timed out waiting for ${count} policy-template quota lock waiters`);
+  // Only the holder and the backends it blocks; no query text, just a fixed
+  // label when a backend is on the advisory-lock statement.
+  const activity = await observer<
+    {
+      pid: number;
+      state: string | null;
+      wait_event_type: string | null;
+      wait_event: string | null;
+      hint: string | null;
+    }[]
+  >`
+    select pid::integer as pid, state, wait_event_type, wait_event,
+      case when query like '%pg_advisory_xact_lock(%' then 'quota-lock' end as hint
+    from pg_stat_activity
+    where pid = ${holderPid} or ${holderPid} = any(pg_blocking_pids(pid))
+    order by pid
+  `;
+  throw new Error(
+    `Timed out waiting for ${count} policy-template quota lock waiters; last=${String(lastWaiters)}; ` +
+      `requests=${JSON.stringify(outcomes)}; activity=${JSON.stringify(activity)}`,
+  );
 }
 
 beforeAll(async () => {
@@ -119,17 +150,33 @@ realPostgresIt("serializes same-tenant creates at the 100-template quota", async
   try {
     const holderPid = await acquired;
     const app = await makeApp();
-    const create = (name: string) =>
-      app.request("/policies", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, rules: [] }),
-      });
+    const outcomes: RequestOutcome[] = [];
+    const create = (name: string) => {
+      const outcome: RequestOutcome = { name };
+      outcomes.push(outcome);
+      return app
+        .request("/policies", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, rules: [] }),
+        })
+        .then(
+          (response) => {
+            outcome.status = response.status;
+            return response;
+          },
+          (error: unknown) => {
+            outcome.rejected = true;
+            throw error;
+          },
+        );
+    };
 
     const requests = [create("racer-a"), create("racer-b")];
-    // The first request waits on the quota lock while holding the canonical
-    // tenant audit lock; the second waits behind it on that tenant lock.
-    await waitForAdvisoryWaiters(observer, holderPid, 1);
+    // The route defers the tenant audit-chain lock to its first append (#966
+    // canonical order: audit chain last), so neither request holds a lock
+    // when it reaches the quota lock. Both must queue on it before release.
+    await waitForAdvisoryWaiters(observer, holderPid, 2, outcomes);
     releaseLock();
 
     const responses = await Promise.all(requests);
