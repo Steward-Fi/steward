@@ -1299,3 +1299,14 @@ commit and touches no `transactions` row.
 
 `REPLAY_MUTANT=0` parity holds for all adapters, including `spend_recovery`
 (160 traces), and `REPLAY_MUTANT=1` kills every mutant.
+
+## Slice 3b deferred send ownership (no re-pin)
+
+After slice 3b review round 1, the deferred webhook fan-out renews its exact
+processing claim before each send and skips the send when the retry worker
+owns or has finished the row (`services/webhook-dispatch.ts`). The receipt
+poller comment now states its per-unit lock order. Neither file, nor
+`packages/webhooks`, is a `covered_files` entry of any spec, so the
+`b182a534` pins on `onchain_protected_signer` and `policy_approval_lifecycle`
+and the covered drift recorded above are unchanged. The restricted-role
+quorum-claim suite grows to 42 cases with the two lost-claim schedules.

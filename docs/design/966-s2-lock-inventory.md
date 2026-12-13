@@ -182,7 +182,7 @@ Chosen option for audit-first fan-out: (b), a fresh tenant unit after the author
 | Manual retry `POST /webhooks/deliveries/:id/retry` | plain D read, C SHARE, D UPDATE lock, A, D update, A | none |
 | Receipt poller unit (`services/transaction-receipt-poller.ts`) | transaction row (8), C KEY SHARE via FK in ascending id per event, D insert, A | none |
 | Intent success outbox (`routes/intents.ts`, `enqueueWebhookDurablyWithinTx`) | intent CAS (9), C KEY SHARE via FK in ascending id per event, D insert, A | none |
-| Deferred fan-out of `dispatchWebhook` (all audit-first request and job callers) | per unit, one of: plain C read; C NO KEY UPDATE (secret upgrade, single statement); C KEY SHARE via FK plus D insert; D settle. Never A | not applicable: never holds A |
+| Deferred fan-out of `dispatchWebhook` (all audit-first request and job callers) | per unit, one of: plain C read; C NO KEY UPDATE (secret upgrade, single statement); C KEY SHARE via FK plus D insert; D claim renewal (the D row only, before any network I/O); D settle. Never A | not applicable: never holds A |
 | `dispatchWebhook` with no tenant transaction | the same statements, each auto-committed. Never A | not applicable |
 | `dispatchWebhookDurably` inside a tenant transaction (vault recovery effects) | whatever the caller holds (possibly A), then C KEY SHARE with `SKIP LOCKED` in ascending id, D insert, network, D settle | none: an exclusively locked C raises `WebhookConfigBusyError` instead of a wait; the recovery claim is released and retried |
 | Retry worker (`packages/webhooks/src/persistent-queue.ts`) | Both D terminalization sweeps and D claim use `FOR UPDATE SKIP LOCKED`, plain C read, own claimed D settle. Never locks C or A | not applicable |
@@ -212,6 +212,10 @@ The poller and the intent outbox seal a legacy secret in the delivery snapshot o
 
 For a deferred fan-out the delivery row is committed in its own unit before any network I/O, and the request's audit evidence is committed before that. What is not atomic: a process crash between the request commit and the delivery insert loses that event. That is the same guarantee inline dispatch had before (it was best effort and detached); events that need the atomic guarantee use the outbox (`enqueueWebhookDurablyWithinTx`), as the poller and intent finalization do.
 
+### Deferred send ownership
+
+A deferred fan-out commits every delivery row before it starts any send, and each row's lease starts at its insert. If recording a later row waits on its config past an earlier row's lease, the retry worker can claim that expired row with a new token. It may then deliver it, or terminalize it because its config was deleted. So before each send, the sender renews its claim in a unit of its own: one conditional UPDATE of its D row that matches the exact id, the exact claim token, `processing`, an unexpired lease and a non-null config. That unit takes only the D row lock (class 9) and no C, transaction or audit lock, and it holds nothing else. If the UPDATE changes no row, the send is skipped and the row is left to its current owner. A renewal that succeeds extends the lease, so the worker skips the row until the send settles or the new lease expires. This is the same exposure as any inline send that outlives its lease, and the settle still requires the token.
+
 ### Follow-up: bound deferred recording latency
 
 The request owner awaits the config read, sequential secret work and delivery recording for up to 50 endpoints per event, not the network sends. A long URL update or deletion can stall the legacy CAS or the delivery FK in a fresh unit after the business commit. There is no local deadline; optional driver timeouts are not a request budget.
@@ -220,7 +224,7 @@ Add a shared recording deadline with transaction-local lock and statement limits
 
 ### Proofs
 
-`__tests__/protected-agent-quorum-claim.real-pg.test.ts`, restricted app role: three backends with retry Y paused before audit, worker terminalizing X, DELETE X waiting on the worker and retry Y waiting on DELETE, test send against update, test send against delete, audit-first fan-out against update and delete, two intent outboxes over legacy configs in opposite orders, two updates to one URL, durable dispatch and mounted Solana reconciliation against an exclusively locked config (409, then one recorded event on retry), poll against both update strengths. The lock-order checker cannot see row lock strengths or `SKIP LOCKED`; these schedules are the proof for the cases they cover, not for all schedules.
+`__tests__/protected-agent-quorum-claim.real-pg.test.ts`, restricted app role: three backends with retry Y paused before audit, worker terminalizing X, DELETE X waiting on the worker and retry Y waiting on DELETE, test send against update, test send against delete, audit-first fan-out against update and delete, a deferred sender whose expired claim the worker revoked (once after config deletion, once after its own delivery; no second HTTP call), two intent outboxes over legacy configs in opposite orders, two updates to one URL, durable dispatch and mounted Solana reconciliation against an exclusively locked config (409, then one recorded event on retry), poll against both update strengths. The lock-order checker cannot see row lock strengths or `SKIP LOCKED`; these schedules are the proof for the cases they cover, not for all schedules.
 
 ### Not covered
 
