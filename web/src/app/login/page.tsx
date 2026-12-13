@@ -3,6 +3,7 @@
 import { StewardLogin } from "@stwd/react";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
+import { LoginWallets } from "@/components/login-wallets";
 import { SelfHostPrompt } from "@/components/self-host-prompt";
 import { useApiReachability } from "@/lib/api-reachability";
 
@@ -19,6 +20,10 @@ function LoginLoading() {
       <div className="w-5 h-5 border border-text-tertiary border-t-accent animate-spin" />
     </div>
   );
+}
+
+function hasSession(result: unknown): boolean {
+  return typeof result === "object" && result !== null && "token" in result;
 }
 
 export default function LoginPage() {
@@ -50,8 +55,21 @@ export default function LoginPage() {
           showEmail
           showGoogle
           showDiscord
-          showWallets
+          // Wallet panels never render inside the form: they need wallet
+          // providers, and wrapping the form in providers that load late
+          // would remount it. LoginWallets owns them, as a sibling.
+          showWallets={false}
           onSuccess={() => router.push("/dashboard")}
+          onError={(err) => console.error("Login error:", err)}
+        />
+        <LoginWallets
+          // A successful wallet exchange writes the session before resolving,
+          // and the form's authenticated-state effect redirects exactly once.
+          // Only a result without a session (a second-factor challenge) is
+          // forwarded here, preserving the existing behaviour for it.
+          onResult={(result) => {
+            if (!hasSession(result)) router.push("/dashboard");
+          }}
           onError={(err) => console.error("Login error:", err)}
         />
       </div>

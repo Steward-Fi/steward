@@ -455,9 +455,7 @@ test("the approval queue loads once and exposes per-item decisions", async ({ pa
   expect(approvalRequests).toBe(1);
 });
 
-test("the approval queue remains actionable while optional wallet chunks never settle", async ({
-  page,
-}) => {
+function findWalletChunkPaths(): Set<string> {
   const chunkRoot = join(process.cwd(), ".next", "static", "chunks");
   const walletChunkPaths = new Set<string>();
   const inspectChunks = (directory: string) => {
@@ -479,6 +477,11 @@ test("the approval queue remains actionable while optional wallet chunks never s
     }
   };
   inspectChunks(chunkRoot);
+  return walletChunkPaths;
+}
+
+test("the approval queue never sits under the optional wallet providers", async ({ page }) => {
+  const walletChunkPaths = findWalletChunkPaths();
   expect(walletChunkPaths.size).toBeGreaterThan(0);
 
   let stalledOptionalChunks = 0;
@@ -503,7 +506,96 @@ test("the approval queue remains actionable while optional wallet chunks never s
   });
   await expect(page.getByRole("button", { name: "Approve", exact: true })).toBeEnabled();
   await expect(page.getByRole("button", { name: "Reject", exact: true })).toBeEnabled();
-  expect(stalledOptionalChunks).toBeGreaterThan(0);
+  // Wallet providers are mounted only by the login wallet slot, so a late
+  // wallet runtime can never wrap (and remount) the approval queue.
+  expect(stalledOptionalChunks).toBe(0);
+});
+
+async function openSignedOutLogin(
+  browser: import("@playwright/test").Browser,
+  holdWalletChunk: (path: string) => Promise<"continue" | "abort">,
+) {
+  // The suite seeds a session in every default page; /login needs a
+  // signed-out visitor, so use a fresh context.
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  const walletChunkPaths = findWalletChunkPaths();
+  await page.route("**/_next/static/chunks/*.js", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (walletChunkPaths.has(path) && (await holdWalletChunk(path)) === "abort") {
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+  // Signed-out visitor with SIWE and SIWS enabled by discovery.
+  await page.route(`${API}/**`, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/health") return route.fulfill({ json: { ok: true, status: "ok" } });
+    if (path === "/auth/providers") {
+      return route.fulfill({
+        json: { ok: true, email: true, passkey: true, siwe: true, siws: true, oauth: {} },
+      });
+    }
+    return route.fulfill({ status: 401, json: { ok: false, error: "unauthenticated" } });
+  });
+  return { context, page, pageErrors };
+}
+
+test("login is usable before the wallet runtime and keeps input when wallets load", async ({
+  browser,
+}) => {
+  let releaseWalletChunks: () => void = () => {};
+  const walletChunksReleased = new Promise<void>((resolve) => {
+    releaseWalletChunks = resolve;
+  });
+  let delayedWalletChunks = 0;
+  const { context, page, pageErrors } = await openSignedOutLogin(browser, async () => {
+    delayedWalletChunks += 1;
+    await walletChunksReleased;
+    return "continue";
+  });
+
+  await page.goto("/login", { waitUntil: "domcontentloaded" });
+  const email = page.getByLabel("email");
+  // Email sign-in does not wait for the optional wallet runtime.
+  await expect(email).toBeVisible();
+  await expect.poll(() => delayedWalletChunks).toBeGreaterThan(0);
+  await expect(page.getByTestId("stwd-login-wallets-loading")).toBeVisible();
+  await email.fill("operator@example.test");
+
+  releaseWalletChunks();
+  await expect(page.getByTestId("stwd-login-wallets")).toBeVisible();
+  await expect(page.getByRole("heading", { name: /^ethereum$/i })).toBeVisible();
+  await expect(page.getByRole("heading", { name: /^solana$/i })).toBeVisible();
+  await expect(email).toHaveValue("operator@example.test");
+  expect(pageErrors).toEqual([]);
+  await context.close();
+});
+
+test("login keeps one usable form and no wallet panels when wallet chunks fail", async ({
+  browser,
+}) => {
+  let abortedWalletChunks = 0;
+  const { context, page, pageErrors } = await openSignedOutLogin(browser, async () => {
+    abortedWalletChunks += 1;
+    return "abort";
+  });
+
+  await page.goto("/login", { waitUntil: "domcontentloaded" });
+  const email = page.getByLabel("email");
+  await expect(email).toBeVisible();
+  await email.fill("operator@example.test");
+  // Both negative checks below also hold before discovery finishes, so first
+  // wait until a wallet chunk request has actually been aborted.
+  await expect.poll(() => abortedWalletChunks).toBeGreaterThan(0);
+  await expect(page.getByTestId("stwd-login-wallets-loading")).toHaveCount(0);
+  await expect(page.getByTestId("stwd-login-wallets")).toHaveCount(0);
+  await expect(email).toHaveValue("operator@example.test");
+  expect(pageErrors).toEqual([]);
+  await context.close();
 });
 
 test("a later same-session remount refreshes the approval queue", async ({ page }) => {

@@ -1,9 +1,9 @@
 // @ts-nocheck
 import { describe, expect, test } from "bun:test";
 
-describe("AuthTokenSync security invariants", () => {
+describe("wallet runtime loading", () => {
   test("settles wallet chunk failures so non-wallet pages can continue", async () => {
-    const { resolveWalletRuntime } = await import("./providers");
+    const { resolveWalletRuntime } = await import("./login-wallets");
     const result = await resolveWalletRuntime(async () => {
       throw new Error("wallet chunk unavailable");
     });
@@ -12,7 +12,7 @@ describe("AuthTokenSync security invariants", () => {
   });
 
   test("bounds a wallet chunk that never settles", async () => {
-    const { resolveWalletRuntime } = await import("./providers");
+    const { resolveWalletRuntime } = await import("./login-wallets");
     const startedAt = Date.now();
     const result = await resolveWalletRuntime(() => new Promise(() => {}), 5);
 
@@ -21,7 +21,7 @@ describe("AuthTokenSync security invariants", () => {
   });
 
   test("ignores a wallet chunk that resolves after the loading deadline", async () => {
-    const { resolveWalletRuntime } = await import("./providers");
+    const { resolveWalletRuntime } = await import("./login-wallets");
     let resolveLoad: ((runtime: never) => void) | undefined;
     const lateLoad = new Promise<never>((resolve) => {
       resolveLoad = resolve;
