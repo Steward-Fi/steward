@@ -674,7 +674,8 @@ module spend_recovery {
   // and after an S3 relabel, a forged release, regression or charge still
   // fails invCurrentCode.
   run unrelatedViolationStillFailsRejectTest = init
-    .then(admitSignedOnly).then(commit).then(replaceImpl(true)).expect(invCurrentCode)
+    .then(admitSignedOnly).then(commit).expect(inv)
+    .then(replaceImpl(true)).expect(invCurrentCode and not(inv))
     .then(forgeRelease).expect(not(invCurrentCode))
     .then(init).then(admitSignedOnly).then(commit).then(replaceImpl(true)).expect(invCurrentCode)
     .then(forgeRegress).expect(not(invCurrentCode))
