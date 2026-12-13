@@ -772,3 +772,314 @@ Killed against the full corpus: `trading_ignore_revoke`,
 `trading_bare_err_rejected`. The contradictory-evidence release has no live
 code to mutate (the planned module has no adapter). Its rejection is the
 `contradictoryEvidenceRejectTest` witness plus the planned `inv`.
+
+## Spend recovery model at b182a534
+
+Specs for #967 / #701 (non-Solana spend recovery), re-derived at develop
+`b182a534` (#985, S3 core) after review r1 and corrected after review
+r2: lifecycle fidelity (S3) and rollback identity (S7). Design modeled:
+`docs/design/701-spend-recovery-state-machine.md` on develop; `ffffd4a5`
+differs only in the section 4 run label. The design's file:line citations
+describe the parked `8a999a9a`; every citation below is at `b182a534`.
+Nothing from `8a999a9a` was copied.
+
+### Scope
+
+`quint/spend_recovery.qnt` covers ONE direct `/sign` EVM broadcast row with
+the local signer and no venue. Out of scope, stated as producer gaps:
+`/actions/transfer`, `/approve`, intents (`routes/intents.ts:648-669`,
+`:778-807` debit Redis fire-and-forget with no event id, outside the
+envelope), external custody (`vault.ts` `onPreparedBroadcast`) and Solana. The
+planned module is the target for all of them; Q9 asks whether #967 brings the
+intent producers under T2.
+
+### Current vs planned split
+
+- `spend_recovery.qnt`: CURRENT behavior, live ITF replay
+  (`src/replay/spend-recovery-adapter.ts`). `inv` holds on `step` and
+  `raceStep`. `gapStep` adds the divergences S1/S5 (latent), S2, S3 and S7
+  and is checked against `invCurrentCode` by `check:quint`. `driftStep` is
+  the subset the mounted handlers really exhibit (S2, S3, S7, no latent
+  S1/S5 ordering) and `readmitStep` its S7 / lifecycle-ordering subset; both
+  are checked against `invCurrentCode` and replayed live.
+- `spend_recovery_planned.qnt`: TARGET Option B (B1 table T1-T6), model-only.
+  Checked on `step`, `progressStep` and `--init=initAny` (samples the
+  unsupported adapter).
+
+### Transaction visibility (r1 R1)
+
+`/vault/*` runs under tenantAuth (`app.ts:217`), which runs the handler inside
+one tenant RLS transaction (`context.ts:968-995`, `tenant-rls-context.ts`)
+and binds `getDb()` to it (`db/client.ts:1151-1156`). The `/sign` anchor
+insert (`routes/vault.ts:3242`), the checkpoint upsert
+(`vault.ts:1549-1630`, called through the same handle at `vault.ts:2912`) and
+the route's terminal writes (`routes/vault.ts:3333-3376`, `:3478-3501`) are
+request-private until the request commits, and the RPC
+(`local-evm-broadcast.ts:69`) runs inside that transaction. The route's
+`completeNonSolanaAccountingEffects` (`routes/vault.ts:3393`) reads the
+private row, so Redis is debited before commit and is not rolled back.
+
+The model separates `priv` (the open request's view) from `row` (committed).
+Other writers (poller, `/replace`, `/lifecycle`, accounting from another
+request) only read and write `row`. The poller runs per tenant in its own
+transaction (`tenant-job.ts`, `transaction-receipt-poller.ts:648`); each of its
+writes and each `/replace` or `/lifecycle` write is modeled as one committed
+step.
+
+Replay boundary for this: the adapter keeps the request-private row in memory
+and writes it only on `commit`, or for the duration of the in-request
+accounting call (then deletes it again). This emulates the tenant request
+transaction; it is not the real tenantAuth wrapper. PGLite has one connection,
+so a real open request transaction would block the other writers.
+
+A commit with no in-request completion abstracts a pre-debit accounting
+outage (the 503 at `routes/vault.ts:3395`), not the normal success path. This
+emulation is observationally faithful for the serialized modeled steps with no
+intervening reader; it is not SQL isolation or crash proof.
+
+### Attempt identity and rollback (r2 finding 2)
+
+Every admission mints a fresh transaction id (`routes/vault.ts:3134`,
+`crypto.randomUUID()`), and the accounting event key is `vault:<txId>`
+(`vault-accounting-effects.ts:38`, `:51`). A rollback removes the anchor and
+also the execution-authorization nonce behind the idempotency lookup
+(`routes/vault.ts:2818-2854`; minted and consumed on the request handle,
+`execution-authorization.ts:160-163`, `:196-213`, `:227-243`). Nothing of the
+attempt is left in PostgreSQL, so the same request can be admitted again and
+gets a NEW id.
+
+The model therefore discards the row identity on rollback. `txId` counts
+admissions. `redisCharges`, `redisMarker`, `sent`, `minedHash` belong to the
+current id only and are cleared by a rollback. What survives a rollback is
+outside PostgreSQL and is kept as a ledger with no row: `lostSent` (ids whose
+bytes were handed to the RPC) and `orphanDebits` (ids whose Redis debit and
+marker remain). `rolledBack` records the ids a rollback write discarded. No
+invariant refers to a row surviving a rollback: `sentRowDurable` is
+`lostSent == Set()`, `debitHasRow` is `orphanDebits == Set()`, and
+`freshIdentity` (never exempted) says a rolled-back id is never live again
+and an admission starts with no Redis or chain evidence. Bound: at most 3
+admissions per trace.
+
+The adapter mints a fresh id and fresh signed bytes per admission, never
+rolls back the fake Redis, and compares per rolled-back id whether its bytes
+reached the RPC and whether its spend marker exists with the model's ledger.
+The `/sign` admission is emulated, so the fresh id is the adapter's; the
+citation above is the evidence that production does the same.
+
+### /lifecycle relabels (r2 finding 1)
+
+Handler order at `b182a534`, modeled as `operatorRelabel` /
+`operatorRelabelBlocked` and replayed on the real handler:
+
+1. Signed-origin guard (`routes/vault.ts:7075-7091`): a failure relabel of a
+   `signed` row, or of a row stamped `lifecycleOriginStatus=signed` (written
+   by `/replace` from signed, `:7535-7538`), is a 409 before any accounting.
+   The model carries the stamp as `row.signedOrigin`; replay compares it.
+2. Mandatory accounting completion (`:7093-7102`) for `broadcast`,
+   `confirmed`, `outcome_unknown`. A pending envelope is completed and Redis
+   debited (or the marker hits). A false return is a 503 with no relabel.
+3. Source guard: `confirmed` only from `broadcast` (`:7117-7122`). This 409
+   comes AFTER step 2, so a refused confirmation has still completed the
+   accounting.
+4. Status write under the status/hash CAS (`:7204-7222`, `:7283-7305`).
+
+Two consequences that the r2 model had wrong: a relabeled row never has a
+pending envelope or a missing debit (`relabelAccounted`, in `inv`), and the
+signed-origin failure relabel is not reachable.
+
+One more divergence found while modeling this exactly: the failure case has
+no source-status guard (`:7216-7222`). `transaction.failed` on a row the
+poller already CONFIRMED with a deep success receipt passes step 1, runs
+step 2 and writes `failed`. Witness `s3OperatorFlipConfirmedGapTest`; replayed
+(`operator_failed_from_confirmed`). It is part of S3.
+
+The old S1/S5 witnesses assumed the checkpoint was visible to other writers
+during the RPC. At this sha it is not, so neither is a demonstrated `/sign`
+race. They stay as latent divergences behind an explicit
+`independentCheckpoint` precondition (a producer that commits its checkpoint
+in an independent unit, as `withIndependentAuthenticatedTenantDatabase` does
+for Monero at `routes/vault.ts:8942`).
+
+### Per-file classification (covered_files)
+
+| File | Classification |
+|---|---|
+| `packages/api/src/services/vault-accounting-effects.ts` | Modeled and replayed: stage (:30), complete (:67, claim :100-120, spend/aggregation :132-154, fault :143, release :178). Legacy rows return true with no charge (:89). Permissive posture with no Redis completes without a debit (:132-135); not modeled (Redis is configured in the model). |
+| `packages/api/src/routes/vault.ts` | Modeled: fresh id per admission (:3134), /sign anchor (:3242), terminal writes (:3333-3376, :3478-3501), accounting in request (:3393), catch (:3545-3556), replay (:2861), /lifecycle (signed-origin guard :7075-7091, completion first :7093-7102, confirmed source guard :7117-7122, broadcasted stages from the live row :7195, relabels :7204/:7216, replaced :7223, live write :7283-7305, completion after :7320), /replace (:7413, live locked row and origin stamp :7523-7539). Replayed via the router: /replace from broadcast and from signed, /lifecycle `transaction.broadcasted`, `transaction.failed`, `transaction.confirmed`. /sign writes are emulated (see visibility). |
+| `packages/vault/src/vault.ts` | Modeled: `recordSignedTransaction` upsert by id with no status predicate (:1549-1630); local broadcast lifecycle (:2880-2960). |
+| `packages/vault/src/local-evm-broadcast.ts` | Replayed: the real `executeLocalEvmBroadcast` with an instrumented RPC (checkpoint completion and bytes sampled at callback entry, handoffs counted after the gate, typed error). |
+| `packages/api/src/services/transaction-receipt-poller.ts` | Replayed: cursor (:498), no receipt (:524), hash binding (:539), depth (:563), promote (:570), live merge and status/hash CAS (`transitionPolledRow`, :259-287). |
+| `packages/redis/src/spend-tracker.ts` | Modeled: SET NX marker (:118-128), 32-day TTL (:49), occurrence-time buckets. Reached through the real `recordSpend` call; the Lua is not executed. |
+| `packages/redis/src/aggregation-tracker.ts` | Modeled as the second write (:122-136, :154). Reached through the real call; the Lua is not executed. |
+| `packages/api/src/middleware/redis-enforcement.ts` | `recordVaultSpend` (:224-295): zero value returns without a debit, no client plus configured Redis throws, oracle-down uses the conservative floor. Replayed with a positive native value only. |
+| `packages/api/src/middleware/redis.ts` | `recordAgentSpend` (:486-508) forwards event id and occurrence time. Replayed. |
+| `packages/api/src/services/context.ts` | Stats `HELD` set (:951); request transaction (:968-995). |
+| `packages/api/src/services/tenant-job.ts`, `packages/api/src/app.ts`, `packages/db/src/client.ts`, `packages/db/src/tenant-rls-context.ts` | Transaction and visibility boundaries above. |
+| `packages/api/src/services/execution-authorization.ts` | Idempotency across attempts (r2 R6): the nonce is minted and consumed on the request handle (:160-163, :196-213, :227-243), so a rollback removes replay protection. Modeled as the fresh id on readmission; not replayed. |
+
+### Invariants
+
+Current (`inv`): `noDoubleCharge` (per transaction id); `chargeEligible` (a
+charge in this step was against an accountable row with the envelope, checked
+at debit time); `noReopenWithoutProof`; `ackNeverMined`; `chargeIdentity`;
+`casMonotonic` (per committed write, status/envelope/hash never move
+backwards); `sentRowDurable` (no handed-off bytes without a row);
+`debitHasRow` (no Redis debit without a row); `relabelAccounted` (an operator
+relabel never leaves a pending envelope); `freshIdentity` (a rolled-back id
+is never live again; an admission starts with no Redis or chain evidence).
+
+`invCurrentCode` is `inv` minus the named exemptions only. Both are the same
+predicate `invWith(...)`; `inv` passes false for every exemption switch.
+`noDoubleCharge`, `chargeEligible`, `relabelAccounted` and `freshIdentity`
+have no exemption.
+
+| Exemption | Allows | Bounded by |
+|---|---|---|
+| `s1s5Exempt` | `casMonotonic` | Only the request's own late commit, writing exactly its private row with the prepared hash. |
+| `s2Exempt` | `chargeIdentity` | Only the lineage started by the replacement from signed (`s2Lineage`, set by that write alone and cleared by a late commit or any unsupported write), while the row is still accountable with no envelope, the replacement hash and the signed-origin stamp. |
+| `s3FailExempt` | `noReopenWithoutProof` | Only `failed` released by the operator label, never on a signed-origin row, never with a pending envelope. |
+| `s3ConfirmExempt` | `ackNeverMined` | Only `confirmed` written by the operator relabel and unchanged since, never with a pending envelope. |
+| `s3FlipExempt` | `casMonotonic` | Only the operator failure write itself, from `confirmed` to `failed`, with hash unchanged and the envelope not moved backwards. |
+| `s7Exempt` | `sentRowDurable`, `debitHasRow` | Only ledger entries for ids that a rollback write discarded (`lostSent` and `orphanDebits` within `rolledBack`). |
+
+After r2 the S3 exemption covers the evidence-free status only. Accounting
+is no longer part of the divergence: the relabel completes it first.
+
+`exemptionsLoadBearingTest` shows that each divergence state violates
+`invCurrentCode` once its exemption is removed (`invNoS*Exempt`, including
+both S7 shapes). `unrelatedViolationStillFailsRejectTest` applies each forged
+write to the divergence state itself (the `init` calls only separate the
+scenarios): a forged release and a forged regression on the S2 state; the S2
+shape written by a non-replacement writer (`forgeUnstaged`, monotone, fails
+only because the exemption is bound to the lineage); an ineligible debit on
+the S3 failed state; a forged release of the S3 confirmed state; on the S7
+state a debit with no row under an id no rollback discarded, and a
+readmission that reuses the rolled-back id.
+
+Planned (`inv`): the same properties in Option B terms, plus
+`dispatchOwnership` (Steward hands off at most once, only the hash bound at
+T2, only by the T2 owner; a replacement never grants a Steward send). The
+owner clause uses independent evidence: `handoffActor` records who handed
+off and must equal `dispatchOwner`; `foreignHandoffViolatesOwnershipRejectTest`
+bypasses the guard and violates `inv`. T1 is guard-level only, under the
+assumption of a single allocator reservation that matches the attempt
+(`spend_recovery_planned.qnt` header): a mismatched reservation, a foreign
+nonce owner or a caller-supplied nonce cannot be represented, so nothing is
+proven about them. No production equivalence is claimed for planned code.
+Also
+`escalationNotRelease` and `onlySupportedDispatch`. `casMonotonic` is
+`version == casCount` with each applied command carrying the version it
+replaced. A losing command stutters; the real loser must re-read the winner,
+which a stutter only approximates.
+
+### Production findings (ordinary rows), severity per r1 and r2
+
+| ID | Severity | Status at b182a534 | Evidence |
+|---|---|---|---|
+| S1 | P1 latent | Present; no demonstrated mounted-route race | The terminal writes (`routes/vault.ts:3333-3376`, `:3478-3501`) and the `recordSignedTransaction` upsert (`vault.ts:1549-1630`) match id/agent only. This only matters if the checkpoint is committed independently, which direct `/sign` does not do at this sha. Witness `s1LateCommitGapTest`. |
+| S2 | P1 | Present | `/replace` (`:7413`, live write `:7523-7539`) and lifecycle `transaction.replaced` (`:7223`) promote `signed` to `broadcast` without staging an envelope. The worker treats the row as legacy and skips the debit (`vault-accounting-effects.ts:89`); the DB stats still count it. The later mandatory completion in `/lifecycle` passes such a row without a debit too. Witness `s2ReplaceSignedGapTest`; replayed. |
+| S3 | P1 | Present (status only) | `/lifecycle` writes `failed` (`:7216-7222`) and `confirmed` (`:7204-7215`) with no receipt. Accounting is NOT part of the finding: the handler completes it first (`:7093-7102`) and refuses the relabel with a 503 if that fails. A failure relabel of a signed-origin row is refused (`:7075-7091`). What remains: `failed` with no receipt drops DB eligibility while the Redis charge stays; `confirmed` with no receipt; and, because the failure case has no source guard, `failed` over a receipt-confirmed row. Admin/MFA is not receipt evidence. Witnesses `s3OperatorFailGapTest`, `s3OperatorConfirmGapTest`, `s3OperatorFlipConfirmedGapTest`; rejections `signedOriginFailureRejectTest`, `relabelCompletionOrderRejectTest`; all replayed. |
+| S4 | n/a | Fixed on develop | `/replace` derives the payload from the live locked row (`:7523-7539`), lifecycle merges into the live row (`:7283-7291`), the poller merges live (`transaction-receipt-poller.ts:238`). Removed from `gapStep`; `casMonotonic` covers it in `inv`. |
+| S5 | P2 latent | Present (rebuild); no demonstrated mounted-route race | The terminal writes rebuild the payload instead of merging (`:3345`, `:3486`). Same precondition as S1. Witness `s5LateCompleteResetGapTest`. |
+| S6 | P2 | Present (liveness) | `/replace` needs no chain evidence and the poller follows only the current hash. If the predecessor mines, the CAS loses and no later poll reconciles it; the row stays `broadcast` (DB-held within the stats window). `racedPoll` hooks the replacement at the receipt client's head read: a CAS-unit approximation of the production window between the candidate SELECT (:630) and the CAS, or before the next poll. Witness `s6RacedPollStuckGapTest`. |
+| S7 | P1, confirmed reachable (r2) | Present | Ordinary local no-venue `/sign` runs entirely inside the tenant request transaction (`app.ts:217,344`, `context.ts:968-995`, `tenant-rls-context.ts:133-138,187-188`): the fresh anchor (`routes/vault.ts:3221-3271`), checkpoint and send (`vault.ts:2484-2529`, `:2912-2970`, `local-evm-broadcast.ts:58-89`), the terminal write and the in-request completion (`:3333-3398`, `:3478-3517`). The completion awaits the Redis spend and aggregation BEFORE finishing the DB claim (`vault-accounting-effects.ts:131-170`), and Redis is not enlisted in the PostgreSQL transaction. Failure window: the RPC accepts, the Redis debit succeeds, then the process or DB session dies before PostgreSQL receives COMMIT. PostgreSQL aborts; the submission can survive on chain; the anchor and the idempotency record (`:2818-2854`, `execution-authorization.ts:160-163,196-213,227-243`) are gone; the Redis debit stays for its window. A retry is admitted under a fresh id (`:3134`), sends again and is charged again. An earlier crash (after handoff, before the spend) leaves neither row nor debit. Bounds: an ordinary caught exception or HTTP 500 does not imply rollback; a lost COMMIT acknowledgment alone is ambiguous; this is loss of reconciliation and potential duplicate execution, not proof that a second transfer always lands. No mounted crash test; replay emulates the request transaction. Witnesses `s7RollbackAfterSendGapTest`, `s7RollbackInFlightGapTest`, `s7OrphanDebitUnsentGapTest`, `s7ReadmitFreshIdentityGapTest` (rollback, readmission under a fresh id, both charged, orphan debit visible). Fix direction: Q10. |
+
+### Replay boundary
+
+- Real code: accounting effects (stage, complete, fault hook);
+  `recordVaultSpend` -> `recordAgentSpend` -> `recordSpend` and
+  `recordAggregationEvent` through the real Upstash adapter;
+  `executeLocalEvmBroadcast`; the receipt poller; the `/replace` handler
+  (from broadcast and from signed) and the `/lifecycle` handler
+  (`transaction.broadcasted`, `transaction.failed`, `transaction.confirmed`,
+  including the 409 signed-origin, 409 source and 503 accounting-pending
+  responses, the last under the injected after-spend fault).
+- Emulated: the `/sign` request transaction (see visibility), its fresh id
+  per admission, its rollback, and its row writes, with the real payload
+  builder replaced by the equivalent `{type, broadcast}`
+  (`routes/vault.ts:785-802` with no optional fields).
+- Send ordering (r2 finding 4): the broadcast callback samples checkpoint
+  completion and the bytes at ENTRY, before it waits for the model's handoff
+  gate; handoffs are counted after the gate, so a refused RPC is one entry
+  and no handoff. The checkpoint callback completes only after a real
+  asynchronous boundary, so an unawaited checkpoint is seen as incomplete.
+  Entries must equal completed checkpoints; handoffs must equal the model's
+  `send` steps.
+- Redis stand-in (r1 R7): the fake does not execute Lua. It checks that each
+  script keeps its `SET ... 'NX'` marker, separates spend (`HINCRBY`, 4 keys)
+  from aggregation (`ZADD`), and that every marker is
+  `spend:<agent>:event:vault:<txId>` / `agg:<agent>:event:vault:<txId>`. It
+  counts increments for each separately. It does NOT verify bucket keys, units,
+  EX/PX values, timestamps or expiry. Markers never expire. The no-double-charge
+  claim is therefore bounded to: positive native value, Redis configured,
+  marker live (32 days, `spend-tracker.ts:49`). After the marker expires, a
+  re-drive would increment the original occurrence-time buckets again.
+- Per-step oracle: row and private-row parity (including the signed-origin
+  stamp), the id count and distinctness, the rollback ledger (`rolledBack`,
+  `lostSent`, `orphanDebits`), live-id and total Redis debits, the event key
+  of every Redis call in the step, inflight, RPC entry/handoff/order/bytes,
+  the typed `ExternalBroadcastOutcomeUnknownError` for lost and refused, nonce
+  release only before the checkpoint, and an independent verdict per step
+  (route status codes, `completeNonSolanaAccountingEffects` return value,
+  poller summary) mapped from the model's `lastOutcome`. Route status checks
+  stay active in mutant runs.
+- Corpus, seed `0x5157`: 30 `step` + 30 `raceStep` traces of 20 steps
+  (simulated against `inv`), 60 `driftStep` + 40 `readmitStep` traces of 25
+  steps (simulated against `invCurrentCode`). 36 required outcomes, with lost
+  and refused required separately, including the derived
+  `readmitted_after_orphan`, `charged_again_after_orphan` and
+  `operator_failed_from_confirmed`.
+- Gate cache caveat (r2 R6): `scripts/gate.ts` cache globs do not list every
+  replayed api/vault/redis/db source of this spec. Run the gate with no cache
+  when judging this model.
+
+Mutants (all killed by `REPLAY_MUTANT=1`). Each is an adapter-side substitution
+at one production seam; together they show that replay observes these
+behaviors, not that production code was mutated:
+
+| Mutant | Seam | Killed by |
+|---|---|---|
+| `spend_replay_double_charge` | After a fault release, the retry uses a re-derived event id (state untouched) | `redisCharges` parity |
+| `spend_release_on_ambiguous` | Poller fails an `outcome_unknown` row with no receipt | `row.status` parity |
+| `spend_ack_as_final` | Accepted terminal write says `confirmed` | `priv.status` parity |
+| `spend_skip_cas` | Receipt finalize drops its status/hash CAS | `row.status` parity on `racedPoll` |
+| `spend_double_send` | The bytes are handed off twice for one send | RPC handoff count |
+| `spend_send_before_checkpoint` | Orchestration starts `lifecycle.broadcast(bytes)` before awaiting the checkpoint and awaits it afterwards (the real callbacks, reordered) | Checkpoint completion at callback entry |
+| `spend_unawaited_checkpoint` | Orchestration does not await the checkpoint | Checkpoint completion at callback entry |
+| `spend_readmit_reuses_identity` | Readmission after a rollback reuses the rolled-back id and bytes | Distinct ids per admission (and the orphan ledger) |
+| `spend_relabel_skips_completion` | The relabel writes the status without the mandatory completion | `row.env` parity |
+| `spend_relabel_ignores_signed_origin` | A refused signed-origin failure relabel is written anyway | `row.status` parity |
+
+### What the #967 implementation must do
+
+- Route every writer through versioned T1-T6 with an expected version and
+  owner: closes S1 and S5, and keeps S4 closed.
+- S7 (Q10): commit the T2 dispatch record in an independent unit before
+  handoff, so a request rollback after send cannot lose the anchor or the
+  idempotency record; or move the Redis debit after the commit behind an
+  outbox, so a rollback cannot leave a debit with no row. Mint the charge
+  identity at T2 for every producer (S2).
+- Remove the evidence-free relabels from `/lifecycle`, or make them operator
+  reconciliation records that never free capacity or finalize, and give the
+  failure case a source guard so it cannot overwrite a receipt-confirmed row
+  (S3).
+- T6 appends to the lineage only with verified successor evidence and never
+  mints a send permit. T5 matches any lineage hash (S6).
+- Move each planned transition into the live model and replay in the same
+  PR; keep the current properties at least as strong.
+
+### Open questions for #967
+
+- Q1/Q7: who releases an aged `dispatch_committed` row, and on what proof?
+- Q2: on a revert the model keeps the conservative charge. Which sponsor,
+  audit and webhook events are owed, under which key?
+- Q3: legacy rows without an envelope are never charged by the worker.
+- Q5: which custody providers prove no send after a rejected callback?
+- Q8: the isolated `t4SuccessorAck` records a successor ACK without moving
+  the phase. Confirm or replace.
+- Q9: intent transfer and send-calls debit Redis fire-and-forget with no
+  event id. Bring them under T2 in #967?
+- Q10 (S7, confirmed reachable P1): choose the fix. (a) Commit the T2
+  dispatch record in an independent unit before handoff while the route
+  still runs inside tenantAuth; the B2/B3 slices must name that unit. Or
+  (b) move the Redis debit after the PostgreSQL commit with an outbox.

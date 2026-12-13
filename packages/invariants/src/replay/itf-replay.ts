@@ -11,6 +11,8 @@
  *   plugin-trading recovery journal (in-memory PGLite)
  * - `credential_proxy_capability.qnt` -> `@stwd/proxy` + `@stwd/plugin-capabilities` (in-memory PGLite)
  * - `onchain_protected_signer.qnt` -> production officer decision + private handoff on an in-memory store
+ * - `spend_recovery.qnt` -> api accounting effects, receipt poller, replace/lifecycle
+ *   routes and `executeLocalEvmBroadcast` (in-memory PGLite, fake Upstash)
  *
  * State and verdict parity is asserted after EVERY transition.
  *
@@ -43,6 +45,11 @@ import {
 } from "./onchain-protected-signer-adapter";
 import { POLICY_MUTANTS, type PolicyMutant, replayPolicyApproval } from "./policy-approval-adapter";
 import {
+  replaySpendRecovery,
+  SPEND_RECOVERY_MUTANTS,
+  type SpendRecoveryMutant,
+} from "./spend-recovery-adapter";
+import {
   replayTradingSession,
   TRADING_MUTANTS,
   type TradingMutant,
@@ -53,7 +60,8 @@ export type ReplayMutant =
   | TradingMutant
   | CredentialProxyMutant
   | AuthMutant
-  | SignerMutant;
+  | SignerMutant
+  | SpendRecoveryMutant;
 
 export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...POLICY_MUTANTS,
@@ -61,6 +69,7 @@ export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...CREDENTIAL_PROXY_MUTANTS,
   ...AUTH_MUTANTS,
   ...SIGNER_MUTANTS,
+  ...SPEND_RECOVERY_MUTANTS,
 ];
 
 export interface ReplaySummary {
@@ -69,7 +78,8 @@ export interface ReplaySummary {
     | "trading_session_policy"
     | "credential_proxy_capability"
     | "auth_session_tenant_switch"
-    | "onchain_protected_signer";
+    | "onchain_protected_signer"
+    | "spend_recovery";
   readonly seed: string;
   readonly traces: number;
   readonly stepsReplayed: number;
@@ -161,12 +171,53 @@ const REQUIRED_CREDENTIAL_PROXY_OUTCOMES = [
   "tick:tick",
 ];
 
+const REQUIRED_SPEND_RECOVERY_OUTCOMES = [
+  "admitted",
+  "signed_only",
+  "checkpointed",
+  "checkpoint_failed",
+  "sent",
+  "accepted",
+  "outcome_unknown_lost",
+  "outcome_unknown_refused",
+  "completed_in_request",
+  "committed",
+  "rolled_back",
+  "completed",
+  "completed_marker_hit",
+  "already_complete",
+  "fault_released",
+  "poll_skip",
+  "poll_no_receipt",
+  "poll_shallow_broadcast",
+  "poll_promoted",
+  "poll_confirmed",
+  "poll_reverted",
+  "replaced",
+  "poll_cas_lost",
+  "operator_broadcast",
+  // driftStep: S2, S3 (lifecycle relabels on the real handler) and S7.
+  "replaced_signed",
+  "operator_failed",
+  "operator_confirmed",
+  "operator_failed_from_confirmed",
+  "operator_failed_noop",
+  "operator_failed_signed_origin",
+  "operator_confirm_rejected",
+  "operator_accounting_pending",
+  "rolled_back_after_send",
+  "rolled_back_after_debit",
+  "readmitted_after_orphan",
+  "charged_again_after_orphan",
+];
+
 interface TraceCorpus {
   readonly auth: readonly ItfTrace[];
   readonly signer: readonly ItfTrace[];
   readonly policy: readonly ItfTrace[];
   readonly trading: readonly ItfTrace[];
   readonly credentialProxy: readonly ItfTrace[];
+  readonly spendRecovery: readonly ItfTrace[];
 }
 
 /** Generates the live MBT trace corpus for all replayed protocols. */
@@ -258,6 +309,39 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         invariant: "invCurrentCode",
       }),
     ],
+    spendRecovery: [
+      // Full step: signed-only, operator broadcast, replacement, checkpoint failure.
+      ...generateMbtTraces({ spec: "spend_recovery.qnt", seed, traces: 30, maxSteps: 20 }),
+      // Race step: one send, receipts, accounting faults and the replace race.
+      ...generateMbtTraces({
+        spec: "spend_recovery.qnt",
+        seed,
+        traces: 30,
+        maxSteps: 20,
+        step: "raceStep",
+      }),
+      // Drift step: the divergences the mounted handlers exhibit (S2, S3, S7),
+      // simulated against invCurrentCode: lifecycle relabels, rollback after
+      // handoff or debit, readmission under a fresh id.
+      ...generateMbtTraces({
+        spec: "spend_recovery.qnt",
+        seed,
+        traces: 60,
+        maxSteps: 25,
+        step: "driftStep",
+        invariant: "invCurrentCode",
+      }),
+      // Readmit step: rollback after handoff or debit, readmission under a
+      // fresh id (both charged, orphan debit visible), blocked relabel.
+      ...generateMbtTraces({
+        spec: "spend_recovery.qnt",
+        seed,
+        traces: 40,
+        maxSteps: 25,
+        step: "readmitStep",
+        invariant: "invCurrentCode",
+      }),
+    ],
     credentialProxy: [
       // Full step: exercises tick/grant-expiry, readSecret, and mixed rejections.
       ...generateMbtTraces({
@@ -292,6 +376,10 @@ function isTradingMutant(m: ReplayMutant): m is TradingMutant {
 
 function isCredentialProxyMutant(m: ReplayMutant): m is CredentialProxyMutant {
   return m === "none" || (CREDENTIAL_PROXY_MUTANTS as readonly string[]).includes(m);
+}
+
+function isSpendRecoveryMutant(m: ReplayMutant): m is SpendRecoveryMutant {
+  return m === "none" || (SPEND_RECOVERY_MUTANTS as readonly string[]).includes(m);
 }
 
 function assertCoverage(protocol: string, outcomes: Record<string, number>, required: string[]) {
@@ -406,6 +494,20 @@ export async function replayCorpus(
       protocol: "onchain_protected_signer",
       seed,
       traces: corpus.signer.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
+  if (isSpendRecoveryMutant(mutant)) {
+    const res = await replaySpendRecovery(corpus.spendRecovery, mutant);
+    if (mutant === "none") {
+      assertCoverage("spend_recovery", res.outcomes, REQUIRED_SPEND_RECOVERY_OUTCOMES);
+    }
+    summaries.push({
+      protocol: "spend_recovery",
+      seed,
+      traces: corpus.spendRecovery.length,
       stepsReplayed: res.steps,
       mutant,
       outcomes: res.outcomes,
