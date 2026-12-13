@@ -1,6 +1,7 @@
 // covered_files: packages/plugin-trading/src/routes/trade.ts, packages/plugin-trading/src/routes/trade-recovery.ts, packages/trade-sessions/src/index.ts, packages/venue-hyperliquid/src/index.ts
 // last_checked_sha: eb9687f198
 // drift_reviewed: #765 slice A ships D1 (bare err and other unlisted bodies are unknown, held ambiguous) and D1b (lookup evidence requires a matching cloid). D1 is now live in trading_session_policy.qnt and replayed; this module's `venue(bareErr)` -> `unknown` already matches it, and no other planned transition changed.
+// drift_reviewed: #765 slice A r1. A singleton status carrying more than one of error/filled/resting, or a blank error, is unknown (held ambiguous), not a rejection. In the model this is one more raw body under the unknown kinds (`bareErr`/`okEmpty`); no transition changed.
 //
 // PLANNED, NOT CURRENT. Target settlement transitions locked for #968
 // (docs/design/765-trade-settlement-state-machine.md, D1, D3b, D6). None of

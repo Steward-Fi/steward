@@ -82,6 +82,38 @@ const TABLE: ReadonlyArray<{
     status: "unknown",
   },
   { name: "empty error string", raw: ok([{ error: "" }]), kind: "unknown", status: "unknown" },
+  { name: "blank error string", raw: ok([{ error: "   " }]), kind: "unknown", status: "unknown" },
+  {
+    name: "contradictory error plus filled",
+    raw: ok([{ error: "failed", filled: { oid: 1, totalSz: "1", avgPx: "10" } }]),
+    kind: "unknown",
+    status: "unknown",
+  },
+  {
+    name: "contradictory error plus resting",
+    raw: ok([{ error: "failed", resting: { oid: 2 } }]),
+    kind: "unknown",
+    status: "unknown",
+  },
+  {
+    name: "contradictory filled plus resting",
+    raw: ok([{ filled: { oid: 3, totalSz: "1", avgPx: "10" }, resting: { oid: 4 } }]),
+    kind: "unknown",
+    status: "unknown",
+  },
+  {
+    name: "contradictory error plus malformed filled",
+    raw: ok([{ error: "failed", filled: "x" }]),
+    kind: "unknown",
+    status: "unknown",
+  },
+  {
+    name: "error with an extra non-outcome key stays a rejection",
+    raw: ok([{ error: "Insufficient margin", note: "x" }]),
+    kind: "rejected",
+    status: "rejected",
+    error: "Insufficient margin",
+  },
   {
     name: "wrong response type",
     raw: {

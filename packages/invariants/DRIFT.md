@@ -791,6 +791,7 @@ slice A commit changes `venue-hyperliquid/src/index.ts`,
   | `{status:"ok",response:{type:"order",data:{statuses:[{error:"<non-empty>"}]}}}` | `rejected` | `rejected` |
   | same, `statuses:[{filled:{oid:<int>,...}}]` | `accepted` | `filled` |
   | same, `statuses:[{resting:{oid:<int>}}]` | `accepted` | `resting` |
+  | same, a single status carrying more than one of `error`/`filled`/`resting` (contradictory), or a blank `error` | `unknown` | `unknown` |
   | `{status:"err",response:...}` with no statuses | `unknown` | `err` |
   | `statuses:[{}]`, `[]`, more than one status, unlisted string statuses, filled/resting with no integer oid, wrong `response.type`, non-object body | `unknown` | `unknown` |
 
@@ -832,6 +833,11 @@ slice A commit changes `venue-hyperliquid/src/index.ts`,
 - `trading_settlement_planned.qnt` is unaffected in substance: its D1
   transition already matched the shipped behavior. Its header records this
   with a `drift_reviewed:` line.
+- Contradictory statuses (for example `{error, filled}`) are not a separate
+  model kind: behaviorally they are one more unknown body, identical to
+  `okEmpty`, and adding a venue kind would only reshuffle seeded traces. They
+  are covered by the `normalizeOrderResult` table test and a route test
+  (502, ambiguous, spend held, no canceled or submitted audit), not by replay.
 - The cloid identity check (D1b) sits on the lookup side, which the model
   abstracts as `reconcile` (the adapter replays the journal CAS, not the
   lookup parser). It is covered by unit and route tests, not by replay.

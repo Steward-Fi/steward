@@ -1,6 +1,7 @@
 // covered_files: packages/trade-sessions/src/index.ts, packages/policy-engine/src/evaluators.ts, packages/policy-engine/src/trade-order.ts, packages/plugin-trading/src/routes/trade.ts, packages/plugin-trading/src/routes/trade-recovery.ts, packages/venue-hyperliquid/src/index.ts
 // last_checked_sha: eb9687f198
 // drift_reviewed: #765 slice A (v6-1 fixed). `normalizeOrderResult` classifies by allow-list with an explicit `kind`; the route holds `unknown` (bare err, `statuses:[{}]`, any unlisted body) as ambiguous; `hyperliquidOrderStatusEvidence` requires a matching cloid (lookup side, outside the venue transition). Model and replay updated.
+// drift_reviewed: #765 slice A r1. A singleton status carrying more than one of error/filled/resting, or a blank error, is unknown (held ambiguous), not a rejection. In the model this is one more raw body under the unknown kinds (`bareErr`/`okEmpty`); no transition changed.
 //
 // Protocol: auto-trading session authority with a rolling multi-asset USD cap,
 // and trade settlement as the order routes implement it today (#968 / #765).

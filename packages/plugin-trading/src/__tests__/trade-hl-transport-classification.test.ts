@@ -59,6 +59,9 @@ const RAW = {
   bareErr: { status: "err", response: "Order could not be processed" },
   rejected: okOrder([{ error: "Insufficient margin to place order." }]),
   emptyStatus: okOrder([{}]),
+  contradictory: okOrder([
+    { error: "Order failed", filled: { oid: 9103, totalSz: "1", avgPx: "10" } },
+  ]),
   filled: okOrder([{ filled: { oid: 9101, totalSz: "1", avgPx: "10" } }]),
   resting: okOrder([{ resting: { oid: 9102 } }]),
 } as const;
@@ -104,7 +107,7 @@ function installFetch() {
   }) as never);
 }
 
-async function seedSession() {
+async function seedSession(initialSpendUsd = "0") {
   const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const tenantId = `hl-class-tenant-${suffix}`;
   const agentId = `hl-class-agent-${suffix}`;
@@ -124,7 +127,7 @@ async function seedSession() {
       venue: "hyperliquid",
       walletId: WALLET,
       status: "active",
-      dailySpendUsd: "0",
+      dailySpendUsd: initialSpendUsd,
       dailyCapUsd: "100",
       perOrderCapUsd: "50",
       leverageCap: "5",
@@ -241,7 +244,10 @@ describe("Hyperliquid order results classified at the transport boundary", () =>
   });
 
   it("documented per-order error is a definitive rejection: 400, spend released once, canceled", async () => {
-    const { tenantId, sessionId, app } = await seedSession();
+    // Unrelated prior spend: releaseSpend clamps at zero, so only a nonzero
+    // starting ledger distinguishes one release from two.
+    const PRIOR_SPEND = 30;
+    const { tenantId, sessionId, app } = await seedSession(String(PRIOR_SPEND));
     installFetch();
     exchangeBody = RAW.rejected;
     const key = crypto.randomUUID();
@@ -251,15 +257,28 @@ describe("Hyperliquid order results classified at the transport boundary", () =>
       "Insufficient margin to place order.",
     );
     expect((await recoveryOf(tenantId)).state).toBe("rejected");
-    expect(await spendOf(sessionId)).toBe(0);
+    expect(await spendOf(sessionId)).toBe(PRIOR_SPEND);
     expect(await audits(tenantId, "trade.order.canceled")).toBe(1);
     expect(await audits(tenantId, "trade.order.submitted")).toBe(0);
     // Replay returns the stored rejection without a second venue call or release.
     const replay = await post(app, sessionId, key);
     expect(replay.status).toBe(400);
     expect(calls.filter((c) => c === "exchange")).toHaveLength(1);
-    expect(await spendOf(sessionId)).toBe(0);
+    expect(await spendOf(sessionId)).toBe(PRIOR_SPEND);
     expect(await audits(tenantId, "trade.order.canceled")).toBe(1);
+  });
+
+  it("contradictory status (error plus filled) is ambiguous: 502, spend held, no audits", async () => {
+    const { tenantId, sessionId, app } = await seedSession();
+    installFetch();
+    exchangeBody = RAW.contradictory;
+    const res = await post(app, sessionId, crypto.randomUUID());
+    expect(res.status).toBe(502);
+    expect((await recoveryOf(tenantId)).state).toBe("ambiguous");
+    expect(await spendOf(sessionId)).toBe(SIZE_USD);
+    expect(await audits(tenantId, "trade.order.canceled")).toBe(0);
+    expect(await audits(tenantId, "trade.order.submitted")).toBe(0);
+    expect(await drainDelivers(tenantId)).toBe(false);
   });
 
   it("ok with an empty status object is ambiguous: 502, spend held", async () => {

@@ -1673,10 +1673,12 @@ function venueOid(value: unknown): string | undefined {
  * per-order shapes decide the outcome; every other HTTP 200 body is `unknown`
  * and must be treated as possibly placed.
  *
- *   `{status:"ok",response:{type:"order",data:{statuses:[S]}}}` with exactly one S:
- *     S = {error: string}                  -> rejected
+ *   `{status:"ok",response:{type:"order",data:{statuses:[S]}}}` with exactly one S
+ *   carrying exactly one of the outcome keys error/filled/resting:
+ *     S = {error: non-blank string}        -> rejected
  *     S = {filled: {oid: number, ...}}     -> accepted, status "filled"
  *     S = {resting: {oid: number}}         -> accepted, status "resting"
+ *     more than one outcome key, or none   -> unknown (contradictory or empty)
  *     anything else                        -> unknown
  *   `{status:"err", response}` (no statuses) -> unknown, status "err"
  *   any other body                         -> unknown
@@ -1697,7 +1699,12 @@ export function normalizeOrderResult(raw: unknown): OrderResult {
   if (!Array.isArray(statuses) || statuses.length !== 1) return unknown("unknown");
   const st = statuses[0];
   if (!isPlainRecord(st)) return unknown("unknown");
-  if (typeof st.error === "string" && st.error.length > 0) {
+  // Exactly one outcome key. A status carrying more than one of error/filled/
+  // resting is contradictory (it may have executed), so it is unknown even if
+  // one payload is malformed.
+  const outcomeKeys = ["error", "filled", "resting"].filter((k) => k in st);
+  if (outcomeKeys.length !== 1) return unknown("unknown");
+  if (typeof st.error === "string" && st.error.trim().length > 0) {
     return orderResultSchema.parse({
       kind: "rejected",
       status: "rejected",
