@@ -40,11 +40,20 @@ mock.module("@stwd/react", () => ({
     return React.createElement(React.Fragment, null, children);
   },
   useAuth: () => authState,
+  // Bun module mocks are process-wide; keep exports other suites import.
+  StewardLogin: () => null,
 }));
 // The root tree must not depend on the pathname. The mock stays so a future
-// pathname-keyed provider switch would still be exercised per route.
+// pathname-keyed provider switch would still be exercised per route. The
+// wallet modules are mocked with observable providers for the same reason:
+// if the root ever loads and inserts them again, the per-route checks fail.
+// Wallet sign-in coverage lives in app/login/page.interaction.test.tsx.
 let currentPathname = "/accept-invitation";
-mock.module("next/navigation", () => ({ usePathname: () => currentPathname }));
+mock.module("next/navigation", () => ({
+  usePathname: () => currentPathname,
+  useParams: () => ({}),
+  useRouter: () => ({ push: () => {} }),
+}));
 const getWagmiConfig = mock(() => ({}));
 mock.module("@/lib/wagmi", () => ({ getWagmiConfig, SOLANA_RPC_URL: "" }));
 const WalletProvidersMounted = React.createContext<string[]>([]);
@@ -149,35 +158,6 @@ describe("mounted AuthTokenSync epochs", () => {
 
     expect(mounted).toHaveBeenCalledTimes(1);
     expect(observedProviders.at(-1)).toEqual([]);
-  });
-
-  test("wallet route /login mounts once, under the wallet providers, after the late load", async () => {
-    currentPathname = "/login";
-    const { default: LoginLayout } = await import("../app/login/layout");
-    const mounted = mock(() => {});
-    const observedProviders: string[][] = [];
-    function LoginRoute() {
-      observedProviders.push(React.useContext(WalletProvidersMounted));
-      React.useEffect(mounted, []);
-      return <span data-testid="login-route" />;
-    }
-
-    getWagmiConfig.mockClear();
-    await render(
-      <Providers>
-        <LoginLayout>
-          <LoginRoute />
-        </LoginLayout>
-      </Providers>,
-    );
-    await settleWalletRuntime();
-
-    expect(getWagmiConfig).toHaveBeenCalledTimes(1);
-    expect(mounted).toHaveBeenCalledTimes(1);
-    expect(new Set(observedProviders.map((providers) => providers.join(">")))).toEqual(
-      new Set(["evm>solana"]),
-    );
-    expect(container.querySelector('[data-testid="login-route"]')).not.toBeNull();
   });
 
   test("installs the concrete session token before descendant passive loads", async () => {

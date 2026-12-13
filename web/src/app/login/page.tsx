@@ -3,6 +3,7 @@
 import { StewardLogin } from "@stwd/react";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
+import { LoginWallets } from "@/components/login-wallets";
 import { SelfHostPrompt } from "@/components/self-host-prompt";
 import { useApiReachability } from "@/lib/api-reachability";
 
@@ -50,8 +51,15 @@ export default function LoginPage() {
           showEmail
           showGoogle
           showDiscord
-          showWallets
+          // Wallet panels never render inside the form: they need wallet
+          // providers, and wrapping the form in providers that load late
+          // would remount it. LoginWallets owns them, as a sibling.
+          showWallets={false}
           onSuccess={() => router.push("/dashboard")}
+          onError={(err) => console.error("Login error:", err)}
+        />
+        <LoginWallets
+          onMfaRequired={() => router.push("/dashboard")}
           onError={(err) => console.error("Login error:", err)}
         />
       </div>
