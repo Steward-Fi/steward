@@ -1092,7 +1092,8 @@ behaviors, not that production code was mutated:
 active member, a tenant allowing these methods, no mandatory SSO and valid,
 unexpired inputs. The email service can read every link and code and withhold
 mail. A usable ordinary user session counts as takeover, not necessarily access
-to MFA-gated operations (for example signing, `user.ts:6122-6124`).
+to MFA-gated operations (transaction and message signing require recent MFA
+unless separately authorized by `signerAuth`, `user.ts:5713,6181`).
 
 | Flow | Proof, result and notice |
 | --- | --- |
