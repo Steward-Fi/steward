@@ -133,6 +133,8 @@ const REQUIRED_TRADING_OUTCOMES = [
   "venue:submitted_after_revoke",
   "venue:submitted_after_expiry",
   // Direct result after reconcile claimed the row (r1 P1).
+  "venue:late_ambiguous",
+  "reconcile:lease_live",
   "venue:late_accepted",
   "venue:late_accepted_after_revoke",
   "reconcile:reconciled",
@@ -284,6 +286,15 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         traces: Math.ceil(tradingTraces / 2),
         maxSteps: 10,
         step: "inFlightStep",
+      }),
+      // Keep both orders of direct acceptance vs reconcile after revoke
+      // covered independently of the random lease choices in gapStep.
+      ...generateMbtTraces({
+        spec: "trading_session_policy.qnt",
+        seed,
+        traces: 40,
+        maxSteps: 6,
+        step: "revokeRaceStep",
       }),
       // Rolling cap: admission and reservation only.
       ...generateMbtTraces({

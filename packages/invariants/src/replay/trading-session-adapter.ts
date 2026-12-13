@@ -18,9 +18,9 @@
  *   classified by its `kind`: unknown (and thrown) is held `ambiguous`, a
  *   rejection releases, an acceptance re-checks `getActive` (audit decision);
  *   each then runs its token checkpoint CAS. A missed CAS (reconcile won)
- *   rolls nothing back.
- * - `reconcile`: `checkpointReconciledTradeResult` (stale-claim CAS). The
- *   adapter ages a `submitting` claim past the lease first.
+ *   rolls nothing back. T6/T9 re-read the winner without completing the store.
+ * - `reconcile`: replay the linearization of two accepted lookups. The
+ *   submitting lease is either live or aged past T4's refreshed deadline.
  * - `revoke`: `revokeSession`. `expire`: the manager clock passes `expiresAt`.
  * - `staleCacheWrite`: replays the manager's last active Redis snapshot after
  *   revoke's delete (FINDING T1 schedule, `gapStep` corpus only).
@@ -39,18 +39,25 @@ import {
   type TradeSessionRedisLike,
 } from "@stwd/trade-sessions";
 import { submitOrder } from "@stwd/venue-hyperliquid";
-import { and, sql } from "drizzle-orm";
+import { and } from "drizzle-orm";
+import {
+  DurableIdempotencyStore,
+  type IdempotencyRecord,
+} from "../../../plugin-trading/src/routes/idempotency";
 import {
   beginTradeRecovery,
   checkpointReconciledTradeResult,
   checkpointTradeAmbiguous,
   checkpointTradeResult,
   checkpointTradeSubmissionStart,
+  EFFECT_LEASE_MS,
+  readTradeCheckpointAfterLoss,
 } from "../../../plugin-trading/src/routes/trade-recovery";
 import {
   asBool,
   asInt,
   asMap,
+  asRecord,
   asStr,
   type ItfState,
   type ItfTrace,
@@ -68,6 +75,8 @@ export type TradingMutant =
   | "trading_missing_post_submit_recheck"
   | "trading_fence_ignores_expiry"
   | "trading_fill_after_revoke_unaudited"
+  | "trading_loser_stores_502"
+  | "trading_non_atomic_checkpoint"
   | "trading_late_result_dropped"
   | "trading_stale_cache_authoritative"
   | "trading_bare_err_rejected"
@@ -81,6 +90,8 @@ export const TRADING_MUTANTS: readonly TradingMutant[] = [
   "trading_missing_post_submit_recheck",
   "trading_fence_ignores_expiry",
   "trading_fill_after_revoke_unaudited",
+  "trading_loser_stores_502",
+  "trading_non_atomic_checkpoint",
   "trading_late_result_dropped",
   "trading_stale_cache_authoritative",
   "trading_bare_err_rejected",
@@ -93,7 +104,6 @@ const TENANT_ID = "replay-trading";
 const AGENT_ID = "replay-trading-agent";
 const BASE_TIME = Date.parse("2026-01-01T00:00:00.000Z");
 const SESSION_TTL_SECONDS = 3600;
-const EFFECT_LEASE_MS = 30_000;
 
 type LocalState = "none" | "rejected" | "admitted" | "reserved" | "released";
 
@@ -208,6 +218,12 @@ class TradingSessionSut {
   active = true;
   expired = false;
   lastOutcome = "init";
+  lastCas = { path: "none", claimed: false, status: 0, stored: 0 };
+  private readonly store = new DurableIdempotencyStore<IdempotencyRecord>({
+    namespace: "trade:hl",
+    getRedisClient: () => null,
+  });
+  private readonly completions = new Map<string, (record: IdempotencyRecord) => Promise<void>>();
   submitsAfterRevoke = 0;
   cacheStale = false;
   staleEver = false;
@@ -392,6 +408,15 @@ class TradingSessionSut {
       bodyHash: `body-${String(o)}`,
     });
     if (recovery.kind !== "new") throw new Error(`replay journal collision: ${recovery.kind}`);
+    // Simulate an old insert to distinguish a refreshed lease from T3's.
+    await getDb()
+      .update(tradeOrderRecoveries)
+      .set({ claimedAt: new Date(0) })
+      .where(eq(tradeOrderRecoveries.id, recovery.row.id));
+    const check = await this.store.check(TENANT_ID, recovery.row.id, "body");
+    const owner = await check.claim?.();
+    if (!owner?.store) throw new Error("missing direct idempotency claim");
+    this.completions.set(recovery.row.id, owner.store);
     const started = await checkpointTradeSubmissionStart(getDb(), {
       id: recovery.row.id,
       claimToken: recovery.claimToken,
@@ -425,6 +450,20 @@ class TradingSessionSut {
     return r?.state ?? null;
   }
 
+  private async directLoss(id: string, unknown: boolean): Promise<void> {
+    const response = await readTradeCheckpointAfterLoss(getDb(), id);
+    if (unknown && this.mutant === "trading_loser_stores_502") {
+      await this.completions.get(id)!({ status: 502, body: {} });
+    }
+    const check = await this.store.check(TENANT_ID, id, "body");
+    this.lastCas = {
+      path: "direct",
+      claimed: false,
+      status: response.status,
+      stored: check.record?.status ?? 0,
+    };
+  }
+
   /**
    * The direct route consumes its outstanding venue result once, in route
    * order: release or post-submit re-check, then the token checkpoint CAS,
@@ -453,6 +492,7 @@ class TradingSessionSut {
         ...handle,
         envelope: { status: 502, body: {} },
       });
+      if (!owned) await this.directLoss(handle.id, true);
       this.lastOutcome = owned ? "ambiguous" : "late_ambiguous";
       return;
     }
@@ -489,8 +529,7 @@ class TradingSessionSut {
       envelope: ENVELOPE,
     });
     if (!owned) {
-      // The route throws TRADE_RECOVERY_RESULT_CHECKPOINT_FAILED here; the
-      // audit above is already written.
+      await this.directLoss(handle.id, false);
       if (audit && revokedNow) this.lastOutcome = "late_accepted_after_revoke";
       else if (audit) this.lastOutcome = "late_accepted_after_expiry";
       else this.lastOutcome = "late_accepted";
@@ -504,30 +543,60 @@ class TradingSessionSut {
     else this.lastOutcome = "submitted";
   }
 
-  async reconcile(o: number): Promise<void> {
+  async reconcile(o: number, aged: boolean): Promise<void> {
     const handle = this.rows.get(o);
     if (!handle) {
       this.lastOutcome = "reconcile_noop";
       return;
     }
-    // Simulated time: a live `submitting` claim ages past the effect lease.
-    await getDb()
-      .update(tradeOrderRecoveries)
-      .set({ claimedAt: new Date(Date.now() - 2 * EFFECT_LEASE_MS) })
-      .where(
-        and(
-          eq(tradeOrderRecoveries.id, handle.id),
-          sql`${tradeOrderRecoveries.state} = 'submitting'`,
-        ),
-      );
+    const db = getDb();
+    const prior = await this.rowState(o);
+    if (aged && prior === "submitting") {
+      await db
+        .update(tradeOrderRecoveries)
+        .set({ claimedAt: new Date(Date.now() - 2 * EFFECT_LEASE_MS) })
+        .where(eq(tradeOrderRecoveries.id, handle.id));
+    }
     const before = (await this.row()).status;
-    const reconciled = await checkpointReconciledTradeResult(getDb(), {
-      id: handle.id,
-      venueResult: { status: "order" },
-      envelope: ENVELOPE,
-    });
+    const input = { id: handle.id, venueResult: { status: "order" }, envelope: ENVELOPE };
+    const live = prior === "submitting" && !aged;
+    const unresolved = prior === "submitting" || prior === "ambiguous";
+    // MUTANT: publish just the claim. A concurrent loser can now read the
+    // unresolved row between statements, even though the original lease expired.
+    const split = unresolved && !live && this.mutant === "trading_non_atomic_checkpoint";
+    const reconciled = split
+      ? (
+          await db
+            .update(tradeOrderRecoveries)
+            .set({ claimToken: crypto.randomUUID(), claimedAt: new Date() })
+            .where(eq(tradeOrderRecoveries.id, handle.id))
+            .returning()
+        )[0]
+      : await checkpointReconciledTradeResult(db, input);
+    if (unresolved) {
+      if (await checkpointReconciledTradeResult(db, input))
+        throw new ReplayDivergence("second reconcile won");
+      const loser = await readTradeCheckpointAfterLoss(db, handle.id);
+      this.lastCas = {
+        path: live ? "live" : "race",
+        claimed: !!reconciled,
+        status: loser.status,
+        stored: 0,
+      };
+      if (split && reconciled) {
+        await db
+          .update(tradeOrderRecoveries)
+          .set({ state: "submitted", venueResult: input.venueResult, responseEnvelope: ENVELOPE })
+          .where(
+            and(
+              eq(tradeOrderRecoveries.id, handle.id),
+              eq(tradeOrderRecoveries.claimToken, reconciled.claimToken),
+            ),
+          );
+      }
+    }
     if (reconciled && before === "revoked") this.reconciledAfterRevoke.add(o);
-    this.lastOutcome = reconciled ? "reconciled" : "reconcile_lost";
+    this.lastOutcome = reconciled ? "reconciled" : live ? "lease_live" : "reconcile_lost";
   }
 
   async revoke(): Promise<void> {
@@ -590,6 +659,10 @@ async function compare(trace: ItfTrace, state: ItfState, sut: TradingSessionSut)
   const eq = (what: string, model: unknown, impl: unknown) => {
     if (model !== impl) fail(trace, state, `${what}: model=${String(model)} impl=${String(impl)}`);
   };
+  const cas = asRecord(v.lastCas, "lastCas");
+  for (const key of ["path", "claimed", "status", "stored"] as const) {
+    eq(`lastCas.${key}`, cas[key], sut.lastCas[key]);
+  }
   eq("lastOutcome", asStr(v.lastOutcome, "lastOutcome"), sut.lastOutcome);
   eq("active", asBool(v.active, "active"), sut.active);
   eq("expired", asBool(v.expired, "expired"), sut.expired);
@@ -626,12 +699,15 @@ async function compare(trace: ItfTrace, state: ItfState, sut: TradingSessionSut)
 
 async function withReplayDb<T>(fn: () => Promise<T>): Promise<T> {
   const savedMemory = process.env.STEWARD_PGLITE_MEMORY;
+  const savedStore = process.env.STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY;
   process.env.STEWARD_PGLITE_MEMORY = "true";
   const { db, client } = await createPGLiteDb("memory://");
   setPGLiteOverride(db as never, async () => {
     await client.close();
   });
   try {
+    // Replay owns a single isolated in-memory database and idempotency store.
+    process.env.STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY = "true";
     await getDb().insert(tenants).values({ id: TENANT_ID, name: TENANT_ID, apiKeyHash: "hash" });
     await getDb().insert(agents).values({
       id: AGENT_ID,
@@ -642,6 +718,8 @@ async function withReplayDb<T>(fn: () => Promise<T>): Promise<T> {
     return await fn();
   } finally {
     await closeDb().catch(() => {});
+    if (savedStore === undefined) delete process.env.STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY;
+    else process.env.STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY = savedStore;
     if (savedMemory === undefined) delete process.env.STEWARD_PGLITE_MEMORY;
     else process.env.STEWARD_PGLITE_MEMORY = savedMemory;
   }
@@ -705,7 +783,7 @@ export async function replayTradingSession(
             await sut.venue(int("o"), asStr(nondetPick(state, "k"), "nondet k"));
             break;
           case "reconcile":
-            await sut.reconcile(int("o"));
+            await sut.reconcile(int("o"), asBool(nondetPick(state, "aged"), "nondet aged"));
             break;
           case "revoke":
             await sut.revoke();

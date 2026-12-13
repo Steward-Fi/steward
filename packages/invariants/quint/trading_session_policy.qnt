@@ -1,5 +1,6 @@
 // covered_files: packages/trade-sessions/src/index.ts, packages/policy-engine/src/evaluators.ts, packages/policy-engine/src/trade-order.ts, packages/plugin-trading/src/routes/trade.ts, packages/plugin-trading/src/routes/trade-recovery.ts, packages/venue-hyperliquid/src/index.ts
-// last_checked_sha: eb9687f198
+// last_checked_sha: e22a53dcd8
+// drift_reviewed: #765 slice C. D5/D7: atomic reconcile and live lease refusal, T6/T9 and T13b loser reads, replay and mutants. T7 late rejection remains FINDING T2.
 // drift_reviewed: #765 slice A (v6-1 fixed). `normalizeOrderResult` classifies by allow-list with an explicit `kind`; the route holds `unknown` (bare err, `statuses:[{}]`, any unlisted body) as ambiguous; `hyperliquidOrderStatusEvidence` requires a matching cloid (lookup side, outside the venue transition). Model and replay updated.
 // drift_reviewed: #765 slice A r1. A singleton status carrying more than one of error/filled/resting, or a blank error, is unknown (held ambiguous), not a rejection. In the model this is one more raw body under the unknown kinds (`bareErr`/`okEmpty`); no transition changed.
 //
@@ -30,6 +31,7 @@
 //                                 outcome is unknown, no submitted audit)
 //   If reconcile already claimed the row, the checkpoint CAS misses but the
 //   route effects before it (release, audit) still happen ("late" results).
+//   T6/T9 losers read the journal instead of completing idempotency.
 // - `reconcile`: stale-claim CAS, `submitting`/`ambiguous` -> `submitted`, no
 //   release, no after-revoke audit.
 // - `revoke`, `expire`: at any time, including in flight.
@@ -108,7 +110,21 @@ module trading_session_policy {
   // Ghost: a late direct rejection released spend after reconcile had already
   // checkpointed the row as submitted (FINDING T2).
   var lateReleased: int -> bool
+  // D5/D7: observable outcome of the last contended Hyperliquid checkpoint.
+  // stored = 0 means no idempotency completion by the loser.
+  type Cas = { path: str, claimed: bool, status: int, stored: int }
+  var lastCas: Cas
   var lastOutcome: str
+
+  pure def loserStatus(state: str): int =
+    if (state == "submitted" or state == "filled") 200
+    else if (state == "released") 400 else 409
+
+  pure def stableCas(c: Cas): bool =
+    c.stored == 0 and (c.path == "none"
+      or (c.path == "live" and not(c.claimed) and c.status == 409)
+      or (c.path == "race" and c.claimed and c.status == 200)
+      or (c.path == "direct" and not(c.claimed) and c.status == 200))
 
   pure def heldSpend(st: int -> str, nt: int -> int): int =
     ORDERS.fold(0, (acc, o) => if (HOLDS_SPEND.contains(st.get(o))) acc + nt.get(o) else acc)
@@ -150,6 +166,7 @@ module trading_session_policy {
     afterRevokeAudit' = ORDERS.mapBy(_ => false),
     reconciledAfterRevoke' = ORDERS.mapBy(_ => false),
     lateReleased' = ORDERS.mapBy(_ => false),
+    lastCas' = { path: "none", claimed: false, status: 0, stored: 0 },
     lastOutcome' = "init",
   }
 
@@ -182,6 +199,7 @@ module trading_session_policy {
       afterRevokeAudit' = afterRevokeAudit,
       reconciledAfterRevoke' = reconciledAfterRevoke,
       lateReleased' = lateReleased,
+      lastCas' = lastCas,
       lastOutcome' =
         if (not(fresh)) "duplicate_order"
         else if (not(seenLive)) "session-not-active"
@@ -216,6 +234,7 @@ module trading_session_policy {
       afterRevokeAudit' = afterRevokeAudit,
       reconciledAfterRevoke' = reconciledAfterRevoke,
       lateReleased' = lateReleased,
+      lastCas' = lastCas,
       lastOutcome' =
         if (not(ready)) "fence_noop"
         else if (not(fenceOk)) "session-not-active"
@@ -250,6 +269,7 @@ module trading_session_policy {
       afterRevokeAudit' = afterRevokeAudit,
       reconciledAfterRevoke' = reconciledAfterRevoke,
       lateReleased' = lateReleased,
+      lastCas' = lastCas,
       lastOutcome' = if (start) "submitting" else if (abort) "revoked-before-submit" else "dispatch_noop",
     }
   }
@@ -275,6 +295,7 @@ module trading_session_policy {
       afterRevokeAudit' = afterRevokeAudit,
       reconciledAfterRevoke' = reconciledAfterRevoke,
       lateReleased' = lateReleased,
+      lastCas' = lastCas,
       lastOutcome' = if (ready) "pre-dispatch-failed" else "prefail_noop",
     }
   }
@@ -311,6 +332,9 @@ module trading_session_policy {
       afterRevokeAudit' = if (audit) afterRevokeAudit.set(o, true) else afterRevokeAudit,
       reconciledAfterRevoke' = reconciledAfterRevoke,
       lateReleased' = if (late and releases) lateReleased.set(o, true) else lateReleased,
+      lastCas' = if (late and not(releases))
+        { path: "direct", claimed: rowOwned, status: loserStatus(orderState.get(o)), stored: 0 }
+        else lastCas,
       lastOutcome' =
         if (not(mine)) "venue_noop"
         else if (late and releases) "late_rejected"
@@ -329,10 +353,16 @@ module trading_session_policy {
     }
   }
 
-  // Stale-claim reconcile CAS: submitting or ambiguous -> submitted, spend
-  // kept, no after-revoke audit. A claimed row is never claimed again.
-  action reconcile(o: int): bool = {
-    val claimable = orderState.get(o) == "submitting" or orderState.get(o) == "ambiguous"
+  // Time abstraction: aged means past the lease refreshed at dispatch, not
+  // time since insert. Ambiguous releases the lease. Model two accepted
+  // lookups by their linearization: the loser observes the post-CAS row,
+  // never a separate claim. No release and no after-revoke audit here.
+  action reconcile(o: int, aged: bool): bool = {
+    val prior = orderState.get(o)
+    val unresolved = prior == "submitting" or prior == "ambiguous"
+    val live = prior == "submitting" and not(aged)
+    val claimable = unresolved and not(live)
+    val visible = if (claimable) "submitted" else prior
     all {
       active' = active,
       expired' = expired,
@@ -341,7 +371,7 @@ module trading_session_policy {
       staleEver' = staleEver,
       cacheSpend' = cacheSpend,
       reserved' = reserved,
-      orderState' = if (claimable) orderState.set(o, "submitted") else orderState,
+      orderState' = orderState.set(o, visible),
       orderNotional' = orderNotional,
       journaled' = journaled,
       pending' = pending,
@@ -351,8 +381,12 @@ module trading_session_policy {
       reconciledAfterRevoke' =
         if (claimable and not(active)) reconciledAfterRevoke.set(o, true) else reconciledAfterRevoke,
       lateReleased' = lateReleased,
+      lastCas' = if (unresolved)
+        { path: if (live) "live" else "race", claimed: claimable, status: loserStatus(visible), stored: 0 }
+        else lastCas,
       lastOutcome' =
-        if (claimable) "reconciled"
+        if (live) "lease_live"
+        else if (claimable) "reconciled"
         else if (journaled.get(o)) "reconcile_lost"
         else "reconcile_noop",
     }
@@ -376,6 +410,7 @@ module trading_session_policy {
     afterRevokeAudit' = afterRevokeAudit,
     reconciledAfterRevoke' = reconciledAfterRevoke,
     lateReleased' = lateReleased,
+    lastCas' = lastCas,
     lastOutcome' = "revoked",
   }
 
@@ -396,6 +431,7 @@ module trading_session_policy {
     afterRevokeAudit' = afterRevokeAudit,
     reconciledAfterRevoke' = reconciledAfterRevoke,
     lateReleased' = lateReleased,
+    lastCas' = lastCas,
     lastOutcome' = "expired",
   }
 
@@ -422,6 +458,7 @@ module trading_session_policy {
     afterRevokeAudit' = afterRevokeAudit,
     reconciledAfterRevoke' = reconciledAfterRevoke,
     lateReleased' = lateReleased,
+    lastCas' = lastCas,
     lastOutcome' = "stale_cache_active",
   }
 
@@ -431,13 +468,14 @@ module trading_session_policy {
     nondet a = ASSETS.oneOf()
     nondet n = NOTIONALS.oneOf()
     nondet k = VENUE_KINDS.oneOf()
+    nondet aged = Set(true, false).oneOf()
     any {
       admit(o, a, n),
       fence(o),
       dispatch(o),
       preDispatchFail(o),
       all { not(lateRelease(o, k)), venue(o, k) },
-      reconcile(o),
+      reconcile(o, aged),
       revoke,
       expire,
     }
@@ -450,13 +488,14 @@ module trading_session_policy {
     nondet a = ASSETS.oneOf()
     nondet n = Set(40, 60).oneOf()
     nondet k = VENUE_KINDS.oneOf()
+    nondet aged = Set(true, false).oneOf()
     any {
       all { orderState.get(o) == "none", admit(o, a, n) },
       all { orderState.get(o) == "admitted", fence(o) },
       all { orderState.get(o) == "reserved", dispatch(o) },
       all { orderState.get(o) == "reserved", preDispatchFail(o) },
       all { pending.get(o), not(lateRelease(o, k)), venue(o, k) },
-      all { journaled.get(o), reconcile(o) },
+      all { journaled.get(o), reconcile(o, aged) },
     }
   }
 
@@ -467,14 +506,33 @@ module trading_session_policy {
     nondet a = Set(0, 1).oneOf()
     nondet n = Set(20, 40).oneOf()
     nondet k = KILL_SWITCH_VENUE_KINDS.oneOf()
+    nondet aged = Set(true, false).oneOf()
     any {
       all { orderState.get(o) == "none", admit(o, a, n) },
       all { orderState.get(o) == "admitted", fence(o) },
       all { orderState.get(o) == "reserved", dispatch(o) },
       all { pending.get(o), not(lateRelease(o, k)), venue(o, k) },
-      all { journaled.get(o), reconcile(o) },
+      all { journaled.get(o), reconcile(o, aged) },
       all { active, revoke },
       all { not(expired), expire },
+    }
+  }
+
+  // Focus on revoke between dispatch and a direct acceptance. Either the
+  // direct route or an aged-lease reconcile can publish the first checkpoint.
+  action revokeRaceStep = {
+    nondet o = Set(0).oneOf()
+    nondet a = Set(0).oneOf()
+    nondet n = Set(40).oneOf()
+    nondet k = Set("filled", "resting").oneOf()
+    nondet aged = Set(true).oneOf()
+    any {
+      all { orderState.get(o) == "none", admit(o, a, n) },
+      all { orderState.get(o) == "admitted", fence(o) },
+      all { orderState.get(o) == "reserved", dispatch(o) },
+      all { pending.get(o), active, revoke },
+      all { not(active), orderState.get(o) == "submitting", reconcile(o, aged) },
+      all { not(active), pending.get(o), venue(o, k) },
     }
   }
 
@@ -514,12 +572,13 @@ module trading_session_policy {
     nondet a = Set(0).oneOf()
     nondet n = Set(40).oneOf()
     nondet k = KILL_SWITCH_VENUE_KINDS.oneOf()
+    nondet aged = Set(true, false).oneOf()
     any {
       all { orderState.get(o) == "none", admit(o, a, n) },
       all { orderState.get(o) == "admitted", fence(o) },
       all { orderState.get(o) == "reserved", dispatch(o) },
       all { pending.get(o), venue(o, k) },
-      all { journaled.get(o), reconcile(o) },
+      all { journaled.get(o), reconcile(o, aged) },
       all { active, revoke },
       all { not(expired), expire },
       staleCacheWrite,
@@ -535,6 +594,7 @@ module trading_session_policy {
   // - every accepted result the route observes after revoke is audited.
   val inv =
     ledgerConserved(reserved, orderState, orderNotional)
+    and stableCas(lastCas)
     and reserved <= DAILY_CAP
     and ORDERS.forall(o => orderState.get(o) == "filled" implies orderNotional.get(o) <= PER_ORDER_CAP)
     and noSubmitAfterRevoke
@@ -548,6 +608,7 @@ module trading_session_policy {
   //   reported the session active after revoke (T1).
   val invCurrentCode =
     reserved == heldSpend(orderState, orderNotional) - lateReleasedSpend(lateReleased, orderNotional)
+    and stableCas(lastCas)
     and reserved <= DAILY_CAP
     and ORDERS.forall(o => orderState.get(o) == "filled" implies orderNotional.get(o) <= PER_ORDER_CAP)
     and (staleEver or noSubmitAfterRevoke)
@@ -569,7 +630,7 @@ module trading_session_policy {
     .then(admit(0, 0, 40)).then(fence(0))
     .then(dispatch(0))
     .then(venue(0, "thrown")).expect(orderState.get(0) == "ambiguous" and reserved == 40 and inv)
-    .then(reconcile(0)).expect(lastOutcome == "reconciled" and orderState.get(0) == "submitted" and reserved == 40 and inv)
+    .then(reconcile(0, true)).expect(lastOutcome == "reconciled" and orderState.get(0) == "submitted" and reserved == 40 and inv)
 
   // D1 (v6-1 fixed): a bare `{status:"err"}` and an `ok` body with an empty
   // status are unknown outcomes: `ambiguous`, spend kept, never `submitted` by
@@ -578,7 +639,7 @@ module trading_session_policy {
     .then(admit(0, 0, 20)).then(fence(0))
     .then(dispatch(0))
     .then(venue(0, "bareErr")).expect(lastOutcome == "ambiguous" and orderState.get(0) == "ambiguous" and reserved == 20 and inv)
-    .then(reconcile(0)).expect(lastOutcome == "reconciled" and orderState.get(0) == "submitted" and reserved == 20 and inv)
+    .then(reconcile(0, true)).expect(lastOutcome == "reconciled" and orderState.get(0) == "submitted" and reserved == 20 and inv)
     .then(init)
     .then(admit(0, 0, 20)).then(fence(0))
     .then(dispatch(0))
@@ -662,13 +723,26 @@ module trading_session_policy {
       lastOutcome == "dispatch_noop" and orderState.get(0) == "ambiguous" and reserved == 40 and inv
       and not(ledgerConserved(clampRelease(reserved, 40), orderState, orderNotional)))
 
+  run leaseAndLateThrowReachableTest = init
+    .then(admit(0, 0, 40)).then(fence(0)).then(dispatch(0))
+    .then(reconcile(0, false)).expect(lastOutcome == "lease_live" and lastCas.status == 409
+      and orderState.get(0) == "submitting" and inv)
+    .then(reconcile(0, true)).expect(lastCas.status == 200 and lastCas.claimed and inv)
+    .then(venue(0, "thrown")).expect(lastCas.path == "direct" and lastCas.status == 200
+      and lastCas.stored == 0 and reserved == 40 and inv)
+
+  run staleLoserRejectTest = init
+    .then(admit(0, 0, 40)).then(fence(0)).then(dispatch(0))
+    .then(reconcile(0, true)).expect(inv and not(stableCas(lastCas.with("status", 409))))
+    .then(venue(0, "bareErr")).expect(inv and not(stableCas(lastCas.with("stored", 502))))
+
   // A second reconcile finds no claimable row and changes nothing.
   run doubleReconcileRejectTest = init
     .then(admit(0, 0, 40)).then(fence(0))
     .then(dispatch(0))
     .then(venue(0, "thrown"))
-    .then(reconcile(0)).expect(lastOutcome == "reconciled" and inv)
-    .then(reconcile(0)).expect(lastOutcome == "reconcile_lost" and orderState.get(0) == "submitted" and reserved == 40 and inv)
+    .then(reconcile(0, true)).expect(lastOutcome == "reconciled" and inv)
+    .then(reconcile(0, true)).expect(lastOutcome == "reconcile_lost" and orderState.get(0) == "submitted" and reserved == 40 and inv)
 
   // A fill observed after revoke without its audit is rejected by `inv`.
   run unauditedFillRejectTest = init
@@ -685,9 +759,10 @@ module trading_session_policy {
     .then(admit(0, 0, 40)).then(fence(0))
     .then(dispatch(0))
     .then(revoke)
-    .then(reconcile(0)).expect(reconciledAfterRevoke.get(0) and pending.get(0) and inv)
+    .then(reconcile(0, true)).expect(reconciledAfterRevoke.get(0) and pending.get(0) and inv)
     .then(venue(0, "filled")).expect(
       lastOutcome == "late_accepted_after_revoke" and afterRevokeAudit.get(0)
+      and lastCas.path == "direct" and lastCas.status == 200 and lastCas.stored == 0
       and orderState.get(0) == "submitted" and not(pending.get(0)) and reserved == 40 and inv)
     .then(venue(0, "filled")).expect(lastOutcome == "venue_noop" and inv)
 
@@ -697,7 +772,7 @@ module trading_session_policy {
   run lateRejectionAfterReconcileReachableTest = init
     .then(admit(0, 0, 40)).then(fence(0))
     .then(dispatch(0))
-    .then(reconcile(0))
+    .then(reconcile(0, true))
     .then(venue(0, "rejected")).expect(
       lastOutcome == "late_rejected" and orderState.get(0) == "submitted"
       and reserved == 0 and lateReleased.get(0)

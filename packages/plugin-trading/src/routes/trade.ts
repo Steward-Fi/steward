@@ -69,6 +69,7 @@ import {
   drainTradeRecoveryAudit,
   findTradeRecovery,
   hyperliquidOrderStatusEvidence,
+  readTradeCheckpointAfterLoss,
   refreshTradeRecovery,
   tradeRecoveryEnvelope,
   tradeRecoveryHash,
@@ -1146,8 +1147,15 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
         409,
       );
     }
+    // The journal is authoritative. No idempotency completion on a lost CAS.
+    const lostClaimResponse = async (id: string) => {
+      const stored = await readTradeCheckpointAfterLoss(db, id);
+      return tradeReplayResponse(c, stored as TradeIdempotencyResponse);
+    };
     if (existingRecovery?.kind === "existing") {
+      let currentClaimToken: string | undefined;
       let recoveryRow = existingRecovery.row;
+      let auditOrderId = recoveryRow.venueIdentity;
       let envelope = tradeRecoveryEnvelope(recoveryRow) as TradeIdempotencyResponse | null;
       if (
         (recoveryRow.state === "ambiguous" || recoveryRow.state === "submitting") &&
@@ -1191,10 +1199,11 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
                 venueResult: evidence as Record<string, unknown>,
                 envelope: reconciledEnvelope,
               });
-              if (reconciled) {
-                recoveryRow = reconciled.row;
-                envelope = reconciledEnvelope;
-              }
+              if (!reconciled) return lostClaimResponse(recoveryRow.id);
+              currentClaimToken = reconciled.claimToken;
+              auditOrderId = order.orderId;
+              recoveryRow = reconciled.row;
+              envelope = reconciledEnvelope;
             }
           } catch {
             // Reconciliation is evidence-only. A timeout/404 never authorizes a
@@ -1205,6 +1214,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
       if (envelope && (recoveryRow.state === "submitted" || recoveryRow.state === "completed")) {
         await drainTradeRecoveryAudit(db, {
           row: recoveryRow,
+          currentClaimToken,
           writeAuditEvent,
           details: {
             sessionId: recoveryRow.sessionId,
@@ -1212,7 +1222,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
             asset: body.coin ?? body.asset,
             leverage: body.leverage,
             size: body.size,
-            orderId: recoveryRow.venueIdentity,
+            orderId: auditOrderId,
           },
         });
         return tradeReplayResponse(c, envelope);
@@ -1599,16 +1609,17 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
         // allow-listed acceptance or a documented rejection): the order may
         // have landed, so the reservation stays held and the row stays
         // ambiguous until a lookup proves the outcome. No submitted audit.
-        const holdAmbiguous = async (): Promise<TradeIdempotencyResponse> => {
+        const holdAmbiguous = async () => {
           const envelope: TradeIdempotencyResponse = {
             status: 502,
             body: { ok: false, error: "Trade submission status unknown" },
           };
-          await checkpointTradeAmbiguous(db, {
+          const owned = await checkpointTradeAmbiguous(db, {
             id: recovery.row.id,
             claimToken: recovery.claimToken,
             envelope,
           });
+          if (!owned) return lostClaimResponse(recovery.row.id);
           await idempotency.store?.(envelope);
           return envelope;
         };
@@ -1697,7 +1708,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
             envelope,
           }))
         ) {
-          throw new Error("TRADE_RECOVERY_RESULT_CHECKPOINT_FAILED");
+          return lostClaimResponse(recovery.row.id);
         }
         const checkpointed = await refreshTradeRecovery(db, recovery.row.id);
         await drainTradeRecoveryAudit(db, {

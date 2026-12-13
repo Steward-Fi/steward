@@ -10,7 +10,7 @@ export type TradeRecoveryEnvelope = {
   headers?: Record<string, string>;
 };
 
-const EFFECT_LEASE_MS = 30_000;
+export const EFFECT_LEASE_MS = 30_000;
 const RELEASED_CLAIM_TIME = new Date(0);
 
 export function tradeRecoveryHash(value: string): string {
@@ -98,13 +98,16 @@ export async function checkpointTradeSubmissionStart(
   db: DbHandle,
   input: { id: string; claimToken: string; venueIdentity: string },
 ): Promise<boolean> {
+  // T4 starts the venue lease, independent of time spent in prepared.
+  const now = new Date();
   const rows = await db
     .update(tradeOrderRecoveries)
     .set({
       state: "submitting",
+      claimedAt: now,
       venueIdentity: input.venueIdentity,
-      submitStartedAt: new Date(),
-      updatedAt: new Date(),
+      submitStartedAt: now,
+      updatedAt: now,
     })
     .where(
       and(
@@ -169,8 +172,11 @@ export async function checkpointTradeAmbiguous(
   return rows.length === 1;
 }
 
+// T13: claim and publish together. At READ COMMITTED a waiting UPDATE
+// rechecks the predicate after the winner commits; there is no visible
+// claimed-but-unresolved intermediate row. Also accepts a transaction.
 export async function checkpointReconciledTradeResult(
-  db: DbHandle,
+  tx: Pick<DbHandle, "update">,
   input: {
     id: string;
     venueResult: Record<string, unknown>;
@@ -178,29 +184,24 @@ export async function checkpointReconciledTradeResult(
   },
 ): Promise<{ claimToken: string; row: TradeOrderRecoveryRow } | null> {
   const claimToken = randomUUID();
-  const staleBefore = new Date(Date.now() - EFFECT_LEASE_MS);
-  const claimed = await db
+  const now = new Date();
+  const staleBefore = new Date(now.getTime() - EFFECT_LEASE_MS);
+  const updated = await tx
     .update(tradeOrderRecoveries)
-    .set({ claimToken, claimedAt: new Date(), updatedAt: new Date() })
+    .set({
+      state: "submitted",
+      venueResult: input.venueResult,
+      responseEnvelope: input.envelope as Record<string, unknown>,
+      claimToken,
+      claimedAt: now,
+      updatedAt: now,
+    })
     .where(
       and(
         eq(tradeOrderRecoveries.id, input.id),
         sql`${tradeOrderRecoveries.state} IN ('submitting','ambiguous')`,
         lt(tradeOrderRecoveries.claimedAt, staleBefore),
       ),
-    )
-    .returning({ id: tradeOrderRecoveries.id });
-  if (claimed.length !== 1) return null;
-  const updated = await db
-    .update(tradeOrderRecoveries)
-    .set({
-      state: "submitted",
-      venueResult: input.venueResult,
-      responseEnvelope: input.envelope as Record<string, unknown>,
-      updatedAt: new Date(),
-    })
-    .where(
-      and(eq(tradeOrderRecoveries.id, input.id), eq(tradeOrderRecoveries.claimToken, claimToken)),
     )
     .returning();
   return updated[0] ? { claimToken, row: updated[0] } : null;
@@ -211,6 +212,24 @@ export function tradeRecoveryEnvelope(row: TradeOrderRecoveryRow): TradeRecovery
   const candidate = row.responseEnvelope as Record<string, unknown>;
   if (typeof candidate.status !== "number" || !("body" in candidate)) return null;
   return candidate as TradeRecoveryEnvelope;
+}
+
+// T6/T9/T13b: a loser must never echo its own result or an old ambiguous
+// envelope. A live lease with no terminal result is a legal retryable 409.
+export async function readTradeCheckpointAfterLoss(
+  db: DbHandle,
+  id: string,
+): Promise<TradeRecoveryEnvelope> {
+  const row = await refreshTradeRecovery(db, id);
+  if (row.state === "submitted" || row.state === "completed" || row.state === "rejected") {
+    const envelope = tradeRecoveryEnvelope(row);
+    if (envelope) return envelope;
+  }
+  return {
+    status: 409,
+    body: { ok: false, error: "Trade submission recovery is in progress" },
+    headers: { "Retry-After": "1" },
+  };
 }
 
 async function claimRecoveryEffects(
