@@ -1083,3 +1083,131 @@ behaviors, not that production code was mutated:
   dispatch record in an independent unit before handoff while the route
   still runs inside tenantAuth; the B2/B3 slices must name that unit. Or
   (b) move the Redis debit after the PostgreSQL commit with an outbox.
+
+## Auth factor recovery at a311a00e (pre-ADR)
+
+### CURRENT surface map
+
+`auth.ts` and `user.ts` below are in `packages/api/src/routes/`. Assume an
+active member, a tenant allowing these methods, no mandatory SSO and valid,
+unexpired inputs. The email service can read every link and code and withhold
+mail. A usable ordinary user session counts as takeover, not necessarily access
+to MFA-gated operations (transaction and message signing require recent MFA
+unless separately authorized by `signerAuth`, `user.ts:5713,6181`).
+
+| Flow | Proof, result and notice |
+| --- | --- |
+| Email login | Send at `auth.ts:9689-9776`; link and sign-in code converge at `auth.ts:9921-9936,9980-10005,4572-4610`. The callback redirects with an exchange code or fails on MFA (`auth.ts:9813-9860`); polling is status only (`auth.ts:10009-10049`). The shared issuer stamps enrollment freshness, challenges TOTP first, else SMS, else returns access + refresh even with a passkey (`auth.ts:3563,3793-3883`). |
+| Separate email OTP | Send/verify yields a five-minute grant, not a session (`auth.ts:1688-1701,10060-10191`). First WebAuthn registration needs the grant, new or pending bare identity and tenant/RP intent; locked recheck and atomic marker consumption, not an existing-account reset (`auth.ts:1795-1814,9029-9100,9251-9268,9315-9341,9359-9403`). |
+| Enrollment | Session path checks both phases. Fresh MFA or fresh passkey auth suffices; fresh primary login alone suffices only without any TOTP, SMS or passkey (`auth.ts:3372-3393`; `packages/auth/src/tenant-switch.ts:4-60`, own timestamps aged 0 through 5 minutes inclusive). Passkey registration checks the new credential and goes through the shared issuer, without revoking prior sessions or a dedicated add notice (`auth.ts:9147,9289,9315-9341,9421-9472`). TOTP requires the pending secret's code, returns recovery codes; SMS requires new phone OTP. Both revoke sessions and dispatch tenant webhooks, not user mail (`auth.ts:1100-1109,7571-7700,7996-8146`). |
+| Passkey login and step-up | RP-bound assertion then same issuer, including TOTP if enabled (`auth.ts:9483-9519,9582-9633,9663-9678`). Primary login is not an MFA timestamp. With a session, passkey assertion, TOTP, unused recovery code or configured SMS proof can mint a new recent-MFA pair (`auth.ts:3746-3791,7830-7892,8279-8325,8328-8540`). Email is not step-up. |
+| Recovery | Five-minute TOTP login challenge + TOTP or a single-use offline recovery code mints recent MFA, not factor removal (`auth.ts:3563,7715-7827`). Regeneration requires session + stored TOTP and sends a recovery setup webhook (`auth.ts:7906-7971`). No email-only reset or delay path. Wallet restore is separate (`user.ts:5106-5108`). |
+| Removal | Session + current TOTP or SMS management OTP disables that factor, revokes sessions and emits a tenant webhook (`auth.ts:8542-8692`). Passkey unlink needs recent MFA (five minutes) and another login method; emits an unlink webhook (`user.ts:1134-1139,3809-3855,3900-3947,3987`). No guaranteed independent owner notice or user email on these changes. |
+| Session use | Bearer verification (`auth.ts:7196-7210`), logout and refresh rotation (`auth.ts:8695-8750,8786-8870`) are distinct from new factor proof. Tenant webhook calls (`auth.ts:7689,7965,8140,8618,8687`; `user.ts:3987`) do not require owner delivery; neither do audit records. |
+
+Single-use assumptions: successful link and sign-in code redemption consume
+one shared challenge; enrollment OTP uses a separate challenge
+(`packages/auth/src/email.ts:1046-1050,1152-1161,1215-1231`). Offline codes
+skip used entries and require a successful mark-used operation
+(`packages/auth/src/recovery-codes.ts:141-169`; `auth.ts:7764-7783`).
+
+### Other paths at this revision (outside the transition relation)
+
+The session invariant covers only issuance in the modeled flows, not every
+issuer in the API. The following boundaries matter when interpreting F1:
+
+- **Device and downstream delegation:** an active same-tenant session can
+  approve a pending device request without recent MFA. Redemption produces
+  another access/refresh pair with device provenance (`auth.ts:7218-7228,
+  7303-7353,7372-7385,7488-7500`). A session can also request an identity
+  assertion when configured (`auth.ts:7520-7552`) or authorize an OIDC
+  relying party (`packages/api/src/routes/oidc-provider.ts:256-279,288-355,
+  413-488,527-530`, email maps to OTP). The latter requires client, redirect
+  and PKCE checks. These are uses of existing authority, not new factor
+  evidence. Device polling, multiple devices and downstream token audiences
+  are outside the single-session-per-actor abstraction.
+- **Guest promotion and repeat upgrade:** guest creation issues a separate
+  limited session (`auth.ts:10263-10340`). Upgrade needs a session and a
+  tenant-bound magic link (`auth.ts:10434-10481`). Promotion rejects an email
+  belonging to another user, preserves the guest ID and directly issues a
+  pair (`auth.ts:10515-10561`). The already-full-user branch also bypasses
+  the shared issuer, but only for the session's own user and matching email
+  (`auth.ts:10483-10512`). It extends existing authority without granting
+  recent MFA or enrollment freshness. Not a separate email-only takeover
+  finding; guest lifecycle and session renewal are outside this model.
+- **Account linking:** wallet, OAuth, phone, Telegram and Farcaster linking
+  require recent MFA (`user.ts:2792,2978,3124,3194,3389,3438,3560,3587,
+  3686,3714`). The mail-only actor lacks that proof. Only passkey unlink,
+  not general account management, is in the model.
+- **Other primaries:** SIWE/SIWS, Telegram, Farcaster, SMS and WhatsApp
+  reach the shared issuer (`auth.ts:6982,7161,5483,5626,6531,6711`), as do
+  JWT/OIDC (`auth.ts:5760,6103,4332`), SAML (`auth.ts:5205,4466`) and OAuth
+  (`auth.ts:10938,11420,11653`). Mail delivery alone supplies none of those
+  external proofs. SAML JIT and OAuth can match by email (`auth.ts:4406-4417,
+  11475-11485,11527-11531`); control of the identity provider as well as
+  mail is a different trust boundary. Test accounts are excluded; production
+  token exchange requires explicit opt-in (`auth.ts:6230-6245,6307,6354`).
+
+No admin impersonation route or email-change endpoint was found in the API
+route inventory at this revision. API keys, agent tokens and enrollment grants
+are not user sessions (`auth.ts:3324-3370` requires a verified bearer session
+with user ID); service principals are out of scope.
+
+### CURRENT findings under the delivery-provider threat model
+
+- **P1 F1: email still grants a session on a passkey-only account.**
+  `auth.ts:4599-4609,3829-3883` has no passkey challenge on this path.
+  Also, adding a first passkey does not retire an already issued email
+  session (`auth.ts:9421-9472,7196-7210`). Impact extends beyond reads to
+  device-code approval and downstream OIDC authorization as mapped above.
+  TOTP/SMS challenge paths and privileged step-up are not exempt.
+- **P1 F2: silent first factor via session.** With no durable factor, email sign-in
+  freshness can authorize enrollment of a new device or authenticator
+  (`auth.ts:3384-3393,7640-7700,8081-8146,9289-9341`; `tenant-switch.ts:41-60`).
+  The new credential proves possession by the enrollee, not the prior owner.
+  **P1 also applies to linked-identity users** with a real email on file:
+  `hasAnyDurableFactor` counts only TOTP, SMS and passkeys (`auth.ts:3372-3382`),
+  not wallet or OAuth proofs. The model projects these accounts to `emailOnly`
+  for enrollment purposes. TOTP enrollment revokes the owner's sessions
+  (`auth.ts:7666-7672`); subsequent SIWE and OAuth logins also face the new
+  TOTP challenge (`auth.ts:6982,11653,3829-3848`), risking lockout. Whether
+  linked identities should count as prior proof is an ADR decision.
+  An optional tenant webhook is insufficient as owner notification.
+- **P2 F2: silent first passkey via enrollment grant.** A new or pending
+  bare identity lacks independent notice (`auth.ts:9359-9403,9455-9472`).
+  This is a signup race, not displacement of a prior credential: the bare
+  check excludes existing verified identities and factors (`auth.ts:1795-1814`).
+
+### Model boundary and checks
+
+`auth_factor_recovery.qnt` checks PLANNED `step` against `inv`. This is a
+candidate safety envelope pending the auth ADR, not a product decision:
+email alone cannot mint, the bare-account passkey ceremony requires independent
+confirmation and an unsuppressible owner notice, and there is no delayed
+reset. The model takes the strong-proof branch of the downgrade rule only.
+A future delay alternative must model elapsed time and actual independent
+notice before allowing removal. Recovery codes are offline bearer proofs,
+not delivered by the email provider.
+
+CURRENT `stepCurrentCode` checks `invCurrentCode`: only `f1PasskeyEmailSession`
+relaxes `noEmailOnlyTakeover`, and only `f2SilentBootstrap` relaxes
+`noSilentFactorAdd` and `noHostileEnrollment`. A notice alone cannot authorize
+first enrollment by the email provider. Neither relaxes `noRecoveryDowngrade` or
+`sessionsOnlyViaModeledPaths`. The F1 and F2 witnesses require `inv` to fail;
+`unearnedSessionRejectTest` and `retainedAfterTotpRejectTest` require unrelated
+failures to remain visible even with the respective exemption active.
+
+This is a serialized slice, not a concurrency or cryptographic proof. It tracks
+one account and RP, up to two passkeys, TOTP (no SMS), one offline code, and
+one session per actor. It ends at a hostile first enrollment rather than treating
+the newly acquired credential as email-only authority. It abstracts verified
+WebAuthn and OTP checks, successful revocation, and the post-login use of a
+bearer; it does not simulate refresh rotation, other identity providers,
+linked accounts, policy changes or wallet restore. Live ITF replay and handler
+mutant checks are follow-ups: drive the real delivery, challenge, WebAuthn,
+recovery store and session handlers together. Existing replay gates do not
+exercise this spec.
+
+CI must run `bun scripts/check-formal-vacuity.ts --pr-range "${BASE_SHA}..${MERGE_SHA}"`
+with full history. The full audit alone does not replace this pre-merge check;
+a shallow checkout cannot certify the PR range.
