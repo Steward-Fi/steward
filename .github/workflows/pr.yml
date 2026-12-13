@@ -32,6 +32,10 @@ jobs:
       - name: Check CI unit-test inventory
         run: bun scripts/check-ci-test-inventory.ts
 
+      - name: Check OpenAPI documents and SDK types for drift
+        working-directory: packages/api
+        run: bun run openapi:check
+
       - name: Lint
         run: bun run lint
 

@@ -17,6 +17,19 @@ describe("CI test inventory", () => {
     expect(() => checkCiTestInventory()).not.toThrow();
   });
 
+  test("PR and push validation check generated OpenAPI artifacts", () => {
+    for (const [workflow, job] of Object.entries({ pr: "validate", ci: "ci" })) {
+      const source = readFileSync(`.github/workflows/${workflow}.yml`, "utf8");
+      const { jobs } = Bun.YAML.parse(source) as { jobs: Record<string, { steps: unknown[] }> };
+      expect(jobs[job].steps).toContainEqual(
+        expect.objectContaining({
+          "working-directory": "packages/api",
+          run: "bun run openapi:check",
+        }),
+      );
+    }
+  });
+
   test("direct Bun test-file commands use explicit relative paths", () => {
     for (const workflow of [".github/workflows/ci.yml", ".github/workflows/pr.yml"]) {
       const source = readFileSync(workflow, "utf8");
