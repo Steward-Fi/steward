@@ -38,6 +38,7 @@ import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import {
   drainTradeRecoveryAudit,
+  EFFECT_LEASE_MS,
   hyperliquidOrderStatusEvidence,
   refreshTradeRecovery,
 } from "../routes/trade-recovery";
@@ -227,7 +228,22 @@ describe("Hyperliquid order results classified at the transport boundary", () =>
     const { tenantId, sessionId, app } = await seedSession();
     installFetch();
     exchangeBody = RAW.bareErr;
-    const res = await post(app, sessionId, crypto.randomUUID());
+    // D7: the actual /exchange timeout must fit inside the refreshed lease.
+    const timeout = spyOn(AbortSignal, "timeout");
+    let res: Response;
+    try {
+      res = await post(app, sessionId, crypto.randomUUID());
+      const exchange = fetchSpy?.mock.calls.find(([url]) => String(url).endsWith("/exchange"));
+      const signal = exchange?.[1]?.signal;
+      expect(signal).toBeInstanceOf(AbortSignal);
+      const index = timeout.mock.results.findIndex((result) => result.value === signal);
+      expect(index).toBeGreaterThanOrEqual(0);
+      const [ms] = timeout.mock.calls[index];
+      expect(ms).toBeGreaterThan(0);
+      expect(ms).toBeLessThan(EFFECT_LEASE_MS);
+    } finally {
+      timeout.mockRestore();
+    }
     expect(res.status).toBe(502);
     expect(((await res.json()) as { error?: string }).error).toBe(
       "Trade submission status unknown",
@@ -364,14 +380,16 @@ describe("Hyperliquid order results classified at the transport boundary", () =>
       const body = (await replay.json()) as { data: { status: string; orderId: string } };
       expect(body.data).toMatchObject({ status: "filled", orderId: "9201" });
       const row = await refreshTradeRecovery(getDb(), (await recoveryOf(tenantId)).id);
-      // The reconcile checkpoint holds a fresh lease, so the submitted audit is
-      // delivered by a later drain (sweeper or replay), not inline.
-      expect(row.state).toBe("submitted");
+      // Only the checkpoint winner holds the token for the inline drain.
+      expect(row.state).toBe("completed");
+      expect(row.auditDeliveredAt).not.toBeNull();
+      expect(await audits(tenantId, "trade.order.submitted")).toBe(1);
       expect(row.venueResult).toMatchObject({ status: "order" });
       expect(await spendOf(sessionId)).toBe(SIZE_USD);
       // A second replay serves the stored 200 without another lookup checkpoint.
       const again = await post(app, sessionId, key);
       expect(again.status).toBe(200);
+      expect(await audits(tenantId, "trade.order.submitted")).toBe(1);
       expect(await spendOf(sessionId)).toBe(SIZE_USD);
     });
   });

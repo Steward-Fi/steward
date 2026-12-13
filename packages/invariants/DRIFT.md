@@ -676,7 +676,7 @@ Planned fix: `trading_settlement_planned.qnt` `submitStart` reads SQL;
 `staleCacheRejectTest` and `inv` conjunct `submitsAfterRevoke == 0` with
 `staleCacheWrite` enabled.
 
-### FINDING T2 (code bug, #968 slice C, D5): late direct rejection after reconcile
+### FINDING T2 (code bug, separate settlement follow-up): late direct rejection after reconcile
 
 While a direct call is outstanding, its `submitting` row can go stale and be
 claimed by reconcile (`trade-recovery.ts:172-206`, a lease of 30 s at
@@ -691,16 +691,14 @@ the ledger under-counts by the notional and a later order can exceed the true
 daily exposure. `lateRejectionAfterReconcileReachableTest` reaches it;
 replay reproduces it on PGLite (`venue:late_rejected`, `lateReleased`).
 Planned fix: release only in the same transaction as the owning token CAS
-(design D5 single-statement settlement); `lateRejectionRejectTest`.
+(`lateRejectionRejectTest`). This is **not** the D5 lookup CAS: the separate
+rejection settlement transaction in the design reference is absent on develop.
 
-Not a finding: a late accepted result after reconcile runs the post-submit
-re-check and writes the after-revoke audit (`trade.ts:1661-1673`) before its
-checkpoint CAS fails and the route throws
-`TRADE_RECOVERY_RESULT_CHECKPOINT_FAILED` (`trade.ts:1686-1695`). A late
-thrown result loses `checkpointTradeAmbiguous` (`trade.ts:1611`) with no
-other effect. Both are modeled (`late_accepted*`, `late_ambiguous`) and
-replayed (`lateAcceptedAfterReconcileReachableTest`). The direct call is
-`pending` and consumed exactly once.
+Correction for T6/T9: before slice C the late accepted route threw
+`TRADE_RECOVERY_RESULT_CHECKPOINT_FAILED` after its audit decision, and a
+late throw **did** complete idempotency with 502 despite losing its CAS.
+Both HTTP outcomes are fixed for Hyperliquid below. The earlier audit
+and late-rejection effects are unchanged.
 
 ### FINDING T3 (observation): stale snapshot rewrites revoked as expired
 
@@ -860,6 +858,42 @@ confirmed offline: no recorded venue response in this repository carries a
 `cloid` field, and the testnet integration test does not query `orderStatus`.
 Until a recorded testnet response confirms it, an order state that omits
 `cloid` stays ambiguous with its spend held (fail-safe, operator follow-up).
+
+## Trade settlement: v6-3 and I12 fixed (#765 slice C)
+
+Both trading specs pin the reviewed parent `e22a53dcd8`. The live model
+retains slice A's classification, including ambiguous bare `err`. The planned
+model already treats reconciliation as atomic and abstracts HTTP and leases.
+
+- **D5 (v6-3)**: `checkpointReconciledTradeResult` now checks state and lease,
+  rotates the token and publishes the result and envelope in one UPDATE.
+  The Hyperliquid winner uses its returned token for the submitted audit.
+  Under READ COMMITTED a second UPDATE rechecks the predicate after the
+  lock wait. T13b reads the committed envelope, not the pre-lookup snapshot.
+- **D7 (I12 and I9b for T6/T9)**: T4 stamps `claimedAt` and `submitStartedAt`
+  together. A live lease blocks reconciliation (409 Retry-After if unresolved).
+  After expiry a late throw, unknown result or acceptance that loses the CAS
+  reads the terminal envelope or returns 409 without completing idempotency.
+  The transport test checks the exchange timeout against the 30 s lease.
+- `trading_session_policy.qnt` models time by an `aged` choice at reconcile.
+  A live refusal leaves the row eligible for later expiry; an ambiguous row
+  releases its lease. `lastCas` records the loser response and store effect.
+  `stableCas` applies under both `inv` and `invCurrentCode`. Witnesses:
+  `leaseAndLateThrowReachableTest`, `lateAcceptedAfterReconcileReachableTest`
+  and `staleLoserRejectTest`. `revokeRaceStep` keeps both checkpoint orders
+  covered after an in-flight revoke, independently of random lease choices.
+- Replay ages the insert before T4, runs two lookup CAS calls in linearized
+  order on PGLite, reads the real loser envelope and probes the in-memory
+  idempotency store. `trading_non_atomic_checkpoint` exposes a committed
+  claim before publishing; `trading_loser_stores_502` completes the losing
+  claim. The mounted `trade-reconcile-cas.real-pg.test.ts` covers what the
+  sequential replay cannot: two PostgreSQL UPDATEs blocked on the row,
+  two identical 200 bodies, one checkpoint and one signed submitted audit.
+
+Scope: the journal primitives are shared. HTTP loser handling here is for
+Hyperliquid T6/T9/T13b, not Polymarket or T7. T1/T3 and the missing
+reconciliation after-revoke audit remain for slice B. T2 is still reachable
+and replayed; this slice does not make rejection release transactional.
 
 ## Spend recovery model at b182a534
 
