@@ -1285,10 +1285,18 @@ match more closely than the old single batch transaction did.
 One observable difference: when `/replace` wins the race, the old batch
 counted the lost CAS as `confirmed` or `reverted` in its summary. The per-row
 poller reports it as `skipped`, because the guarded UPDATE matched no row and
-nothing was finalized. The replay adapter's `racedPoll` verdict now maps a
-`skipped` summary to `poll_cas_lost`. `racedPoll` requires a deep classified
-receipt for the predecessor, so no other skip is reachable there, and state
-parity still checks the row.
+nothing was finalized. A row unit that throws is also counted as `skipped`,
+so the summary alone is not evidence of a lost CAS. The replay adapter's
+`racedPoll` therefore observes the poller's existing test seam for the
+replayed row and reports `poll_cas_lost` only when the batch checked one row
+and skipped it, the row unit reached `transition-audited` (it ran to
+completion) and no `row-failed` was reported. A failed unit is reported as
+`racedPoll:row-failed` and diverges from the model. The replacement now
+commits after the selection and cursor unit has committed and before the
+per-row transition unit, at the receipt client's head read. The new mutant
+`spend_unit_fail_as_cas_lost` makes the row unit throw after the replacement
+committed. It is killed by the verdict check: the model says `poll_cas_lost`,
+the code says `racedPoll:row-failed`. State parity still checks the row.
 
 `tenant-rls-context.ts` gains `deferUntilTenantTransactionsEnd`. A task runs
 only after the outermost tenant unit of its async context ends, and is
@@ -1298,7 +1306,8 @@ bound to it. The only user is the deferred webhook fan-out, which runs after
 commit and touches no `transactions` row.
 
 `REPLAY_MUTANT=0` parity holds for all adapters, including `spend_recovery`
-(160 traces), and `REPLAY_MUTANT=1` kills every mutant.
+(160 traces), and `REPLAY_MUTANT=1` kills every mutant, including
+`spend_unit_fail_as_cas_lost`.
 
 ## Slice 3b deferred send ownership (no re-pin)
 
