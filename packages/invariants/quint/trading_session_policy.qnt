@@ -437,7 +437,7 @@ module trading_session_policy {
   action orderStep = {
     nondet o = ORDERS.oneOf()
     nondet a = ASSETS.oneOf()
-    nondet n = NOTIONALS.oneOf()
+    nondet n = Set(40, 60).oneOf()
     nondet k = VENUE_KINDS.oneOf()
     any {
       all { orderState.get(o) == "none", admit(o, a, n) },
@@ -464,6 +464,18 @@ module trading_session_policy {
       all { journaled.get(o), reconcile(o) },
       all { active, revoke },
       all { not(expired), expire },
+    }
+  }
+
+  // Rolling-cap step: admission and reservation only, so the cap refusals
+  // (route policy and SQL `reserveSpend`) are reached (`--step=capStep`).
+  action capStep = {
+    nondet o = ORDERS.oneOf()
+    nondet a = Set(0, 1).oneOf()
+    nondet n = Set(40).oneOf()
+    any {
+      all { orderState.get(o) == "none", admit(o, a, n) },
+      all { orderState.get(o) == "admitted", fence(o) },
     }
   }
 

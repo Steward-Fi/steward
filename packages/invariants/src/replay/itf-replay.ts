@@ -231,6 +231,14 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         maxSteps: 10,
         step: "inFlightStep",
       }),
+      // Rolling cap: admission and reservation only.
+      ...generateMbtTraces({
+        spec: "trading_session_policy.qnt",
+        seed,
+        traces: 20,
+        maxSteps: 8,
+        step: "capStep",
+      }),
       // Expiry while in flight, without revoke.
       ...generateMbtTraces({
         spec: "trading_session_policy.qnt",
