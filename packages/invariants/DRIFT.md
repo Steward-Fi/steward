@@ -461,10 +461,17 @@ and the spec did not change in the range, it prints:
 <spec>.qnt covers <file> (changed in this PR) but its header was not updated; re-verify the model against the diff and bump last_checked_sha, or remodel
 ```
 
-It exits 1 for findings and 2 when either end of the range does not resolve or
-the range is malformed, so a missing base never passes silently. Renames count
-as changes to the old path. The full audit (`bun scripts/check-formal-vacuity.ts`)
-is unchanged and still catches drift that reaches develop by another route.
+It exits 1 for findings and 2 when either end of the range does not resolve,
+the range is malformed, or the checkout is shallow or grafted, so a missing base
+never passes silently. Renames count as changes to the old path. Covered paths
+are passed to git as literal pathspecs.
+
+The guard checks that the spec file was touched, not that its pin moved: any
+edit to the spec, even a comment, satisfies it. It enforces that the claim is
+made in the same PR, not that the claim is true. The full audit
+(`bun scripts/check-formal-vacuity.ts`) is unchanged, but it is not a universal
+backstop either: it exempts a covered change in any commit that also touches the
+spec, including a squash merge. Reviewers still check the pin and the note.
 
 **Remap helper.** A squash or rebase can leave a pin pointing at a commit that
 no longer exists (`last-checked-sha-unknown`). Do not pick a new SHA by hand and
@@ -479,4 +486,7 @@ history that changed a covered file. From that commit onward, every covered blob
 is byte-identical to HEAD's. It is report-only and never edits the spec. Remap
 to the candidate only after confirming that the tree you reviewed has the same
 covered blobs, for example by comparing `git ls-tree` output against the
-pre-rewrite branch. Record that check next to the bump.
+pre-rewrite branch. Record that check next to the bump. The helper needs full
+history: in a shallow or grafted checkout it exits 2 with "history too shallow
+to suggest a remap; fetch full history", because a shallow boundary looks like a
+root commit that introduced every covered file.
