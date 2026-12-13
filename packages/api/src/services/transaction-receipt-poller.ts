@@ -488,7 +488,6 @@ async function persistLifecycleIntents(
       notification.idempotencyKey,
       {
         idempotent: true,
-        upgradeLegacySecret: false,
         onConfigFailure: (configId, error) => {
           console.warn(
             `[tx-poller] Lifecycle delivery intent skipped for webhook ${configId} on ${notification.data.transaction_id}`,
