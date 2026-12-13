@@ -1,45 +1,43 @@
-// covered_files: packages/trade-sessions/src/index.ts, packages/policy-engine/src/evaluators.ts, packages/plugin-trading/src/routes/trade.ts, packages/plugin-trading/src/routes/trade-recovery.ts
-// last_checked_sha: 46d79a64
+// covered_files: packages/trade-sessions/src/index.ts, packages/policy-engine/src/evaluators.ts, packages/policy-engine/src/trade-order.ts, packages/plugin-trading/src/routes/trade.ts, packages/plugin-trading/src/routes/trade-recovery.ts, packages/venue-hyperliquid/src/index.ts
+// last_checked_sha: 5da98315
 //
 // Protocol: auto-trading session authority with a rolling multi-asset USD cap,
 // and trade settlement as the order routes implement it today (#968 / #765).
 //
-// Admission and reservation
-// - An order is admitted only while the session is active and unexpired (the
-//   submission fence, `withActiveSubmissionFence`), the asset is allowlisted,
-//   the notional is within the per-order cap, and the reserved spend plus the
-//   notional stays within the rolling daily cap.
-// - Spend is reserved atomically (`reserveSpend`, check and add in one
-//   conditional UPDATE), so concurrent orders never jointly overshoot the cap.
+// Authority split
+// - `active`/`expired` are authoritative (SQL row and clock). The fence and
+//   `reserveSpend` read SQL.
+// - Route activity checks (`getActive`: admission, the pre-POST re-check and
+//   the post-submit re-check) are cache-first. `cacheStale` models a Redis
+//   entry that still shows the session active after revoke: a post-commit
+//   `writeRedis` of an earlier active snapshot that lands after revoke's
+//   `deleteRedis`, or a failed delete. Staleness is bounded by session expiry
+//   (`refreshExpiry` turns an expired snapshot inactive). Only `gapStep`
+//   enables `staleCacheWrite`.
 //
-// Settlement (current behavior, replayed)
-// - `dispatch` is the last pre-POST activity re-check (`activeAfterSign` /
-//   `activeAfterBuild`). It releases the reservation when the session is no
-//   longer active or has expired, otherwise it starts the submission (the
-//   journal's `prepared -> submitting` checkpoint). The submission start is
-//   linearized at this re-check; a revoke that lands between the re-check and
-//   the POST is an in-flight revoke.
-// - `preDispatchFail`: a failure before any venue call releases the spend.
-// - `venue` is the outcome of an in-flight submission:
-//     filled                 -> keeps the spend (commit), `submitted` row
-//     rejected               -> definitive post-dispatch rejection, releases
-//     notAttempted           -> Polymarket throw before any POST, releases
-//     thrown                 -> possible send, `ambiguous`, keeps the spend
-//     resting, bareErr       -> any other returned result, `submitted`, keeps
-//   For filled and other returned results the route re-checks the session
-//   after submit and writes a `trade.order.submitted-after-revoke` audit when
-//   it is no longer active.
-// - `reconcile` is the stale-claim CAS (`checkpointReconciledTradeResult`):
-//   it moves a `submitting` or `ambiguous` row to `submitted` and never
-//   releases. A second reconcile finds no claimable row.
-// - `revoke` and `expire` are enabled at any time, including while an order
-//   is in flight.
-// - `releaseSpend` clamps the ledger at zero.
+// Settlement (current behavior)
+// - `reserve`: cache-first admission (`getActive`, then `evaluateTradeOrder`),
+//   then the SQL fence and the atomic `reserveSpend`.
+// - `dispatch`: pre-POST re-check; release when not observed live, otherwise
+//   the `submitting` checkpoint and an outstanding direct venue call.
+// - `venue` consumes the outstanding direct call exactly once:
+//     filled, resting, bareErr -> keep spend, `submitted` checkpoint, post-submit
+//                                 re-check audits `submitted-after-revoke`
+//     rejected, notAttempted   -> release, `rejected` checkpoint
+//     thrown                   -> keep spend, `ambiguous` checkpoint
+//   If reconcile already claimed the row, the checkpoint CAS misses but the
+//   route effects before it (release, audit) still happen ("late" results).
+// - `reconcile`: stale-claim CAS, `submitting`/`ambiguous` -> `submitted`, no
+//   release, no after-revoke audit.
+// - `revoke`, `expire`: at any time, including in flight.
+// - `releaseSpend` clamps at zero.
 //
-// Planned #968 behavior (bare err as unknown, D6 `prepared -> aborted`,
-// release of an unknown outcome with proof of non-dispatch, after-revoke audit
-// on reconciliation) lives in `trading_settlement_planned.qnt` and is never
-// reached by the live replay.
+// Scope of `inv`: `step`, `orderStep` and `inFlightStep` run with a coherent
+// cache and no late rejection after reconcile. Under those schedules `inv`
+// holds. `gapStep` adds the two current divergences (stale cache, late
+// rejection after reconcile) and is checked against `invCurrentCode`, the
+// weaker guarantee the code actually gives; see DRIFT.md FINDING T1 and T2.
+// The planned fixes are in `trading_settlement_planned.qnt`.
 module trading_session_policy {
   pure val ORDERS = 0.to(2)
   pure val ASSETS = 0.to(2)
@@ -47,43 +45,61 @@ module trading_session_policy {
   pure val PER_ORDER_CAP = 50
   pure val DAILY_CAP = 100
 
-  // Venue outcomes the current routes distinguish.
+  // Venue outcomes the current routes distinguish. The mapping from the raw
+  // Hyperliquid response is `normalizeOrderResult` (venue-hyperliquid): a
+  // `statuses[0].error` is `rejected`; `filled`/`resting` statuses keep their
+  // name; any other HTTP 200 body, including a bare `{status:"err"}`, keeps its
+  // `status` string (`bareErr`); a non-2xx or a transport failure throws.
   pure val VENUE_KINDS = Set("filled", "resting", "bareErr", "rejected", "notAttempted", "thrown")
 
   // Orders whose reservation is still held by the ledger.
   pure val HOLDS_SPEND = Set("reserved", "submitting", "ambiguous", "submitted", "filled")
 
-  // Allowlisted assets: 0 and 1 (multi-asset). Asset 2 is not allowlisted.
   pure def allowed(asset: int): bool = asset == 0 or asset == 1
 
   // `releaseSpend`: greatest(dailySpendUsd - amount, 0).
   pure def clampRelease(ledger: int, amount: int): int =
     if (ledger >= amount) ledger - amount else 0
 
+  pure def isRelease(kind: str): bool = kind == "rejected" or kind == "notAttempted"
+  pure def isAccepted(kind: str): bool = kind == "filled" or kind == "resting" or kind == "bareErr"
+
+  // Authoritative session state (SQL row, clock).
   var active: bool
   var expired: bool
+  // The cache still shows the session active after revoke (FINDING T1).
+  var cacheStale: bool
+  // dailySpendUsd carried by the stale cache entry.
+  var staleSpend: int
+  // Ghost: a stale active cache entry existed at some point (latched).
+  var staleEver: bool
   var reserved: int
   // none | rejected | reserved | submitting | ambiguous | submitted | filled | released
   var orderState: int -> str
   var orderNotional: int -> int
-  // Ghost: submissions that started (passed the pre-POST re-check) while the
-  // session was revoked. The route must keep this at zero.
+  // A recovery row exists for the order.
+  var journaled: int -> bool
+  // The direct route's venue call is outstanding; its result is consumed once.
+  var pending: int -> bool
+  // Ghost: submissions started while the session was revoked.
   var submitsAfterRevoke: int
-  // Ghost: the direct route observed an accepted venue result (filled or any
-  // other returned result) while the session was revoked.
+  // Ghost: the direct route received an accepted result while revoked.
   var acceptedAfterRevoke: int -> bool
-  // Route effect: a `trade.order.submitted-after-revoke` audit was written.
+  // Route effect: `trade.order.submitted-after-revoke` audit written.
   var afterRevokeAudit: int -> bool
-  // Ghost: reconciliation moved an order to submitted while revoked. Today no
-  // after-revoke audit is written on this path (design I6(b), planned D3b).
+  // Ghost: reconciliation moved an order to submitted while revoked (I6(b)).
   var reconciledAfterRevoke: int -> bool
+  // Ghost: a late direct rejection released spend after reconcile had already
+  // checkpointed the row as submitted (FINDING T2).
+  var lateReleased: int -> bool
   var lastOutcome: str
 
   pure def heldSpend(st: int -> str, nt: int -> int): int =
     ORDERS.fold(0, (acc, o) => if (HOLDS_SPEND.contains(st.get(o))) acc + nt.get(o) else acc)
 
-  // Invariant components, parameterized so the reject witnesses can show that
-  // each one distinguishes a bad state from the reachable one.
+  pure def lateReleasedSpend(late: int -> bool, nt: int -> int): int =
+    ORDERS.fold(0, (acc, o) => if (late.get(o)) acc + nt.get(o) else acc)
+
   pure def ledgerConserved(ledger: int, st: int -> str, nt: int -> int): bool =
     ledger == heldSpend(st, nt)
 
@@ -92,66 +108,99 @@ module trading_session_policy {
 
   def noSubmitAfterRevoke: bool = submitsAfterRevoke == 0
 
+  // Cache-first `getActive`: SQL or a stale active entry, unless expired
+  // (`refreshExpiry` turns an expired snapshot inactive, and the Redis TTL is
+  // the remaining session lifetime).
+  def observedLive: bool = (active or cacheStale) and not(expired)
+
+  // A direct result that would release spend after reconcile claimed its row.
+  def lateRelease(o: int, kind: str): bool =
+    pending.get(o) and orderState.get(o) != "submitting" and isRelease(kind)
+
   action init = all {
     active' = true,
     expired' = false,
+    cacheStale' = false,
+    staleSpend' = 0,
+    staleEver' = false,
     reserved' = 0,
     orderState' = ORDERS.mapBy(_ => "none"),
     orderNotional' = ORDERS.mapBy(_ => 0),
+    journaled' = ORDERS.mapBy(_ => false),
+    pending' = ORDERS.mapBy(_ => false),
     submitsAfterRevoke' = 0,
     acceptedAfterRevoke' = ORDERS.mapBy(_ => false),
     afterRevokeAudit' = ORDERS.mapBy(_ => false),
     reconciledAfterRevoke' = ORDERS.mapBy(_ => false),
+    lateReleased' = ORDERS.mapBy(_ => false),
     lastOutcome' = "init",
   }
 
-  // Fence plus atomic reservation.
+  // Cache-first admission (`getActive`, `evaluateTradeOrder`), then the SQL
+  // fence and the atomic `reserveSpend`.
   action reserve(o: int, asset: int, notional: int): bool = {
     val fresh = orderState.get(o) == "none"
-    val sessionOk = active and not(expired)
+    val seenLive = observedLive
     val assetOk = allowed(asset)
     val perOrderOk = notional > 0 and notional <= PER_ORDER_CAP
+    val policySpend = if (cacheStale) staleSpend else reserved
+    val policyCapOk = policySpend + notional <= DAILY_CAP
+    val fenceOk = active and not(expired)
     val capOk = reserved + notional <= DAILY_CAP
-    val ok = fresh and sessionOk and assetOk and perOrderOk and capOk
+    val ok = fresh and seenLive and assetOk and perOrderOk and policyCapOk and fenceOk and capOk
     all {
       active' = active,
       expired' = expired,
+      cacheStale' = cacheStale,
+      staleSpend' = staleSpend,
+      staleEver' = staleEver,
       reserved' = if (ok) reserved + notional else reserved,
       orderState' = if (ok) orderState.set(o, "reserved") else if (fresh) orderState.set(o, "rejected") else orderState,
       orderNotional' = if (ok) orderNotional.set(o, notional) else orderNotional,
+      journaled' = journaled,
+      pending' = pending,
       submitsAfterRevoke' = submitsAfterRevoke,
       acceptedAfterRevoke' = acceptedAfterRevoke,
       afterRevokeAudit' = afterRevokeAudit,
       reconciledAfterRevoke' = reconciledAfterRevoke,
+      lateReleased' = lateReleased,
       lastOutcome' =
         if (not(fresh)) "duplicate_order"
-        else if (not(sessionOk)) "session-not-active"
+        else if (not(seenLive)) "session-not-active"
         else if (not(assetOk)) "asset-not-allowed"
         else if (not(perOrderOk)) "per-order-cap-exceeded"
+        else if (not(policyCapOk)) "daily-cap-exceeded"
+        else if (not(fenceOk)) "session-not-active"
         else if (not(capOk)) "daily-cap-exceeded"
         else "reserved",
     }
   }
 
-  // Pre-POST activity re-check, then the `submitting` checkpoint.
+  // Pre-POST activity re-check (cache-first), then the journal row and the
+  // `submitting` checkpoint; the direct venue call becomes outstanding.
   action dispatch(o: int): bool = {
-    val pending = orderState.get(o) == "reserved"
-    val live = active and not(expired)
-    val start = pending and live
-    val abort = pending and not(live)
+    val ready = orderState.get(o) == "reserved"
+    val start = ready and observedLive
+    val abort = ready and not(observedLive)
     all {
       active' = active,
       expired' = expired,
+      cacheStale' = cacheStale,
+      staleSpend' = staleSpend,
+      staleEver' = staleEver,
       reserved' = if (abort) clampRelease(reserved, orderNotional.get(o)) else reserved,
       orderState' =
         if (start) orderState.set(o, "submitting")
         else if (abort) orderState.set(o, "released")
         else orderState,
       orderNotional' = orderNotional,
+      journaled' = if (start) journaled.set(o, true) else journaled,
+      pending' = if (start) pending.set(o, true) else pending,
       submitsAfterRevoke' = if (start and not(active)) submitsAfterRevoke + 1 else submitsAfterRevoke,
       acceptedAfterRevoke' = acceptedAfterRevoke,
       afterRevokeAudit' = afterRevokeAudit,
       reconciledAfterRevoke' = reconciledAfterRevoke,
+      lateReleased' = lateReleased,
       lastOutcome' = if (start) "submitting" else if (abort) "revoked-before-submit" else "dispatch_noop",
     }
   }
@@ -159,100 +208,170 @@ module trading_session_policy {
   // Leverage, signing, order identity or journal conflict failure before any
   // venue call.
   action preDispatchFail(o: int): bool = {
-    val pending = orderState.get(o) == "reserved"
+    val ready = orderState.get(o) == "reserved"
     all {
       active' = active,
       expired' = expired,
-      reserved' = if (pending) clampRelease(reserved, orderNotional.get(o)) else reserved,
-      orderState' = if (pending) orderState.set(o, "released") else orderState,
+      cacheStale' = cacheStale,
+      staleSpend' = staleSpend,
+      staleEver' = staleEver,
+      reserved' = if (ready) clampRelease(reserved, orderNotional.get(o)) else reserved,
+      orderState' = if (ready) orderState.set(o, "released") else orderState,
       orderNotional' = orderNotional,
+      journaled' = journaled,
+      pending' = pending,
       submitsAfterRevoke' = submitsAfterRevoke,
       acceptedAfterRevoke' = acceptedAfterRevoke,
       afterRevokeAudit' = afterRevokeAudit,
       reconciledAfterRevoke' = reconciledAfterRevoke,
-      lastOutcome' = if (pending) "pre-dispatch-failed" else "prefail_noop",
+      lateReleased' = lateReleased,
+      lastOutcome' = if (ready) "pre-dispatch-failed" else "prefail_noop",
     }
   }
 
-  // Outcome of an in-flight submission, observed by the direct route.
+  // The direct route consumes its venue result exactly once. Release and the
+  // post-submit audit happen before the token checkpoint CAS; if reconcile
+  // already claimed the row the CAS misses and nothing is rolled back.
   action venue(o: int, kind: str): bool = {
-    val inFlight = orderState.get(o) == "submitting"
-    val releases = inFlight and (kind == "rejected" or kind == "notAttempted")
-    val accepted = inFlight and (kind == "filled" or kind == "resting" or kind == "bareErr")
-    val unknown = inFlight and kind == "thrown"
-    // Post-submit re-check: `getActive` is null when revoked or expired.
-    val audit = accepted and (not(active) or expired)
+    val mine = pending.get(o)
+    val rowOwned = mine and orderState.get(o) == "submitting"
+    val late = mine and not(rowOwned)
+    val releases = mine and isRelease(kind)
+    val accepted = mine and isAccepted(kind)
+    val audit = accepted and not(observedLive)
     all {
       active' = active,
       expired' = expired,
+      cacheStale' = cacheStale,
+      staleSpend' = staleSpend,
+      staleEver' = staleEver,
       reserved' = if (releases) clampRelease(reserved, orderNotional.get(o)) else reserved,
       orderState' =
-        if (releases) orderState.set(o, "released")
-        else if (unknown) orderState.set(o, "ambiguous")
-        else if (accepted and kind == "filled") orderState.set(o, "filled")
-        else if (accepted) orderState.set(o, "submitted")
+        if (rowOwned and releases) orderState.set(o, "released")
+        else if (rowOwned and kind == "thrown") orderState.set(o, "ambiguous")
+        else if (rowOwned and kind == "filled") orderState.set(o, "filled")
+        else if (rowOwned and accepted) orderState.set(o, "submitted")
         else orderState,
       orderNotional' = orderNotional,
+      journaled' = journaled,
+      pending' = if (mine) pending.set(o, false) else pending,
       submitsAfterRevoke' = submitsAfterRevoke,
       acceptedAfterRevoke' = if (accepted and not(active)) acceptedAfterRevoke.set(o, true) else acceptedAfterRevoke,
       afterRevokeAudit' = if (audit) afterRevokeAudit.set(o, true) else afterRevokeAudit,
       reconciledAfterRevoke' = reconciledAfterRevoke,
+      lateReleased' = if (late and releases) lateReleased.set(o, true) else lateReleased,
       lastOutcome' =
-        if (not(inFlight)) "venue_noop"
+        if (not(mine)) "venue_noop"
+        else if (late and releases) "late_rejected"
+        else if (late and kind == "thrown") "late_ambiguous"
+        else if (late and audit and not(active)) "late_accepted_after_revoke"
+        else if (late and audit) "late_accepted_after_expiry"
+        else if (late) "late_accepted"
         else if (kind == "rejected") "rejected"
         else if (kind == "notAttempted") "pre-dispatch-failed"
         else if (kind == "thrown") "ambiguous"
-        else if (kind == "filled" and audit) "filled_after_revoke"
+        else if (audit and not(active) and kind == "filled") "filled_after_revoke"
+        else if (audit and not(active)) "submitted_after_revoke"
+        else if (audit) "submitted_after_expiry"
         else if (kind == "filled") "filled"
-        else if (audit) "submitted_after_revoke"
+        else if (kind == "bareErr") "submitted_bare_err"
         else "submitted",
     }
   }
 
-  // Stale-claim reconcile CAS: submitting or ambiguous -> submitted, spend kept.
+  // Stale-claim reconcile CAS: submitting or ambiguous -> submitted, spend
+  // kept, no after-revoke audit. A claimed row is never claimed again.
   action reconcile(o: int): bool = {
     val claimable = orderState.get(o) == "submitting" or orderState.get(o) == "ambiguous"
     all {
       active' = active,
       expired' = expired,
+      cacheStale' = cacheStale,
+      staleSpend' = staleSpend,
+      staleEver' = staleEver,
       reserved' = reserved,
       orderState' = if (claimable) orderState.set(o, "submitted") else orderState,
       orderNotional' = orderNotional,
+      journaled' = journaled,
+      pending' = pending,
       submitsAfterRevoke' = submitsAfterRevoke,
       acceptedAfterRevoke' = acceptedAfterRevoke,
       afterRevokeAudit' = afterRevokeAudit,
       reconciledAfterRevoke' =
         if (claimable and not(active)) reconciledAfterRevoke.set(o, true) else reconciledAfterRevoke,
-      lastOutcome' = if (claimable) "reconciled" else "reconcile_noop",
+      lateReleased' = lateReleased,
+      lastOutcome' =
+        if (claimable) "reconciled"
+        else if (journaled.get(o)) "reconcile_lost"
+        else "reconcile_noop",
     }
   }
 
+  // `revokeSession`: SQL status, then `deleteRedis`.
   action revoke: bool = all {
     active' = false,
     expired' = expired,
+    cacheStale' = false,
+    staleSpend' = staleSpend,
+    staleEver' = staleEver,
     reserved' = reserved,
     orderState' = orderState,
     orderNotional' = orderNotional,
+    journaled' = journaled,
+    pending' = pending,
     submitsAfterRevoke' = submitsAfterRevoke,
     acceptedAfterRevoke' = acceptedAfterRevoke,
     afterRevokeAudit' = afterRevokeAudit,
     reconciledAfterRevoke' = reconciledAfterRevoke,
+    lateReleased' = lateReleased,
     lastOutcome' = "revoked",
   }
 
   action expire: bool = all {
     active' = active,
     expired' = true,
+    cacheStale' = false,
+    staleSpend' = staleSpend,
+    staleEver' = staleEver,
     reserved' = reserved,
     orderState' = orderState,
     orderNotional' = orderNotional,
+    journaled' = journaled,
+    pending' = pending,
     submitsAfterRevoke' = submitsAfterRevoke,
     acceptedAfterRevoke' = acceptedAfterRevoke,
     afterRevokeAudit' = afterRevokeAudit,
     reconciledAfterRevoke' = reconciledAfterRevoke,
+    lateReleased' = lateReleased,
     lastOutcome' = "expired",
   }
 
+  // FINDING T1: a delayed `writeRedis` of an earlier active snapshot (for
+  // example `reserveSpend`'s post-commit setex) lands after revoke's
+  // `deleteRedis`, or the delete failed. Bounded by expiry.
+  action staleCacheWrite: bool = all {
+    not(active),
+    not(expired),
+    not(cacheStale),
+    active' = active,
+    expired' = expired,
+    cacheStale' = true,
+    staleSpend' = reserved,
+    staleEver' = true,
+    reserved' = reserved,
+    orderState' = orderState,
+    orderNotional' = orderNotional,
+    journaled' = journaled,
+    pending' = pending,
+    submitsAfterRevoke' = submitsAfterRevoke,
+    acceptedAfterRevoke' = acceptedAfterRevoke,
+    afterRevokeAudit' = afterRevokeAudit,
+    reconciledAfterRevoke' = reconciledAfterRevoke,
+    lateReleased' = lateReleased,
+    lastOutcome' = "stale_cache_active",
+  }
+
+  // Coherent schedules: no stale cache, no late rejection after reconcile.
   action step = {
     nondet o = ORDERS.oneOf()
     nondet a = ASSETS.oneOf()
@@ -262,15 +381,14 @@ module trading_session_policy {
       reserve(o, a, n),
       dispatch(o),
       preDispatchFail(o),
-      venue(o, k),
+      all { not(lateRelease(o, k)), venue(o, k) },
       reconcile(o),
       revoke,
       expire,
     }
   }
 
-  // Order-focused step (no kill switch / expiry): only enabled transitions,
-  // so traces reach the rolling-cap, settlement and reconcile paths
+  // Order-focused step (no kill switch / expiry), enabled transitions only
   // (`--step=orderStep`).
   action orderStep = {
     nondet o = ORDERS.oneOf()
@@ -281,14 +399,13 @@ module trading_session_policy {
       all { orderState.get(o) == "none", reserve(o, a, n) },
       all { orderState.get(o) == "reserved", dispatch(o) },
       all { orderState.get(o) == "reserved", preDispatchFail(o) },
-      all { orderState.get(o) == "submitting", venue(o, k) },
-      all { orderState.get(o) == "submitting" or orderState.get(o) == "ambiguous", reconcile(o) },
+      all { pending.get(o), not(lateRelease(o, k)), venue(o, k) },
+      all { journaled.get(o), reconcile(o) },
     }
   }
 
-  // Kill-switch step: only enabled order transitions plus revoke and expiry,
-  // so traces reach revoke and expiry while an order is in flight
-  // (`--step=inFlightStep`).
+  // Kill-switch step: revoke and expiry while orders are in flight, and late
+  // accepted results after reconcile (`--step=inFlightStep`).
   action inFlightStep = {
     nondet o = ORDERS.oneOf()
     nondet a = Set(0, 1).oneOf()
@@ -297,28 +414,55 @@ module trading_session_policy {
     any {
       all { orderState.get(o) == "none", reserve(o, a, n) },
       all { orderState.get(o) == "reserved", dispatch(o) },
-      all { orderState.get(o) == "submitting", venue(o, k) },
-      all { orderState.get(o) == "submitting" or orderState.get(o) == "ambiguous", reconcile(o) },
+      all { pending.get(o), not(lateRelease(o, k)), venue(o, k) },
+      all { journaled.get(o), reconcile(o) },
       all { active, revoke },
       all { not(expired), expire },
     }
   }
 
-  // Safety:
-  // - the ledger equals the notionals of orders that still hold spend
-  //   (reserved, in flight, ambiguous, submitted, filled), so an unknown
-  //   outcome never reopens capacity and the zero clamp is never engaged;
+  // Current-code schedules: adds the stale cache and late rejections after
+  // reconcile (`--step=gapStep`). Checked against `invCurrentCode`.
+  action gapStep = {
+    nondet o = Set(0, 1).oneOf()
+    nondet k = VENUE_KINDS.oneOf()
+    any {
+      all { orderState.get(o) == "none", reserve(o, 0, 40) },
+      all { orderState.get(o) == "reserved", dispatch(o) },
+      all { pending.get(o), venue(o, k) },
+      all { journaled.get(o), reconcile(o) },
+      all { active, revoke },
+      all { not(expired), expire },
+      staleCacheWrite,
+    }
+  }
+
+  // Safety on coherent schedules (`step`, `orderStep`, `inFlightStep`):
+  // - the ledger equals the notionals of orders that still hold spend, so an
+  //   unknown outcome never reopens capacity and the zero clamp is unengaged;
   // - the ledger never exceeds the rolling cap;
   // - no committed fill exceeds the per-order cap;
   // - no submission starts after revoke;
-  // - every accepted result the route observes after revoke has its
-  //   `submitted-after-revoke` audit.
+  // - every accepted result the route observes after revoke is audited.
   val inv =
     ledgerConserved(reserved, orderState, orderNotional)
     and reserved <= DAILY_CAP
     and ORDERS.forall(o => orderState.get(o) == "filled" implies orderNotional.get(o) <= PER_ORDER_CAP)
     and noSubmitAfterRevoke
     and fillsAudited(acceptedAfterRevoke, afterRevokeAudit)
+
+  // What the current code guarantees on every schedule (`gapStep`). Weaker
+  // than `inv` exactly by FINDING T1 and T2:
+  // - the ledger equals held spend minus late-released notionals (T2), and
+  //   never exceeds the cap;
+  // - no submission after revoke and no missing audit unless the cache
+  //   reported the session active after revoke (T1).
+  val invCurrentCode =
+    reserved == heldSpend(orderState, orderNotional) - lateReleasedSpend(lateReleased, orderNotional)
+    and reserved <= DAILY_CAP
+    and ORDERS.forall(o => orderState.get(o) == "filled" implies orderNotional.get(o) <= PER_ORDER_CAP)
+    and (staleEver or noSubmitAfterRevoke)
+    and (staleEver or fillsAudited(acceptedAfterRevoke, afterRevokeAudit))
 
   run tradingSessionReachableTest = init
     .then(reserve(0, 0, 40)).expect(reserved == 40 and inv)
@@ -342,7 +486,7 @@ module trading_session_policy {
   run bareErrSubmittedReachableTest = init
     .then(reserve(0, 0, 20))
     .then(dispatch(0))
-    .then(venue(0, "bareErr")).expect(lastOutcome == "submitted" and orderState.get(0) == "submitted" and reserved == 20 and inv)
+    .then(venue(0, "bareErr")).expect(lastOutcome == "submitted_bare_err" and orderState.get(0) == "submitted" and reserved == 20 and inv)
 
   // Revoke while the order is in flight: the fill lands and is audited.
   run revokeInFlightReachableTest = init
@@ -360,7 +504,7 @@ module trading_session_policy {
     .then(dispatch(0))
     .then(expire)
     .then(venue(0, "resting")).expect(
-      lastOutcome == "submitted_after_revoke" and afterRevokeAudit.get(0)
+      lastOutcome == "submitted_after_expiry" and afterRevokeAudit.get(0)
       and not(acceptedAfterRevoke.get(0)) and inv)
 
   // Adversarial rejection: unlisted asset, per-order overshoot, concurrent orders
@@ -411,7 +555,7 @@ module trading_session_policy {
     .then(dispatch(0))
     .then(venue(0, "thrown"))
     .then(reconcile(0)).expect(lastOutcome == "reconciled" and inv)
-    .then(reconcile(0)).expect(lastOutcome == "reconcile_noop" and orderState.get(0) == "submitted" and reserved == 40 and inv)
+    .then(reconcile(0)).expect(lastOutcome == "reconcile_lost" and orderState.get(0) == "submitted" and reserved == 40 and inv)
 
   // A fill observed after revoke without its audit is rejected by `inv`.
   run unauditedFillRejectTest = init
@@ -421,4 +565,58 @@ module trading_session_policy {
     .then(venue(0, "filled")).expect(
       inv and acceptedAfterRevoke.get(0)
       and not(fillsAudited(acceptedAfterRevoke, afterRevokeAudit.set(0, false))))
+
+  // Late accepted result after reconcile (P1 r1): the direct route still runs
+  // its post-submit re-check and writes the audit, then loses the checkpoint.
+  run lateAcceptedAfterReconcileReachableTest = init
+    .then(reserve(0, 0, 40))
+    .then(dispatch(0))
+    .then(revoke)
+    .then(reconcile(0)).expect(reconciledAfterRevoke.get(0) and pending.get(0) and inv)
+    .then(venue(0, "filled")).expect(
+      lastOutcome == "late_accepted_after_revoke" and afterRevokeAudit.get(0)
+      and orderState.get(0) == "submitted" and not(pending.get(0)) and reserved == 40 and inv)
+    .then(venue(0, "filled")).expect(lastOutcome == "venue_noop" and inv)
+
+  // FINDING T2: a late direct rejection after reconcile releases spend that
+  // the submitted row still holds. Reachable in the current code; it breaks
+  // `inv` (conservation) and is accounted for by `invCurrentCode`.
+  run lateRejectionAfterReconcileReachableTest = init
+    .then(reserve(0, 0, 40))
+    .then(dispatch(0))
+    .then(reconcile(0))
+    .then(venue(0, "rejected")).expect(
+      lastOutcome == "late_rejected" and orderState.get(0) == "submitted"
+      and reserved == 0 and lateReleased.get(0)
+      and not(inv) and invCurrentCode)
+
+  // FINDING T1: a stale active cache after revoke lets the pre-POST re-check
+  // pass, so a submission starts after revoke, and the post-submit re-check
+  // skips the audit. Breaks `inv`; accounted for by `invCurrentCode`.
+  run staleCacheSubmitReachableTest = init
+    .then(reserve(0, 0, 40))
+    .then(revoke)
+    .then(staleCacheWrite)
+    .then(dispatch(0)).expect(
+      lastOutcome == "submitting" and submitsAfterRevoke == 1 and not(inv) and invCurrentCode)
+    .then(venue(0, "filled")).expect(
+      lastOutcome == "filled" and acceptedAfterRevoke.get(0) and not(afterRevokeAudit.get(0))
+      and invCurrentCode)
+
+  // With a coherent cache the same schedule is refused, and a stale entry is
+  // bounded by expiry: the expired snapshot is inactive.
+  run staleCacheRejectTest = init
+    .then(reserve(0, 0, 40))
+    .then(revoke)
+    .then(dispatch(0)).expect(lastOutcome == "revoked-before-submit" and submitsAfterRevoke == 0 and inv)
+    .then(init)
+    .then(reserve(0, 0, 40))
+    .then(revoke)
+    .then(staleCacheWrite)
+    .then(expire)
+    .then(dispatch(0)).expect(lastOutcome == "revoked-before-submit" and reserved == 0 and invCurrentCode)
+    .then(init)
+    .then(revoke)
+    .then(staleCacheWrite)
+    .then(reserve(0, 0, 20)).expect(lastOutcome == "session-not-active" and reserved == 0 and invCurrentCode)
 }
