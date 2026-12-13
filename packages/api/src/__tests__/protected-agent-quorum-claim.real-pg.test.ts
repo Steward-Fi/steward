@@ -1869,4 +1869,42 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       where id in (${first.id}::uuid, ${second.id}::uuid)`;
     expect(urls.filter((row) => row.url === contested)).toHaveLength(1);
   }, 30_000);
+  // A recovery path that records its delivery inside a tenant transaction may
+  // already hold the audit chain, so it must never WAIT for a config row. It
+  // key-shares the matching configs with SKIP LOCKED and refuses instead.
+  test("a durable in-transaction dispatch refuses a config that is exclusively locked instead of waiting", async () => {
+    const dispatch = await import("../services/webhook-dispatch");
+    const { runInternalJobForTenant } = await import("../services/tenant-job");
+    const f = await fixture(1);
+    const config = await seedWebhook(f.tenantId, "durable-busy", ["tx.signed"]);
+    const durable = (key: string) =>
+      runInternalJobForTenant(f.tenantId, "durable-dispatch-proof", () =>
+        dispatch.dispatchWebhookDurably(f.tenantId, f.agentId, "tx_signed", { txId: key }, key),
+      );
+    const holder = createPostgresClient(isolatedUrl.href, options);
+    try {
+      await holder.begin(async (tx) => {
+        await tx`select id from webhook_configs where id=${config.id}::uuid for update`;
+        const started = performance.now();
+        await expect(durable(`busy-${suffix}`)).rejects.toBeInstanceOf(
+          dispatch.WebhookConfigBusyError,
+        );
+        // Refused at once: far below the 8 second lock timeout of the fixture.
+        expect(performance.now() - started).toBeLessThan(4000);
+      });
+    } finally {
+      await holder.end({ timeout: 2 });
+    }
+    expect(
+      await inspector`select id from webhook_deliveries where tenant_id=${f.tenantId}`,
+    ).toHaveLength(0);
+    // Unlocked, the same call records exactly one sealed delivery, once.
+    await durable(`free-${suffix}`);
+    await durable(`free-${suffix}`);
+    const deliveries = await inspector`select webhook_config_id::text as config, event_type,
+      secret like 'stwd_whsec_v1:%' as sealed from webhook_deliveries where tenant_id=${f.tenantId}`;
+    expect(deliveries.map((row) => ({ ...row }))).toEqual([
+      { config: config.id, event_type: "tx.signed", sealed: true },
+    ]);
+  }, 30_000);
 });
