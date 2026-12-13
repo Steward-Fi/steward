@@ -1045,6 +1045,99 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     expect(f.effects.calls).toBe(0);
   });
 
+  test("poll A then B releases the audit chain before contending with mounted replace on B", async () => {
+    const poller = await import("../services/transaction-receipt-poller");
+    const f = await fixture(1);
+    const a = crypto.randomUUID();
+    const b = crypto.randomUUID();
+    const hashA = `0x${"a1".repeat(32)}`;
+    const hashB = `0x${"b2".repeat(32)}`;
+    const replacementTxHash = `0x${"c3".repeat(32)}`;
+    // Ordinary broadcast rows, neither linked to the fixture's protected proposal.
+    await inspector`insert into transactions
+      (id,agent_id,status,to_address,value,chain_id,tx_hash,action_type,action_payload,created_at) values
+      (${a},${f.agentId},'broadcast',${target},'1',8453,${hashA},'transaction','{}',now()-interval '2 minutes'),
+      (${b},${f.agentId},'broadcast',${target},'1',8453,${hashB},'transaction','{}',now()-interval '1 minute')`;
+    const lookups: string[] = [];
+    const pollOptions = {
+      minConfirmations: 1,
+      clientFactory: () => ({
+        async getTransactionReceipt({ hash }: { hash: `0x${string}` }) {
+          lookups.push(hash);
+          return {
+            transactionHash: hash,
+            status: "success",
+            blockNumber: 100n,
+            gasUsed: 21000n,
+            effectiveGasPrice: 1n,
+          } as never;
+        },
+        async getBlockNumber() {
+          return 100n;
+        },
+      }),
+    };
+    const failures: unknown[] = [];
+    poller.__setReceiptPollerSeamForTests(async (phase, detail) => {
+      if (detail.tenantId === f.tenantId && phase === "row-failed") failures.push(detail.error);
+    });
+    const holder = createPostgresClient(isolatedUrl.href, options);
+    let poll: ReturnType<typeof poller.pollTenantTransactionReceipts> | undefined;
+    let replace: Promise<Response> | undefined;
+    try {
+      await holder.begin(async (tx) => {
+        // Pause A's append after INSERT, while the tenant advisory is held.
+        // This barrier works even on the original single-transaction poller.
+        const [head] = await tx`select pg_backend_pid() as pid from audit_chain_heads
+          where tenant_id=${f.tenantId} for update`;
+        expect(head).toBeDefined();
+        poll = poller.pollTenantTransactionReceipts(f.tenantId, pollOptions);
+        const writer = await waitBlockedBy(Number(head?.pid));
+        expect(writer.locktype).toBe("transactionid");
+        expect(await grantedAdvisoryLocks(writer.pid)).toBeGreaterThan(0);
+        expect(lookups).toEqual([hashA]);
+        replace = f.client.request(
+          `/vault/${f.agentId}/transactions/${b}/replace`,
+          f.tokens[1]!,
+          f.tenantId,
+          { replacementTxHash },
+        );
+        const waiting = await waitBlockedBy(writer.pid);
+        expect(waiting.locktype).toBe("advisory");
+        // The replace guard has locked B before its audit. Check the row
+        // itself rather than inferring ownership from the advisory wait.
+        expect(
+          await tx`select id from transactions where id=${b} for update skip locked`,
+        ).toHaveLength(0);
+      });
+      // The old batch now waits on B's cursor with A's chain still held.
+      // The row unit instead commits A and loses the old-hash CAS on B.
+      const [summary, response] = await Promise.all([poll!, replace!]);
+      expect(errorCodeOf(response)).toEqual({ status: 200, code: null });
+      expect(failures).toEqual([]);
+      expect(summary).toEqual({ checked: 2, confirmed: 1, reverted: 0, pending: 0, skipped: 1 });
+      expect(lookups).toEqual([hashA, hashB]);
+    } finally {
+      poller.__setReceiptPollerSeamForTests(null);
+      await Promise.allSettled([poll, replace]);
+      await holder.end({ timeout: 2 });
+    }
+    const rows =
+      await inspector`select id,status,tx_hash,action_payload#>>'{lifecyclePolling,receiptHash}' as binding
+      from transactions where id in (${a},${b}) order by created_at`;
+    expect(rows.map((row) => ({ ...row }))).toEqual([
+      { id: a, status: "confirmed", tx_hash: hashA, binding: hashA },
+      { id: b, status: "broadcast", tx_hash: replacementTxHash, binding: null },
+    ]);
+    const audit = await inspector`select action from audit_events where tenant_id=${f.tenantId}
+      and resource_id in (${a},${b}) order by seq`;
+    expect(audit.map((row) => row.action)).toEqual([
+      "transaction.confirmed",
+      "transaction.replace.authorized",
+      "transaction.replaced",
+    ]);
+  }, 30_000);
+
   // The scheduled receipt poller (design section 2): two schedulers visit the
   // same tied rows in opposite orders. Each row commits in its own short unit
   // (row, then audit chain), so neither ever holds one row while waiting on
