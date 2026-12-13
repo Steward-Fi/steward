@@ -1,12 +1,18 @@
-import { type AppendRequiredAudit, getDb, withTenantAuditedTransactionOnDb } from "@stwd/db";
+import {
+  type AppendRequiredAudit,
+  hasTenantTransactionDatabase,
+  LockClass,
+  noteRowLock,
+  runInLockOrderScope,
+  withOrderedAuditedTransaction,
+} from "@stwd/db";
 import { redactedThrownDiagnostics, toCaip2 } from "@stwd/shared";
 import { and, asc, eq, inArray, isNotNull, not, type SQL, sql } from "drizzle-orm";
 import { createPublicClient, http, type TransactionReceipt } from "viem";
-import { writeAuditEvent } from "./audit";
 import { agents, db, transactions } from "./context";
 import { resolveRuntimeChainId, runtimeCustodyValue } from "./custody-runtime";
-import { runInternalJobForEachTenant } from "./tenant-job";
-import { dispatchWebhook } from "./webhook-dispatch";
+import { internalJobTenantIds, runInternalJobForTenant } from "./tenant-job";
+import { enqueueWebhookDurablyWithinTx } from "./webhook-dispatch";
 
 const DEFAULT_RECEIPT_POLL_INTERVAL_MS = 60_000;
 const DEFAULT_RECEIPT_POLL_BATCH_SIZE = 50;
@@ -20,6 +26,13 @@ const DEFAULT_MIN_CONFIRMATIONS_BY_CHAIN: Record<number, number> = {
 };
 const DEFAULT_STILL_PENDING_AFTER_MS = 10 * 60_000;
 const DEFAULT_STILL_PENDING_INTERVAL_MS = 10 * 60_000;
+// A provider that keeps answering with an unclassified receipt status never
+// proves an outcome, so the row stays pollable. Escalate to operators once it
+// has persisted this long or this many times, at most once per window.
+export const MALFORMED_RECEIPT_ESCALATE_AFTER_COUNT = 5;
+export const MALFORMED_RECEIPT_ESCALATE_AFTER_MS = 30 * 60_000;
+export const MALFORMED_RECEIPT_ESCALATION_INTERVAL_MS = 60 * 60_000;
+const RECEIPT_POLL_JOB = "transaction-receipt-poll";
 
 const EVM_CHAIN_RPCS: Record<number, string> = {
   1: "https://eth.llamarpc.com",
@@ -47,6 +60,40 @@ export interface TransactionReceiptPollerOptions {
   stillPendingIntervalMs?: number;
   /** Dependency injection for deterministic tests; production uses a read-only viem client. */
   clientFactory?: (rpcUrl: string) => TransactionReceiptClient;
+  /** Persistently unclassified receipts escalate past these thresholds. */
+  malformedEscalateAfterCount?: number;
+  malformedEscalateAfterMs?: number;
+  malformedEscalationIntervalMs?: number;
+  /** Lifecycle notification sink. Called only after the transition commits. */
+  dispatch?: (notification: LifecycleNotification) => Promise<void>;
+}
+
+/** One webhook the poller emits after its transition committed. */
+export interface LifecycleNotification {
+  tenantId: string;
+  agentId: string;
+  type: TransactionLifecycleEventType | "user_operation.completed" | "user_operation.failed";
+  data: Record<string, unknown>;
+  /** Deterministic per committed transition, so a retried dispatch dedupes. */
+  idempotencyKey: string;
+}
+
+/** Runs one short database unit; the scheduler binds it to a tenant transaction. */
+type ReceiptPollUnit = <T>(fn: () => Promise<T>) => Promise<T>;
+
+type ReceiptPollerSeam = (
+  phase: "selected" | "transition-audited",
+  detail: { tenantId: string | null; rowId?: string; options: TransactionReceiptPollerOptions },
+) => Promise<void>;
+let receiptPollerSeamForTests: ReceiptPollerSeam | null = null;
+
+/** Test-only barrier at the poller's unit boundaries. Refused outside an
+ * explicit test runtime. */
+export function __setReceiptPollerSeamForTests(seam: ReceiptPollerSeam | null): void {
+  if (seam !== null && process.env.NODE_ENV !== "test") {
+    throw new Error("Test barriers can only be installed when NODE_ENV is test");
+  }
+  receiptPollerSeamForTests = seam;
 }
 
 export interface TransactionReceiptClient {
@@ -55,10 +102,14 @@ export interface TransactionReceiptClient {
 }
 
 type ResolvedTransactionReceiptPollerOptions = Required<
-  Omit<TransactionReceiptPollerOptions, "clientFactory" | "minConfirmations">
+  Omit<TransactionReceiptPollerOptions, "clientFactory" | "minConfirmations" | "dispatch">
 > &
   Pick<TransactionReceiptPollerOptions, "minConfirmations"> & {
     clientFactory: (rpcUrl: string) => TransactionReceiptClient;
+    dispatch: (notification: LifecycleNotification) => Promise<void>;
+    source: TransactionReceiptPollerOptions;
+    tenantId: string | null;
+    unit: ReceiptPollUnit;
   };
 
 function parsePositiveInt(value: string | undefined, fallback: number): number {
@@ -183,50 +234,79 @@ function shouldEmitStillPending(
   return !Number.isFinite(parsed) || now.getTime() - parsed >= intervalMs;
 }
 
-function dispatchTransactionLifecycleWebhook(
+function lifecycleNotification(
   row: PollableTransaction,
   type: TransactionLifecycleEventType,
+  idempotencyKey: string,
   payload: {
     status?: string;
     error?: string;
     blockNumber?: string | number;
     confirmations?: number;
     transactionRequest?: Record<string, unknown> | null;
+    extra?: Record<string, unknown>;
   },
-): void {
+): LifecycleNotification {
   const caip2 = toCaip2(row.chainId) ?? `eip155:${row.chainId}`;
-  dispatchWebhook(row.tenantId, row.agentId, type, {
-    txId: row.id,
-    wallet_id: row.agentId,
-    transaction_id: row.id,
-    ...(row.txHash ? { txHash: row.txHash, transaction_hash: row.txHash } : {}),
-    chainId: row.chainId,
-    caip2,
-    ...(payload.status ? { status: payload.status } : {}),
-    ...(payload.error ? { error: payload.error } : {}),
-    ...(payload.blockNumber !== undefined ? { blockNumber: payload.blockNumber } : {}),
-    ...(payload.confirmations !== undefined ? { confirmations: payload.confirmations } : {}),
-    ...(actionReferenceId(row.actionPayload)
-      ? { reference_id: actionReferenceId(row.actionPayload) }
-      : {}),
-    ...(payload.transactionRequest ? { transaction_request: payload.transactionRequest } : {}),
-  });
+  return {
+    tenantId: row.tenantId,
+    agentId: row.agentId,
+    type,
+    idempotencyKey,
+    data: {
+      txId: row.id,
+      wallet_id: row.agentId,
+      transaction_id: row.id,
+      ...(row.txHash ? { txHash: row.txHash, transaction_hash: row.txHash } : {}),
+      chainId: row.chainId,
+      caip2,
+      ...(payload.status ? { status: payload.status } : {}),
+      ...(payload.error ? { error: payload.error } : {}),
+      ...(payload.blockNumber !== undefined ? { blockNumber: payload.blockNumber } : {}),
+      ...(payload.confirmations !== undefined ? { confirmations: payload.confirmations } : {}),
+      ...(actionReferenceId(row.actionPayload)
+        ? { reference_id: actionReferenceId(row.actionPayload) }
+        : {}),
+      ...(payload.transactionRequest ? { transaction_request: payload.transactionRequest } : {}),
+      ...(payload.extra ?? {}),
+    },
+  };
 }
 
-async function writeSystemLifecycleAudit(
+function systemLifecycleAudit(
   row: PollableTransaction,
-  type: TransactionLifecycleEventType,
+  action: string,
   metadata: Record<string, unknown>,
-): Promise<void> {
-  await writeAuditEvent({
+) {
+  return {
     tenantId: row.tenantId,
-    actorType: "system",
+    actorType: "system" as const,
     actorId: "transaction-receipt-poller",
-    action: type,
+    action,
     resourceType: "transaction",
     resourceId: row.id,
     metadata,
-  });
+  };
+}
+
+/**
+ * Emit notifications for a transition that has already committed. A failed
+ * send never undoes the committed transition and never fails the batch.
+ */
+async function dispatchCommitted(
+  options: ResolvedTransactionReceiptPollerOptions,
+  notifications: LifecycleNotification[],
+): Promise<void> {
+  for (const notification of notifications) {
+    try {
+      await options.dispatch(notification);
+    } catch (error) {
+      console.warn(
+        `[tx-poller] Lifecycle notification failed for ${notification.data.transaction_id}`,
+        redactedThrownDiagnostics(error),
+      );
+    }
+  }
 }
 
 /**
@@ -253,8 +333,9 @@ const liveReservationHeld = sql`coalesce(${transactions.actionPayload}->'protect
  * a concurrently updated row before writing it), so the settled bit and the
  * audit derive from the fresh value, not the pre-RPC snapshot.
  *
- * Lock order: the linked transaction row is the only row this unit locks; the
- * audit chain lock is deferred so it follows the row, never precedes it.
+ * Lock order: the linked transaction row is the only row its unit locks; the
+ * audit chain lock is deferred so it follows the row, never precedes it, and
+ * both are released when that unit commits (see runRowUnit).
  */
 async function transitionPolledRow(
   tx: typeof db,
@@ -286,46 +367,193 @@ async function transitionPolledRow(
   return plain ? { transitioned: plain, reservationSettled: false } : null;
 }
 
-/** Audited unit whose chain lock is deferred until after the row update. */
-function withPolledRowAuditedTransaction<T>(
-  tenantId: string,
-  fn: (tx: unknown, appendRequiredAudit: AppendRequiredAudit) => Promise<T>,
+const POLLER_SELECTION = {
+  id: transactions.id,
+  executionRef: transactions.executionRef,
+  agentId: transactions.agentId,
+  tenantId: agents.tenantId,
+  status: transactions.status,
+  toAddress: transactions.toAddress,
+  value: transactions.value,
+  data: transactions.data,
+  chainId: transactions.chainId,
+  txHash: transactions.txHash,
+  actionType: transactions.actionType,
+  actionPayload: transactions.actionPayload,
+  signedArtifactEvidence: transactions.signedArtifactEvidence,
+  signedArtifactEvidenceDigest: transactions.signedArtifactEvidenceDigest,
+  executionPayloadDigest: transactions.executionPayloadDigest,
+  executionPolicyRevisionHash: transactions.executionPolicyRevisionHash,
+  executionBackend: transactions.executionBackend,
+  executionBackendIdentityDigest: transactions.executionBackendIdentityDigest,
+  policyResults: transactions.policyResults,
+  createdAt: transactions.createdAt,
+  signedAt: transactions.signedAt,
+  confirmedAt: transactions.confirmedAt,
+  receiptPolledAt: transactions.receiptPolledAt,
+};
+
+/**
+ * One short audited unit for one row: the guarded row write first (class 8),
+ * then the audit chain (class 10), both released at commit. No unit ever holds
+ * one row while waiting on another, so concurrent pollers cannot deadlock
+ * whatever order they visit rows in. Notifications are returned, not sent:
+ * the caller emits them only after this unit commits.
+ */
+function runRowUnit<T>(
+  options: ResolvedTransactionReceiptPollerOptions,
+  row: PollableTransaction,
+  fn: (tx: typeof db, appendRequiredAudit: AppendRequiredAudit) => Promise<T>,
 ): Promise<T> {
-  return withTenantAuditedTransactionOnDb(getDb(), tenantId, fn, undefined, true);
+  return options.unit(() =>
+    withOrderedAuditedTransaction(row.tenantId, async (rawTx, appendRequiredAudit) => {
+      const tx = rawTx as typeof db;
+      noteRowLock(tx, LockClass.linkedTransaction, `transaction:${row.id}`);
+      const result = await fn(tx, appendRequiredAudit);
+      await receiptPollerSeamForTests?.("transition-audited", {
+        tenantId: options.tenantId,
+        rowId: row.id,
+        options: options.source,
+      });
+      return result;
+    }),
+  );
 }
 
-async function markStillPending(row: PollableTransaction, now: Date): Promise<void> {
-  const [updated] = await db
-    .update(transactions)
-    .set({
-      actionPayload: mergeLivePollingMetadata({
-        lastCheckedAt: now.toISOString(),
-        lastStillPendingAt: now.toISOString(),
-      }),
-    })
-    .where(
-      and(
-        eq(transactions.id, row.id),
-        eq(transactions.agentId, row.agentId),
-        eq(transactions.status, "broadcast"),
-      ),
-    )
-    .returning();
-  if (!updated) return;
+function pollingRecord(payload: unknown): Record<string, unknown> {
+  if (!payload || typeof payload !== "object") return {};
+  const polling = (payload as Record<string, unknown>).lifecyclePolling;
+  return polling && typeof polling === "object" && !Array.isArray(polling)
+    ? (polling as Record<string, unknown>)
+    : {};
+}
 
-  await writeSystemLifecycleAudit(row, "transaction.still_pending", {
-    txHash: row.txHash,
-    status: "broadcast",
-    chainId: row.chainId,
-  });
-  dispatchTransactionLifecycleWebhook(
-    { ...row, actionPayload: updated.actionPayload },
-    "transaction.still_pending",
-    {
-      status: "broadcast",
-      transactionRequest: transactionRequestPayload(row),
-    },
+function exactRowGuard(row: PollableTransaction) {
+  return and(
+    eq(transactions.id, row.id),
+    eq(transactions.agentId, row.agentId),
+    eq(transactions.status, row.status),
+    sql`${transactions.txHash} = ${row.txHash}`,
   );
+}
+
+async function markStillPending(
+  row: PollableTransaction,
+  now: Date,
+  options: ResolvedTransactionReceiptPollerOptions,
+): Promise<boolean> {
+  const notification = await runRowUnit(options, row, async (tx, appendRequiredAudit) => {
+    const [updated] = await tx
+      .update(transactions)
+      .set({
+        actionPayload: mergeLivePollingMetadata({
+          lastCheckedAt: now.toISOString(),
+          lastStillPendingAt: now.toISOString(),
+        }),
+      })
+      .where(
+        and(
+          eq(transactions.id, row.id),
+          eq(transactions.agentId, row.agentId),
+          eq(transactions.status, "broadcast"),
+        ),
+      )
+      .returning();
+    if (!updated) return null;
+    await appendRequiredAudit(
+      systemLifecycleAudit(row, "transaction.still_pending", {
+        txHash: row.txHash,
+        status: "broadcast",
+        chainId: row.chainId,
+      }),
+    );
+    return lifecycleNotification(
+      { ...row, actionPayload: updated.actionPayload },
+      "transaction.still_pending",
+      `tx-poller:${row.id}:still_pending:${now.toISOString()}`,
+      { status: "broadcast", transactionRequest: transactionRequestPayload(row) },
+    );
+  });
+  if (!notification) return false;
+  await dispatchCommitted(options, [notification]);
+  return true;
+}
+
+/**
+ * Record a receipt whose status proves nothing, and escalate to operators once
+ * it persists past a count or age threshold, at most once per window. Never
+ * changes status, settles, releases or fails the row.
+ */
+async function noteUnclassifiedReceipt(
+  row: PollableTransaction,
+  now: Date,
+  options: ResolvedTransactionReceiptPollerOptions,
+): Promise<void> {
+  const notification = await runRowUnit(options, row, async (tx, appendRequiredAudit) => {
+    const [live] = await tx
+      .select({ actionPayload: transactions.actionPayload })
+      .from(transactions)
+      .where(exactRowGuard(row))
+      .for("update");
+    if (!live) return null;
+    const polling = pollingRecord(live.actionPayload);
+    const previousCount =
+      typeof polling.malformedReceiptCount === "number" &&
+      Number.isSafeInteger(polling.malformedReceiptCount) &&
+      polling.malformedReceiptCount > 0
+        ? polling.malformedReceiptCount
+        : 0;
+    const count = previousCount + 1;
+    const parsedFirst =
+      typeof polling.malformedReceiptFirstSeenAt === "string"
+        ? Date.parse(polling.malformedReceiptFirstSeenAt)
+        : Number.NaN;
+    const firstSeen = Number.isFinite(parsedFirst) ? new Date(parsedFirst) : now;
+    const parsedLast =
+      typeof polling.malformedReceiptEscalatedAt === "string"
+        ? Date.parse(polling.malformedReceiptEscalatedAt)
+        : Number.NaN;
+    const persistent =
+      count >= options.malformedEscalateAfterCount ||
+      now.getTime() - firstSeen.getTime() >= options.malformedEscalateAfterMs;
+    const windowOpen =
+      !Number.isFinite(parsedLast) ||
+      now.getTime() - parsedLast >= options.malformedEscalationIntervalMs;
+    const escalate = persistent && windowOpen;
+    await tx
+      .update(transactions)
+      .set({
+        actionPayload: mergeLivePollingMetadata({
+          lastCheckedAt: now.toISOString(),
+          malformedReceiptCount: count,
+          malformedReceiptFirstSeenAt: firstSeen.toISOString(),
+          malformedReceiptLastSeenAt: now.toISOString(),
+          ...(escalate ? { malformedReceiptEscalatedAt: now.toISOString() } : {}),
+        }),
+      })
+      .where(exactRowGuard(row));
+    if (!escalate) return null;
+    const evidence = {
+      reason: "unclassified_receipt",
+      malformed_receipt_count: count,
+      malformed_receipt_first_seen_at: firstSeen.toISOString(),
+    };
+    await appendRequiredAudit(
+      systemLifecycleAudit(row, "transaction.still_pending", {
+        txHash: row.txHash,
+        status: row.status,
+        chainId: row.chainId,
+        ...evidence,
+      }),
+    );
+    return lifecycleNotification(
+      row,
+      "transaction.still_pending",
+      `tx-poller:${row.id}:unclassified_receipt:${now.toISOString()}`,
+      { status: row.status, transactionRequest: transactionRequestPayload(row), extra: evidence },
+    );
+  });
+  if (notification) await dispatchCommitted(options, [notification]);
 }
 
 async function finalizeReceipt(
@@ -333,7 +561,8 @@ async function finalizeReceipt(
   receipt: TransactionReceipt,
   eventType: "transaction.confirmed" | "transaction.execution_reverted",
   confirmations: number,
-): Promise<void> {
+  options: ResolvedTransactionReceiptPollerOptions,
+): Promise<boolean> {
   const now = new Date();
   const nextStatus = eventType === "transaction.confirmed" ? "confirmed" : "failed";
   const blockNumber = receipt.blockNumber.toString();
@@ -349,66 +578,53 @@ async function finalizeReceipt(
     gasUsed: receipt.gasUsed?.toString(),
   };
 
-  const updated = await withPolledRowAuditedTransaction(
-    row.tenantId,
-    async (rawTx, appendRequiredAudit) => {
-      const result = await transitionPolledRow(
-        rawTx as typeof db,
-        row,
-        {
-          status: nextStatus,
-          confirmedAt: eventType === "transaction.confirmed" ? now : row.confirmedAt,
-        },
-        polling,
-      );
-      if (!result) return null;
-      const { transitioned, reservationSettled } = result;
+  const updated = await runRowUnit(options, row, async (tx, appendRequiredAudit) => {
+    const result = await transitionPolledRow(
+      tx,
+      row,
+      {
+        status: nextStatus,
+        confirmedAt: eventType === "transaction.confirmed" ? now : row.confirmedAt,
+      },
+      polling,
+    );
+    if (!result) return null;
+    const { transitioned, reservationSettled } = result;
 
-      if (row.status === "outcome_unknown") {
-        await appendRequiredAudit({
-          tenantId: row.tenantId,
-          actorType: "system",
-          actorId: "transaction-receipt-poller",
-          action: "transaction.broadcast.reconciled",
-          resourceType: "transaction",
-          resourceId: row.id,
-          metadata: {
-            txHash: row.txHash,
-            previousStatus: "outcome_unknown",
-            chainId: row.chainId,
-            evidence: "transaction_receipt",
-            ...(reservationSettled ? { protectedSpendReservation: "settled" } : {}),
-          },
-        });
-      }
-      await appendRequiredAudit({
-        tenantId: row.tenantId,
-        actorType: "system",
-        actorId: "transaction-receipt-poller",
-        action: eventType,
-        resourceType: "transaction",
-        resourceId: row.id,
-        metadata: {
+    if (row.status === "outcome_unknown") {
+      await appendRequiredAudit(
+        systemLifecycleAudit(row, "transaction.broadcast.reconciled", {
           txHash: row.txHash,
-          status: nextStatus,
+          previousStatus: "outcome_unknown",
           chainId: row.chainId,
-          blockNumber,
-          confirmations,
-          previousStatus: row.status,
+          evidence: "transaction_receipt",
           ...(reservationSettled ? { protectedSpendReservation: "settled" } : {}),
-        },
-      });
-      return transitioned;
-    },
-  );
-  if (!updated) return;
-
-  dispatchTransactionLifecycleWebhook({ ...row, actionPayload: updated.actionPayload }, eventType, {
-    status: nextStatus,
-    blockNumber,
-    confirmations,
+        }),
+      );
+    }
+    await appendRequiredAudit(
+      systemLifecycleAudit(row, eventType, {
+        txHash: row.txHash,
+        status: nextStatus,
+        chainId: row.chainId,
+        blockNumber,
+        confirmations,
+        previousStatus: row.status,
+        ...(reservationSettled ? { protectedSpendReservation: "settled" } : {}),
+      }),
+    );
+    return transitioned;
   });
+  if (!updated) return false;
 
+  const key = `tx-poller:${row.id}:${row.status}:${nextStatus}`;
+  const notifications = [
+    lifecycleNotification({ ...row, actionPayload: updated.actionPayload }, eventType, key, {
+      status: nextStatus,
+      blockNumber,
+      confirmations,
+    }),
+  ];
   const userOperationPayload = userOperationEventPayload(row.agentId, updated, {
     txHash: row.txHash,
     status: eventType === "transaction.confirmed" ? "completed" : "failed",
@@ -418,13 +634,19 @@ async function finalizeReceipt(
     confirmations,
   });
   if (userOperationPayload) {
-    dispatchWebhook(
-      row.tenantId,
-      row.agentId,
-      eventType === "transaction.confirmed" ? "user_operation.completed" : "user_operation.failed",
-      userOperationPayload,
-    );
+    notifications.push({
+      tenantId: row.tenantId,
+      agentId: row.agentId,
+      type:
+        eventType === "transaction.confirmed"
+          ? "user_operation.completed"
+          : "user_operation.failed",
+      data: userOperationPayload,
+      idempotencyKey: key,
+    });
   }
+  await dispatchCommitted(options, notifications);
+  return true;
 }
 
 /**
@@ -435,6 +657,7 @@ async function finalizeReceipt(
 async function reconcileOutcomeUnknownAsBroadcast(
   row: PollableTransaction,
   receipt: TransactionReceipt,
+  options: ResolvedTransactionReceiptPollerOptions,
 ): Promise<PollableTransaction | null> {
   const now = new Date();
   if (row.status !== "outcome_unknown") return null;
@@ -447,62 +670,40 @@ async function reconcileOutcomeUnknownAsBroadcast(
     blockNumber: receipt.blockNumber.toString(),
     reconciledAt: now.toISOString(),
   };
-  const updated = await withPolledRowAuditedTransaction(
-    row.tenantId,
-    async (rawTx, appendRequiredAudit) => {
-      const result = await transitionPolledRow(
-        rawTx as typeof db,
-        row,
-        { status: "broadcast" },
-        polling,
-      );
-      if (!result) return null;
-      const { transitioned, reservationSettled } = result;
-      await appendRequiredAudit({
-        tenantId: row.tenantId,
-        actorType: "system",
-        actorId: "transaction-receipt-poller",
-        action: "transaction.broadcast.reconciled",
-        resourceType: "transaction",
-        resourceId: row.id,
-        metadata: {
-          txHash: row.txHash,
-          previousStatus: "outcome_unknown",
-          status: "broadcast",
-          chainId: row.chainId,
-          evidence: "transaction_receipt",
-          ...(reservationSettled ? { protectedSpendReservation: "settled" } : {}),
-        },
-      });
-      return { ...transitioned, tenantId: row.tenantId } as PollableTransaction;
-    },
-  );
-  if (!updated) return null;
-  dispatchTransactionLifecycleWebhook(updated, "transaction.broadcasted", {
-    status: "broadcast",
-    transactionRequest: transactionRequestPayload(updated),
+  const updated = await runRowUnit(options, row, async (tx, appendRequiredAudit) => {
+    const result = await transitionPolledRow(tx, row, { status: "broadcast" }, polling);
+    if (!result) return null;
+    const { transitioned, reservationSettled } = result;
+    await appendRequiredAudit(
+      systemLifecycleAudit(row, "transaction.broadcast.reconciled", {
+        txHash: row.txHash,
+        previousStatus: "outcome_unknown",
+        status: "broadcast",
+        chainId: row.chainId,
+        evidence: "transaction_receipt",
+        ...(reservationSettled ? { protectedSpendReservation: "settled" } : {}),
+      }),
+    );
+    return { ...transitioned, tenantId: row.tenantId } as PollableTransaction;
   });
+  if (!updated) return null;
+  await dispatchCommitted(options, [
+    lifecycleNotification(
+      updated,
+      "transaction.broadcasted",
+      `tx-poller:${row.id}:outcome_unknown:broadcast`,
+      { status: "broadcast", transactionRequest: transactionRequestPayload(updated) },
+    ),
+  ]);
   return updated;
 }
 
+/** Runs with no database unit open: the receipt RPC never holds a lock. */
 async function pollOneTransaction(
   row: PollableTransaction,
   options: ResolvedTransactionReceiptPollerOptions,
 ): Promise<"confirmed" | "reverted" | "pending" | "skipped"> {
   const now = new Date();
-  // Advance a durable fairness cursor before validation or I/O. A malformed
-  // hash, unsupported chain, or permanently absent receipt must not monopolize
-  // the oldest fixed-size batch across scheduler ticks.
-  await db
-    .update(transactions)
-    .set({ receiptPolledAt: now })
-    .where(
-      and(
-        eq(transactions.id, row.id),
-        eq(transactions.agentId, row.agentId),
-        eq(transactions.status, row.status),
-      ),
-    );
   if (!isHexHash(row.txHash)) return "skipped";
   const rpcUrl = resolveEvmReceiptRpcUrl(row.chainId);
   if (!rpcUrl) return "skipped";
@@ -528,23 +729,27 @@ async function pollOneTransaction(
     if (
       shouldEmitStillPending(row, now, options.stillPendingAfterMs, options.stillPendingIntervalMs)
     ) {
-      await markStillPending(row, now);
-      return "pending";
+      return (await markStillPending(row, now, options)) ? "pending" : "skipped";
     }
     return "skipped";
   }
 
   // Bind the provider-controlled response back to the exact deterministic
   // hash requested. A malicious RPC must not reconcile using another receipt.
-  if (receipt.transactionHash.toLowerCase() !== row.txHash.toLowerCase()) {
+  if (
+    typeof receipt.transactionHash !== "string" ||
+    receipt.transactionHash.toLowerCase() !== row.txHash.toLowerCase()
+  ) {
     console.warn(`[tx-poller] Receipt hash mismatch for ${row.id}; refusing reconciliation`);
     return "skipped";
   }
   // A missing or unrecognized status is not a proven revert, and a protected
   // hold must never be cleared on it. Refuse before both the finalize and the
-  // under-confirmed reconcile paths: no transition, no settlement, no audit.
+  // under-confirmed reconcile paths: no transition, no settlement. Persistent
+  // refusals escalate to operators; they never release or fail the row.
   if (!isClassifiedReceipt(receipt)) {
     console.warn(`[tx-poller] Unclassified receipt for ${row.id}; keeping it unreconciled`);
+    await noteUnclassifiedReceipt(row, now, options);
     return "skipped";
   }
 
@@ -567,16 +772,147 @@ async function pollOneTransaction(
   );
   if (!eventType) {
     if (row.status === "outcome_unknown") {
-      const reconciled = await reconcileOutcomeUnknownAsBroadcast(row, receipt);
+      const reconciled = await reconcileOutcomeUnknownAsBroadcast(row, receipt, options);
       return reconciled ? "pending" : "skipped";
     }
     return "skipped";
   }
 
-  await finalizeReceipt(row, receipt, eventType, confirmations);
+  if (!(await finalizeReceipt(row, receipt, eventType, confirmations, options))) return "skipped";
   return eventType === "transaction.confirmed" ? "confirmed" : "reverted";
 }
 
+/**
+ * Select one fair batch and advance its cursor in ONE short unit. Rows another
+ * unit holds are skipped, so selection never waits on a row lock; `id` breaks
+ * cursor and creation ties so the order is total.
+ */
+async function selectReceiptBatch(
+  options: ResolvedTransactionReceiptPollerOptions,
+  now: Date,
+): Promise<PollableTransaction[]> {
+  return options.unit(() =>
+    db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as typeof db;
+      const rows = await tx
+        .select(POLLER_SELECTION)
+        .from(transactions)
+        .innerJoin(agents, eq(transactions.agentId, agents.id))
+        .where(
+          and(
+            inArray(transactions.status, ["broadcast", "outcome_unknown"]),
+            isNotNull(transactions.txHash),
+          ),
+        )
+        .orderBy(
+          sql`${transactions.receiptPolledAt} ASC NULLS FIRST`,
+          asc(transactions.createdAt),
+          asc(transactions.id),
+        )
+        .limit(options.batchSize)
+        .for("update", { of: transactions, skipLocked: true });
+      if (rows.length === 0) return rows;
+      // SKIP LOCKED: this unit takes only free rows and never waits on one.
+      noteRowLock(tx, LockClass.linkedTransaction);
+      // Advance the durable fairness cursor before validation or I/O. A
+      // malformed hash, unsupported chain, or permanently absent receipt must
+      // not monopolize the oldest fixed-size batch across scheduler ticks.
+      await tx
+        .update(transactions)
+        .set({ receiptPolledAt: now })
+        .where(
+          inArray(
+            transactions.id,
+            rows.map((row) => row.id),
+          ),
+        );
+      return rows;
+    }),
+  );
+}
+
+function resolvePollerOptions(
+  options: TransactionReceiptPollerOptions,
+  tenantId: string | null,
+  unit: ReceiptPollUnit,
+): ResolvedTransactionReceiptPollerOptions {
+  return {
+    batchSize: options.batchSize ?? DEFAULT_RECEIPT_POLL_BATCH_SIZE,
+    // Left undefined when unset so pollOneTransaction applies the per-chain
+    // default (SEC-152); an explicit value applies to every chain.
+    minConfirmations: options.minConfirmations,
+    stillPendingAfterMs: options.stillPendingAfterMs ?? DEFAULT_STILL_PENDING_AFTER_MS,
+    stillPendingIntervalMs: options.stillPendingIntervalMs ?? DEFAULT_STILL_PENDING_INTERVAL_MS,
+    malformedEscalateAfterCount:
+      options.malformedEscalateAfterCount ?? MALFORMED_RECEIPT_ESCALATE_AFTER_COUNT,
+    malformedEscalateAfterMs:
+      options.malformedEscalateAfterMs ?? MALFORMED_RECEIPT_ESCALATE_AFTER_MS,
+    malformedEscalationIntervalMs:
+      options.malformedEscalationIntervalMs ?? MALFORMED_RECEIPT_ESCALATION_INTERVAL_MS,
+    clientFactory:
+      options.clientFactory ??
+      ((rpcUrl) => createPublicClient({ transport: http(rpcUrl) }) as TransactionReceiptClient),
+    // Persist the deliveries in their own short tenant unit after the
+    // transition committed; the durable webhook worker performs the send, so
+    // no network I/O ever runs inside a database transaction.
+    dispatch:
+      options.dispatch ??
+      ((notification) =>
+        unit(() =>
+          db.transaction((tx) =>
+            enqueueWebhookDurablyWithinTx(
+              tx as unknown as typeof db,
+              notification.tenantId,
+              notification.agentId,
+              notification.type,
+              notification.data,
+              notification.idempotencyKey,
+            ),
+          ),
+        )),
+    source: options,
+    tenantId,
+    unit,
+  };
+}
+
+async function pollReceiptBatch(options: ResolvedTransactionReceiptPollerOptions): Promise<{
+  checked: number;
+  confirmed: number;
+  reverted: number;
+  pending: number;
+  skipped: number;
+}> {
+  const rows = await selectReceiptBatch(options, new Date());
+  await receiptPollerSeamForTests?.("selected", {
+    tenantId: options.tenantId,
+    options: options.source,
+  });
+  const summary = { checked: rows.length, confirmed: 0, reverted: 0, pending: 0, skipped: 0 };
+  for (const row of rows) {
+    // Each row commits or rolls back alone. A failed unit leaves that row
+    // pollable (its cursor already advanced) and never undoes another row.
+    let result: Awaited<ReturnType<typeof pollOneTransaction>>;
+    try {
+      result = await pollOneTransaction(row, options);
+    } catch (error) {
+      console.warn(
+        `[tx-poller] Receipt unit failed for ${row.id}; left pollable`,
+        redactedThrownDiagnostics(error),
+      );
+      result = "skipped";
+    }
+    summary[result] += 1;
+  }
+  return summary;
+}
+
+/**
+ * Poll one batch on the current database binding. Each unit (selection, each
+ * row transition) is its own transaction with its own lock-order scope. Must
+ * not run inside a tenant transaction: that would hold every row and the
+ * audit chain across the whole batch.
+ */
 export async function pollBroadcastTransactionReceipts(
   options: TransactionReceiptPollerOptions = {},
 ): Promise<{
@@ -586,78 +922,38 @@ export async function pollBroadcastTransactionReceipts(
   pending: number;
   skipped: number;
 }> {
-  const resolvedOptions: ResolvedTransactionReceiptPollerOptions = {
-    batchSize: options.batchSize ?? DEFAULT_RECEIPT_POLL_BATCH_SIZE,
-    // Left undefined when unset so pollOneTransaction applies the per-chain
-    // default (SEC-152); an explicit value applies to every chain.
-    minConfirmations: options.minConfirmations,
-    stillPendingAfterMs: options.stillPendingAfterMs ?? DEFAULT_STILL_PENDING_AFTER_MS,
-    stillPendingIntervalMs: options.stillPendingIntervalMs ?? DEFAULT_STILL_PENDING_INTERVAL_MS,
-    clientFactory:
-      options.clientFactory ??
-      ((rpcUrl) => createPublicClient({ transport: http(rpcUrl) }) as TransactionReceiptClient),
-  };
-  const rows = await db
-    .select({
-      id: transactions.id,
-      executionRef: transactions.executionRef,
-      agentId: transactions.agentId,
-      tenantId: agents.tenantId,
-      status: transactions.status,
-      toAddress: transactions.toAddress,
-      value: transactions.value,
-      data: transactions.data,
-      chainId: transactions.chainId,
-      txHash: transactions.txHash,
-      actionType: transactions.actionType,
-      actionPayload: transactions.actionPayload,
-      signedArtifactEvidence: transactions.signedArtifactEvidence,
-      signedArtifactEvidenceDigest: transactions.signedArtifactEvidenceDigest,
-      executionPayloadDigest: transactions.executionPayloadDigest,
-      executionPolicyRevisionHash: transactions.executionPolicyRevisionHash,
-      executionBackend: transactions.executionBackend,
-      executionBackendIdentityDigest: transactions.executionBackendIdentityDigest,
-      policyResults: transactions.policyResults,
-      createdAt: transactions.createdAt,
-      signedAt: transactions.signedAt,
-      confirmedAt: transactions.confirmedAt,
-      receiptPolledAt: transactions.receiptPolledAt,
-    })
-    .from(transactions)
-    .innerJoin(agents, eq(transactions.agentId, agents.id))
-    .where(
-      and(
-        inArray(transactions.status, ["broadcast", "outcome_unknown"]),
-        isNotNull(transactions.txHash),
-      ),
-    )
-    .orderBy(sql`${transactions.receiptPolledAt} ASC NULLS FIRST`, asc(transactions.createdAt))
-    .limit(resolvedOptions.batchSize);
-
-  const summary = { checked: rows.length, confirmed: 0, reverted: 0, pending: 0, skipped: 0 };
-  for (const row of rows) {
-    const result = await pollOneTransaction(row, resolvedOptions);
-    summary[result] += 1;
+  if (hasTenantTransactionDatabase()) {
+    throw new Error("Receipt polling must run outside a tenant transaction");
   }
-  return summary;
+  return pollReceiptBatch(resolvePollerOptions(options, null, (fn) => runInLockOrderScope(fn)));
+}
+
+/** One tenant's batch: every unit is a separate short internal-job tenant
+ * transaction, so RLS binds each unit and no lock outlives its unit. */
+export function pollTenantTransactionReceipts(
+  tenantId: string,
+  options: TransactionReceiptPollerOptions = {},
+) {
+  return pollReceiptBatch(
+    resolvePollerOptions(options, tenantId, (fn) =>
+      runInternalJobForTenant(tenantId, RECEIPT_POLL_JOB, fn),
+    ),
+  );
 }
 
 export async function pollBroadcastTransactionReceiptsForAllTenants(
   options: TransactionReceiptPollerOptions = {},
 ) {
-  const tenantResults = await runInternalJobForEachTenant("transaction-receipt-poll", () =>
-    pollBroadcastTransactionReceipts(options),
-  );
-  return tenantResults.reduce(
-    (total, { value }) => ({
-      checked: total.checked + value.checked,
-      confirmed: total.confirmed + value.confirmed,
-      reverted: total.reverted + value.reverted,
-      pending: total.pending + value.pending,
-      skipped: total.skipped + value.skipped,
-    }),
-    { checked: 0, confirmed: 0, reverted: 0, pending: 0, skipped: 0 },
-  );
+  const total = { checked: 0, confirmed: 0, reverted: 0, pending: 0, skipped: 0 };
+  for (const tenantId of await internalJobTenantIds()) {
+    const value = await pollTenantTransactionReceipts(tenantId, options);
+    total.checked += value.checked;
+    total.confirmed += value.confirmed;
+    total.reverted += value.reverted;
+    total.pending += value.pending;
+    total.skipped += value.skipped;
+  }
+  return total;
 }
 
 export function startTransactionReceiptPollingScheduler(): () => void {

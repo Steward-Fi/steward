@@ -9,7 +9,7 @@ import {
   transactions,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { TransactionReceipt } from "viem";
 import type { TransactionReceiptClient } from "../services/transaction-receipt-poller";
 import {
@@ -24,7 +24,10 @@ import {
 const TENANT_ID = "receipt-reconcile-tenant";
 const AGENT_ID = "receipt-reconcile-agent";
 const HASH = `0x${"ab".repeat(32)}` as const;
-let pollBroadcastTransactionReceipts: typeof import("../services/transaction-receipt-poller")["pollBroadcastTransactionReceipts"];
+type PollerModule = typeof import("../services/transaction-receipt-poller");
+let pollBroadcastTransactionReceipts: PollerModule["pollBroadcastTransactionReceipts"];
+let pollTenantTransactionReceipts: PollerModule["pollTenantTransactionReceipts"];
+let setReceiptPollerSeam: PollerModule["__setReceiptPollerSeamForTests"];
 let getTransactionStats: typeof import("../services/context")["getTransactionStats"];
 let classifyReceiptLifecycle: typeof import("../services/transaction-receipt-poller")["classifyReceiptLifecycle"];
 let completeNonSolanaAccountingEffects: typeof import("../services/vault-accounting-effects")["completeNonSolanaAccountingEffects"];
@@ -170,7 +173,11 @@ describe("outcome_unknown receipt reconciliation", () => {
     process.env.STEWARD_AUDIT_HMAC_KEY = "d".repeat(64);
     const { db, client } = await createPGLiteDb("memory://");
     setPGLiteOverride(db, async () => client.close());
-    ({ pollBroadcastTransactionReceipts } = await import("../services/transaction-receipt-poller"));
+    ({
+      pollBroadcastTransactionReceipts,
+      pollTenantTransactionReceipts,
+      __setReceiptPollerSeamForTests: setReceiptPollerSeam,
+    } = await import("../services/transaction-receipt-poller"));
     ({ getTransactionStats } = await import("../services/context"));
     ({ classifyReceiptLifecycle } = await import("../services/transaction-receipt-poller"));
     ({
@@ -202,6 +209,7 @@ describe("outcome_unknown receipt reconciliation", () => {
   });
 
   afterEach(async () => {
+    setReceiptPollerSeam(null);
     await clearAgentAccounting(AGENT_ID);
     await getDb().delete(approvalQueue).where(eq(approvalQueue.agentId, AGENT_ID));
     await getDb().delete(auditEvents).where(eq(auditEvents.tenantId, TENANT_ID));
@@ -621,6 +629,220 @@ describe("outcome_unknown receipt reconciliation", () => {
           txCount: 0,
           spendUnits: 0,
         });
+    });
+  });
+
+  describe("scheduled batch: one short unit per row", () => {
+    const TIED = new Date("2026-03-01T00:00:00Z");
+    const hashA = `0x${"a1".repeat(32)}` as const;
+    const hashB = `0x${"b2".repeat(32)}` as const;
+    async function seedBroadcast(id: string, txHash: `0x${string}`) {
+      await getDb()
+        .insert(transactions)
+        .values({
+          id,
+          agentId: AGENT_ID,
+          status: "broadcast",
+          toAddress: "0x0000000000000000000000000000000000000002",
+          value: "1",
+          chainId: 8453,
+          txHash,
+          actionType: "transaction",
+          actionPayload: { type: "transaction", broadcast: true },
+          createdAt: TIED,
+        });
+    }
+    function matchingClient(): TransactionReceiptClient {
+      return {
+        async getTransactionReceipt({ hash }) {
+          return { ...receipt(), transactionHash: hash };
+        },
+        async getBlockNumber() {
+          return 100n;
+        },
+      };
+    }
+
+    it("a failed row unit rolls back alone: the committed row keeps its transition, audit and webhook", async () => {
+      await seedBroadcast("batch-row-a", hashA);
+      await seedBroadcast("batch-row-b", hashB);
+      const dispatched: string[] = [];
+      setReceiptPollerSeam(async (phase, detail) => {
+        if (phase === "transition-audited" && detail.rowId === "batch-row-b") {
+          throw new Error("injected row unit failure");
+        }
+      });
+      const summary = await pollTenantTransactionReceipts(TENANT_ID, {
+        clientFactory: matchingClient,
+        dispatch: async (notification) => {
+          dispatched.push(`${notification.data.transaction_id}:${notification.type}`);
+        },
+      });
+      expect(summary).toEqual({ checked: 2, confirmed: 1, reverted: 0, pending: 0, skipped: 1 });
+      expect(await reservationState("batch-row-a")).toMatchObject({ status: "confirmed" });
+      expect(await reservationState("batch-row-b")).toMatchObject({ status: "broadcast" });
+      expect(await auditCount("batch-row-a")).toBe(1);
+      expect(await auditCount("batch-row-b")).toBe(0);
+      expect(dispatched).toEqual(["batch-row-a:transaction.confirmed"]);
+
+      // The rolled-back row stays pollable and commits on the next batch.
+      setReceiptPollerSeam(null);
+      const retry = await pollTenantTransactionReceipts(TENANT_ID, {
+        clientFactory: matchingClient,
+        dispatch: async (notification) => {
+          dispatched.push(`${notification.data.transaction_id}:${notification.type}`);
+        },
+      });
+      expect(retry).toMatchObject({ checked: 1, confirmed: 1 });
+      expect(await reservationState("batch-row-b")).toMatchObject({ status: "confirmed" });
+      expect(await auditCount("batch-row-b")).toBe(1);
+      expect(dispatched).toEqual([
+        "batch-row-a:transaction.confirmed",
+        "batch-row-b:transaction.confirmed",
+      ]);
+    });
+
+    it("dispatches nothing when the transition does not commit", async () => {
+      await seedBroadcast("batch-row-only", hashA);
+      const dispatched: string[] = [];
+      setReceiptPollerSeam(async (phase) => {
+        if (phase === "transition-audited") throw new Error("injected row unit failure");
+      });
+      await pollTenantTransactionReceipts(TENANT_ID, {
+        clientFactory: matchingClient,
+        dispatch: async (notification) => {
+          dispatched.push(notification.type);
+        },
+      });
+      expect(dispatched).toEqual([]);
+      expect(await reservationState("batch-row-only")).toMatchObject({ status: "broadcast" });
+      expect(await auditCount("batch-row-only")).toBe(0);
+    });
+
+    it("refuses to run the batch inside a caller's tenant transaction", async () => {
+      const { runInternalJobForTenant } = await import("../services/tenant-job");
+      await expect(
+        runInternalJobForTenant(TENANT_ID, "transaction-receipt-poll", () =>
+          pollBroadcastTransactionReceipts({ clientFactory: matchingClient }),
+        ),
+      ).rejects.toThrow("Receipt polling must run outside a tenant transaction");
+    });
+  });
+
+  describe("persistently unclassified receipts escalate without any outcome change", () => {
+    function unclassifiedClient(): TransactionReceiptClient {
+      return {
+        async getTransactionReceipt() {
+          return { ...receipt(), status: "0x0" } as unknown as TransactionReceipt;
+        },
+        async getBlockNumber() {
+          return 100n;
+        },
+      };
+    }
+    async function polling(id: string) {
+      const [row] = await getDb()
+        .select({ payload: transactions.actionPayload })
+        .from(transactions)
+        .where(eq(transactions.id, id));
+      return (row?.payload as { lifecyclePolling?: Record<string, unknown> }).lifecyclePolling;
+    }
+    async function escalations(id: string) {
+      return (
+        await getDb()
+          .select({ action: auditEvents.action, metadata: auditEvents.metadata })
+          .from(auditEvents)
+          .where(eq(auditEvents.resourceId, id))
+      ).filter(
+        (event) =>
+          event.action === "transaction.still_pending" &&
+          (event.metadata as { reason?: string }).reason === "unclassified_receipt",
+      );
+    }
+
+    it("escalates once at the count threshold, then rate-limits per window, never settling", async () => {
+      const id = "unclassified-count";
+      await seedProtectedUnknown(id, { status: "broadcast" });
+      const dispatched: Array<Record<string, unknown>> = [];
+      const poll = (intervalMs = 3_600_000) =>
+        pollBroadcastTransactionReceipts({
+          clientFactory: unclassifiedClient,
+          malformedEscalateAfterCount: 3,
+          malformedEscalateAfterMs: 86_400_000,
+          malformedEscalationIntervalMs: intervalMs,
+          dispatch: async (notification) => {
+            dispatched.push({ type: notification.type, ...notification.data });
+          },
+        });
+      await poll();
+      await poll();
+      expect(await escalations(id)).toHaveLength(0);
+      expect(dispatched).toHaveLength(0);
+      expect(await polling(id)).toMatchObject({ malformedReceiptCount: 2 });
+
+      await poll();
+      expect(await escalations(id)).toHaveLength(1);
+      expect(dispatched).toEqual([
+        expect.objectContaining({
+          type: "transaction.still_pending",
+          transaction_id: id,
+          reason: "unclassified_receipt",
+          malformed_receipt_count: 3,
+        }),
+      ]);
+      // Inside the window: counted, not re-escalated.
+      await poll();
+      expect(await escalations(id)).toHaveLength(1);
+      expect(dispatched).toHaveLength(1);
+      expect(await polling(id)).toMatchObject({ malformedReceiptCount: 4 });
+      // The window elapsed: one more escalation.
+      await poll(1);
+      expect(await escalations(id)).toHaveLength(2);
+      expect(dispatched).toHaveLength(2);
+
+      // No status, reservation, spend or accounting change at any point.
+      expect(await reservationState(id)).toEqual({ status: "broadcast", reservation: "held" });
+      expect(await accountingState(id)).toBe("pending");
+      expect((await getTransactionStats(AGENT_ID, 8453)).spentThisWeek).toBe(1n);
+      const actions = (
+        await getDb()
+          .select({ action: auditEvents.action })
+          .from(auditEvents)
+          .where(eq(auditEvents.resourceId, id))
+      ).map(({ action }) => action);
+      expect(new Set(actions)).toEqual(new Set(["transaction.still_pending"]));
+    });
+
+    it("escalates by age on the first sighting past the threshold and keeps outcome_unknown", async () => {
+      const id = "unclassified-age";
+      await seedProtectedUnknown(id);
+      await getDb()
+        .update(transactions)
+        .set({
+          actionPayload: sql`jsonb_set(${transactions.actionPayload}, '{lifecyclePolling}', ${JSON.stringify(
+            { malformedReceiptCount: 1, malformedReceiptFirstSeenAt: "2026-01-01T00:00:00.000Z" },
+          )}::jsonb, true)`,
+        })
+        .where(eq(transactions.id, id));
+      const dispatched: string[] = [];
+      const summary = await pollBroadcastTransactionReceipts({
+        clientFactory: unclassifiedClient,
+        dispatch: async (notification) => {
+          dispatched.push(notification.type);
+        },
+      });
+      expect(summary).toMatchObject({ checked: 1, skipped: 1, confirmed: 0, reverted: 0 });
+      expect(await escalations(id)).toHaveLength(1);
+      expect(dispatched).toEqual(["transaction.still_pending"]);
+      expect(await polling(id)).toMatchObject({
+        malformedReceiptCount: 2,
+        malformedReceiptFirstSeenAt: "2026-01-01T00:00:00.000Z",
+      });
+      expect(await reservationState(id)).toEqual({
+        status: "outcome_unknown",
+        reservation: "held",
+      });
+      expect((await getTransactionStats(AGENT_ID, 8453)).spentToday).toBe(1n);
     });
   });
 });

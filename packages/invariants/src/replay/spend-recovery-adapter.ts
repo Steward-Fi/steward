@@ -805,11 +805,12 @@ class SpendRecoverySut {
         .set({ status: "confirmed", confirmedAt: new Date() })
         .where(eq(transactions.id, this.txId));
     }
-    // The poller summary reports the receipt even though its CAS lost.
+    // The per-row poller reports a lost status/hash CAS as skipped: the
+    // guarded UPDATE matched no row, so nothing was finalized. racedPoll
+    // requires a deep classified receipt for the predecessor, so no other
+    // skip is reachable here; state parity still checks the row.
     this.lastVerdict =
-      this.lastVerdict === "poll:confirmed" || this.lastVerdict === "poll:reverted"
-        ? "poll_cas_lost"
-        : `racedPoll:${this.lastVerdict}`;
+      this.lastVerdict === "poll:skipped" ? "poll_cas_lost" : `racedPoll:${this.lastVerdict}`;
   }
 
   async operatorBroadcast(): Promise<void> {
