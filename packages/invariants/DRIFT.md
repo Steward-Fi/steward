@@ -773,8 +773,6 @@ Killed against the full corpus: `trading_ignore_revoke`,
 code to mutate (the planned module has no adapter). Its rejection is the
 `contradictoryEvidenceRejectTest` witness plus the planned `inv`.
 
-## Spend recovery model at 5da98315
-
 ## Spend recovery model at b182a534
 
 Specs for #967 / #701 (non-Solana spend recovery), re-derived at develop
