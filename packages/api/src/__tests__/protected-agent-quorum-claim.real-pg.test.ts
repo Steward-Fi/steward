@@ -10,6 +10,7 @@ import {
   expireDueProtectedProposal,
   observeProtectedVoteForTests,
 } from "@stwd/vault/src/protected-claim";
+import { encryptWebhookSecret } from "@stwd/webhooks";
 import { sql } from "drizzle-orm";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {
@@ -287,15 +288,21 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
   // The ACTUAL waiting backend: whichever backend PostgreSQL reports as
   // blocked by `holder`. It must be a different restricted app backend.
   async function waiterBlockedBy(holder: number) {
+    return (await waitBlockedBy(holder)).pid;
+  }
+  // Same, also reporting the lock type the waiter requested, so a proof can
+  // name WHICH lock it waits on (advisory chain, tuple, transaction id).
+  async function waitBlockedBy(holder: number) {
     const until = performance.now() + 6000;
     do {
-      const [row] = await inspector`select l.pid::int as pid, a.usename::text as role
+      const [row] = await inspector`select l.pid::int as pid, a.usename::text as role,
+        l.locktype::text as locktype
         from pg_locks l join pg_stat_activity a on a.pid = l.pid
         where not l.granted and ${holder}::int = any(pg_blocking_pids(l.pid)) limit 1`;
       if (row) {
         expect(row.role).toBe(roles.app);
         expect(Number(row.pid)).not.toBe(holder);
-        return Number(row.pid);
+        return { pid: Number(row.pid), locktype: String(row.locktype) };
       }
       await Bun.sleep(15);
     } while (performance.now() < until);
@@ -1113,6 +1120,7 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
         await secondSelected.hook();
         return [ids[1], ids[0]];
       }
+      if (phase !== "transition-audited") return;
       if (detail.options === first && detail.rowId === ids[0]) await holdFirstOnA.hook();
       if (detail.options === second && detail.rowId === ids[1]) await holdSecondOnB.hook();
     });
@@ -1193,4 +1201,235 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       ),
     ).toEqual({ valid: true, count: 2 });
   }, 40_000);
+
+  // Shared setup for the delivery-intent schedules below: rows a restricted
+  // app-role poller finalizes, with a scripted receipt per hash.
+  function receiptClientFor(statusByHash: Record<string, "success" | "reverted">) {
+    return {
+      async getTransactionReceipt({ hash }: { hash: `0x${string}` }) {
+        return {
+          blockHash: `0x${"01".repeat(32)}`,
+          blockNumber: 100n,
+          status: statusByHash[hash.toLowerCase()] ?? "success",
+          transactionHash: hash,
+          gasUsed: 21_000n,
+          effectiveGasPrice: 1n,
+        } as never;
+      },
+      async getBlockNumber() {
+        return 100n;
+      },
+    };
+  }
+  async function seedReceiptTenant(
+    rows: Array<{ id: string; hash: string; userOperation?: boolean }>,
+    configs: Array<{ url: string; secret: string; events: string[] }>,
+    existing?: { tenantId: string; agentId: string },
+  ) {
+    const tenantId = existing?.tenantId ?? `rp-${crypto.randomUUID()}`;
+    const agentId = existing?.agentId ?? `a-${crypto.randomUUID()}`;
+    const configIds: string[] = [];
+    await inspector.begin(async (tx) => {
+      if (!existing) {
+        await tx`insert into tenants (id,name,api_key_hash) values (${tenantId},'Receipts',${tenantId})`;
+        await tx`insert into agents (id,tenant_id,name,wallet_address) values (${agentId},${tenantId},'Receipts',${target})`;
+      }
+      for (const row of rows) {
+        const payload = row.userOperation
+          ? { type: "user_operation", userOperationHash: `0x${"ab".repeat(32)}`, broadcast: true }
+          : { type: "transaction", broadcast: true };
+        await tx`insert into transactions (id,agent_id,status,to_address,value,chain_id,tx_hash,action_type,action_payload)
+          values (${row.id},${agentId},'broadcast',${target},'1',8453,${row.hash},${row.userOperation ? "user_operation" : "transaction"},${JSON.stringify(payload)}::text::jsonb)`;
+      }
+      for (const config of configs) {
+        const [created] = await tx`insert into webhook_configs (tenant_id,url,secret,events)
+          values (${tenantId},${config.url},${config.secret},${JSON.stringify(config.events)}::text::jsonb) returning id`;
+        configIds.push(String(created?.id));
+      }
+    });
+    return { tenantId, agentId, configIds };
+  }
+  function sqlState(error: unknown): string | undefined {
+    let current = error;
+    for (let depth = 0; depth < 4 && current && typeof current === "object"; depth++) {
+      const candidate = current as { code?: unknown; cause?: unknown };
+      if (typeof candidate.code === "string") return candidate.code;
+      current = candidate.cause;
+    }
+    return undefined;
+  }
+  async function receiptOutcome(tenantId: string, agentId: string) {
+    const rows =
+      await inspector`select id, status from transactions where agent_id=${agentId} order by id`;
+    const audits = await inspector`select resource_id, action from audit_events
+      where tenant_id=${tenantId} and resource_type='transaction' order by resource_id, action`;
+    const deliveries = await inspector`select webhook_config_id::text as config, event_type,
+      payload->'data'->>'transaction_id' as transaction_id, secret like 'stwd_whsec_v1:%' as sealed
+      from webhook_deliveries where tenant_id=${tenantId} order by transaction_id, event_type`;
+    const strip = <T extends object>(list: readonly T[]) => list.map((row) => ({ ...row }));
+    return { rows: strip(rows), audits: strip(audits), deliveries: strip(deliveries) };
+  }
+
+  // Two legacy plaintext configs and two pollers whose events reach them in
+  // opposite orders. A config-row compare-and-set upgrade would hold A while
+  // waiting on B and vice versa (40P01). The poller writes only key shares.
+  test("two pollers over two legacy plaintext configs in opposite event orders never deadlock", async () => {
+    const poller = await import("../services/transaction-receipt-poller");
+    const ids = ["lg-ok", "lg-rev"].map((id) => `${id}-${suffix}`) as [string, string];
+    const hashes = [`0x${"c3".repeat(32)}`, `0x${"d4".repeat(32)}`] as [string, string];
+    const { tenantId, agentId, configIds } = await seedReceiptTenant(
+      ids.map((id, index) => ({ id, hash: hashes[index]!, userOperation: true })),
+      [
+        {
+          url: "https://receiver.example.test/legacy-a",
+          secret: "legacy-plaintext-a",
+          events: ["transaction.confirmed", "user_operation.failed"],
+        },
+        {
+          url: "https://receiver.example.test/legacy-b",
+          secret: "legacy-plaintext-b",
+          events: ["transaction.execution_reverted", "user_operation.completed"],
+        },
+      ],
+    );
+    const client = receiptClientFor({ [hashes[0]]: "success", [hashes[1]]: "reverted" });
+    const ok = { clientFactory: () => client };
+    const rev = { clientFactory: () => client };
+    const okSelected = barrier();
+    const okFirst = barrier();
+    const revFirst = barrier();
+    const rowFailures: Array<string | undefined> = [];
+    poller.__setReceiptPollerSeamForTests(async (phase, detail) => {
+      if (detail.tenantId !== tenantId) return;
+      if (phase === "row-failed") {
+        rowFailures.push(sqlState(detail.error));
+        return;
+      }
+      if (phase === "selected") {
+        if (detail.options === ok) {
+          await okSelected.hook();
+          return [ids[0]];
+        }
+        return [ids[1]];
+      }
+      if (phase !== "lifecycle-intent" || detail.stage !== "after") return;
+      // Each poller pauses after its FIRST event's deliveries, so both hold
+      // their first config before either writes its second.
+      if (detail.options === ok && detail.eventType === "transaction.confirmed")
+        await okFirst.hook();
+      if (detail.options === rev && detail.eventType === "transaction.execution_reverted")
+        await revFirst.hook();
+    });
+    try {
+      const okRun = poller.pollTenantTransactionReceipts(tenantId, ok);
+      await okSelected.reached;
+      okSelected.release();
+      await okFirst.reached;
+      const revRun = poller.pollTenantTransactionReceipts(tenantId, rev);
+      await revFirst.reached;
+      // Both pollers hold their first event's delivery and FK key share.
+      okFirst.release();
+      revFirst.release();
+      expect(await okRun).toMatchObject({ checked: 1, confirmed: 1 });
+      expect(await revRun).toMatchObject({ checked: 1, reverted: 1 });
+      expect(rowFailures).toEqual([]);
+    } finally {
+      for (const gate of [okSelected, okFirst, revFirst]) gate.release();
+      poller.__setReceiptPollerSeamForTests(null);
+    }
+    const outcome = await receiptOutcome(tenantId, agentId);
+    expect(outcome.rows).toEqual([
+      { id: ids[0], status: "confirmed" },
+      { id: ids[1], status: "failed" },
+    ]);
+    const [a, b] = configIds;
+    expect(outcome.deliveries).toEqual([
+      { config: a, event_type: "transaction.confirmed", transaction_id: ids[0], sealed: true },
+      { config: b, event_type: "user_operation.completed", transaction_id: ids[0], sealed: true },
+      {
+        config: b,
+        event_type: "transaction.execution_reverted",
+        transaction_id: ids[1],
+        sealed: true,
+      },
+      { config: a, event_type: "user_operation.failed", transaction_id: ids[1], sealed: true },
+    ]);
+    // The poller never rewrote a config row; the snapshots alone are sealed.
+    const stored =
+      await inspector`select secret from webhook_configs where tenant_id=${tenantId} order by url`;
+    expect(stored.map((row) => row.secret)).toEqual(["legacy-plaintext-a", "legacy-plaintext-b"]);
+  }, 30_000);
+
+  // A database failure while writing the delivery intent (here a lock
+  // timeout on the config row) must not commit the transition without it.
+  test("a lock timeout on the delivery intent rolls back the transition; the next poll commits it once", async () => {
+    const poller = await import("../services/transaction-receipt-poller");
+    const rowId = `lt-${suffix}`;
+    const { tenantId, agentId, configIds } = await seedReceiptTenant(
+      [{ id: rowId, hash: `0x${"f6".repeat(32)}` }],
+      [
+        {
+          url: "https://receiver.example.test/lock-timeout",
+          secret: encryptWebhookSecret("lock-timeout-secret"),
+          events: ["transaction.confirmed"],
+        },
+      ],
+    );
+    const configId = configIds[0]!;
+    const options = { clientFactory: () => receiptClientFor({}) };
+    const rowFailures: Array<string | undefined> = [];
+    let shortenLockTimeout = true;
+    poller.__setReceiptPollerSeamForTests(async (phase, detail) => {
+      if (detail.tenantId !== tenantId) return;
+      if (phase === "row-failed") {
+        rowFailures.push(sqlState(detail.error));
+        return;
+      }
+      // Bound the delivery INSERT's wait on this unit's own transaction.
+      if (phase === "lifecycle-intent" && detail.stage === "before" && shortenLockTimeout)
+        await getDb().execute(sql`set local lock_timeout = '300ms'`);
+    });
+    const holder = createPostgresClient(isolatedUrl.href, options);
+    try {
+      await holder.begin(async (tx) => {
+        // A conflicting lock on the config row: the FK key share must wait.
+        await tx`select id from webhook_configs where id=${configId} for update`;
+        expect(await poller.pollTenantTransactionReceipts(tenantId, options)).toMatchObject({
+          checked: 1,
+          confirmed: 0,
+          skipped: 1,
+        });
+      });
+      expect(rowFailures).toEqual(["55P03"]);
+      expect(await receiptOutcome(tenantId, agentId)).toEqual({
+        rows: [{ id: rowId, status: "broadcast" }],
+        audits: [],
+        deliveries: [],
+      });
+      shortenLockTimeout = false;
+      expect(await poller.pollTenantTransactionReceipts(tenantId, options)).toMatchObject({
+        checked: 1,
+        confirmed: 1,
+      });
+      expect(await poller.pollTenantTransactionReceipts(tenantId, options)).toMatchObject({
+        checked: 0,
+      });
+    } finally {
+      poller.__setReceiptPollerSeamForTests(null);
+      await holder.end({ timeout: 2 });
+    }
+    expect(rowFailures).toEqual(["55P03"]);
+    expect(await receiptOutcome(tenantId, agentId)).toEqual({
+      rows: [{ id: rowId, status: "confirmed" }],
+      audits: [{ resource_id: rowId, action: "transaction.confirmed" }],
+      deliveries: [
+        {
+          config: configId,
+          event_type: "transaction.confirmed",
+          transaction_id: rowId,
+          sealed: true,
+        },
+      ],
+    });
+  }, 30_000);
 });

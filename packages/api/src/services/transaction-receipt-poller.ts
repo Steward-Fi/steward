@@ -89,10 +89,13 @@ type ReceiptPollUnit = <T>(fn: () => Promise<T>) => Promise<T>;
  * "row-failed" phase reports a row unit's error before the batch counts it as
  * skipped, so a test can tell a lost race from a failure. */
 type ReceiptPollerSeam = (
-  phase: "selected" | "transition-audited" | "row-failed",
+  phase: "selected" | "lifecycle-intent" | "transition-audited" | "row-failed",
   detail: {
     tenantId: string | null;
     rowId?: string;
+    /** lifecycle-intent: the event and whether its deliveries are written. */
+    eventType?: string;
+    stage?: "before" | "after";
     rowIds?: readonly string[];
     error?: unknown;
     options: TransactionReceiptPollerOptions;
@@ -442,24 +445,40 @@ function runRowUnit<T>(
  *
  * Locks taken here are class 9 (child rows), the same slot the intent
  * finalization outbox uses: a plain read of the tenant's enabled webhook
- * configs, a compare-and-set of a config row only to upgrade a legacy
- * plaintext secret, and delivery INSERTs whose FK takes a key-share lock on
- * the config row. No advisory or other class lock is taken. Webhook config
- * routes lock a config row and then the audit chain (9 then 10), so this order
- * cannot invert theirs.
+ * configs and delivery INSERTs whose FK takes a key-share lock on the config
+ * row. The config row is never written here: a legacy plaintext secret is
+ * sealed into the delivery snapshot only, so two pollers can never wait on
+ * each other's config upgrade (key share does not conflict with key share).
+ * No advisory or other class lock is taken. Webhook config routes lock a
+ * config row and then the audit chain (9 then 10), so this order cannot
+ * invert theirs.
  *
  * Delivery ids are deterministic in (config, event type, transition key) and
  * the insert tolerates a conflict on that key, so a replayed transition never
- * adds a second row. Each config is isolated in a savepoint: an unusable
- * endpoint is skipped with a warning and never blocks chain reconciliation.
+ * adds a second row. Only a config whose stored secret is permanently
+ * unusable is skipped, with a warning and before any SQL for it. Any other
+ * failure (lock timeout, deadlock, serialization, FK, unknown) propagates:
+ * the whole row unit rolls back with no transition and no audit, and the row
+ * stays pollable for the next batch, so a transient fault never commits a
+ * transition without its delivery intent.
  */
 async function persistLifecycleIntents(
+  options: ResolvedTransactionReceiptPollerOptions,
   tx: typeof db,
   notifications: readonly LifecycleNotification[],
 ): Promise<void> {
   if (notifications.length === 0) return;
   noteRowLock(tx, LockClass.childRows);
   for (const notification of notifications) {
+    const seam = (stage: "before" | "after") =>
+      receiptPollerSeamForTests?.("lifecycle-intent", {
+        tenantId: notification.tenantId,
+        rowId: String(notification.data.transaction_id),
+        eventType: notification.type,
+        stage,
+        options: options.source,
+      });
+    await seam("before");
     await enqueueWebhookDurablyWithinTx(
       tx,
       notification.tenantId,
@@ -469,6 +488,7 @@ async function persistLifecycleIntents(
       notification.idempotencyKey,
       {
         idempotent: true,
+        upgradeLegacySecret: false,
         onConfigFailure: (configId, error) => {
           console.warn(
             `[tx-poller] Lifecycle delivery intent skipped for webhook ${configId} on ${notification.data.transaction_id}`,
@@ -477,6 +497,7 @@ async function persistLifecycleIntents(
         },
       },
     );
+    await seam("after");
   }
 }
 
@@ -553,7 +574,7 @@ async function markStillPending(
       `tx-poller:${row.id}:still_pending:${now.toISOString()}`,
       { status: "broadcast", transactionRequest: transactionRequestPayload(row) },
     );
-    await persistLifecycleIntents(tx, [pending]);
+    await persistLifecycleIntents(options, tx, [pending]);
     await appendRequiredAudit(
       systemLifecycleAudit(row, "transaction.still_pending", {
         txHash: row.txHash,
@@ -635,7 +656,7 @@ async function noteUnclassifiedReceipt(
       `tx-poller:${row.id}:unclassified_receipt:${now.toISOString()}`,
       { status: row.status, extra: evidence },
     );
-    await persistLifecycleIntents(tx, [alert]);
+    await persistLifecycleIntents(options, tx, [alert]);
     await appendRequiredAudit(
       systemLifecycleAudit(row, "transaction.still_pending", {
         txHash: row.txHash,
@@ -714,7 +735,7 @@ async function finalizeReceipt(
         idempotencyKey: key,
       });
     }
-    await persistLifecycleIntents(tx, terminal);
+    await persistLifecycleIntents(options, tx, terminal);
 
     if (row.status === "outcome_unknown") {
       await appendRequiredAudit(
@@ -777,7 +798,7 @@ async function reconcileOutcomeUnknownAsBroadcast(
       `tx-poller:${row.id}:outcome_unknown:broadcast`,
       { status: "broadcast", transactionRequest: transactionRequestPayload(reconciled) },
     );
-    await persistLifecycleIntents(tx, [notification]);
+    await persistLifecycleIntents(options, tx, [notification]);
     await appendRequiredAudit(
       systemLifecycleAudit(row, "transaction.broadcast.reconciled", {
         txHash: row.txHash,

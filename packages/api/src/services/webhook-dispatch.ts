@@ -1,18 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-  and,
-  eq,
-  markLockOrderSavepoint,
-  waitUntilRequestDatabaseTask,
-  webhookConfigs,
-  webhookDeliveries,
-} from "@stwd/db";
+import { and, eq, waitUntilRequestDatabaseTask, webhookConfigs, webhookDeliveries } from "@stwd/db";
 import { redactedThrownDiagnostics, type WebhookEvent } from "@stwd/shared";
 import {
   currentWebhookRuntimeAuthority,
   decryptWebhookSecret,
   encryptWebhookSecret,
   isEncryptedWebhookSecret,
+  resolveWebhookSecretAuthority,
   WebhookDispatcher,
   type WebhookRuntimeAuthority,
 } from "@stwd/webhooks";
@@ -131,11 +125,18 @@ export async function enqueueWebhookDurablyWithinTx(
     /** Replay-tolerant outbox: a delivery whose deterministic id already
      * exists is left as it is instead of failing the caller's transaction. */
     idempotent?: boolean;
-    /** When set, each matching config is written in its own savepoint and a
-     * failing config is reported here instead of rolling back the caller's
-     * transaction, so one unusable endpoint cannot block another or the
-     * caller's own state change. */
-    onConfigFailure?: (configId: string, error: unknown) => void;
+    /** When set, a config whose stored secret is permanently unusable (see
+     * UnusableWebhookConfigError) is reported here and skipped, so one broken
+     * endpoint cannot block another or the caller's own state change. The
+     * check runs before any SQL for that config. Every other failure,
+     * including every database error, still propagates and rolls back the
+     * caller's transaction. */
+    onConfigFailure?: (configId: string, error: UnusableWebhookConfigError) => void;
+    /** Defaults to true: a legacy plaintext config secret is re-encrypted in
+     * place with a compare-and-set on the config row. Pass false on a path
+     * that must take no config row lock beyond the delivery FK key share; the
+     * delivery snapshot is sealed either way. */
+    upgradeLegacySecret?: boolean;
   },
 ): Promise<void> {
   const configuredType = toConfiguredWebhookEventType(type);
@@ -147,37 +148,32 @@ export async function enqueueWebhookDurablyWithinTx(
   const timestamp = new Date();
 
   for (const config of configs) {
-    if (options?.onConfigFailure) {
-      const unwind = markLockOrderSavepoint(tx);
-      try {
-        await tx.transaction((savepoint) =>
-          persistConfiguredDelivery(savepoint as unknown as typeof db, config),
-        );
-      } catch (error) {
-        unwind();
-        options.onConfigFailure(config.id, error);
-      }
-    } else {
-      await persistConfiguredDelivery(tx, config);
+    if (!configMatches(config)) continue;
+    let encryptedSecret: string;
+    try {
+      encryptedSecret = sealedDeliverySecret(config.secret);
+    } catch (error) {
+      if (!options?.onConfigFailure || !(error instanceof UnusableWebhookConfigError)) throw error;
+      options.onConfigFailure(config.id, error);
+      continue;
     }
+    await persistConfiguredDelivery(tx, config, encryptedSecret);
+  }
+
+  function configMatches(config: typeof webhookConfigs.$inferSelect): boolean {
+    return isPluginEvent
+      ? config.events.length === 0 || config.events.includes(type)
+      : configuredType
+        ? acceptsConfiguredWebhookEvent(config.events, configuredType)
+        : config.events.length === 0;
   }
 
   async function persistConfiguredDelivery(
     tx: typeof db,
     config: typeof webhookConfigs.$inferSelect,
+    encryptedSecret: string,
   ): Promise<void> {
-    const matches = isPluginEvent
-      ? config.events.length === 0 || config.events.includes(type)
-      : configuredType
-        ? acceptsConfiguredWebhookEvent(config.events, configuredType)
-        : config.events.length === 0;
-    if (!matches) return;
-
-    const signingSecret = decryptWebhookSecret(config.secret);
-    const encryptedSecret = isEncryptedWebhookSecret(config.secret)
-      ? config.secret
-      : encryptWebhookSecret(signingSecret);
-    if (encryptedSecret !== config.secret) {
+    if (encryptedSecret !== config.secret && options?.upgradeLegacySecret !== false) {
       await tx
         .update(webhookConfigs)
         .set({ secret: encryptedSecret, updatedAt: new Date() })
@@ -240,6 +236,34 @@ export async function enqueueWebhookDurablyWithinTx(
       await insert;
     }
   }
+}
+
+/**
+ * A webhook config that can never produce a delivery as stored: its sealed
+ * secret envelope is malformed or fails authenticated decryption under the
+ * resolved webhook key. This is the ONLY failure an outbox caller may skip.
+ * A missing or invalid encryption key (an operator fault that affects every
+ * config) and every database error are not this error and must propagate.
+ */
+export class UnusableWebhookConfigError extends Error {
+  constructor(cause: unknown) {
+    super("Webhook config secret is malformed or undecryptable", { cause });
+    this.name = "UnusableWebhookConfigError";
+  }
+}
+
+/** The sealed secret a delivery snapshot stores, computed without SQL. */
+function sealedDeliverySecret(secret: string): string {
+  // Resolve the key first and outside the classification below: a missing or
+  // invalid key is a deployment fault, never a per-config skip.
+  resolveWebhookSecretAuthority();
+  if (!isEncryptedWebhookSecret(secret)) return encryptWebhookSecret(secret);
+  try {
+    decryptWebhookSecret(secret);
+  } catch (error) {
+    throw new UnusableWebhookConfigError(error);
+  }
+  return secret;
 }
 
 export async function dispatchTestWebhook(config: {

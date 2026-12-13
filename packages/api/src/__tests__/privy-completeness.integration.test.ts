@@ -16,6 +16,7 @@ mock.module("@stwd/webhooks", () => ({
   encryptWebhookSecret: (secret: string) => `enc:${secret}`,
   decryptWebhookSecret: (secret: string) => secret.replace(/^enc:/, ""),
   isEncryptedWebhookSecret: (secret: string) => secret.startsWith("enc:"),
+  resolveWebhookSecretAuthority: () => Object.freeze({}),
   WebhookDispatcher: class {
     async dispatch(
       event: { type: string; deliveryId?: string },

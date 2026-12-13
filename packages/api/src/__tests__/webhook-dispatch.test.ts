@@ -9,6 +9,7 @@ import {
   decryptWebhookSecret,
   encryptWebhookSecret,
   isEncryptedWebhookSecret,
+  resolveWebhookSecretAuthority,
 } from "@stwd/webhooks";
 
 type StoredWebhookConfig = {
@@ -136,6 +137,7 @@ mock.module("@stwd/webhooks", () => ({
   decryptWebhookSecret,
   encryptWebhookSecret,
   isEncryptedWebhookSecret,
+  resolveWebhookSecretAuthority,
 }));
 
 // SEC-017 delivery-time re-validation resolves the destination hostname via
