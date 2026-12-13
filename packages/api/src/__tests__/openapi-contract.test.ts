@@ -211,6 +211,13 @@ describe("generated OpenAPI contract", () => {
         path.endsWith("/complete") ? "mfa_challenge_exhausted" : "mfa_code_attempts_exhausted",
       ]);
     }
+    for (const channel of ["sms", "whatsapp"]) {
+      const verify = spec.paths[`/user/me/accounts/phone/${channel}/verify`].post;
+      expect(verify.security).toEqual([{ bearerAuth: [] }]);
+      const schema = verify.responses["429"].content["application/json"].schema;
+      expect(schema.required).toEqual(["ok", "error"]);
+      expect(schema.properties.code.enum).toEqual(["mfa_code_attempts_exhausted"]);
+    }
     const totpComplete = spec.paths["/auth/mfa/totp/complete"].post;
     expect(totpComplete.description).toContain("Consumes exactly one pending TOTP MFA challenge");
     expect(totpComplete.requestBody.content["application/json"].schema.oneOf).toEqual([

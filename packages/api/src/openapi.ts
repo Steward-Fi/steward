@@ -4009,6 +4009,56 @@ function platformTenantManagementPaths(): Record<string, unknown> {
   };
 }
 
+// Ordinary request throttling shares 429 but omits the exhaustion code.
+function mfaAttemptLimitResponse(): JsonSchema {
+  return jsonResponse(
+    errorResponse({
+      type: "string",
+      enum: ["mfa_code_attempts_exhausted"],
+      description:
+        "Wait before retrying verification. Request a fresh OTP if needed. Omitted for generic throttling.",
+    }),
+  );
+}
+
+const userPhoneLinkVerify = (channel: string, article: string) => ({
+  post: {
+    tags: ["Auth"],
+    summary: `Verify ${article} ${channel} code and link the phone number to the authenticated user`,
+    description:
+      "Requires a personal user session with a recent MFA step-up. Invalid codes count against the same temporary per-phone budget as phone login.",
+    security: [{ bearerAuth: [] }],
+    requestBody: jsonRequestBody({
+      type: "object",
+      required: ["phone", "code"],
+      properties: { phone: stringSchema, code: { type: "string", pattern: "^\\d{6}$" } },
+    }),
+    responses: {
+      "200": jsonResponse(
+        apiResponse({
+          type: "object",
+          required: ["account", "isNew"],
+          properties: {
+            account: {
+              type: "object",
+              required: ["id", "provider", "providerAccountId"],
+              properties: {
+                id: stringSchema,
+                provider: stringSchema,
+                providerAccountId: stringSchema,
+                expiresAt: { type: ["string", "null"], format: "date-time" },
+              },
+            },
+            isNew: { type: "boolean" },
+          },
+        }),
+      ),
+      "429": mfaAttemptLimitResponse(),
+      ...errorResponses(),
+    },
+  },
+});
+
 function authPaths(): Record<string, unknown> {
   const sessionDescription =
     "Sensitive authentication session mutation. Responses that issue or rotate tokens are no-store; refresh tokens are single-use and reuse detection revokes the user's refresh-token family.";
@@ -4072,14 +4122,7 @@ function authPaths(): Record<string, unknown> {
       description: "Start a new login challenge. Omitted for generic throttling.",
     }),
   );
-  const attemptLimit = jsonResponse(
-    errorResponse({
-      type: "string",
-      enum: ["mfa_code_attempts_exhausted"],
-      description:
-        "Wait before retrying verification. Request a fresh OTP if needed. Omitted for generic throttling.",
-    }),
-  );
+  const attemptLimit = mfaAttemptLimitResponse();
   const phoneLogin = (channel: string) => ({
     post: {
       tags: ["Auth"],
@@ -7711,6 +7754,8 @@ export function getOpenApiSpec() {
           },
         },
       },
+      "/user/me/accounts/phone/sms/verify": userPhoneLinkVerify("SMS", "an"),
+      "/user/me/accounts/phone/whatsapp/verify": userPhoneLinkVerify("WhatsApp", "a"),
       "/user/me/wallet/step-up/challenge": {
         post: {
           tags: ["Wallets"],
