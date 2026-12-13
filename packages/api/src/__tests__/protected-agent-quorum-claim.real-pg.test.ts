@@ -1065,10 +1065,12 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
         await tx`insert into transactions (id,agent_id,status,to_address,value,chain_id,tx_hash,action_type,action_payload,created_at)
           values (${id},${agentId},'broadcast',${target},'1',8453,${hashes[index]!},'transaction','{"type":"transaction","broadcast":true}'::jsonb,${tied})`;
       }
-      // A subscribed endpoint: each row unit writes its delivery intent as
-      // the restricted app role, between the row lock and the audit chain.
+      // A subscribed endpoint with an already sealed secret: each row unit
+      // writes its delivery intent as the restricted app role, between the
+      // row lock and the audit chain, and never writes the config row. The
+      // legacy plaintext schedule is its own case below.
       await tx`insert into webhook_configs (tenant_id,url,secret,events)
-        values (${tenantId},'https://receiver.example.test/receipts','receipt-endpoint-secret','["transaction.confirmed"]'::jsonb)`;
+        values (${tenantId},'https://receiver.example.test/receipts',${encryptWebhookSecret("receipt-endpoint-secret")},'["transaction.confirmed"]'::jsonb)`;
     });
     const client = {
       async getTransactionReceipt({ hash }: { hash: `0x${string}` }) {
@@ -1141,7 +1143,11 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
       // old single-transaction batch the first would next wait on row B while
       // still holding the chain: a cycle, 40P01.
       secondSelected.release();
-      const secondPid = await waiterBlockedBy(firstPid);
+      // The first wait is on the audit chain (an advisory lock), not on a
+      // config tuple: both delivery FK key shares on the sealed config are
+      // compatible, and nothing writes the config row.
+      const { pid: secondPid, locktype } = await waitBlockedBy(firstPid);
+      expect(locktype).toBe("advisory");
       holdFirstOnA.release();
       // First committed A and released row A and the chain before touching
       // row B, so second now holds row B and the chain while first waits on
