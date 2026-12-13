@@ -42,6 +42,7 @@ mock.module("@stwd/react", () => ({
   useAuth: () => authState,
   // Bun module mocks are process-wide; keep exports other suites import.
   StewardLogin: () => null,
+  StewardMfaChallenge: () => null,
 }));
 // The root tree must not depend on the pathname. The mock stays so a future
 // pathname-keyed provider switch would still be exercised per route. The

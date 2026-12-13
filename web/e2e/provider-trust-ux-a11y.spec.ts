@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, type Locator, type Page, type Route, test } from "@playwright/test";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 const API = "http://127.0.0.1:3299";
 const ACTION_ID = "pa_00000000-0000-4000-8000-000000000001";
@@ -594,6 +595,128 @@ test("login keeps one usable form and no wallet panels when wallet chunks fail",
   await expect(page.getByTestId("stwd-login-wallets-loading")).toHaveCount(0);
   await expect(page.getByTestId("stwd-login-wallets")).toHaveCount(0);
   await expect(email).toHaveValue("operator@example.test");
+  expect(pageErrors).toEqual([]);
+  await context.close();
+});
+
+test("a wallet sign-in that needs a second factor completes on login, then redirects once", async ({
+  browser,
+}) => {
+  const account = privateKeyToAccount(generatePrivateKey());
+  const { context, page, pageErrors } = await openSignedOutLogin(browser, async () => "continue");
+  // Injected EIP-1193 wallet backed by a local key: drives the real
+  // RainbowKit, wagmi, and SDK SIWE flow without an extension.
+  await page.exposeFunction("__stwdSignMessage", (message: string) =>
+    account.signMessage({ message }),
+  );
+  await page.addInitScript((address) => {
+    const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+    const provider = {
+      isMetaMask: true,
+      request: async ({ method, params }: { method: string; params?: unknown[] }) => {
+        switch (method) {
+          case "eth_requestAccounts":
+          case "eth_accounts":
+            return [address];
+          case "eth_chainId":
+            return "0x1";
+          case "net_version":
+            return "1";
+          case "wallet_requestPermissions":
+          case "wallet_getPermissions":
+            return [{ parentCapability: "eth_accounts" }];
+          case "personal_sign": {
+            const hex = String(params?.[0] ?? "").replace(/^0x/, "");
+            const bytes = new Uint8Array(
+              hex.match(/../g)?.map((b) => Number.parseInt(b, 16)) ?? [],
+            );
+            const message = new TextDecoder().decode(bytes);
+            return (
+              window as never as { __stwdSignMessage: (m: string) => Promise<string> }
+            ).__stwdSignMessage(message);
+          }
+          default:
+            throw Object.assign(new Error(`unsupported ${method}`), { code: 4200 });
+        }
+      },
+      on: (event: string, handler: (...args: unknown[]) => void) => {
+        listeners.set(event, [...(listeners.get(event) ?? []), handler]);
+      },
+      removeListener: (event: string, handler: (...args: unknown[]) => void) => {
+        listeners.set(
+          event,
+          (listeners.get(event) ?? []).filter((candidate) => candidate !== handler),
+        );
+      },
+    };
+    Object.defineProperty(window, "ethereum", { value: provider, configurable: true });
+  }, account.address);
+
+  const verifyRequests: string[] = [];
+  const mfaCodes: string[] = [];
+  const challenge = {
+    type: "totp",
+    challengeId: "wallet-mfa-challenge",
+    expiresAt: new Date(Date.now() + 300_000).toISOString(),
+  };
+  const user = { id: "wallet-user", email: "", walletAddress: account.address };
+  await page.route(`${API}/auth/nonce`, (route) =>
+    route.fulfill({ json: { ok: true, nonce: "walletmfanonce1234" } }),
+  );
+  await page.route(`${API}/auth/verify`, async (route) => {
+    verifyRequests.push(route.request().postData() ?? "");
+    await route.fulfill({ json: { ok: true, mfaRequired: true, mfa: challenge, user } });
+  });
+  await page.route(`${API}/auth/mfa/totp/complete`, async (route) => {
+    const body = JSON.parse(route.request().postData() ?? "{}") as {
+      challengeId?: string;
+      code?: string;
+    };
+    mfaCodes.push(body.code ?? "");
+    expect(body.challengeId).toBe(challenge.challengeId);
+    if (body.code !== "123456") {
+      await route.fulfill({ status: 401, json: { ok: false, error: "invalid code" } });
+      return;
+    }
+    // No refresh token, so the session is held without the cookie proxy.
+    await route.fulfill({
+      json: { ok: true, token: sessionToken("tenant-trust"), user, expiresIn: 900 },
+    });
+  });
+
+  const navigations: string[] = [];
+  page.on("framenavigated", (frame) => {
+    if (frame === page.mainFrame()) navigations.push(new URL(frame.url()).pathname);
+  });
+
+  await page.goto("/login", { waitUntil: "domcontentloaded" });
+  await page.getByLabel("email").fill("operator@example.test");
+  await expect(page.getByTestId("stwd-login-wallets")).toBeVisible();
+  await page.getByRole("button", { name: "connect wallet" }).click();
+  await page
+    .getByRole("button", { name: /metamask/i })
+    .first()
+    .click();
+  await page
+    .getByRole("button", { name: /sign in with/i })
+    .first()
+    .click();
+
+  await expect(page.getByRole("heading", { name: "multi-factor verification" })).toBeVisible();
+  expect(verifyRequests).toHaveLength(1);
+  expect(new URL(page.url()).pathname).toBe("/login");
+
+  const code = page.getByLabel("totp code");
+  await code.fill("000000");
+  await page.getByRole("button", { name: "verify", exact: true }).click();
+  await expect(page.locator(".stwd-mfa-error")).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe("/login");
+
+  await code.fill("123456");
+  await page.getByRole("button", { name: "verify", exact: true }).click();
+  await page.waitForURL(/\/dashboard$/);
+  expect(mfaCodes).toEqual(["000000", "123456"]);
+  expect(navigations.filter((path) => path === "/dashboard")).toHaveLength(1);
   expect(pageErrors).toEqual([]);
   await context.close();
 });
