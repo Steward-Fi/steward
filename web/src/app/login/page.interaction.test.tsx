@@ -630,11 +630,30 @@ describe("login wallet sign-in", () => {
       expect(routerPushes).toEqual(["/dashboard"]);
     });
 
+    // Hold just the cancel timer. The rest of the page (including wallet
+    // discovery) runs on real timers.
+    async function cancelAfterDelay(testId: string) {
+      const schedule = window.setTimeout.bind(window);
+      let release: (() => void) | undefined;
+      window.setTimeout = (callback, delay, ...args) => {
+        if (delay === 15_000) release = () => callback(...args);
+        return schedule(callback, delay, ...args);
+      };
+      try {
+        await click(testId);
+      } finally {
+        window.setTimeout = schedule;
+      }
+      expect(query("login-cancel")).toBeNull();
+      if (!release) throw new Error("cancel timer not scheduled");
+      await React.act(async () => release?.());
+      await click("login-cancel");
+    }
+
     test("a stalled wallet call offers a full reload to retry, not a competing SDK call", async () => {
       await render(<LoginPage />);
       await flush();
-      await click("wallet-sign-in-evm");
-      await click("login-cancel");
+      await cancelAfterDelay("wallet-sign-in-evm");
       expect(container.querySelector('[role="alert"]')?.textContent).toContain("try again");
       expect(query("wallet-panels")).toBeNull();
       const reload = window.location.reload;
@@ -653,8 +672,7 @@ describe("login wallet sign-in", () => {
     test("a challenge arriving after cancellation is ignored", async () => {
       await render(<LoginPage />);
       await flush();
-      await click("wallet-sign-in-evm");
-      await click("login-cancel");
+      await cancelAfterDelay("wallet-sign-in-evm");
       await settle(0, challengeResult("late"));
       expect(challengeMounts).toEqual([]);
       expect(routerPushes).toEqual([]);
@@ -664,8 +682,7 @@ describe("login wallet sign-in", () => {
     test("a late session notification after cancellation wins once, before the SDK resolves", async () => {
       await render(<LoginPage />);
       await flush();
-      await click("wallet-sign-in-evm");
-      await click("login-cancel");
+      await cancelAfterDelay("wallet-sign-in-evm");
       await render(<LoginPage />, {
         ...authValue(),
         isAuthenticated: true,
@@ -683,9 +700,8 @@ describe("login wallet sign-in", () => {
       await flush();
       await click("wallet-sign-in-evm");
       await settle(0, challengeResult("stuck"));
-      await click("mfa-submit-123456");
+      await cancelAfterDelay("mfa-submit-123456");
       expect(pending[1]?.method).toBe("totp");
-      await click("login-cancel");
       expect(query("login-mfa")).toBeNull();
       expect(query("login-retry")).not.toBeNull();
       expect(routerPushes).toEqual([]);
@@ -854,9 +870,12 @@ describe("login wallet sign-in", () => {
       ],
       [
         "exhausted SMS",
-        Object.assign(new Error("Too many invalid codes. Request a new code and try again later."), {
-          status: 429,
-        }),
+        Object.assign(
+          new Error("Too many invalid codes. Request a new code and try again later."),
+          {
+            status: 429,
+          },
+        ),
       ],
     ])("an %s challenge returns to the first factors", async (_name, failure) => {
       await startChallenge("mfa-dead");

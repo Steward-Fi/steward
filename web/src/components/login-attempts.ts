@@ -2,7 +2,7 @@
 
 import type { StewardAuthContextValue } from "@stwd/react";
 import type { StewardMfaRequiredResult } from "@stwd/sdk";
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 export const SIGN_IN_IN_PROGRESS = "another sign-in is already in progress";
 
@@ -54,7 +54,10 @@ export interface ActiveChallenge {
  * - A restart is refused while any exchange is in flight, then bumps the
  *   attempt id so any result still tagged with the old id is ignored.
  */
-export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
+export function useLoginAttemptFence(
+  upstream: StewardAuthContextValue | null,
+  cancelDelayMs = 15_000,
+) {
   const closed = useRef(false);
   const [cancelled, setCancelled] = useState(false);
   const [succeeded, setSucceeded] = useState(false);
@@ -71,6 +74,12 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
   const active = useRef<ActiveChallenge | null>(null);
   const owners = useRef(new WeakMap<object, number>());
   const [busy, setBusy] = useState(false);
+  const [canCancel, setCanCancel] = useState(false);
+  useEffect(() => {
+    if (!busy || succeeded) return;
+    const timer = window.setTimeout(() => setCanCancel(true), cancelDelayMs);
+    return () => window.clearTimeout(timer);
+  }, [busy, succeeded, cancelDelayMs]);
   const [activeChallenge, setActiveChallenge] = useState<ActiveChallenge | null>(null);
 
   const begin = useCallback((kind: "first" | "mfa") => {
@@ -80,6 +89,7 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
   const end = useCallback(() => {
     inFlight.current = null;
     setBusy(false);
+    setCanCancel(false);
   }, []);
 
   // There is no SDK abort signal. Release the busy UI and invalidate the
@@ -190,6 +200,7 @@ export function useLoginAttemptFence(upstream: StewardAuthContextValue | null) {
     fenced,
     succeeded,
     cancel,
+    canCancel: busy && !succeeded && canCancel,
     cancelled,
     busy,
     activeChallenge,

@@ -151,7 +151,7 @@ export default function LoginPage() {
             <LoginWallets onResult={handleSignInResult} onError={logError} />
           </StewardAuthContext.Provider>
         </div>
-        {fence.busy && !fence.succeeded && (
+        {fence.canCancel && (
           <button
             type="button"
             className="mt-4 w-full text-center text-sm underline"
