@@ -77,15 +77,9 @@ test("only explicit acceptance posts once with current encoded inputs and creden
 }) => {
   const token = await sessionToken("session-tenant", "invited-user");
   await seedSession(page, token);
-  const requests: Array<{ url: string; authorization: string | undefined; body: unknown }> = [];
-  const pendingRequest: { current: Route | null } = { current: null };
-  await page.route("**/user/me/tenants/**/invitations/accept", async (route) => {
-    requests.push({
-      url: route.request().url(),
-      authorization: await signedAuthorization(route),
-      body: route.request().postDataJSON(),
-    });
-    pendingRequest.current = route;
+  const requests: Route[] = [];
+  await page.route("**/user/me/tenants/**/invitations/accept", (route) => {
+    requests.push(route);
   });
 
   await page.goto(
@@ -104,7 +98,11 @@ test("only explicit acceptance posts once with current encoded inputs and creden
   await expect.poll(() => requests.length).toBe(1);
   await expect(page.getByText("Accepting invitation...")).toBeVisible();
   await expect(page.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
-  await pendingRequest.current?.fulfill({
+  const [pending] = requests;
+  expect(await signedAuthorization(pending)).toBe(`Bearer ${token}`);
+  expect(pending.request().url()).toContain("/tenants/tenant%3Acurrent/invitations/accept");
+  expect(pending.request().postDataJSON()).toEqual({ token: CLAIM_A });
+  await pending.fulfill({
     json: {
       ok: true,
       tenantId: "tenant:current",
@@ -113,13 +111,7 @@ test("only explicit acceptance posts once with current encoded inputs and creden
     },
   });
   await expect(page.getByText("You've joined tenant:current as member.")).toBeVisible();
-  expect(requests).toEqual([
-    {
-      url: expect.stringContaining("/tenants/tenant%3Acurrent/invitations/accept"),
-      authorization: `Bearer ${token}`,
-      body: { token: CLAIM_A },
-    },
-  ]);
+  expect(requests).toHaveLength(1);
   await expect
     .poll(() => page.evaluate(() => window.sessionStorage.getItem("steward_refresh_token")))
     .toBeNull();
@@ -158,14 +150,14 @@ test("session rotation and route navigation win over a delayed prior acceptance"
   const firstAuthToken = await sessionToken("tenant-a", "user-a");
   const secondAuthToken = await sessionToken("tenant-b", "user-b");
   await seedSession(page, firstAuthToken);
-  const delayedFirst: { current: Route | null } = { current: null };
+  const delayedFirst: Route[] = [];
   const observed: Array<{ tenant: string; authorization: string | undefined }> = [];
   await page.route("**/user/me/tenants/**/invitations/accept", async (route) => {
     const pathname = new URL(route.request().url()).pathname;
     const tenant = pathname.includes("tenant-a") ? "tenant-a" : "tenant-b";
     observed.push({ tenant, authorization: await signedAuthorization(route) });
     if (tenant === "tenant-a") {
-      delayedFirst.current = route;
+      delayedFirst.push(route);
       return;
     }
     await route.fulfill({
@@ -176,7 +168,8 @@ test("session rotation and route navigation win over a delayed prior acceptance"
   await page.goto(`/accept-invitation?tenantId=tenant-a&token=${CLAIM_A}`);
   await waitForHydration(page);
   await page.getByRole("button", { name: "Accept invitation" }).click();
-  await expect.poll(() => observed.length).toBe(1);
+  await expect.poll(() => delayedFirst.length).toBe(1);
+  expect(observed).toHaveLength(1);
 
   await page.evaluate(
     ({ claim, session }) => {
@@ -186,7 +179,9 @@ test("session rotation and route navigation win over a delayed prior acceptance"
     { claim: CLAIM_B, session: secondAuthToken },
   );
   await expect(page.getByText(/invited to join tenant-b/)).toBeVisible();
-  await delayedFirst.current?.fulfill({
+  const [first] = delayedFirst;
+  const finished = page.waitForEvent("requestfinished", (request) => request === first.request());
+  await first.fulfill({
     json: {
       ok: true,
       tenantId: "tenant-a",
@@ -194,7 +189,7 @@ test("session rotation and route navigation win over a delayed prior acceptance"
       invitationId: "tenant-a",
     },
   });
-  await page.waitForTimeout(100);
+  await finished;
   await expect(page.getByText(/invited to join tenant-b/)).toBeVisible();
   await expect(page.getByText(/joined tenant-a/)).toHaveCount(0);
   await page.getByRole("button", { name: "Accept invitation" }).click();
