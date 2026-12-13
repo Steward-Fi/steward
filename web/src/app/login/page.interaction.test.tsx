@@ -593,6 +593,8 @@ describe("login wallet sign-in", () => {
       await click("wallet-sign-in-solana");
       await click("form-passkey");
       expect(pending.map((call) => call.method)).toEqual(["siwe"]);
+      expect(walletErrors).toEqual(["already signed in"]);
+      expect(query("form-error")?.textContent).toBe("already signed in");
       expect(sessions).toEqual(["first"]);
       expect(routerPushes).toEqual(["/dashboard"]);
     });
@@ -623,6 +625,7 @@ describe("login wallet sign-in", () => {
       } finally {
         console.error = consoleError;
       }
+      expect(query("mfa-error")?.textContent).toBe("already signed in");
       expect(mfaCompletions).toEqual(["a:123456"]);
       expect(query("mfa-challenge")).not.toBeNull();
       expect(pending).toHaveLength(1);
@@ -775,19 +778,78 @@ describe("login wallet sign-in", () => {
       expect(routerPushes).toEqual([]);
     });
 
-    test("the fence pins the owning attempt and refuses foreign completions and busy restarts", async () => {
+    async function renderFence(upstream = authValue()) {
       const { useLoginAttemptFence } = await import("@/components/login-attempts");
       let fence: ReturnType<typeof useLoginAttemptFence> | null = null;
-      const upstream = authValue();
       function Probe() {
-        fence = useLoginAttemptFence(upstream as never);
+        fence = useLoginAttemptFence(React.useContext(AuthContext) as never, 0);
         return null;
       }
-      await render(<Probe />);
+      await render(<Probe />, upstream);
       const api = () => fence as unknown as ReturnType<typeof useLoginAttemptFence>;
       const ctx = () =>
         api().fenced as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
 
+      return { api, ctx, Probe };
+    }
+
+    test.each([
+      "first",
+      "mfa",
+    ])("cancel closes stale SDK handles and rejects a late %s result", async (kind) => {
+      const { api, ctx } = await renderFence({
+        ...authValue(),
+        completeTotpMfa: deferredCall("totp"),
+      });
+      const stale = ctx();
+      let exchange: Promise<unknown> = Promise.resolve();
+      await React.act(async () => {
+        exchange = stale.signInWithSIWE();
+      });
+      if (kind === "mfa") {
+        const challenge = challengeResult("delayed");
+        await settle(0, challenge);
+        await React.act(async () => {
+          expect(api().claimChallenge(challenge, challenge.mfa)).toBe(true);
+          exchange = ctx().completeTotpMfa("delayed", "123456");
+        });
+      }
+      await flush();
+      expect(api().canCancel).toBe(true);
+      await React.act(async () => api().cancel());
+      expect(api().canCancel).toBe(false);
+      const count = pending.length;
+      const refused = stale.signInWithSolana();
+      expect(pending).toHaveLength(count);
+      await expect(refused).rejects.toThrow("cancelled");
+      await React.act(async () => {
+        pending[count - 1]?.resolve({ token: "late" });
+        await expect(exchange).rejects.toThrow("Sign-in cancelled");
+      });
+      // Only an actual session notification may override cancellation.
+      expect(api().succeeded).toBe(false);
+    });
+
+    test("a session notification before the result callback blocks even an owned challenge", async () => {
+      const { api, ctx, Probe } = await renderFence();
+      const challenge = challengeResult("unclaimed");
+      await React.act(async () => {
+        const exchange = ctx().signInWithSIWE();
+        pending[0]?.resolve(challenge);
+        expect(await exchange).toBe(challenge);
+      });
+      await render(<Probe />, {
+        ...authValue(),
+        isAuthenticated: true,
+        session: { token: "existing" },
+      });
+      expect(api().succeeded).toBe(true);
+      expect(api().claimChallenge(challenge, challenge.mfa)).toBe(false);
+      expect(api().activeChallenge).toBeNull();
+    });
+
+    test("the fence pins the owning attempt and refuses foreign completions and busy restarts", async () => {
+      const { api, ctx } = await renderFence();
       // Attempt 1 in flight: a restart is refused, a second attempt too.
       let first: Promise<unknown> = Promise.resolve();
       await React.act(async () => {
@@ -901,6 +963,7 @@ describe("login wallet sign-in", () => {
     test.each([
       "Too many requests. Please try again later.",
       "Rate limited",
+      "Request no longer active. Please try again later.",
     ])("a temporary 429 keeps the same challenge retryable: %s", async (message) => {
       await startChallenge("mfa-retry");
       mfaFailure = Object.assign(new Error(message), { status: 429 });

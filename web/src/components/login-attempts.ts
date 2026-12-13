@@ -58,11 +58,11 @@ export function useLoginAttemptFence(
   upstream: StewardAuthContextValue | null,
   cancelDelayMs = 15_000,
 ) {
-  const closed = useRef(false);
+  const closed = useRef<"already signed in" | "Sign-in cancelled" | null>(null);
   const [cancelled, setCancelled] = useState(false);
   const [succeeded, setSucceeded] = useState(false);
   const close = useCallback(() => {
-    closed.current = true;
+    closed.current = "already signed in";
     setSucceeded(true);
   }, []);
   // Session notifications can precede the exchange promise settling.
@@ -98,7 +98,7 @@ export function useLoginAttemptFence(
   // can turn a cancelled attempt into success. Never race a second writer.
   const cancel = useCallback(() => {
     if (closed.current || !inFlight.current) return;
-    closed.current = true;
+    closed.current = "Sign-in cancelled";
     latestAttempt.current += 1;
     active.current = null;
     setActiveChallenge(null);
@@ -114,7 +114,8 @@ export function useLoginAttemptFence(
       const original = upstream[name] as AnyAsync | undefined;
       if (typeof original !== "function") continue;
       wrapped[name] = async (...args: unknown[]) => {
-        if (closed.current || inFlight.current !== null || active.current !== null) {
+        if (closed.current) throw new Error(closed.current);
+        if (inFlight.current !== null || active.current !== null) {
           throw new Error(SIGN_IN_IN_PROGRESS);
         }
         const attempt = ++latestAttempt.current;
@@ -137,8 +138,8 @@ export function useLoginAttemptFence(
       async (...args: unknown[]) => {
         const current = active.current;
         const challengeId = challengeIdOf(args);
+        if (closed.current) throw new Error(closed.current);
         if (
-          closed.current ||
           inFlight.current !== null ||
           !current ||
           (challengeId !== null && challengeId !== current.challenge.challengeId) ||
