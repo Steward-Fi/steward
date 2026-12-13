@@ -1037,4 +1037,124 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     });
     expect(f.effects.calls).toBe(0);
   });
+
+  // The scheduled receipt poller (design section 2): two schedulers visit the
+  // same tied rows in opposite orders. Each row commits in its own short unit
+  // (row, then audit chain), so neither ever holds one row while waiting on
+  // another and no deadlock cycle can form.
+  test("concurrent receipt schedulers in opposite row orders never deadlock and commit each row once", async () => {
+    const poller = await import("../services/transaction-receipt-poller");
+    const { runInternalJobForTenant } = await import("../services/tenant-job");
+    const { verifyAuditChain } = await import("../services/audit");
+    const tenantId = `rp-${crypto.randomUUID()}`;
+    const agentId = `a-${crypto.randomUUID()}`;
+    const ids = ["rp-row-a", "rp-row-b"].map((id) => `${id}-${suffix}`) as [string, string];
+    const hashes = ["a1", "b2"].map((byte) => `0x${byte.repeat(32)}`);
+    const tied = new Date("2026-03-01T00:00:00Z");
+    await inspector.begin(async (tx) => {
+      await tx`insert into tenants (id,name,api_key_hash) values (${tenantId},'Receipts',${tenantId})`;
+      await tx`insert into agents (id,tenant_id,name,wallet_address) values (${agentId},${tenantId},'Receipts',${target})`;
+      for (const [index, id] of ids.entries()) {
+        await tx`insert into transactions (id,agent_id,status,to_address,value,chain_id,tx_hash,action_type,action_payload,created_at)
+          values (${id},${agentId},'broadcast',${target},'1',8453,${hashes[index]!},'transaction','{"type":"transaction","broadcast":true}'::jsonb,${tied})`;
+      }
+    });
+    const client = {
+      async getTransactionReceipt({ hash }: { hash: `0x${string}` }) {
+        return {
+          blockHash: `0x${"01".repeat(32)}`,
+          blockNumber: 100n,
+          status: "success",
+          transactionHash: hash,
+          gasUsed: 21_000n,
+          effectiveGasPrice: 1n,
+        } as never;
+      },
+      async getBlockNumber() {
+        return 100n;
+      },
+    };
+    const dispatched: string[] = [];
+    const first = {
+      clientFactory: () => client,
+      dispatch: async (n: { type: string; data: Record<string, unknown> }) => {
+        dispatched.push(`${n.data.transaction_id}:${n.type}`);
+      },
+    };
+    const second = { ...first };
+    // Selection is SKIP LOCKED and commits before any row unit, so both
+    // schedulers hold the same tied batch. Each pauses after selecting.
+    const firstSelected = barrier();
+    const secondSelected = barrier();
+    const holdFirstOnA = barrier();
+    const holdSecondOnB = barrier();
+    poller.__setReceiptPollerSeamForTests(async (phase, detail) => {
+      if (detail.tenantId !== tenantId) return;
+      if (phase === "selected") {
+        expect([...(detail.rowIds ?? [])].sort()).toEqual([...ids].sort());
+        if (detail.options === first) {
+          await firstSelected.hook();
+          return [ids[0], ids[1]];
+        }
+        await secondSelected.hook();
+        return [ids[1], ids[0]];
+      }
+      if (detail.options === first && detail.rowId === ids[0]) await holdFirstOnA.hook();
+      if (detail.options === second && detail.rowId === ids[1]) await holdSecondOnB.hook();
+    });
+    const outcome = (run: Promise<unknown>) =>
+      run.then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, code: (error as { code?: string })?.code }),
+      );
+    try {
+      const runs = [outcome(poller.pollTenantTransactionReceipts(tenantId, first))];
+      await firstSelected.reached;
+      runs.push(outcome(poller.pollTenantTransactionReceipts(tenantId, second)));
+      await secondSelected.reached;
+      // First takes row A, appends its audit (chain lock) and pauses.
+      firstSelected.release();
+      const firstPid = await holdFirstOnA.reached;
+      // Second takes row B, then waits for the chain the first holds. In the
+      // old single-transaction batch the first would next wait on row B while
+      // still holding the chain: a cycle, 40P01.
+      secondSelected.release();
+      const secondPid = await waiterBlockedBy(firstPid);
+      holdFirstOnA.release();
+      // First committed A and released row A and the chain before touching
+      // row B, so second now holds row B and the chain while first waits on
+      // row B: one direction only, never a cycle.
+      expect(await holdSecondOnB.reached).toBe(secondPid);
+      expect(await waiterBlockedBy(secondPid)).toBe(firstPid);
+      holdSecondOnB.release();
+      const [one, two] = await Promise.all(runs);
+      // No 40P01: both schedulers finish normally.
+      expect(one).toEqual({
+        ok: true,
+        value: { checked: 2, confirmed: 1, reverted: 0, pending: 0, skipped: 1 },
+      });
+      expect(two).toEqual({
+        ok: true,
+        value: { checked: 2, confirmed: 1, reverted: 0, pending: 0, skipped: 1 },
+      });
+    } finally {
+      poller.__setReceiptPollerSeamForTests(null);
+    }
+    const rows =
+      await inspector`select id, status from transactions where agent_id=${agentId} order by id`;
+    expect(rows.map((row) => ({ ...row }))).toEqual(
+      [...ids].sort().map((id) => ({ id, status: "confirmed" })),
+    );
+    const audits = await inspector`select resource_id, action from audit_events
+      where tenant_id=${tenantId} order by resource_id`;
+    expect(audits.map((row) => ({ ...row }))).toEqual(
+      [...ids].sort().map((resource_id) => ({ resource_id, action: "transaction.confirmed" })),
+    );
+    expect(dispatched.sort()).toEqual([...ids].sort().map((id) => `${id}:transaction.confirmed`));
+    expect(
+      await runInternalJobForTenant(tenantId, "receipt-chain-proof", () =>
+        verifyAuditChain(tenantId, { requireHead: true }),
+      ),
+    ).toEqual({ valid: true, count: 2 });
+  }, 40_000);
 });

@@ -81,10 +81,17 @@ export interface LifecycleNotification {
 /** Runs one short database unit; the scheduler binds it to a tenant transaction. */
 type ReceiptPollUnit = <T>(fn: () => Promise<T>) => Promise<T>;
 
+/** A test may return a visit order for the "selected" phase; ids outside the
+ * selected batch are ignored, so it can only reorder or drop rows. */
 type ReceiptPollerSeam = (
   phase: "selected" | "transition-audited",
-  detail: { tenantId: string | null; rowId?: string; options: TransactionReceiptPollerOptions },
-) => Promise<void>;
+  detail: {
+    tenantId: string | null;
+    rowId?: string;
+    rowIds?: readonly string[];
+    options: TransactionReceiptPollerOptions;
+  },
+) => Promise<void | readonly string[]>;
 let receiptPollerSeamForTests: ReceiptPollerSeam | null = null;
 
 /** Test-only barrier at the poller's unit boundaries. Refused outside an
@@ -883,11 +890,15 @@ async function pollReceiptBatch(options: ResolvedTransactionReceiptPollerOptions
   pending: number;
   skipped: number;
 }> {
-  const rows = await selectReceiptBatch(options, new Date());
-  await receiptPollerSeamForTests?.("selected", {
+  const selected = await selectReceiptBatch(options, new Date());
+  const order = await receiptPollerSeamForTests?.("selected", {
     tenantId: options.tenantId,
+    rowIds: selected.map((row) => row.id),
     options: options.source,
   });
+  const rows = Array.isArray(order)
+    ? order.flatMap((id) => selected.filter((row) => row.id === id))
+    : selected;
   const summary = { checked: rows.length, confirmed: 0, reverted: 0, pending: 0, skipped: 0 };
   for (const row of rows) {
     // Each row commits or rolls back alone. A failed unit leaves that row
