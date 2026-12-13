@@ -1104,12 +1104,56 @@ to MFA-gated operations (for example signing, `user.ts:6122-6124`).
 | Removal | Session + current TOTP or SMS management OTP disables that factor, revokes sessions and emits a tenant webhook (`auth.ts:8542-8692`). Passkey unlink needs recent MFA (five minutes) and another login method; emits an unlink webhook (`user.ts:1134-1139,3809-3855,3900-3947,3987`). No guaranteed independent owner notice or user email on these changes. |
 | Session use | Bearer verification (`auth.ts:7196-7210`), logout and refresh rotation (`auth.ts:8695-8750,8786-8870`) are distinct from new factor proof. Tenant webhooks depend on configuration and can fail (`packages/api/src/services/webhook-dispatch.ts:27-79,283-306`); neither they nor audit records imply owner delivery. |
 
+### Other paths at this revision (outside the transition relation)
+
+The session invariant covers only issuance in the modeled flows, not every
+issuer in the API. The following boundaries matter when interpreting F1:
+
+- **Device and downstream delegation:** an active same-tenant session can
+  approve a pending device request without recent MFA. Redemption produces
+  another access/refresh pair with device provenance (`auth.ts:7218-7228,
+  7303-7353,7372-7385,7488-7500`). A session can also request an identity
+  assertion when configured (`auth.ts:7520-7552`) or authorize an OIDC
+  relying party (`packages/api/src/routes/oidc-provider.ts:256-279,288-355,
+  413-488,527-530`, email maps to OTP). The latter requires client, redirect
+  and PKCE checks. These are uses of existing authority, not new factor
+  evidence. Device polling, multiple devices and downstream token audiences
+  are outside the single-session-per-actor abstraction.
+- **Guest promotion and repeat upgrade:** guest creation issues a separate
+  limited session (`auth.ts:10263-10340`). Upgrade needs a session and a
+  tenant-bound magic link (`auth.ts:10434-10481`). Promotion rejects an email
+  belonging to another user, preserves the guest ID and directly issues a
+  pair (`auth.ts:10515-10561`). The already-full-user branch also bypasses
+  the shared issuer, but only for the session's own user and matching email
+  (`auth.ts:10483-10512`). It extends existing authority without granting
+  recent MFA or enrollment freshness. Not a separate email-only takeover
+  finding; guest lifecycle and session renewal are outside this model.
+- **Account linking:** wallet, OAuth, phone, Telegram and Farcaster linking
+  require recent MFA (`user.ts:2792,2978,3124,3194,3389,3438,3560,3587,
+  3686,3714`). The mail-only actor lacks that proof. Only passkey unlink,
+  not general account management, is in the model.
+- **Other primaries:** SIWE/SIWS, Telegram, Farcaster, SMS and WhatsApp
+  reach the shared issuer (`auth.ts:6982,7161,5483,5626,6531,6711`), as do
+  JWT/OIDC (`auth.ts:5760,6103,4332`), SAML (`auth.ts:5205,4466`) and OAuth
+  (`auth.ts:10938,11420,11653`). Mail delivery alone supplies none of those
+  external proofs. SAML JIT and OAuth can match by email (`auth.ts:4406-4417,
+  11475-11485,11527-11531`); control of the identity provider as well as
+  mail is a different trust boundary. Test accounts are excluded; production
+  token exchange requires explicit opt-in (`auth.ts:6230-6245,6307,6354`).
+
+No admin impersonation route or email-change endpoint was found in the API
+route inventory at this revision. API keys, agent tokens and enrollment grants
+are not user sessions (`auth.ts:3324-3370` requires a verified bearer session
+with user ID); service principals are out of scope.
+
 ### CURRENT findings under the delivery-provider threat model
 
 - **P1 F1: email still grants a session on a passkey-only account.**
   `auth.ts:4599-4609,3829-3883` has no passkey challenge on this path.
   Also, adding a first passkey does not retire an already issued email
-  session (`auth.ts:9421-9472,7196-7210`). TOTP/SMS challenge paths and
+  session (`auth.ts:9421-9472,7196-7210`). Impact extends beyond reads to
+  device-code approval and downstream OIDC authorization as mapped above.
+  TOTP/SMS challenge paths and
   privileged step-up are not exempt.
 - **P1 F2: silent first factor.** With no durable factor, email sign-in
   freshness can authorize enrollment of a new device or authenticator
