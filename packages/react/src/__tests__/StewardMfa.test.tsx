@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { StewardApiError } from "@stwd/sdk";
+import { Window } from "happy-dom";
 import * as React from "react";
 import { renderToString } from "react-dom/server";
 
@@ -141,6 +142,60 @@ function wrap(node: React.ReactNode) {
 }
 
 describe("<StewardMfaChallenge />", () => {
+  test("forwards the original coded SDK error to onError", async () => {
+    const window = new Window();
+    const globals = { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true };
+    const previous = Object.getOwnPropertyDescriptors(globalThis);
+    Object.assign(globalThis, globals);
+    try {
+      const { createRoot } = await import("react-dom/client");
+      const container = document.createElement("div");
+      const root = createRoot(container);
+      const failure = new StewardApiError("Try later", 429, undefined, "mfa_challenge_exhausted");
+      const value = authCtx();
+      value.completeTotpMfa = async () => {
+        throw failure;
+      };
+      let reported: Error | undefined;
+      let code: string | undefined;
+      await React.act(async () => {
+        root.render(
+          React.createElement(
+            StewardAuthContext.Provider,
+            { value },
+            React.createElement(StewardMfaChallenge, {
+              challenge: {
+                type: "totp",
+                challengeId: "challenge",
+                expiresAt: "2026-05-25T12:00:00.000Z",
+              },
+              onError(error) {
+                reported = error;
+                code = error.code;
+              },
+            }),
+          ),
+        );
+      });
+      await React.act(async () => {
+        container
+          .querySelector("form")!
+          .dispatchEvent(
+            new window.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event,
+          );
+      });
+      await React.act(async () => root.unmount());
+      expect(reported).toBe(failure);
+      expect(code).toBe("mfa_challenge_exhausted");
+    } finally {
+      for (const key of Object.keys(globals)) {
+        if (previous[key]) Object.defineProperty(globalThis, key, previous[key]);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+      await window.happyDOM.close();
+    }
+  });
+
   test("renders TOTP verification with recovery-code toggle", () => {
     const html = renderToString(
       wrap(

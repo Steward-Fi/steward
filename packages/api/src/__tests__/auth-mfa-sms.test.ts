@@ -33,9 +33,8 @@ process.env.STEWARD_JWT_SECRET =
 process.env.STEWARD_AUDIT_HMAC_KEY =
   process.env.STEWARD_AUDIT_HMAC_KEY ?? "mfa-sms-test-audit-hmac-key-with-enough-entropy-32b";
 
-const { authRoutes, verifySessionToken, _getAuthMfaBackendForTests } = await import(
-  "../routes/auth"
-);
+const { authRoutes, verifySessionToken, _getAuthMfaBackendForTests, clearSmsVerifyFailures } =
+  await import("../routes/auth");
 
 beforeAll(async () => {
   const { db, client } = await createPGLiteDb("memory://");
@@ -922,5 +921,142 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
       body: JSON.stringify({ phone, code: wrongCode }),
     });
     expect(afterRes.status).toBe(429);
+    expect(await afterRes.json()).toEqual({
+      ok: false,
+      code: "mfa_code_attempts_exhausted",
+      error: "Too many invalid codes. Request a new code and try again later.",
+    });
+  });
+});
+
+describe("MFA code exhaustion", () => {
+  const retry = "mfa_code_attempts_exhausted";
+  const restart = "mfa_challenge_exhausted";
+  const smsError = "Too many invalid codes. Request a new code and try again later.";
+  const smsVerifyError = "Too many invalid SMS verification attempts. Request a new code.";
+
+  function post(path: string, body: object, token?: string) {
+    return authRoutes.request(path, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function inbox(phone: string) {
+    const res = await authRoutes.request(`/test/sms-inbox/${encodeURIComponent(phone)}`);
+    return ((await res.json()) as { code: string }).code;
+  }
+
+  async function login(phone: string) {
+    expect((await post("/sms/send", { phone })).status).toBe(200);
+    const res = await post("/sms/verify", { phone, code: await inbox(phone) });
+    expect(res.status).toBe(200);
+    return (await res.json()) as {
+      token: string;
+      user: { id: string };
+      mfa: { challengeId: string };
+    };
+  }
+
+  async function exhaust(path: string, body: object, code: string, error: string, token?: string) {
+    for (let i = 0; i < 5; i++) {
+      expect((await post(path, body, token)).status).toBe(401);
+    }
+    const res = await post(path, body, token);
+    expect(res.status).toBe(429);
+    expect(await res.json()).toEqual({ ok: false, code, error });
+  }
+
+  it("requires a new TOTP challenge after failed recovery codes and leaves management retryable", async () => {
+    const phone = "+14155550903";
+    const { token } = await login(phone);
+    // No stored factor yet, so a six-digit value cannot accidentally verify.
+    for (const path of ["totp/step-up", "recovery-codes/regenerate", "totp/unenroll"]) {
+      await exhaust(
+        `/mfa/${path}`,
+        { code: "000000" },
+        retry,
+        "Too many invalid codes. Please try again later.",
+        token,
+      );
+    }
+    const enroll = await post("/mfa/totp/enroll", {}, token);
+    const { secret } = (await enroll.json()) as { secret: string };
+    expect(
+      (await post("/mfa/totp/verify", { code: await generateTotp(secret) }, token)).status,
+    ).toBe(200);
+    const { mfa } = await login(phone);
+    const body = { challengeId: mfa.challengeId, recoveryCode: "invalid" };
+    await exhaust(
+      "/mfa/totp/complete",
+      body,
+      restart,
+      "Too many invalid codes. Start a new MFA challenge.",
+    );
+    expect((await post("/mfa/totp/complete", body)).status).toBe(401);
+  });
+
+  it("distinguishes SMS login challenges from enrollment and shared management limits", async () => {
+    const phone = "+14155550904";
+    const { token, user } = await login(phone);
+    expect((await post("/mfa/sms/enroll", { phone }, token)).status).toBe(200);
+    const code = await inbox(phone);
+    await exhaust(
+      "/mfa/sms/verify",
+      { code: code === "000000" ? "000001" : "000000" },
+      retry,
+      smsVerifyError,
+      token,
+    );
+    await clearSmsVerifyFailures(phone, `mfa:sms:enroll:${user.id}`);
+    expect((await post("/mfa/sms/verify", { code }, token)).status).toBe(200);
+    const { mfa } = await login(phone);
+    const challengeCode = await inbox(phone);
+    await exhaust(
+      "/mfa/sms/complete",
+      { challengeId: mfa.challengeId, code: challengeCode === "000000" ? "000001" : "000000" },
+      restart,
+      smsError,
+    );
+    const fresh = await login(phone);
+    await Bun.sleep(1100);
+    const complete = await post("/mfa/sms/complete", {
+      challengeId: fresh.mfa.challengeId,
+      code: await inbox(phone),
+    });
+    expect(complete.status).toBe(200);
+    const session = (await complete.json()) as { token: string };
+    await exhaust("/mfa/sms/step-up", { code: "000000" }, retry, smsVerifyError, session.token);
+    const res = await post("/mfa/sms/unenroll", { code: "000000" }, session.token);
+    expect(res.status).toBe(429);
+    expect(await res.json()).toEqual({ ok: false, code: retry, error: smsError });
+  });
+
+  it("does not tag generic throttling as code exhaustion", async () => {
+    const redis = await import("../middleware/redis");
+    const limiter = await import("@stwd/redis");
+    const client = spyOn(redis, "getRedisClient").mockReturnValue(
+      {} as NonNullable<ReturnType<typeof redis.getRedisClient>>,
+    );
+    const limit = spyOn(limiter, "checkRateLimit").mockResolvedValue({
+      allowed: false,
+      remaining: 0,
+      resetMs: 60000,
+    });
+    try {
+      const res = await post("/mfa/totp/complete", {});
+      expect(res.status).toBe(429);
+      expect(await res.json()).toEqual({
+        ok: false,
+        error: "Too many requests. Please try again later.",
+      });
+    } finally {
+      limit.mockRestore();
+      client.mockRestore();
+    }
   });
 });

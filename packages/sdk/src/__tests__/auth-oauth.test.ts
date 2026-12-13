@@ -630,6 +630,24 @@ describe("MFA recovery code helpers", () => {
     return `${header}.${payload}.sig`;
   }
 
+  it("preserves verification codes independently of the message without exposing the payload", async () => {
+    for (const code of ["mfa_challenge_exhausted", "mfa_code_attempts_exhausted", undefined, 42]) {
+      installMockFetch({ ok: false, error: "Try later", code, extra: "not public" }, 429);
+      const request =
+        code === "mfa_code_attempts_exhausted"
+          ? auth.verifySmsOtp("+14155550903", "123456")
+          : auth.completeTotpMfa("challenge", "123456");
+      const error = await request.catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(StewardApiError);
+      expect(error).toMatchObject({
+        message: "Try later",
+        status: 429,
+        code: typeof code === "string" ? code : undefined,
+        data: undefined,
+      });
+    }
+  });
+
   it("completes MFA challenges with TOTP or recovery codes", async () => {
     const accessToken = fakeJwt({ mfaVerifiedAt: Date.now() });
     installMockFetch({

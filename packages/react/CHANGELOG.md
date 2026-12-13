@@ -4,6 +4,9 @@ All notable changes to `@stwd/react` are documented here.
 
 ## Unreleased
 
+### Added
+- Type the optional API error `code` in login, MFA challenge and MFA settings `onError` callbacks.
+
 ### Fixed
 - `StewardLogin` clears its own loading state when a first factor returns a second-factor challenge, so the form is usable again if the host abandons the challenge. The challenge is still forwarded to `onSuccess` unchanged.
 - `WalletLogin` now catches a failed wallet panel chunk load: it removes that chain's panel instead of leaving a permanent loading placeholder or an unhandled rejection, and reports the failure through the new optional `onPanelLoadError(error, kind)` prop. The change is additive.
