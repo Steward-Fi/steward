@@ -231,6 +231,14 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         maxSteps: 10,
         step: "inFlightStep",
       }),
+      // Expiry while in flight, without revoke.
+      ...generateMbtTraces({
+        spec: "trading_session_policy.qnt",
+        seed,
+        traces: 40,
+        maxSteps: 6,
+        step: "expiryStep",
+      }),
       // Current-code schedules: stale cache after revoke and late rejection
       // after reconcile, checked against `invCurrentCode`.
       ...generateMbtTraces({

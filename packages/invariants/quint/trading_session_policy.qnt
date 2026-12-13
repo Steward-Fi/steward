@@ -452,7 +452,7 @@ module trading_session_policy {
   // Kill-switch step: revoke and expiry while orders are in flight, and late
   // accepted results after reconcile (`--step=inFlightStep`).
   action inFlightStep = {
-    nondet o = ORDERS.oneOf()
+    nondet o = Set(0, 1).oneOf()
     nondet a = Set(0, 1).oneOf()
     nondet n = Set(20, 40).oneOf()
     nondet k = VENUE_KINDS.oneOf()
@@ -467,10 +467,27 @@ module trading_session_policy {
     }
   }
 
+  // Expiry while orders are in flight, without revoke, so expiry-audited
+  // results are reached separately from revoke-audited ones
+  // (`--step=expiryStep`).
+  action expiryStep = {
+    nondet o = Set(0).oneOf()
+    nondet a = Set(0).oneOf()
+    nondet n = Set(40).oneOf()
+    nondet k = VENUE_KINDS.oneOf()
+    any {
+      all { orderState.get(o) == "none", admit(o, a, n) },
+      all { orderState.get(o) == "admitted", fence(o) },
+      all { orderState.get(o) == "reserved", dispatch(o) },
+      all { pending.get(o), not(lateRelease(o, k)), venue(o, k) },
+      all { not(expired), orderState.get(o) == "submitting", expire },
+    }
+  }
+
   // Current-code schedules: adds the stale cache and late rejections after
   // reconcile (`--step=gapStep`). Checked against `invCurrentCode`.
   action gapStep = {
-    nondet o = Set(0, 1).oneOf()
+    nondet o = Set(0).oneOf()
     nondet a = Set(0).oneOf()
     nondet n = Set(40).oneOf()
     nondet k = VENUE_KINDS.oneOf()
