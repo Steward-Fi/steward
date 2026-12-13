@@ -1,4 +1,4 @@
-// covered_files: packages/api/src/routes/auth.ts, packages/api/src/routes/user.ts, packages/auth/src/tenant-switch.ts, packages/api/src/services/webhook-dispatch.ts
+// covered_files: packages/api/src/routes/auth.ts, packages/api/src/routes/user.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/email.ts, packages/auth/src/recovery-codes.ts, packages/api/src/routes/oidc-provider.ts
 // last_checked_sha: a311a00e
 //
 // One email-addressed account, one tenant/RP. Mail can request, read, redeem

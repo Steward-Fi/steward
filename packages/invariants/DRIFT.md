@@ -1102,7 +1102,13 @@ to MFA-gated operations (for example signing, `user.ts:6122-6124`).
 | Passkey login and step-up | RP-bound assertion then same issuer, including TOTP if enabled (`auth.ts:9483-9519,9582-9633,9663-9678`). Primary login is not an MFA timestamp. With a session, passkey assertion, TOTP, unused recovery code or configured SMS proof can mint a new recent-MFA pair (`auth.ts:3746-3791,7830-7892,8279-8325,8328-8540`). Email is not step-up. |
 | Recovery | Five-minute TOTP login challenge + TOTP or a single-use offline recovery code mints recent MFA, not factor removal (`auth.ts:3563,7715-7827`). Regeneration requires session + stored TOTP and sends a recovery setup webhook (`auth.ts:7906-7971`). No email-only reset or delay path. Wallet restore is separate (`user.ts:5106-5108`). |
 | Removal | Session + current TOTP or SMS management OTP disables that factor, revokes sessions and emits a tenant webhook (`auth.ts:8542-8692`). Passkey unlink needs recent MFA (five minutes) and another login method; emits an unlink webhook (`user.ts:1134-1139,3809-3855,3900-3947,3987`). No guaranteed independent owner notice or user email on these changes. |
-| Session use | Bearer verification (`auth.ts:7196-7210`), logout and refresh rotation (`auth.ts:8695-8750,8786-8870`) are distinct from new factor proof. Tenant webhooks depend on configuration and can fail (`packages/api/src/services/webhook-dispatch.ts:27-79,283-306`); neither they nor audit records imply owner delivery. |
+| Session use | Bearer verification (`auth.ts:7196-7210`), logout and refresh rotation (`auth.ts:8695-8750,8786-8870`) are distinct from new factor proof. Tenant webhook calls (`auth.ts:7689,7965,8140,8618,8687`; `user.ts:3987`) do not require owner delivery; neither do audit records. |
+
+Single-use assumptions: successful link and sign-in code redemption consume
+one shared challenge; enrollment OTP uses a separate challenge
+(`packages/auth/src/email.ts:1046-1050,1152-1161,1215-1231`). Offline codes
+skip used entries and require a successful mark-used operation
+(`packages/auth/src/recovery-codes.ts:141-169`; `auth.ts:7764-7783`).
 
 ### Other paths at this revision (outside the transition relation)
 
