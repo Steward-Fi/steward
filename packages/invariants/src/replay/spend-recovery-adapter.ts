@@ -1,46 +1,58 @@
 /**
- * Replay adapter: `quint/spend_recovery.qnt` (CURRENT behavior) against real
- * Steward code on in-memory PGLite:
+ * Replay adapter: `quint/spend_recovery.qnt` (CURRENT behavior, direct `/sign`
+ * scope) against real Steward code on in-memory PGLite.
  *
+ * Real code driven:
  * - `stageNonSolanaAccountingEffects` / `completeNonSolanaAccountingEffects`
- *   and `__setVaultAccountingEffectFaultForTests` (api vault-accounting-effects)
- *   with the real `recordVaultSpend` -> `recordSpend` idempotent Lua path and
- *   the real aggregation writer, over the real Upstash REST adapter.
- * - `executeLocalEvmBroadcast` (vault local-evm-broadcast): checkpoint, the
- *   single mutating RPC, read-only reconcile and finalize, driven step by step.
- * - `pollBroadcastTransactionReceipts` (api transaction-receipt-poller) with a
- *   stub read-only receipt client.
- * - `POST /:agentId/transactions/:txId/replace` and `/lifecycle`
- *   (`transaction.broadcasted`) through the real `vaultRoutes` Hono router.
+ *   and the after-spend fault hook (api vault-accounting-effects), reaching the
+ *   real `recordVaultSpend` -> `recordAgentSpend` -> `recordSpend` Lua call and
+ *   the real `recordAggregationEvent` through the real Upstash adapter.
+ * - `executeLocalEvmBroadcast` (vault local-evm-broadcast). The RPC callback is
+ *   instrumented: it counts calls, checks the exact signed bytes, records
+ *   whether the checkpoint had completed, and is released only on the model's
+ *   `send`/`respond` steps. The thrown error class is asserted.
+ * - `pollBroadcastTransactionReceipts` with a stub read-only receipt client.
+ * - `/replace` and `/lifecycle` (`transaction.broadcasted`) via `vaultRoutes`.
  *
- * Boundary (see DRIFT.md "Spend recovery model at 5da98315"):
- * - Redis is an in-process Upstash REST fake behind a stubbed `fetch`. It
- *   implements only the two idempotent Lua scripts (SET NX marker, then bucket
- *   writes) by recognising the script text; bucket increments are counted.
- * - The `/sign` handler is not run end to end (key decryption, policy, RPC).
- *   Its row writes (admit anchor, checkpoint upsert, accepted upsert and the
- *   route's terminal rebuild with no status predicate) are reproduced here with
- *   the same columns and payload builders, cited in the model header.
- * - The chain is a ghost: `send`, `mine` and `bury` only change the stub
- *   receipt client and the deferred RPC promise.
+ * Visibility (review R1): the model separates the open /sign request's
+ * private row from the committed row. The adapter keeps the request-private
+ * row in memory and only writes it to the table on `commit` (or for the
+ * duration of the in-request accounting call, then removes it again), so the
+ * poller, /replace and other-request accounting see exactly what the model's
+ * committed `row` holds. This is an emulation of the tenant request
+ * transaction, not the real tenantAuth wrapper (PGLite has one connection; a
+ * real open transaction would block the other writers). See DRIFT.md.
  *
- * Mutants are adapter-side substitutions for one production step:
- * - `spend_replay_double_charge`: a replay re-derives the accounting event key
- *   instead of using the persisted `vault:<txId>` key.
+ * Redis (review R7): an in-process Upstash REST stand-in behind `fetch`. It
+ * does not execute Lua. It checks the script contract the replay relies on
+ * (SET ... NX marker, spend buckets via HINCRBY, aggregation via ZADD), the
+ * marker key shape `spend:<agent>:event:vault:<txId>` /
+ * `agg:<agent>:event:vault:<txId>`, and counts spend and aggregation
+ * increments separately. Markers never expire.
+ *
+ * Mutants are adapter-side substitutions at one production seam each; they
+ * test that replay observes the behavior, not that production code mutates:
+ * - `spend_replay_double_charge`: after a fault release, the retry uses a
+ *   re-derived event id instead of the persisted `vault:<txId>` (state is not
+ *   touched).
  * - `spend_release_on_ambiguous`: a missing receipt fails an outcome_unknown row.
- * - `spend_ack_as_final`: the accepted RPC writes `confirmed`, not `broadcast`.
+ * - `spend_ack_as_final`: the accepted terminal write says `confirmed`.
  * - `spend_skip_cas`: the receipt finalize write drops its status/hash CAS.
+ * - `spend_double_send`: the RPC callback is invoked twice for one send.
+ * - `spend_send_before_checkpoint`: the RPC is called from `prepare`, before
+ *   the checkpoint completes.
  */
 import { agents, closeDb, eq, getDb, tenants, transactions } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import type { AppVariables } from "@stwd/shared";
+import { ExternalBroadcastOutcomeUnknownError } from "@stwd/vault/src/external-key-custody";
 import { executeLocalEvmBroadcast } from "@stwd/vault/src/local-evm-broadcast";
-import { and } from "drizzle-orm";
 import { Hono } from "hono";
 import { type Hex, keccak256 } from "viem";
 import {
   asBool,
   asInt,
+  asRecord,
   asStr,
   type ItfState,
   type ItfTrace,
@@ -53,7 +65,9 @@ export type SpendRecoveryMutant =
   | "spend_replay_double_charge"
   | "spend_release_on_ambiguous"
   | "spend_ack_as_final"
-  | "spend_skip_cas";
+  | "spend_skip_cas"
+  | "spend_double_send"
+  | "spend_send_before_checkpoint";
 
 // The api modules read their environment at import time, so they are loaded
 // only after the replay environment is installed. The specifiers are kept out
@@ -103,6 +117,8 @@ export const SPEND_RECOVERY_MUTANTS: readonly SpendRecoveryMutant[] = [
   "spend_release_on_ambiguous",
   "spend_ack_as_final",
   "spend_skip_cas",
+  "spend_double_send",
+  "spend_send_before_checkpoint",
 ];
 
 const TENANT_ID = "spend-replay-tenant";
@@ -113,8 +129,7 @@ const VALUE = "40000000000000000";
 const MIN_CONFIRMATIONS = 12;
 const REPLACEMENT_HASH = `0x${"22".repeat(32)}` as Hex;
 const KV_URL = "http://127.0.0.1:7/upstash-replay";
-const SPEND_SCRIPT_MARK = "HINCRBY";
-const AGG_SCRIPT_MARK = "ZADD";
+const STEP_TIMEOUT_MS = 5_000;
 
 const ENV_KEYS = [
   "NODE_ENV",
@@ -128,29 +143,48 @@ const ENV_KEYS = [
   "STEWARD_RPC_8453",
 ] as const;
 
-/** Minimal Upstash REST fake: ping and the two idempotent Lua scripts. */
+/**
+ * Upstash REST stand-in: ping and the two idempotent EVAL scripts. Checks the
+ * script contract and marker key shape; does not execute Lua.
+ */
 class FakeUpstash {
   markers = new Set<string>();
   spendIncrements = 0;
+  aggIncrements = 0;
+  spendMarkers: string[] = [];
+  aggMarkers: string[] = [];
   lastError = "";
 
   reset(): void {
     this.markers.clear();
     this.spendIncrements = 0;
+    this.aggIncrements = 0;
+    this.spendMarkers = [];
+    this.aggMarkers = [];
   }
 
   handle(body: unknown): unknown {
     const cmd = body as unknown[];
-    if (!Array.isArray(cmd)) throw new Error("fake upstash: pipeline not supported");
+    if (!Array.isArray(cmd)) throw new Error("fake upstash: malformed command");
     const name = String(cmd[0]).toLowerCase();
     if (name === "ping") return btoa("PONG");
     if (name === "eval") {
       const script = String(cmd[1]);
+      const numKeys = Number(cmd[2]);
       const marker = String(cmd[3]);
+      const isSpend = script.includes("HINCRBY");
+      const isAgg = script.includes("ZADD");
+      if (isSpend === isAgg) throw new Error("fake upstash: unknown script");
+      if (!/redis\.call\('SET', KEYS\[1\], '1', 'NX'/.test(script)) {
+        throw new Error("fake upstash: script lost its SET NX marker");
+      }
+      if (isSpend && numKeys !== 4) throw new Error("fake upstash: spend script key count");
+      if (isSpend) this.spendMarkers.push(marker);
+      else this.aggMarkers.push(marker);
       if (this.markers.has(marker)) return 0;
       this.markers.add(marker);
-      if (script.includes(SPEND_SCRIPT_MARK)) this.spendIncrements += 1;
-      else if (!script.includes(AGG_SCRIPT_MARK)) throw new Error("fake upstash: unknown script");
+      if (isSpend) this.spendIncrements += 1;
+      else this.aggIncrements += 1;
       return 1;
     }
     throw new Error(`fake upstash: unsupported command ${name}`);
@@ -170,8 +204,26 @@ function deferred<T>(): Deferred<T> {
     resolve = res;
     reject = rej;
   });
+  promise.catch(() => undefined);
   return { promise, resolve, reject };
 }
+
+async function bounded<T>(p: Promise<T>, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new ReplayDivergence(`${what} did not settle`)),
+      STEP_TIMEOUT_MS,
+    );
+  });
+  try {
+    return await Promise.race([p, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const tick = () => new Promise<void>((r) => setTimeout(r, 0));
 
 function makeApp(vaultRoutes: Api["routes"]["vaultRoutes"]) {
   const app = new Hono<{ Variables: AppVariables }>();
@@ -187,21 +239,38 @@ function makeApp(vaultRoutes: Api["routes"]["vaultRoutes"]) {
   return app;
 }
 
+interface PrivRow {
+  status: string;
+  hash: Hex | null;
+  payload: Record<string, unknown>;
+}
+
+type BroadcastResult = { ok: true; hash: Hex } | { ok: false; error: unknown };
+
 class SpendRecoverySut {
   private readonly app: ReturnType<typeof makeApp>;
   private txSeq = 0;
   txId = "";
   hashes = new Map<number, Hex>();
-  sent = new Set<number>();
   minedHash = 0;
   minedOk = false;
   deep = false;
   inflight: "none" | "awaiting" | "sent" = "none";
+  priv: PrivRow | null = null;
+  // RPC instrumentation.
+  rpcCalls = 0;
+  rpcBeforeCheckpoint = 0;
+  rpcBadBytes = 0;
+  releaseCalls = 0;
+  private checkpointDone = false;
+  private sendGate: Deferred<void> | null = null;
   private rpc: Deferred<Hex> | null = null;
-  private broadcastRun: Promise<{ ok: boolean }> | null = null;
+  private broadcastRun: Promise<BroadcastResult> | null = null;
   private rawTx: Hex = "0x";
+  private faultReleased = false;
   private replayKey = 0;
-  /** Hook run between the poller's row read and its CAS (racedPoll). */
+  /** Verdict of the last real call, compared to the model's lastOutcome. */
+  lastVerdict = "";
   private beforePollCas: (() => Promise<void>) | null = null;
 
   constructor(
@@ -213,6 +282,7 @@ class SpendRecoverySut {
   }
 
   async reset(): Promise<void> {
+    await this.abandonBroadcast();
     this.api.effects.__setVaultAccountingEffectFaultForTests(null);
     this.redis.reset();
     await getDb().delete(transactions).where(eq(transactions.agentId, AGENT_ID));
@@ -223,18 +293,33 @@ class SpendRecoverySut {
       [1, keccak256(this.rawTx)],
       [2, REPLACEMENT_HASH],
     ]);
-    this.sent.clear();
     this.minedHash = 0;
     this.minedOk = false;
     this.deep = false;
     this.inflight = "none";
-    this.rpc = null;
-    this.broadcastRun = null;
+    this.priv = null;
+    this.rpcCalls = 0;
+    this.rpcBeforeCheckpoint = 0;
+    this.rpcBadBytes = 0;
+    this.releaseCalls = 0;
+    this.checkpointDone = false;
+    this.faultReleased = false;
     this.replayKey = 0;
+    this.lastVerdict = "init";
     this.beforePollCas = null;
   }
 
-  private payload(broadcast: boolean, account: boolean): Record<string, unknown> {
+  private async abandonBroadcast(): Promise<void> {
+    if (!this.broadcastRun) return;
+    this.sendGate?.reject(new Error("replay abandoned"));
+    this.rpc?.reject(new Error("replay abandoned"));
+    await this.broadcastRun.catch(() => undefined);
+    this.broadcastRun = null;
+    this.sendGate = null;
+    this.rpc = null;
+  }
+
+  private stagedPayload(broadcast: boolean, account: boolean): Record<string, unknown> {
     return this.api.effects.stageNonSolanaAccountingEffects(
       { type: "transaction", broadcast },
       { txId: this.txId, occurredAt: new Date("2026-12-12T00:00:00.000Z"), shouldAccount: account },
@@ -246,128 +331,183 @@ class SpendRecoverySut {
     return r;
   }
 
-  // /sign admission anchor (routes/vault.ts:3157-3183).
-  async admit(signedOnly: boolean): Promise<void> {
+  private async writeRow(p: PrivRow): Promise<void> {
+    const values = {
+      status: p.status as "approved",
+      toAddress: TO,
+      value: VALUE,
+      chainId: CHAIN_ID,
+      txHash: p.hash,
+      signedAt: new Date(),
+      actionPayload: p.payload,
+    };
     await getDb()
       .insert(transactions)
-      .values({
-        id: this.txId,
-        agentId: AGENT_ID,
-        status: signedOnly ? "signed" : "approved",
-        toAddress: TO,
-        value: VALUE,
-        chainId: CHAIN_ID,
-        policyResults: [],
-        signedAt: signedOnly ? new Date() : undefined,
-        actionPayload: this.payload(!signedOnly, !signedOnly),
-      });
+      .values({ id: this.txId, agentId: AGENT_ID, policyResults: [], ...values })
+      .onConflictDoUpdate({ target: transactions.id, set: values });
   }
 
-  // Upsert by id, as Vault.recordSignedTransaction (vault.ts K:1366-1410).
-  private async recordSigned(status: "outcome_unknown" | "broadcast" | "confirmed", hash: Hex) {
-    await getDb()
-      .insert(transactions)
-      .values({
-        id: this.txId,
-        agentId: AGENT_ID,
-        status,
-        toAddress: TO,
-        value: VALUE,
-        chainId: CHAIN_ID,
-        txHash: hash,
-        policyResults: [],
-        signedAt: new Date(),
-      })
-      .onConflictDoUpdate({
-        target: transactions.id,
-        set: {
-          status,
-          toAddress: TO,
-          value: VALUE,
-          chainId: CHAIN_ID,
-          txHash: hash,
-          signedAt: new Date(),
-        },
-        setWhere: eq(transactions.agentId, AGENT_ID),
-      });
+  // /sign admission anchor (request-private, routes/vault.ts:3242).
+  admit(signedOnly: boolean): void {
+    this.priv = {
+      status: signedOnly ? "signed" : "approved",
+      hash: null,
+      payload: this.stagedPayload(!signedOnly, !signedOnly),
+    };
+    this.lastVerdict = signedOnly ? "signed_only" : "admitted";
+  }
+
+  private rpcCall(bytes: Hex): void {
+    this.rpcCalls += 1;
+    if (!this.checkpointDone) this.rpcBeforeCheckpoint += 1;
+    if (bytes !== this.rawTx) this.rpcBadBytes += 1;
   }
 
   async checkpoint(fail: boolean): Promise<void> {
-    const checkpointed = deferred<void>();
+    const reached = deferred<void>();
+    this.checkpointDone = false;
+    this.sendGate = deferred<void>();
     this.rpc = deferred<Hex>();
+    const gate = this.sendGate;
     const rpc = this.rpc;
     this.broadcastRun = executeLocalEvmBroadcast({
-      prepare: async () => this.rawTx,
+      prepare: async () => {
+        if (this.mutant === "spend_send_before_checkpoint") this.rpcCall(this.rawTx);
+        return this.rawTx;
+      },
       checkpoint: async (hash) => {
         if (fail) {
-          checkpointed.resolve();
+          reached.resolve();
           throw new Error("replay checkpoint failure");
         }
-        await this.recordSigned("outcome_unknown", hash);
-        checkpointed.resolve();
+        if (!this.priv) throw new Error("checkpoint without request");
+        // Vault.recordSignedTransaction upsert on the request-private row.
+        this.priv = { ...this.priv, status: "outcome_unknown", hash };
+        this.checkpointDone = true;
+        reached.resolve();
       },
-      broadcast: () => rpc.promise,
+      broadcast: async (bytes) => {
+        await gate.promise;
+        this.rpcCall(bytes);
+        if (this.mutant === "spend_double_send") this.rpcCall(bytes);
+        return rpc.promise;
+      },
       reconcile: async () => false,
-      releaseBeforeBroadcast: async () => {},
-      finalizeAccepted: async (hash) =>
-        this.recordSigned(this.mutant === "spend_ack_as_final" ? "confirmed" : "broadcast", hash),
+      releaseBeforeBroadcast: async () => {
+        this.releaseCalls += 1;
+      },
+      finalizeAccepted: async (hash) => {
+        if (!this.priv) throw new Error("finalize without request");
+        this.priv = { ...this.priv, status: "broadcast", hash };
+      },
     }).then(
-      () => ({ ok: true }),
-      () => ({ ok: false }),
+      (hash): BroadcastResult => ({ ok: true, hash }),
+      (error): BroadcastResult => ({ ok: false, error }),
     );
-    await checkpointed.promise;
+    await bounded(reached.promise, "checkpoint");
     if (fail) {
-      await this.broadcastRun;
-      // Guarded route catch (routes/vault.ts:3462).
-      await getDb()
-        .update(transactions)
-        .set({ status: "failed" })
-        .where(and(eq(transactions.id, this.txId), eq(transactions.status, "approved")));
+      const result = await bounded(this.broadcastRun, "checkpoint failure");
       this.broadcastRun = null;
+      if (result.ok || result.error instanceof ExternalBroadcastOutcomeUnknownError) {
+        throw new ReplayDivergence("checkpoint failure was not an ordinary pre-send error");
+      }
+      if (this.releaseCalls !== 1) throw new ReplayDivergence("checkpoint failure did not release");
+      if (!this.priv) throw new Error("checkpointFail without request");
+      // Route catch fails the approved row in the request, then it commits.
+      await this.writeRow({ ...this.priv, status: "failed" });
+      this.priv = null;
+      this.lastVerdict = "checkpoint_failed";
       return;
     }
     this.inflight = "awaiting";
+    this.lastVerdict = "checkpointed";
   }
 
-  send(): void {
-    this.sent.add(1);
+  async send(): Promise<void> {
+    this.sendGate?.resolve();
+    await tick();
     this.inflight = "sent";
+    this.lastVerdict = "sent";
   }
 
   async respond(kind: string): Promise<void> {
-    if (!this.rpc || !this.broadcastRun) throw new Error("respond without in-flight broadcast");
+    if (!this.broadcastRun || !this.rpc || !this.sendGate || !this.priv) {
+      throw new Error("respond without in-flight broadcast");
+    }
     if (kind === "accepted") this.rpc.resolve(this.hashes.get(1) as Hex);
-    else this.rpc.reject(new Error(`replay rpc ${kind}`));
-    const result = await this.broadcastRun;
+    else if (kind === "lost") this.rpc.reject(new Error("replay rpc response lost"));
+    else this.sendGate.reject(new Error("replay rpc refused before handoff"));
+    const result = await bounded(this.broadcastRun, "broadcast");
     this.broadcastRun = null;
     this.rpc = null;
+    this.sendGate = null;
     this.inflight = "none";
-    // Route terminal write: rebuilt payload, prepared hash, no status predicate
-    // (routes/vault.ts:3256-3290 accepted, :3394-3416 outcome unknown).
-    const accepted = result.ok;
-    await getDb()
-      .update(transactions)
-      .set({
-        status: accepted
-          ? this.mutant === "spend_ack_as_final"
-            ? "confirmed"
-            : "broadcast"
-          : "outcome_unknown",
-        txHash: this.hashes.get(1),
-        signedAt: new Date(),
-        actionPayload: this.payload(true, true),
-      })
-      .where(and(eq(transactions.id, this.txId), eq(transactions.agentId, AGENT_ID)));
+    const expectedHash = this.hashes.get(1) as Hex;
+    if (kind === "accepted") {
+      if (!result.ok || result.hash !== expectedHash) {
+        throw new ReplayDivergence("accepted RPC did not return the prepared hash");
+      }
+    } else if (
+      result.ok ||
+      !(result.error instanceof ExternalBroadcastOutcomeUnknownError) ||
+      result.error.transactionHash !== expectedHash
+    ) {
+      throw new ReplayDivergence(`${kind} RPC did not raise the typed outcome-unknown error`);
+    }
+    if (this.releaseCalls !== 0) throw new ReplayDivergence("nonce released after checkpoint");
+    // Route terminal write (request-private): rebuilt payload, prepared hash.
+    const status = result.ok
+      ? this.mutant === "spend_ack_as_final"
+        ? "confirmed"
+        : "broadcast"
+      : "outcome_unknown";
+    this.priv = { status, hash: expectedHash, payload: this.stagedPayload(true, true) };
+    this.lastVerdict =
+      kind === "accepted"
+        ? "accepted"
+        : kind === "lost"
+          ? "outcome_unknown_lost"
+          : "outcome_unknown_refused";
   }
 
-  private async rekeyForReplay(): Promise<void> {
-    if (this.mutant !== "spend_replay_double_charge") return;
+  // The route's accounting call reads the request-private row: the adapter
+  // makes it visible only for this call, then removes it again.
+  async completeInRequest(): Promise<void> {
+    if (!this.priv) throw new Error("completeInRequest without request");
+    if (await this.row()) throw new Error("completeInRequest with a committed row is not replayed");
+    await this.writeRow(this.priv);
+    const ok = await this.api.effects.completeNonSolanaAccountingEffects({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+      txId: this.txId,
+    });
+    const r = await this.row();
+    this.priv = { ...this.priv, payload: (r?.actionPayload as Record<string, unknown>) ?? {} };
+    await getDb().delete(transactions).where(eq(transactions.id, this.txId));
+    this.lastVerdict = ok ? "completed_in_request:true" : "completed_in_request:false";
+  }
+
+  async commit(): Promise<void> {
+    if (!this.priv) throw new Error("commit without request");
+    await this.writeRow(this.priv);
+    this.priv = null;
+    this.lastVerdict = "committed";
+  }
+
+  async rollbackBeforeSend(): Promise<void> {
+    await this.abandonBroadcast();
+    this.priv = null;
+    this.inflight = "none";
+    this.lastVerdict = "rolled_back";
+  }
+
+  private async rekeyAfterFault(): Promise<void> {
+    if (this.mutant !== "spend_replay_double_charge" || !this.faultReleased) return;
     const r = await this.row();
     const p = { ...((r?.actionPayload as Record<string, unknown>) ?? {}) };
-    if (p.recoveryEffectsType === undefined) return;
+    if (p.recoveryEffectsState !== "pending") return;
     this.replayKey += 1;
-    p.recoveryEffectsEventId = `vault:${this.txId}:replay-${String(this.replayKey)}`;
-    p.recoveryEffectsState = "pending";
+    p.recoveryEffectsEventId = `vault:${this.txId}:retry-${String(this.replayKey)}`;
     await getDb()
       .update(transactions)
       .set({ actionPayload: p })
@@ -375,39 +515,44 @@ class SpendRecoverySut {
   }
 
   async complete(): Promise<void> {
-    await this.rekeyForReplay();
-    await this.api.effects.completeNonSolanaAccountingEffects({
+    await this.rekeyAfterFault();
+    const ok = await this.api.effects.completeNonSolanaAccountingEffects({
       tenantId: TENANT_ID,
       agentId: AGENT_ID,
       txId: this.txId,
     });
+    this.lastVerdict = ok ? "complete:true" : "complete:false";
   }
 
   async crashAfterSpend(): Promise<void> {
-    await this.rekeyForReplay();
+    await this.rekeyAfterFault();
     this.api.effects.__setVaultAccountingEffectFaultForTests("after_spend");
-    await this.api.effects.completeNonSolanaAccountingEffects({
+    const ok = await this.api.effects.completeNonSolanaAccountingEffects({
       tenantId: TENANT_ID,
       agentId: AGENT_ID,
       txId: this.txId,
     });
     this.api.effects.__setVaultAccountingEffectFaultForTests(null);
+    this.faultReleased = true;
+    this.lastVerdict = ok ? "fault:true" : "fault:false";
   }
 
   mine(h: number, ok: boolean): void {
     this.minedHash = h;
     this.minedOk = ok;
     this.deep = false;
+    this.lastVerdict = "mined";
   }
 
   bury(): void {
     this.deep = true;
+    this.lastVerdict = "buried";
   }
 
   async poll(): Promise<void> {
     const sut = this;
     const before = await this.row();
-    await this.api.poller.pollBroadcastTransactionReceipts({
+    const summary = (await this.api.poller.pollBroadcastTransactionReceipts({
       minConfirmations: MIN_CONFIRMATIONS,
       stillPendingAfterMs: Number.MAX_SAFE_INTEGER,
       clientFactory: () => ({
@@ -431,7 +576,17 @@ class SpendRecoverySut {
           return sut.deep ? 100n + BigInt(MIN_CONFIRMATIONS) : 100n;
         },
       }),
-    });
+    })) as { checked: number; confirmed: number; reverted: number; pending: number };
+    this.lastVerdict =
+      summary.checked === 0
+        ? "poll:none"
+        : summary.confirmed === 1
+          ? "poll:confirmed"
+          : summary.reverted === 1
+            ? "poll:reverted"
+            : summary.pending === 1
+              ? "poll:pending"
+              : "poll:skipped";
     const after = await this.row();
     if (
       this.mutant === "spend_release_on_ambiguous" &&
@@ -451,22 +606,28 @@ class SpendRecoverySut {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ replacementTxHash: REPLACEMENT_HASH }),
     });
-    if (res.status !== 200 && this.mutant === "none") {
-      throw new ReplayDivergence(`replace returned ${String(res.status)}`);
-    }
-    this.sent.add(2);
+    if (res.status !== 200) throw new ReplayDivergence(`replace returned ${String(res.status)}`);
+    this.lastVerdict = "replaced";
   }
 
+  // The replacement commits between the poller's candidate read and its CAS
+  // (hooked at the receipt client's head read: a CAS-unit approximation of
+  // the production window between the candidate SELECT and the cursor
+  // UPDATE, see DRIFT.md).
   async racedPoll(): Promise<void> {
     this.beforePollCas = () => this.replace();
     await this.poll();
     if (this.mutant === "spend_skip_cas" && this.minedOk) {
-      // finalizeReceipt without its status/hash CAS.
       await getDb()
         .update(transactions)
         .set({ status: "confirmed", confirmedAt: new Date() })
         .where(eq(transactions.id, this.txId));
     }
+    // The poller summary reports the receipt even though its CAS lost.
+    this.lastVerdict =
+      this.lastVerdict === "poll:confirmed" || this.lastVerdict === "poll:reverted"
+        ? "poll_cas_lost"
+        : `racedPoll:${this.lastVerdict}`;
   }
 
   async operatorBroadcast(): Promise<void> {
@@ -475,12 +636,44 @@ class SpendRecoverySut {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ type: "transaction.broadcasted", txHash: this.hashes.get(1) }),
     });
-    if (res.status !== 200 && this.mutant === "none") {
+    if (res.status !== 200) {
       throw new ReplayDivergence(`lifecycle broadcasted returned ${String(res.status)}`);
     }
-    this.sent.add(1);
+    this.lastVerdict = "operator_broadcast";
   }
 }
+
+/** Independent verdict mapping: what the real call reported for this label. */
+const EXPECTED_VERDICT: Readonly<Record<string, readonly string[]>> = {
+  admitted: ["admitted"],
+  signed_only: ["signed_only"],
+  checkpointed: ["checkpointed"],
+  checkpoint_failed: ["checkpoint_failed"],
+  sent: ["sent"],
+  accepted: ["accepted"],
+  outcome_unknown_lost: ["outcome_unknown_lost"],
+  outcome_unknown_refused: ["outcome_unknown_refused"],
+  completed_in_request: ["completed_in_request:true"],
+  committed: ["committed"],
+  rolled_back: ["rolled_back"],
+  completed: ["complete:true"],
+  completed_marker_hit: ["complete:true"],
+  already_complete: ["complete:true", "completed_in_request:true"],
+  legacy_skip: ["complete:true"],
+  not_accountable: ["complete:false"],
+  fault_released: ["fault:false"],
+  mined: ["mined"],
+  buried: ["buried"],
+  poll_skip: ["poll:none"],
+  poll_no_receipt: ["poll:skipped"],
+  poll_shallow_broadcast: ["poll:skipped"],
+  poll_promoted: ["poll:pending"],
+  poll_confirmed: ["poll:confirmed"],
+  poll_reverted: ["poll:reverted"],
+  replaced: ["replaced"],
+  poll_cas_lost: ["poll_cas_lost"],
+  operator_broadcast: ["operator_broadcast"],
+};
 
 function pickOr(state: ItfState, name: string, fallback: number): number {
   const picks = state.vars["mbt::nondetPicks"];
@@ -494,36 +687,87 @@ function hashIndex(sut: SpendRecoverySut, txHash: string | null | undefined): nu
   return -1;
 }
 
+function envOf(payload: unknown): string {
+  const p = (payload as Record<string, unknown> | null) ?? {};
+  return p.recoveryEffectsType === undefined ? "none" : String(p.recoveryEffectsState ?? "pending");
+}
+
 async function assertParity(
   sut: SpendRecoverySut,
   redis: FakeUpstash,
   trace: ItfTrace,
   state: ItfState,
+  sendSteps: number,
 ) {
   const fail = (detail: string) => {
     throw new ReplayDivergence(
       `[spend_recovery] divergence in ${trace.source} at state ${String(state.index)} (${String(state.vars["mbt::actionTaken"])}): ${detail}`,
     );
   };
-  const mStatus = asStr(state.vars.status, "status");
-  const mHash = asInt(state.vars.hash, "hash");
-  const mEnv = asStr(state.vars.env, "env");
-  const mCharges = asInt(state.vars.redisCharges, "redisCharges");
+  const mRow = asRecord(state.vars.row, "row");
+  const mStatus = asStr(mRow.status, "row.status");
+  const mHash = asInt(mRow.hash, "row.hash");
+  const mEnv = asStr(mRow.env, "row.env");
   const r = await sut.row();
   const status = r?.status ?? "none";
-  if (status !== mStatus) fail(`status model=${mStatus} code=${status}`);
-  const h = hashIndex(sut, r?.txHash);
-  if (mStatus !== "none" && mStatus !== "approved" && h !== mHash) {
-    fail(`hash model=${String(mHash)} code=${String(h)}`);
+  if (status !== mStatus) fail(`row.status model=${mStatus} code=${status}`);
+  if (mStatus !== "none") {
+    const h = hashIndex(sut, r?.txHash);
+    if (h !== mHash) fail(`row.hash model=${String(mHash)} code=${String(h)}`);
+    if (envOf(r?.actionPayload) !== mEnv) {
+      fail(`row.env model=${mEnv} code=${envOf(r?.actionPayload)}`);
+    }
   }
-  const payload = (r?.actionPayload as Record<string, unknown> | null) ?? {};
-  const env =
-    payload.recoveryEffectsType === undefined
-      ? "none"
-      : String(payload.recoveryEffectsState ?? "pending");
-  if (mStatus !== "none" && env !== mEnv) fail(`env model=${mEnv} code=${env}`);
+  const mReqOpen = asBool(state.vars.reqOpen, "reqOpen");
+  if (mReqOpen !== (sut.priv !== null)) fail(`reqOpen model=${String(mReqOpen)}`);
+  if (mReqOpen && sut.priv) {
+    const mPriv = asRecord(state.vars.priv, "priv");
+    if (sut.priv.status !== asStr(mPriv.status, "priv.status")) {
+      fail(`priv.status model=${String(mPriv.status)} code=${sut.priv.status}`);
+    }
+    if (hashIndex(sut, sut.priv.hash) !== asInt(mPriv.hash, "priv.hash")) {
+      fail(`priv.hash model=${String(mPriv.hash)}`);
+    }
+    if (envOf(sut.priv.payload) !== asStr(mPriv.env, "priv.env")) {
+      fail(`priv.env model=${String(mPriv.env)} code=${envOf(sut.priv.payload)}`);
+    }
+  }
+  const mInflight = asStr(state.vars.inflight, "inflight");
+  if (mInflight !== sut.inflight) fail(`inflight model=${mInflight} code=${sut.inflight}`);
+  // Send contract: one Steward RPC per checkpointed send, never before the
+  // checkpoint, always the exact signed bytes.
+  // The model's `send` steps in this trace (operator-reported broadcasts
+  // and replacements are not Steward RPCs).
+  const expectedRpc = sendSteps;
+  if (sut.rpcCalls !== expectedRpc) {
+    fail(`rpc sends model=${String(expectedRpc)} code=${String(sut.rpcCalls)}`);
+  }
+  if (sut.rpcBeforeCheckpoint !== 0) fail("rpc called before the checkpoint completed");
+  if (sut.rpcBadBytes !== 0) fail("rpc called with bytes other than the signed bytes");
+  // Redis: spend and aggregation each once per charge, under the one key.
+  const mCharges = asInt(state.vars.redisCharges, "redisCharges");
   if (redis.spendIncrements !== mCharges) {
     fail(`redisCharges model=${String(mCharges)} code=${String(redis.spendIncrements)}`);
+  }
+  // Aggregation is the second write: the injected fault after the spend
+  // write leaves it behind; a completed envelope means both were written.
+  const completed = r !== undefined && envOf(r.actionPayload) === "complete";
+  if (
+    redis.aggIncrements > redis.spendIncrements ||
+    (completed && redis.aggIncrements !== redis.spendIncrements)
+  ) {
+    fail(`aggregation=${String(redis.aggIncrements)} spend=${String(redis.spendIncrements)}`);
+  }
+  const spendKey = `spend:${AGENT_ID}:event:vault:${sut.txId}`;
+  const aggKey = `agg:${AGENT_ID}:event:vault:${sut.txId}`;
+  if (redis.spendMarkers.some((m) => m !== spendKey)) fail("spend marker key is not vault:<txId>");
+  if (redis.aggMarkers.some((m) => m !== aggKey))
+    fail("aggregation marker key is not vault:<txId>");
+  // Independent verdict of the real call for this step.
+  const outcome = asStr(state.vars.lastOutcome, "lastOutcome");
+  const expected = EXPECTED_VERDICT[outcome];
+  if (outcome !== "init" && (!expected || !expected.includes(sut.lastVerdict))) {
+    fail(`verdict model=${outcome} code=${sut.lastVerdict}`);
   }
 }
 
@@ -556,11 +800,10 @@ export async function replaySpendRecovery(
         const result = redis.handle(body);
         return new Response(JSON.stringify({ result }), { status: 200 });
       } catch (error) {
-        redis.lastError = `${url} ${String(init?.body).slice(0, 80)}: ${(error as Error).message}`;
+        redis.lastError = `${url}: ${(error as Error).message}`;
         throw error;
       }
     }
-    redis.lastError = `unexpected fetch ${url}`;
     // Price oracle and anything else: unavailable, so valuation uses the
     // conservative native floor.
     return new Response("unavailable", { status: 503 });
@@ -569,6 +812,7 @@ export async function replaySpendRecovery(
   const outcomes: Record<string, number> = {};
   let steps = 0;
   let api: Api | null = null;
+  let sut: SpendRecoverySut | null = null;
   try {
     api = await loadApi();
     const { db, client } = await createPGLiteDb("memory://");
@@ -585,19 +829,21 @@ export async function replaySpendRecovery(
     if (!(await api.redis.initRedis())) {
       throw new Error(`spend replay: fake Upstash did not initialise (${redis.lastError})`);
     }
-    const sut = new SpendRecoverySut(mutant, redis, api);
+    sut = new SpendRecoverySut(mutant, redis, api);
     for (const trace of traces) {
+      let sendSteps = 0;
       for (const state of trace.states) {
         const action = asStr(state.vars["mbt::actionTaken"], "mbt::actionTaken");
+        if (action === "send") sendSteps += 1;
         switch (action) {
           case "init":
             await sut.reset();
             break;
           case "admit":
-            await sut.admit(false);
+            sut.admit(false);
             break;
           case "admitSignedOnly":
-            await sut.admit(true);
+            sut.admit(true);
             break;
           case "checkpoint":
             await sut.checkpoint(false);
@@ -606,10 +852,19 @@ export async function replaySpendRecovery(
             await sut.checkpoint(true);
             break;
           case "send":
-            sut.send();
+            await sut.send();
             break;
           case "respond":
             await sut.respond(asStr(nondetPick(state, "k"), "nondet k"));
+            break;
+          case "completeInRequest":
+            await sut.completeInRequest();
+            break;
+          case "commit":
+            await sut.commit();
+            break;
+          case "rollbackBeforeSend":
+            await sut.rollbackBeforeSend();
             break;
           case "complete":
             await sut.complete();
@@ -641,7 +896,7 @@ export async function replaySpendRecovery(
         }
         const outcome = asStr(state.vars.lastOutcome, "lastOutcome");
         outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
-        await assertParity(sut, redis, trace, state);
+        await assertParity(sut, redis, trace, state, sendSteps);
         steps += 1;
       }
     }
