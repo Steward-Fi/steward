@@ -2282,6 +2282,29 @@ describe("HTTP request building", () => {
     expect(linked.account.provider).toBe("phone");
   });
 
+  it("user phone account link verify surfaces only a string error code", async () => {
+    for (const code of ["mfa_code_attempts_exhausted", undefined, 42]) {
+      installMockFetch(
+        { ok: false, error: "Try later", code, data: { results: [] }, token: "not public" },
+        429,
+      );
+      const error = await makeClient({ bearerToken: "user-token" })
+        .verifyUserPhoneAccountLinkOtp({ phone: "+14155550123", code: "123456" }, "whatsapp")
+        .catch((err: unknown) => err);
+      expect(lastCapture?.url).toBe(
+        "https://api.steward.example/user/me/accounts/phone/whatsapp/verify",
+      );
+      expect(error).toBeInstanceOf(StewardApiError);
+      expect(error).toMatchObject({
+        message: "Try later",
+        status: 429,
+        code: typeof code === "string" ? code : undefined,
+        data: { results: [] },
+      });
+      expect(JSON.stringify((error as StewardApiError).data)).not.toContain("not public");
+    }
+  });
+
   it("user Telegram and Farcaster account link helpers use social proof endpoints", async () => {
     installMockFetch({
       ok: true,

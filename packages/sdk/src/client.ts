@@ -1313,7 +1313,7 @@ function errorMessageRequiresMfa(message: string): boolean {
 
 type ApiRequestResult<TSuccess, TFailure> =
   | { ok: true; status: number; data: TSuccess }
-  | { ok: false; status: number; error: string; data?: TFailure };
+  | { ok: false; status: number; error: string; data?: TFailure; code?: string };
 
 function parseAgentIdentity(agent: AgentIdentity): AgentIdentity {
   return {
@@ -4099,7 +4099,9 @@ export class StewardClient {
         body: JSON.stringify(input),
       },
     );
-    if (!response.ok) throw new StewardApiError(response.error, response.status, response.data);
+    if (!response.ok) {
+      throw new StewardApiError(response.error, response.status, response.data, response.code);
+    }
     return response.data;
   }
 
@@ -6070,11 +6072,14 @@ export class StewardClient {
     );
 
     if (!payload.ok) {
+      // Copy only a string discriminator; never forward other top-level fields.
+      const code = (payload as { code?: unknown }).code;
       return {
         ok: false,
         status: response.status,
         error: payload.error ?? `Request failed with status ${response.status}`,
         data: payload.data as TFailure | undefined,
+        ...(typeof code === "string" ? { code } : {}),
       };
     }
 
