@@ -61,6 +61,8 @@ Only a `ReplayDivergence` counts as a kill; any other error is an infrastructure
 3. Run `bun run scripts/gate.ts --strict-tools`.
 4. Bump `// last_checked_sha:` in every affected spec, in the same commit as the code change or a follow-up commit that touches the spec.
 
+PR checks run `bun scripts/check-formal-vacuity.ts --pr-range <base>..<head>`, which fails a PR that changes a covered file without touching the covering spec. For a pin left unreachable by a squash or rebase, `--suggest-remap <spec>` reports a candidate without editing anything. See `packages/invariants/DRIFT.md` ("Drift guards and pin remaps").
+
 ## Adding a spec
 
 Copy the header and witness shape from an existing spec, add it to the table above, and if it models pure logic that can be called without a database, add a replay adapter plus at least one mutant.

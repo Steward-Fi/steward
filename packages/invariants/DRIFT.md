@@ -443,3 +443,40 @@ head. #982 changes only `DRIFT.md` and the tenant-switch pin. The later
 commits on this branch change tests and generated API docs only, none of them
 covered. No model, replay adapter or covered source of either spec changed.
 The review recorded under "Re-pin at 0b117070" above still applies unchanged.
+
+## Drift guards and pin remaps
+
+A `last_checked_sha` bump is a claim: someone re-read the covered diff and the
+model still matches it, or the model was updated to match. Tooling can check
+that the claim was made. It cannot check that the claim is true.
+
+**PR guard.** `bun scripts/check-formal-vacuity.ts --pr-range <base>..<head>`
+runs in `pr.yml` (job `validate`, step "Check formal spec drift in this PR")
+with the event base SHA and the checked-out merge commit. It diffs from their
+merge base. For every spec under `packages/invariants/quint` (`.qnt`) and
+`packages/invariants/dafny` (`.dfy`) in the head tree, if a covered file changed
+and the spec did not change in the range, it prints:
+
+```
+<spec>.qnt covers <file> (changed in this PR) but its header was not updated; re-verify the model against the diff and bump last_checked_sha, or remodel
+```
+
+It exits 1 for findings and 2 when either end of the range does not resolve or
+the range is malformed, so a missing base never passes silently. Renames count
+as changes to the old path. The full audit (`bun scripts/check-formal-vacuity.ts`)
+is unchanged and still catches drift that reaches develop by another route.
+
+**Remap helper.** A squash or rebase can leave a pin pointing at a commit that
+no longer exists (`last-checked-sha-unknown`). Do not pick a new SHA by hand and
+do not teach the checker to accept unknown SHAs. Run:
+
+```sh
+bun scripts/check-formal-vacuity.ts --suggest-remap <spec>   # e.g. policy_approval_lifecycle
+```
+
+It reports the pin's state and the most recent commit on HEAD's first-parent
+history that changed a covered file. From that commit onward, every covered blob
+is byte-identical to HEAD's. It is report-only and never edits the spec. Remap
+to the candidate only after confirming that the tree you reviewed has the same
+covered blobs, for example by comparing `git ls-tree` output against the
+pre-rewrite branch. Record that check next to the bump.
