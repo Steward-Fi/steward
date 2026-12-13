@@ -895,6 +895,50 @@ Hyperliquid T6/T9/T13b, not Polymarket or T7. T1/T3 and the missing
 reconciliation after-revoke audit remain for slice B. T2 is still reachable
 and replayed; this slice does not make rejection release transactional.
 
+## Trade settlement: Polymarket loser parity (#765, after slice C)
+
+The Polymarket order route shares the slice C journal primitives and now
+shares the loser handling too. Both trading specs keep the pin `e22a53dcd8`.
+
+- **T13b**: a lost `checkpointReconciledTradeResult` re-reads the row and
+  returns its terminal envelope, or 409 Retry-After. The pre-lookup ambiguous
+  snapshot is no longer echoed. Lookup failure stays evidence-only; the CAS
+  and the loser read run outside that catch.
+- **T6/T9**: a late throw or acceptance that loses the token CAS reads the
+  stored terminal envelope, or returns 409 Retry-After. It no longer stores a
+  502 or throws `TRADE_RECOVERY_RESULT_CHECKPOINT_FAILED`. The loser writes
+  nothing to idempotency, audit or webhook.
+- **Lease**: clob-client posts orders through axios with no timeout and no
+  retry. `submitSignedOrder` now bounds the caller's wait at
+  `POLYMARKET_POST_ORDER_TIMEOUT_MS` (10 s), below the 30 s lease. The bound
+  does not cancel signing or the request, which may still land, so a timeout
+  is an ambiguous post error (reservation held), not a pre-submit failure.
+  10 s is a margin choice, not a measured latency bound.
+- **T6 audit order**: the late-throw path checkpoints `ambiguous` first. Only
+  the CAS winner writes its `trade.order.canceled` (`submit-status-unknown`)
+  diagnostic; a loser writes no audit that could contradict a submitted order.
+  The T8 after-revoke audit is shared with Hyperliquid and left for slice B.
+- **Lookup evidence**: `polymarketOrderStatusEvidence` admits a `getOrder`
+  body only when it is a plain object, carries no error, its `id` equals the
+  journal's signed-order hash and its status is `LIVE` or `MATCHED`. Error
+  bodies, missing or different ids and any other status leave the row
+  ambiguous with spend held, mirroring the Hyperliquid cloid check.
+
+- **Journal identity**: `orderIdentity` previously called hash methods that
+  clob-client's own `OrderBuilder` does not have, so every real order failed
+  before the journal existed. It now hashes the signed order with
+  order-utils' `ExchangeOrderBuilder` under the exchange clob-client signed
+  for (`getContractConfig(137)`, `negRiskExchange` when the order was built
+  with `negRisk`, else `exchange`). This is the EIP-712 digest the exchange's
+  `hashOrder` computes and the CLOB reports as the order `id`. Real-SDK
+  fixtures for both exchanges check it against an independent viem digest
+  and the signature's recovered signer; a route test checks the journal id
+  equals the digest of the POSTed order.
+
+Neither spec models Polymarket and replay does not run its route or adapter.
+This is fixed and covered by `trade-polymarket-loser.real-pg.test.ts`, not by
+replay. T7 late rejection and slice B items are unchanged.
+
 ## Spend recovery model at b182a534
 
 Specs for #967 / #701 (non-Solana spend recovery), re-derived at develop

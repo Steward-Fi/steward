@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { EthersSignerLike, PolymarketAccount } from "./credentials";
 import { listPositions } from "./data";
 import { normalizeGammaMarket } from "./discovery";
-import { sdkEffectiveSize } from "./execution";
+import { POLYMARKET_POST_ORDER_TIMEOUT_MS, sdkEffectiveSize } from "./execution";
 import {
   createPolymarketBuilderConfig,
   deriveActualFill,
@@ -10,6 +10,7 @@ import {
   getOutcomePrices,
   getOutcomes,
   isBuilderEnabled,
+  isPolymarketPostNotAttempted,
   isPolymarketUnauthorized,
   PolymarketExecutionAdapter,
   parseMaybeJsonArray,
@@ -542,6 +543,52 @@ describe("PolymarketExecutionAdapter order build", () => {
     expect(res.actualAmount).toBe(0); // no phantom fill
     expect(res.actualPrice).toBeUndefined();
     expect(res.errorMsg).toBe("not enough balance");
+  });
+
+  test("a stalled order POST is bounded and surfaces as an ambiguous post error", async () => {
+    // clob-client posts through axios with no timeout and no retry, so the
+    // adapter bound is the whole budget against the 30 s submission lease.
+    expect(POLYMARKET_POST_ORDER_TIMEOUT_MS).toBeLessThan(30_000);
+    const ceiling = new PolymarketExecutionAdapter(account, { postOrderTimeoutMs: 120_000 });
+    // @ts-expect-error private read for test
+    expect(ceiling.postOrderTimeoutMs).toBe(POLYMARKET_POST_ORDER_TIMEOUT_MS);
+    const adapter = new PolymarketExecutionAdapter(account, {
+      fetch: notFetch(),
+      postOrderTimeoutMs: 20,
+    });
+    let posts = 0;
+    const stub = {
+      async createOrder() {
+        return { signed: true };
+      },
+      postOrder() {
+        posts += 1;
+        return new Promise<never>(() => {});
+      },
+    };
+    // @ts-expect-error private override for test
+    adapter.createClobClient = async () => ({
+      client: stub,
+      OrderType: { FOK: "FOK", GTC: "GTC" },
+      Side: { BUY: "BUY", SELL: "SELL" },
+    });
+    const err = await adapter
+      .submitSignedOrder(
+        { signed: true },
+        {
+          tokenId: bigToken,
+          side: "buy",
+          amount: 10,
+          price: 0.5,
+          tickSize: "0.01",
+          negRisk: false,
+        },
+      )
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toMatch(/timed out/);
+    expect(isPolymarketPostNotAttempted(err)).toBe(false);
+    expect(posts).toBe(1);
   });
 
   test("submitOrder checks every response field for ambiguous post errors", async () => {

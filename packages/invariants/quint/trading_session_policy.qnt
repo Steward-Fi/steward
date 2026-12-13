@@ -1,5 +1,7 @@
 // covered_files: packages/trade-sessions/src/index.ts, packages/policy-engine/src/evaluators.ts, packages/policy-engine/src/trade-order.ts, packages/plugin-trading/src/routes/trade.ts, packages/plugin-trading/src/routes/trade-recovery.ts, packages/venue-hyperliquid/src/index.ts
 // last_checked_sha: e22a53dcd8
+// drift_reviewed: #765 Polymarket loser parity r1. T6 checkpoints before its winner-only cancel diagnostic; lookup evidence needs the matching order hash and a LIVE or MATCHED status. Polymarket stays unmodelled; covered by unit and real-PG tests.
+// drift_reviewed: #765 Polymarket loser parity. The Polymarket route now uses the slice C loser read for T6/T9/T13b and bounds its order POST below the lease. Polymarket is not modelled or replayed; real-PG tests cover it.
 // drift_reviewed: #765 slice C. D5/D7: atomic reconcile and live lease refusal, T6/T9 and T13b loser reads, replay and mutants. T7 late rejection remains FINDING T2.
 // drift_reviewed: #765 slice A (v6-1 fixed). `normalizeOrderResult` classifies by allow-list with an explicit `kind`; the route holds `unknown` (bare err, `statuses:[{}]`, any unlisted body) as ambiguous; `hyperliquidOrderStatusEvidence` requires a matching cloid (lookup side, outside the venue transition). Model and replay updated.
 // drift_reviewed: #765 slice A r1. A singleton status carrying more than one of error/filled/resting, or a blank error, is unknown (held ambiguous), not a rejection. In the model this is one more raw body under the unknown kinds (`bareErr`/`okEmpty`); no transition changed.

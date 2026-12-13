@@ -25,6 +25,7 @@ import {
   closeDb,
   getDb,
   tenants,
+  tradeOrderRecoveries,
   tradeSessions,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
@@ -32,6 +33,7 @@ import { TradeSessionManager } from "@stwd/trade-sessions";
 import { PolymarketExecutionAdapter } from "@stwd/venue-polymarket";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
+import { type Hex, hashTypedData } from "viem";
 import type { StewardAppContext } from "../context";
 import type { AppVariables } from "../services/context";
 
@@ -134,6 +136,40 @@ function postOrder(
       price: 0.5,
       ...body,
     }),
+  });
+}
+
+const NEG_RISK_CTF_EXCHANGE = "0xC5d563A36AE78145C45a50134d48A1215220f80a";
+const ORDER_FIELDS = [
+  ["salt", "uint256"],
+  ["maker", "address"],
+  ["signer", "address"],
+  ["taker", "address"],
+  ["tokenId", "uint256"],
+  ["makerAmount", "uint256"],
+  ["takerAmount", "uint256"],
+  ["expiration", "uint256"],
+  ["nonce", "uint256"],
+  ["feeRateBps", "uint256"],
+  ["side", "uint8"],
+  ["signatureType", "uint8"],
+] as const;
+
+/** The posted order's EIP-712 digest, computed without either Polymarket SDK. */
+function postedOrderDigest(order: Record<string, unknown>, verifyingContract: Hex): Hex {
+  const message: Record<string, unknown> = {};
+  for (const [name, type] of ORDER_FIELDS) {
+    const raw = order[name];
+    if (name === "side") message[name] = raw === "BUY" || raw === 0 || raw === "0" ? 0 : 1;
+    else if (type === "uint8") message[name] = Number(raw);
+    else if (type === "uint256") message[name] = BigInt(String(raw));
+    else message[name] = raw;
+  }
+  return hashTypedData({
+    domain: { name: "Polymarket CTF Exchange", version: "1", chainId: 137, verifyingContract },
+    types: { Order: ORDER_FIELDS.map(([name, type]) => ({ name, type })) },
+    primaryType: "Order",
+    message,
   });
 }
 
@@ -841,6 +877,8 @@ describe("POST /v1/trade/polymarket/order", () => {
   });
 
   it("deterministic E2E: real vault wallet -> L2 derive -> policy/session -> SDK sign/post -> audit/idempotency", async () => {
+    // Exercise the real order identity (order-utils digest), not the stub.
+    orderIdentitySpy?.mockRestore();
     const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const tenantId = `pm-e2e-tenant-${suffix}`;
     const agentId = `pm-e2e-agent-${suffix}`;
@@ -984,10 +1022,100 @@ describe("POST /v1/trade/polymarket/order", () => {
       expect(await dailySpendOf(sessionBody.data.sessionId)).toBe(10);
       expect(await auditCount(tenantId, "trade.order.submit.authorized")).toBe(1);
       expect(await auditCount(tenantId, "trade.order.submitted")).toBe(1);
+
+      // The journal identity is the digest of exactly the order that was POSTed,
+      // under the neg-risk exchange this market was signed for.
+      const posted = requests.find((r) => r.path === "/order")?.body as {
+        order: Record<string, unknown>;
+      };
+      const [journal] = await getDb()
+        .select()
+        .from(tradeOrderRecoveries)
+        .where(eq(tradeOrderRecoveries.sessionId, sessionBody.data.sessionId));
+      expect(journal.venueIdentity).toMatch(/^0x[0-9a-f]{64}$/);
+      expect(journal.venueIdentity).toBe(postedOrderDigest(posted.order, NEG_RISK_CTF_EXCHANGE));
     } finally {
       delete process.env.POLYMARKET_CLOB_API_URL;
       getSpy.mockRestore();
       postSpy.mockRestore();
+      orderIdentitySpy = spyOn(
+        PolymarketExecutionAdapter.prototype,
+        "orderIdentity",
+      ).mockResolvedValue(`0x${"7".repeat(64)}`);
+    }
+  });
+
+  it("real identity: a timed-out POST settles only on a lookup for that digest", async () => {
+    orderIdentitySpy?.mockRestore();
+    // A real venue-scoped vault wallet signs; no signing or wallet stub.
+    const probe = await seedSession({});
+    const wallet = await sharedTestContext.vault.createWallet({
+      agentId: probe.agentId,
+      tenantId: probe.tenantId,
+      venue: "polymarket",
+      chainType: "evm",
+    });
+    await getDb()
+      .update(tradeSessions)
+      .set({ walletId: wallet.address })
+      .where(eq(tradeSessions.id, probe.sessionId));
+    const { tenantId, agentId, sessionId } = probe;
+    const app = makeApp(tenantId, agentId, tradeRoutes);
+    process.env.STEWARD_PM_TEST_CREDS = "1";
+    const clobPrototype = ClobClient.prototype as unknown as {
+      get(endpoint: string): Promise<unknown>;
+    };
+    const lookups: string[] = [];
+    let lookupBody: (id: string) => unknown = () => ({ error: "not found", status: 404 });
+    const getSpy = spyOn(clobPrototype, "get").mockImplementation((async (endpoint: string) => {
+      const path = new URL(endpoint).pathname;
+      if (path === "/tick-size") return { minimum_tick_size: 0.01 };
+      if (path === "/fee-rate") return { base_fee: 0 };
+      if (path.startsWith("/data/order/")) {
+        const id = path.slice("/data/order/".length);
+        lookups.push(id);
+        return lookupBody(id);
+      }
+      throw new Error(`unexpected CLOB GET ${path}`);
+    }) as never);
+    submitSpy = spyOn(PolymarketExecutionAdapter.prototype, "submitSignedOrder").mockRejectedValue(
+      new Error("Polymarket post timed out"),
+    );
+    process.env.POLYMARKET_CLOB_API_URL = "https://clob.identity.invalid";
+    const key = crypto.randomUUID();
+    const order = { tickSize: "0.01", negRisk: false };
+    try {
+      const first = await postOrder(app, sessionId, key, order);
+      expect(first.status).toBe(502);
+      const [row] = await getDb()
+        .select()
+        .from(tradeOrderRecoveries)
+        .where(eq(tradeOrderRecoveries.sessionId, sessionId));
+      expect(row.state).toBe("ambiguous");
+      expect(row.venueIdentity).toMatch(/^0x[0-9a-f]{64}$/);
+      expect(row.venueIdentity).not.toBe(`0x${"7".repeat(64)}`);
+
+      // A different order's id is not evidence for this row.
+      lookupBody = () => ({ id: `0x${"8".repeat(64)}`, status: "MATCHED" });
+      const mismatch = await postOrder(app, sessionId, key, order);
+      expect(mismatch.status).toBe(502);
+      expect(lookups.at(-1)).toBe(row.venueIdentity);
+
+      lookupBody = (id) => ({ id, status: "MATCHED", size_matched: "20", price: "0.5" });
+      const settled = await postOrder(app, sessionId, key, order);
+      expect(settled.status).toBe(200);
+      expect(await settled.json()).toMatchObject({ data: { orderId: row.venueIdentity } });
+      expect(submitSpy).toHaveBeenCalledTimes(1);
+      expect(await dailySpendOf(sessionId)).toBe(10);
+      expect(await auditCount(tenantId, "trade.order.submitted")).toBe(1);
+    } finally {
+      delete process.env.POLYMARKET_CLOB_API_URL;
+      delete process.env.STEWARD_PM_TEST_CREDS;
+      getSpy.mockRestore();
+      orderIdentitySpy = spyOn(
+        PolymarketExecutionAdapter.prototype,
+        "orderIdentity",
+      ).mockResolvedValue(`0x${"7".repeat(64)}`);
     }
   });
 

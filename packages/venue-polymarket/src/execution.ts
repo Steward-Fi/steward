@@ -42,6 +42,33 @@ export interface PolymarketAdapterOptions {
   builder?: ResolvedBuilderConfig;
   /** Injected fetch for marketdata (tickSize/negRisk resolution) in tests. */
   fetch?: typeof fetch;
+  /** Tests only. Clamped to POLYMARKET_POST_ORDER_TIMEOUT_MS; never raises it. */
+  postOrderTimeoutMs?: number;
+}
+
+/**
+ * Upper bound on how long the caller waits for one order POST, including
+ * L2/builder header signing. The clob-client issues it through axios with no
+ * timeout and no retry, so without this bound a stalled POST could outlive the
+ * caller's 30 s submission lease. The bound does NOT cancel the underlying
+ * work: signing, the socket and dispatch continue, and the request may still
+ * reach the venue and land after the caller has given up. That is why a timeout
+ * is thrown as an ambiguous post error: callers hold the reservation and let a
+ * lookup decide. 10 s leaves margin inside the lease; it is not derived from a
+ * measured latency distribution, so a slow but successful POST can time out.
+ */
+export const POLYMARKET_POST_ORDER_TIMEOUT_MS = 10_000;
+
+async function withPostOrderTimeout<T>(post: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Polymarket post timed out")), ms);
+  });
+  try {
+    return await Promise.race([post, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -193,12 +220,38 @@ export function isPolymarketPostNotAttempted(err: unknown): err is PolymarketPos
   return err instanceof PolymarketPostNotAttemptedError;
 }
 
+/**
+ * The exchange domain each signed order was built for, keyed by the signed
+ * object `createOrder` returned. clob-client picks `negRiskExchange` or
+ * `exchange` from `getContractConfig(chainId)` using the `negRisk` option it
+ * was given, so the identity must be hashed under that same domain; replaying
+ * a guess could yield a hash the CLOB never reports.
+ */
+const signedOrderDomains = new WeakMap<object, { chainId: number; negRisk: boolean }>();
+
+/** Fields of an order-utils `SignedOrder` that enter its EIP-712 message. */
+type SignedOrderFields = {
+  salt: string;
+  maker: string;
+  signer: string;
+  taker: string;
+  tokenId: string;
+  makerAmount: string;
+  takerAmount: string;
+  expiration: string;
+  nonce: string;
+  feeRateBps: string;
+  side: number;
+  signatureType: number;
+};
+
 export class PolymarketExecutionAdapter {
   readonly venue = "polymarket" as const;
   private readonly clobUrl: string;
   private readonly rpcUrl: string;
   private readonly builderConfig: ResolvedBuilderConfig;
   private readonly injectedFetch?: typeof fetch;
+  private readonly postOrderTimeoutMs: number;
 
   constructor(
     private readonly account: PolymarketAccount,
@@ -209,6 +262,11 @@ export class PolymarketExecutionAdapter {
     this.rpcUrl = options.rpcUrl ?? DEFAULT_POLYGON_RPC_URL;
     this.builderConfig = options.builder ?? resolveBuilderConfig();
     this.injectedFetch = options.fetch;
+    const requested = options.postOrderTimeoutMs;
+    this.postOrderTimeoutMs =
+      typeof requested === "number" && Number.isFinite(requested) && requested > 0
+        ? Math.min(requested, POLYMARKET_POST_ORDER_TIMEOUT_MS)
+        : POLYMARKET_POST_ORDER_TIMEOUT_MS;
   }
 
   private signatureType(): number {
@@ -317,15 +375,43 @@ export class PolymarketExecutionAdapter {
     };
     if (req.feeRateBps !== undefined) order.feeRateBps = req.feeRateBps;
 
-    return client.createOrder(order, options);
+    const signed = await client.createOrder(order, options);
+    if (signed && typeof signed === "object") {
+      signedOrderDomains.set(signed, { chainId: POLYGON_CHAIN_ID, negRisk: options.negRisk });
+    }
+    return signed;
   }
 
-  /** Derive the exact CLOB order hash before POST for durable reconciliation. */
+  /**
+   * Derive the exact CLOB order hash before POST for durable reconciliation.
+   * The CLOB order id is the EIP-712 digest of the signed order under the CTF
+   * exchange domain it was signed for (the same digest the exchange contract's
+   * `hashOrder` returns). clob-client's own `OrderBuilder` exposes no hash, so
+   * this uses order-utils' `ExchangeOrderBuilder` with the exchange address
+   * clob-client chose at signing. Orders this adapter did not build fail closed.
+   */
   async orderIdentity(signed: unknown): Promise<string> {
-    const { client } = await this.createClobClient();
-    const builder = client.orderBuilder;
-    if (!builder) throw new Error("Polymarket client does not expose an order hash builder");
-    return builder.buildOrderHash(builder.buildOrderTypedData(signed));
+    const domain =
+      signed && typeof signed === "object" ? signedOrderDomains.get(signed) : undefined;
+    if (!domain) throw new Error("Polymarket order identity needs an order built by this adapter");
+    const [{ getContractConfig }, { ExchangeOrderBuilder }] = await Promise.all([
+      import("@polymarket/clob-client"),
+      import("@polymarket/order-utils"),
+    ]);
+    const contracts = getContractConfig(domain.chainId);
+    const exchange = domain.negRisk ? contracts.negRiskExchange : contracts.exchange;
+    // Hashing needs no signer; refuse any accidental signing through this builder.
+    const noSigner = {
+      getAddress: () => Promise.reject(new Error("order identity never signs")),
+      _signTypedData: () => Promise.reject(new Error("order identity never signs")),
+    };
+    const builder = new ExchangeOrderBuilder(
+      exchange,
+      domain.chainId,
+      noSigner as unknown as ConstructorParameters<typeof ExchangeOrderBuilder>[2],
+    );
+    const typed = builder.buildOrderTypedData(signed as SignedOrderFields);
+    return builder.buildOrderHash(typed);
   }
 
   /**
@@ -370,9 +456,9 @@ export class PolymarketExecutionAdapter {
     }
 
     const isMarketable = req.orderType === "market" || req.orderType === "FOK";
-    const raw = (await client.postOrder(
-      signed,
-      isMarketable ? OrderType.FOK : OrderType.GTC,
+    const raw = (await withPostOrderTimeout(
+      client.postOrder(signed, isMarketable ? OrderType.FOK : OrderType.GTC),
+      this.postOrderTimeoutMs,
     )) as RawPostOrderResult;
     if (isAmbiguousPostError(raw)) {
       const detail = [raw.error, raw.errorMsg, raw.status].find(
@@ -455,10 +541,6 @@ export function createPolymarketExecutionAdapter(
 // ---------------------------------------------------------------------------
 
 interface ClobClientLike {
-  orderBuilder?: {
-    buildOrderTypedData(order: unknown): unknown;
-    buildOrderHash(typedData: unknown): string;
-  };
   createOrder(
     order: {
       tokenID: string;

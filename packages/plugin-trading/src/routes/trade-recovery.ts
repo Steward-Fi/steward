@@ -423,6 +423,53 @@ export type HyperliquidOrderStatusEvidence =
     }
   | { kind: "rejected"; orderId: string; status: string };
 
+export type PolymarketOrderStatusEvidence = {
+  /** The venue order id, equal to the journal's signed-order hash. */
+  orderId: string;
+  /** Normalized affirmative status: `live` or `matched`. */
+  status: "live" | "matched";
+  /** `size_matched` when it is a non-negative decimal, else 0. */
+  filledQty: number;
+  /** Order `price` when it is a non-negative decimal, else null. */
+  avgPrice: number | null;
+};
+
+/**
+ * Polymarket `GET /data/order/<hash>` returns an `OpenOrder` whose `id` is the
+ * EIP-712 hash of the signed order. The journal's `venueIdentity` is that same
+ * hash, computed before the POST by `orderIdentity`.
+ *
+ * The result is evidence that THIS order landed only when all of these hold:
+ *   - the body is a plain object (not an array, not an error wrapper);
+ *   - `id` is a string equal (case-normalized) to the journal identity;
+ *   - `status` is an affirmative placement state: `LIVE` (resting) or
+ *     `MATCHED` (filled), with an optional `ORDER_STATUS_` prefix.
+ * Error-shaped bodies, a missing or different id, and any other status
+ * (including unmatched, canceled or unknown values) return null, so the row
+ * stays ambiguous and its reservation stays held.
+ */
+export function polymarketOrderStatusEvidence(
+  evidence: unknown,
+  venueIdentity: string,
+): PolymarketOrderStatusEvidence | null {
+  if (!isRecord(evidence) || !venueIdentity) return null;
+  if (evidence.error !== undefined && evidence.error !== null && evidence.error !== "") return null;
+  if (typeof evidence.id !== "string" || evidence.id.length === 0) return null;
+  if (evidence.id.toLowerCase() !== venueIdentity.toLowerCase()) return null;
+  if (typeof evidence.status !== "string") return null;
+  const status = evidence.status
+    .trim()
+    .toLowerCase()
+    .replace(/^order_status_/, "");
+  if (status !== "live" && status !== "matched") return null;
+  return {
+    orderId: venueIdentity,
+    status,
+    filledQty: venueDecimal(evidence.size_matched) ?? 0,
+    avgPrice: venueDecimal(evidence.price),
+  };
+}
+
 /**
  * Hyperliquid's `orderStatus` info response nests twice:
  * `{ status: "order", order: { order: { oid, cloid, origSz, sz, ... }, status, statusTimestamp } }`.
