@@ -1,5 +1,6 @@
 // covered_files: packages/trade-sessions/src/index.ts, packages/policy-engine/src/evaluators.ts, packages/policy-engine/src/trade-order.ts, packages/plugin-trading/src/routes/trade.ts, packages/plugin-trading/src/routes/trade-recovery.ts, packages/venue-hyperliquid/src/index.ts
-// last_checked_sha: 5da98315
+// last_checked_sha: eb9687f198
+// drift_reviewed: #765 slice A (v6-1 fixed). `normalizeOrderResult` classifies by allow-list with an explicit `kind`; the route holds `unknown` (bare err, `statuses:[{}]`, any unlisted body) as ambiguous; `hyperliquidOrderStatusEvidence` requires a matching cloid (lookup side, outside the venue transition). Model and replay updated.
 //
 // Protocol: auto-trading session authority with a rolling multi-asset USD cap,
 // and trade settlement as the order routes implement it today (#968 / #765).
@@ -21,10 +22,11 @@
 // - `dispatch`: pre-POST re-check; release when not observed live, otherwise
 //   the `submitting` checkpoint and an outstanding direct venue call.
 // - `venue` consumes the outstanding direct call exactly once:
-//     filled, resting, bareErr -> keep spend, `submitted` checkpoint, post-submit
+//     filled, resting          -> keep spend, `submitted` checkpoint, post-submit
 //                                 re-check audits `submitted-after-revoke`
 //     rejected, notAttempted   -> release, `rejected` checkpoint
-//     thrown                   -> keep spend, `ambiguous` checkpoint
+//     thrown, bareErr, okEmpty -> keep spend, `ambiguous` checkpoint (D1: the
+//                                 outcome is unknown, no submitted audit)
 //   If reconcile already claimed the row, the checkpoint CAS misses but the
 //   route effects before it (release, audit) still happen ("late" results).
 // - `reconcile`: stale-claim CAS, `submitting`/`ambiguous` -> `submitted`, no
@@ -46,11 +48,18 @@ module trading_session_policy {
   pure val DAILY_CAP = 100
 
   // Venue outcomes the current routes distinguish. The mapping from the raw
-  // Hyperliquid response is `normalizeOrderResult` (venue-hyperliquid): a
-  // `statuses[0].error` is `rejected`; `filled`/`resting` statuses keep their
-  // name; any other HTTP 200 body, including a bare `{status:"err"}`, keeps its
-  // `status` string (`bareErr`); a non-2xx or a transport failure throws.
-  pure val VENUE_KINDS = Set("filled", "resting", "bareErr", "rejected", "notAttempted", "thrown")
+  // Hyperliquid response is `normalizeOrderResult` (venue-hyperliquid), by
+  // allow-list (#765 slice A, design D1): a single `statuses[0].error` is
+  // `rejected`; a single `filled`/`resting` status with a venue oid is
+  // accepted under that name; a bare HTTP 200 `{status:"err"}` with no
+  // statuses (`bareErr`) and every other HTTP 200 body, for example
+  // `statuses:[{}]` (`okEmpty`), is unknown; a non-2xx or a transport failure
+  // throws (`thrown`). The route holds every unknown outcome as `ambiguous`.
+  pure val VENUE_KINDS = Set("filled", "resting", "bareErr", "okEmpty", "rejected", "notAttempted", "thrown")
+  // `okEmpty` is model-identical to `bareErr` (both unknown). The kill-switch
+  // schedules sample this set so their seeded coverage of in-flight revoke and
+  // expiry is unchanged; `step` and `orderStep` sample every kind.
+  pure val KILL_SWITCH_VENUE_KINDS = VENUE_KINDS.exclude(Set("okEmpty"))
 
   // Orders whose reservation is still held by the ledger.
   pure val HOLDS_SPEND = Set("reserved", "submitting", "ambiguous", "submitted", "filled")
@@ -62,7 +71,9 @@ module trading_session_policy {
     if (ledger >= amount) ledger - amount else 0
 
   pure def isRelease(kind: str): bool = kind == "rejected" or kind == "notAttempted"
-  pure def isAccepted(kind: str): bool = kind == "filled" or kind == "resting" or kind == "bareErr"
+  pure def isAccepted(kind: str): bool = kind == "filled" or kind == "resting"
+  // Unknown outcome: the order may have been placed. Spend held, `ambiguous`.
+  pure def isUnknown(kind: str): bool = kind == "thrown" or kind == "bareErr" or kind == "okEmpty"
 
   // Authoritative session state (SQL row, clock).
   var active: bool
@@ -287,7 +298,7 @@ module trading_session_policy {
       reserved' = if (releases) clampRelease(reserved, orderNotional.get(o)) else reserved,
       orderState' =
         if (rowOwned and releases) orderState.set(o, "released")
-        else if (rowOwned and kind == "thrown") orderState.set(o, "ambiguous")
+        else if (rowOwned and isUnknown(kind)) orderState.set(o, "ambiguous")
         else if (rowOwned and kind == "filled") orderState.set(o, "filled")
         else if (rowOwned and accepted) orderState.set(o, "submitted")
         else orderState,
@@ -302,18 +313,17 @@ module trading_session_policy {
       lastOutcome' =
         if (not(mine)) "venue_noop"
         else if (late and releases) "late_rejected"
-        else if (late and kind == "thrown") "late_ambiguous"
+        else if (late and isUnknown(kind)) "late_ambiguous"
         else if (late and audit and not(active)) "late_accepted_after_revoke"
         else if (late and audit) "late_accepted_after_expiry"
         else if (late) "late_accepted"
         else if (kind == "rejected") "rejected"
         else if (kind == "notAttempted") "pre-dispatch-failed"
-        else if (kind == "thrown") "ambiguous"
+        else if (isUnknown(kind)) "ambiguous"
         else if (audit and not(active) and kind == "filled") "filled_after_revoke"
         else if (audit and not(active)) "submitted_after_revoke"
         else if (audit) "submitted_after_expiry"
         else if (kind == "filled") "filled"
-        else if (kind == "bareErr") "submitted_bare_err"
         else "submitted",
     }
   }
@@ -455,7 +465,7 @@ module trading_session_policy {
     nondet o = Set(0, 1).oneOf()
     nondet a = Set(0, 1).oneOf()
     nondet n = Set(20, 40).oneOf()
-    nondet k = VENUE_KINDS.oneOf()
+    nondet k = KILL_SWITCH_VENUE_KINDS.oneOf()
     any {
       all { orderState.get(o) == "none", admit(o, a, n) },
       all { orderState.get(o) == "admitted", fence(o) },
@@ -486,7 +496,7 @@ module trading_session_policy {
     nondet o = Set(0).oneOf()
     nondet a = Set(0).oneOf()
     nondet n = Set(40).oneOf()
-    nondet k = VENUE_KINDS.oneOf()
+    nondet k = KILL_SWITCH_VENUE_KINDS.oneOf()
     any {
       all { orderState.get(o) == "none", admit(o, a, n) },
       all { orderState.get(o) == "admitted", fence(o) },
@@ -502,7 +512,7 @@ module trading_session_policy {
     nondet o = Set(0).oneOf()
     nondet a = Set(0).oneOf()
     nondet n = Set(40).oneOf()
-    nondet k = VENUE_KINDS.oneOf()
+    nondet k = KILL_SWITCH_VENUE_KINDS.oneOf()
     any {
       all { orderState.get(o) == "none", admit(o, a, n) },
       all { orderState.get(o) == "admitted", fence(o) },
@@ -560,11 +570,28 @@ module trading_session_policy {
     .then(venue(0, "thrown")).expect(orderState.get(0) == "ambiguous" and reserved == 40 and inv)
     .then(reconcile(0)).expect(lastOutcome == "reconciled" and orderState.get(0) == "submitted" and reserved == 40 and inv)
 
-  // A bare `{status:"err"}` is checkpointed as submitted and keeps its spend.
-  run bareErrSubmittedReachableTest = init
+  // D1 (v6-1 fixed): a bare `{status:"err"}` and an `ok` body with an empty
+  // status are unknown outcomes: `ambiguous`, spend kept, never `submitted` by
+  // the direct route; only a later reconcile can prove acceptance.
+  run bareErrAmbiguousReachableTest = init
     .then(admit(0, 0, 20)).then(fence(0))
     .then(dispatch(0))
-    .then(venue(0, "bareErr")).expect(lastOutcome == "submitted_bare_err" and orderState.get(0) == "submitted" and reserved == 20 and inv)
+    .then(venue(0, "bareErr")).expect(lastOutcome == "ambiguous" and orderState.get(0) == "ambiguous" and reserved == 20 and inv)
+    .then(reconcile(0)).expect(lastOutcome == "reconciled" and orderState.get(0) == "submitted" and reserved == 20 and inv)
+    .then(init)
+    .then(admit(0, 0, 20)).then(fence(0))
+    .then(dispatch(0))
+    .then(venue(0, "okEmpty")).expect(lastOutcome == "ambiguous" and orderState.get(0) == "ambiguous" and reserved == 20 and inv)
+
+  // Adversarial: the bare err is neither released (that would be a rejection)
+  // nor checkpointed submitted (that would be an acceptance).
+  run bareErrNotSettledRejectTest = init
+    .then(admit(0, 0, 40)).then(fence(0))
+    .then(dispatch(0))
+    .then(venue(0, "bareErr")).expect(
+      orderState.get(0) != "submitted" and orderState.get(0) != "released"
+      and reserved == 40 and not(afterRevokeAudit.get(0)) and inv
+      and not(ledgerConserved(clampRelease(reserved, 40), orderState, orderNotional)))
 
   // Revoke while the order is in flight: the fill lands and is audited.
   run revokeInFlightReachableTest = init

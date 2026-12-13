@@ -181,7 +181,18 @@ export const signedOrderSchema = z.object({
   expiresAfter: z.number().int().positive().optional(),
 });
 export type SignedOrder = z.infer<typeof signedOrderSchema>;
+/**
+ * How a Hyperliquid order submission response classifies:
+ *   - `accepted`: the venue positively reported the order as filled or resting;
+ *   - `rejected`: the venue returned a documented per-order error
+ *     (`response.data.statuses[0].error`), so the order was not placed;
+ *   - `unknown`: anything else, including a bare `{status:"err"}` with no
+ *     per-order statuses. The order may or may not exist at the venue.
+ */
+export const orderResultKindSchema = z.enum(["accepted", "rejected", "unknown"]);
+export type OrderResultKind = z.infer<typeof orderResultKindSchema>;
 export const orderResultSchema = z.object({
+  kind: orderResultKindSchema,
   orderId: z.string().optional(),
   status: z.string(),
   filledQty: z.number().optional(),
@@ -1650,26 +1661,75 @@ function firstStatus(raw: unknown) {
   const data = ((raw as any).response?.data?.statuses ?? []) as unknown[];
   return data[0];
 }
-function normalizeOrderResult(raw: unknown): OrderResult {
-  const st = firstStatus(raw);
-  if (st && typeof st === "object" && "error" in st)
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function venueOid(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+  return undefined;
+}
+/**
+ * Classify a raw `/exchange` order response by allow-list. Only the documented
+ * per-order shapes decide the outcome; every other HTTP 200 body is `unknown`
+ * and must be treated as possibly placed.
+ *
+ *   `{status:"ok",response:{type:"order",data:{statuses:[S]}}}` with exactly one S:
+ *     S = {error: string}                  -> rejected
+ *     S = {filled: {oid: number, ...}}     -> accepted, status "filled"
+ *     S = {resting: {oid: number}}         -> accepted, status "resting"
+ *     anything else                        -> unknown
+ *   `{status:"err", response}` (no statuses) -> unknown, status "err"
+ *   any other body                         -> unknown
+ */
+export function normalizeOrderResult(raw: unknown): OrderResult {
+  const unknown = (status: string, error?: string) =>
+    orderResultSchema.parse({ kind: "unknown", status, txHash: null, raw, error });
+  if (!isPlainRecord(raw)) return unknown("unknown");
+  if (raw.status === "err") {
+    const detail = raw.response;
+    return unknown("err", typeof detail === "string" ? detail : JSON.stringify(detail ?? null));
+  }
+  if (raw.status !== "ok" || !isPlainRecord(raw.response) || raw.response.type !== "order") {
+    return unknown("unknown");
+  }
+  const data = raw.response.data;
+  const statuses = isPlainRecord(data) ? data.statuses : undefined;
+  if (!Array.isArray(statuses) || statuses.length !== 1) return unknown("unknown");
+  const st = statuses[0];
+  if (!isPlainRecord(st)) return unknown("unknown");
+  if (typeof st.error === "string" && st.error.length > 0) {
     return orderResultSchema.parse({
+      kind: "rejected",
       status: "rejected",
-      error: String((st as any).error),
+      error: st.error,
       txHash: null,
       raw,
     });
-  const resting = (st as any)?.resting,
-    filled = (st as any)?.filled,
-    src = filled ?? resting ?? {};
-  return orderResultSchema.parse({
-    orderId: src.oid !== undefined ? String(src.oid) : undefined,
-    status: filled ? "filled" : resting ? "resting" : String((raw as any).status ?? "submitted"),
-    filledQty: filled?.totalSz ? Number(filled.totalSz) : undefined,
-    avgPrice: filled?.avgPx ? Number(filled.avgPx) : undefined,
-    txHash: null,
-    raw,
-  });
+  }
+  if (isPlainRecord(st.filled) && venueOid(st.filled.oid) !== undefined) {
+    const filled = st.filled;
+    const totalSz = Number(filled.totalSz);
+    const avgPx = Number(filled.avgPx);
+    return orderResultSchema.parse({
+      kind: "accepted",
+      orderId: venueOid(filled.oid),
+      status: "filled",
+      filledQty: filled.totalSz !== undefined && Number.isFinite(totalSz) ? totalSz : undefined,
+      avgPrice: filled.avgPx !== undefined && Number.isFinite(avgPx) ? avgPx : undefined,
+      txHash: null,
+      raw,
+    });
+  }
+  if (isPlainRecord(st.resting) && venueOid(st.resting.oid) !== undefined) {
+    return orderResultSchema.parse({
+      kind: "accepted",
+      orderId: venueOid(st.resting.oid),
+      status: "resting",
+      txHash: null,
+      raw,
+    });
+  }
+  return unknown("unknown");
 }
 function normalizeCancelResult(raw: unknown, orderId: string): CancelResult {
   const st = firstStatus(raw);

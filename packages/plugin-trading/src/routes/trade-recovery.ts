@@ -341,3 +341,111 @@ export async function refreshTradeRecovery(
   if (!row) throw new Error("TRADE_RECOVERY_NOT_FOUND");
   return row;
 }
+
+/**
+ * Hyperliquid order states that prove the venue accepted the order. Canceled
+ * orders existed on the book before they were canceled, so they count. Every
+ * `<reason>Canceled` variant (e.g. `marginCanceled`) is matched by suffix.
+ */
+const HYPERLIQUID_ACCEPTED_STATUSES = new Set([
+  "open",
+  "filled",
+  "triggered",
+  "canceled",
+  "scheduledCancel",
+]);
+
+/**
+ * `accepted`/`rejected` for a Hyperliquid order state, or null when the state
+ * is not recognizably either. `rejected` and every `<reason>Rejected` variant
+ * are refusals, matched by suffix so a new refusal reason is never reported as
+ * a submitted order.
+ */
+export function classifyHyperliquidOrderStatus(status: string): "accepted" | "rejected" | null {
+  if (status === "rejected" || /^[a-z][A-Za-z0-9]*Rejected$/.test(status)) return "rejected";
+  if (HYPERLIQUID_ACCEPTED_STATUSES.has(status) || /^[a-z][A-Za-z0-9]*Canceled$/.test(status)) {
+    return "accepted";
+  }
+  return null;
+}
+
+/** Hyperliquid cloids are 0x-prefixed hex; compare them case-insensitively. */
+export function normalizeCloid(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function venueDecimal(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : null;
+  if (typeof value !== "string" || !/^\d+(\.\d+)?$/.test(value)) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function venueOrderOid(value: unknown): string | null {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+  return typeof value === "string" && /^\d+$/.test(value) ? value : null;
+}
+
+/** Classified evidence from a Hyperliquid `orderStatus` lookup about THIS order. */
+export type HyperliquidOrderStatusEvidence =
+  | {
+      kind: "accepted";
+      /** Venue oid when reported, else the client identity (display only). */
+      orderId: string;
+      status: string;
+      /** `origSz - sz`, clamped to `[0, origSz]`; 0 when either size is unusable. */
+      filledQty: number;
+      /** The lookup carries no average fill price; reported as 0. */
+      avgPrice: number;
+    }
+  | { kind: "rejected"; orderId: string; status: string };
+
+/**
+ * Hyperliquid's `orderStatus` info response nests twice:
+ * `{ status: "order", order: { order: { oid, cloid, origSz, sz, ... }, status, statusTimestamp } }`.
+ *
+ * The result is evidence about THIS order only when all of these hold:
+ *   - the full nested shape is present with a non-empty state;
+ *   - the venue reports a string `cloid` equal (case-normalized) to the
+ *     requested client identity. A missing, null or different `cloid` is not
+ *     proof of identity: every order this service submits carries a cloid, so
+ *     a venue order without ours is not ours, and the evidence layer cannot
+ *     observe which key the adapter queried by;
+ *   - the state classifies as accepted or rejected.
+ * Anything short of that returns null and the row stays ambiguous. The client
+ * identity is used as the reported order id only when the venue gives no oid;
+ * it is never identity proof.
+ */
+export function hyperliquidOrderStatusEvidence(
+  evidence: unknown,
+  clientIdentity: string,
+): HyperliquidOrderStatusEvidence | null {
+  if (!isRecord(evidence) || evidence.status !== "order") return null;
+  const wrapper = evidence.order;
+  if (!isRecord(wrapper) || !isRecord(wrapper.order)) return null;
+  const status =
+    typeof wrapper.status === "string" && wrapper.status.length > 0 ? wrapper.status : null;
+  if (status === null) return null;
+  const details = wrapper.order;
+  if (
+    typeof details.cloid !== "string" ||
+    normalizeCloid(details.cloid) !== normalizeCloid(clientIdentity)
+  ) {
+    return null;
+  }
+  const kind = classifyHyperliquidOrderStatus(status);
+  if (kind === null) return null;
+  const orderId = venueOrderOid(details.oid) ?? clientIdentity;
+  if (kind === "rejected") return { kind, orderId, status };
+  const originalSize = venueDecimal(details.origSz);
+  const remainingSize = venueDecimal(details.sz);
+  const filledQty =
+    originalSize === null || remainingSize === null
+      ? 0
+      : Math.min(originalSize, Math.max(0, originalSize - remainingSize));
+  return { kind, orderId, status, filledQty, avgPrice: 0 };
+}

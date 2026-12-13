@@ -124,7 +124,6 @@ const REQUIRED_TRADING_OUTCOMES = [
   "preDispatchFail:pre-dispatch-failed",
   "venue:filled",
   "venue:submitted",
-  "venue:submitted_bare_err",
   "venue:rejected",
   "venue:pre-dispatch-failed",
   "venue:ambiguous",

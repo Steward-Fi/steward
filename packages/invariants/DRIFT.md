@@ -773,6 +773,86 @@ Killed against the full corpus: `trading_ignore_revoke`,
 code to mutate (the planned module has no adapter). Its rejection is the
 `contradictoryEvidenceRejectTest` witness plus the planned `inv`.
 
+## Trade settlement: v6-1 fixed at transport boundary (#765 slice A)
+
+Pin: `last_checked_sha` moves from 5da98315 to eb9687f198 for both trading
+specs. `git diff 5da98315 eb9687f198` is empty for all six covered files; the
+slice A commit changes `venue-hyperliquid/src/index.ts`,
+`plugin-trading/src/routes/trade.ts` and
+`plugin-trading/src/routes/trade-recovery.ts` together with both spec headers.
+
+### What changed in code (design D1, D1b)
+
+- `normalizeOrderResult` (venue-hyperliquid) is exported and classifies by
+  allow-list into an explicit `OrderResult.kind`:
+
+  | Raw HTTP 200 `/exchange` body | `kind` | `status` |
+  | --- | --- | --- |
+  | `{status:"ok",response:{type:"order",data:{statuses:[{error:"<non-empty>"}]}}}` | `rejected` | `rejected` |
+  | same, `statuses:[{filled:{oid:<int>,...}}]` | `accepted` | `filled` |
+  | same, `statuses:[{resting:{oid:<int>}}]` | `accepted` | `resting` |
+  | `{status:"err",response:...}` with no statuses | `unknown` | `err` |
+  | `statuses:[{}]`, `[]`, more than one status, unlisted string statuses, filled/resting with no integer oid, wrong `response.type`, non-object body | `unknown` | `unknown` |
+
+  A non-2xx response still throws in `postExchange` (unchanged).
+- The Hyperliquid order route switches three ways on `kind`: `accepted` takes
+  the submitted checkpoint, `rejected` releases and audits
+  `trade.order.canceled`, and anything else (including a thrown call) takes
+  the ambiguous checkpoint: 502, reservation held, no `trade.order.submitted`,
+  so the audit drain has nothing to deliver.
+- `hyperliquidOrderStatusEvidence` (trade-recovery) requires
+  `typeof cloid === "string"` and a case-normalized match with the row's
+  client identity. A missing, `null` or different `cloid` returns null and the
+  row stays ambiguous. The client identity is used as the reported order id
+  only when the venue gives no oid (display only). The replay route uses it, so
+  only proven acceptance of this order advances `ambiguous`/`submitting` to
+  `submitted`. A rejected lookup is not settled on this branch (that needs the
+  settlement transaction from the #765 sweeper branch); the row stays held.
+
+### Model and replay
+
+- `trading_session_policy.qnt`: `bareErr` and the new `okEmpty` are unknown
+  outcomes (`isUnknown`), handled like `thrown`: `ambiguous`, spend held, no
+  audit. `isAccepted` is `filled` or `resting` only. The outcome
+  `submitted_bare_err` is gone. Witnesses: `bareErrAmbiguousReachableTest`
+  (bare err and ok-empty are ambiguous; a later reconcile can still prove
+  acceptance) replaces `bareErrSubmittedReachableTest`;
+  `bareErrNotSettledRejectTest` shows a bare err is neither released nor
+  checkpointed submitted. `okEmpty` is sampled by `step` and `orderStep`; the kill-switch
+  schedules (`inFlightStep`, `expiryStep`, `gapStep`) sample
+  `KILL_SWITCH_VENUE_KINDS` (every kind except `okEmpty`, which is
+  model-identical to `bareErr`) so their seeded coverage of in-flight revoke
+  and expiry outcomes is unchanged.
+- `trading-session-adapter.ts` feeds the raw `okEmpty` body through the real
+  `submitOrder` and classifies on `kind`, so the replay observes the
+  normalizer's classification rather than re-deriving it from `status`.
+  Mutants: `trading_bare_err_rejected` (bare err released as a rejection) is
+  kept; `trading_unknown_result_accepted` (the pre-D1 behavior, every
+  non-rejected result accepted) is new. Both must be killed.
+- `trading_settlement_planned.qnt` is unaffected in substance: its D1
+  transition already matched the shipped behavior. Its header records this
+  with a `drift_reviewed:` line.
+- The cloid identity check (D1b) sits on the lookup side, which the model
+  abstracts as `reconcile` (the adapter replays the journal CAS, not the
+  lookup parser). It is covered by unit and route tests, not by replay.
+
+### Finding map
+
+- v6-1 (HTTP 200 `{status:"err"}` treated as accepted): FIXED here.
+- v3 residual (missing or null lookup `cloid` accepted as evidence): FIXED here
+  (D1b).
+- FINDING T1, T2, T3: unchanged, owned by slices B and C.
+
+### Venue response shapes (design risk note)
+
+The order fixtures above follow the documented `/exchange` order response
+already used by this package's tests. Whether Hyperliquid echoes `cloid` in
+`orderStatus` for open, filled, canceled and rejected orders could not be
+confirmed offline: no recorded venue response in this repository carries a
+`cloid` field, and the testnet integration test does not query `orderStatus`.
+Until a recorded testnet response confirms it, an order state that omits
+`cloid` stays ambiguous with its spend held (fail-safe, operator follow-up).
+
 ## Spend recovery model at b182a534
 
 Specs for #967 / #701 (non-Solana spend recovery), re-derived at develop
