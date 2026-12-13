@@ -7,7 +7,8 @@
  *
  * - `auth_session_tenant_switch.qnt` -> `@stwd/auth` (JWT, claims, policy, memory store)
  * - `policy_approval_lifecycle.qnt`  -> `@stwd/policy-engine` (`PolicyEngine`)
- * - `trading_session_policy.qnt`     -> `@stwd/trade-sessions` (`checkOrderAllowed`)
+ * - `trading_session_policy.qnt`     -> `@stwd/trade-sessions` (`TradeSessionManager`) + the
+ *   plugin-trading recovery journal (in-memory PGLite)
  * - `credential_proxy_capability.qnt` -> `@stwd/proxy` + `@stwd/plugin-capabilities` (in-memory PGLite)
  * - `onchain_protected_signer.qnt` -> production officer decision + private handoff on an in-memory store
  *
@@ -101,13 +102,35 @@ const REQUIRED_POLICY_OUTCOMES = [
   "execute:already_executed",
 ];
 const REQUIRED_TRADING_OUTCOMES = [
-  "reserve:reserved",
-  "reserve:asset-not-allowed",
-  "reserve:per-order-cap-exceeded",
-  "reserve:daily-cap-exceeded",
-  "reserve:session-not-active",
-  "settle:filled",
-  "settle:released",
+  "admit:admitted",
+  "admit:asset-not-allowed",
+  "admit:per-order-cap-exceeded",
+  "admit:daily-cap-exceeded",
+  "admit:session-not-active",
+  "fence:reserved",
+  "fence:session-not-active",
+  "dispatch:submitting",
+  "dispatch:revoked-before-submit",
+  "preDispatchFail:pre-dispatch-failed",
+  "venue:filled",
+  "venue:submitted",
+  "venue:submitted_bare_err",
+  "venue:rejected",
+  "venue:pre-dispatch-failed",
+  "venue:ambiguous",
+  // Revoke or expiry while the order was in flight: audited.
+  "venue:filled_after_revoke",
+  "venue:submitted_after_revoke",
+  "venue:submitted_after_expiry",
+  // Direct result after reconcile claimed the row (r1 P1).
+  "venue:late_accepted",
+  "venue:late_accepted_after_revoke",
+  "reconcile:reconciled",
+  // A second reconcile on an already-claimed row.
+  "reconcile:reconcile_lost",
+  // gapStep (current divergences, FINDING T1 and T2).
+  "staleCacheWrite:stale_cache_active",
+  "venue:late_rejected",
 ];
 const REQUIRED_AUTH_OUTCOMES = [
   "verified",
@@ -199,6 +222,41 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         maxSteps: 12,
         step: "orderStep",
       }),
+      // Single-order step with the kill switch: reaches revoke and expiry while
+      // an order is in flight, and the reconcile CAS.
+      ...generateMbtTraces({
+        spec: "trading_session_policy.qnt",
+        seed,
+        traces: Math.ceil(tradingTraces / 2),
+        maxSteps: 10,
+        step: "inFlightStep",
+      }),
+      // Rolling cap: admission and reservation only.
+      ...generateMbtTraces({
+        spec: "trading_session_policy.qnt",
+        seed,
+        traces: 20,
+        maxSteps: 8,
+        step: "capStep",
+      }),
+      // Expiry while in flight, without revoke.
+      ...generateMbtTraces({
+        spec: "trading_session_policy.qnt",
+        seed,
+        traces: 40,
+        maxSteps: 6,
+        step: "expiryStep",
+      }),
+      // Current-code schedules: stale cache after revoke and late rejection
+      // after reconcile, checked against `invCurrentCode`.
+      ...generateMbtTraces({
+        spec: "trading_session_policy.qnt",
+        seed,
+        traces: Math.ceil(tradingTraces / 2),
+        maxSteps: 10,
+        step: "gapStep",
+        invariant: "invCurrentCode",
+      }),
     ],
     credentialProxy: [
       // Full step: exercises tick/grant-expiry, readSecret, and mixed rejections.
@@ -267,7 +325,7 @@ export async function replayCorpus(
     });
   }
   if (isTradingMutant(mutant)) {
-    const res = replayTradingSession(corpus.trading, mutant);
+    const res = await replayTradingSession(corpus.trading, mutant);
     if (mutant === "none") {
       assertCoverage("trading_session_policy", res.outcomes, REQUIRED_TRADING_OUTCOMES);
     }

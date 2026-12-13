@@ -3,7 +3,8 @@
 The following models intentionally remain flagged. Passing
 Quint simulations or replaying the existing adapters does not resolve these differences.
 
-- **Trade settlement:** `TradeSessionManager.reserveSpend` still gates new spend
+- **Trade settlement:** resolved by the #968 remodel, see "Trade settlement
+  remodel at 46d79a64" below. Historical note: `TradeSessionManager.reserveSpend` still gates new spend
   atomically, but its submission fence releases the database lock before venue
   I/O. `packages/plugin-trading/src/routes/trade.ts` distinguishes a pre-submit
   failure (release) from an unknown venue outcome (retain spend), and audits a
@@ -245,9 +246,12 @@ remodel item, listed below.
 
 ### What the #968 / #765 settlement remodel must add
 
-- Add `packages/plugin-trading/src/routes/trade.ts` to `covered_files`, with the
+Status at 46d79a64: every item below is done. The target transitions are
+model-only in `trading_settlement_planned.qnt`, as required.
+
+- [x] Add `packages/plugin-trading/src/routes/trade.ts` to `covered_files`, with the
   Hyperliquid and Polymarket order routes.
-- Split `settle` into `submit`, which runs through the fence and requires an
+- [x] Split `settle` into `submit`, which runs through the fence and requires an
   active, unexpired session at fence time, and a separate venue outcome. Current
   code at 9172115c, which replay parity must match:
   - Pre-dispatch failure (release): the release branches before the venue
@@ -273,17 +277,17 @@ remodel item, listed below.
     journal-first `prepared -> submitting` CAS (never after submission wins).
     The model must label both as target transitions. The replay can only
     assert them once the implementation lands, in the same PR.
-- Allow `revoke` and `expire` while an order is in flight. Replace
+- [x] Allow `revoke` and `expire` while an order is in flight. Replace
   `fillsAfterRevoke == 0` with two invariants: no submission starts after
   revoke, and every fill observed after revoke has a matching
   `submitted-after-revoke` audit event. Do not delete the current invariant
   without replacing it with something at least as strong for orders submitted
   after revoke.
-- Spend retention: `reserved` must include unknown-outcome orders until the
+- [x] Spend retention: `reserved` must include unknown-outcome orders until the
   atomic reconcile CAS resolves them, so the ledger never reopens capacity
   without proof of non-dispatch. `releaseSpend` clamps at zero
   (`index.ts:545`), and the remodel should model and replay that clamp.
-- Witnesses: reachability for an unknown outcome reconciled to submitted, and
+- [x] Witnesses: reachability for an unknown outcome reconciled to submitted, and
   for revoke during an in-flight order. Adversarial rejections for submit after
   revoke, release of an unknown outcome without proof, and a double reconcile.
   Current reconciliation only claims stale `submitting` or `ambiguous` rows
@@ -295,7 +299,7 @@ remodel item, listed below.
   witness is model-only. It must not be wired into the live replay, and the
   replay corpus must not reach it. The double-reconcile rejection can be
   replayed today against the stale-claim CAS.
-- Replay: drive `TradeSessionManager` (`reserveSpend`, `withActiveSubmissionFence`
+- [x] Replay: drive `TradeSessionManager` (`reserveSpend`, `withActiveSubmissionFence`
   and `releaseSpend`) on PGlite instead of only `checkOrderAllowed`. Add
   mutants for an unknown outcome that releases spend, a missing post-submit
   revoke re-check, and a fence that ignores expiry.
@@ -500,3 +504,271 @@ This is a squash remap, not a new re-verification: every `covered_files` entry
 of both specs has a byte-identical blob at `b182a534` and at `e29c24b8`, the
 head that was reviewed and gated (pinned there at `42fc80ca`, itself
 byte-identical). The review recorded under "Re-pin at 0b117070" still applies.
+
+## Trade settlement remodel at 46d79a64 (#968 / #765)
+
+`trading_session_policy.qnt` now covers `packages/trade-sessions/src/index.ts`,
+`packages/policy-engine/src/evaluators.ts`,
+`packages/plugin-trading/src/routes/trade.ts` and
+`packages/plugin-trading/src/routes/trade-recovery.ts`. `last_checked_sha`
+moves from 9172115c to 46d79a64. `git diff 9172115c 46d79a64` is empty for all
+four covered files, so the line numbers in the checklist above still hold.
+
+### Per-file classification at 46d79a64
+
+A = outside the modeled protocol, B = modeled and replayed.
+
+| Covered file | Class | Modeled surface |
+| --- | --- | --- |
+| `packages/trade-sessions/src/index.ts` | B | `withActiveSubmissionFence` (`index.ts:502-535`, active and unexpired under the advisory lock, lock dropped before the callback), atomic `reserveSpend` (`index.ts:476-500`), `releaseSpend` clamped at zero (`index.ts:537-553`, `greatest(..., 0)` at `index.ts:545`), `revokeSession` (`index.ts:432`), `getActive` with expiry refresh (`index.ts:390`, `index.ts:572`). Replay calls each of them on PGLite. |
+| `packages/plugin-trading/src/routes/trade.ts` | B | Hyperliquid route: fence (`trade.ts:1411`), pre-dispatch releases (`trade.ts:1476-1577`), pre-POST re-check `activeAfterSign` (`trade.ts:1537`), thrown submit kept as ambiguous (`trade.ts:1603-1617`), `rejected` released (`trade.ts:1620`), post-submit re-check and after-revoke audit (`trade.ts:1661-1673`), other results checkpointed as submitted (`trade.ts:1682-1690`). Polymarket mirror: fence (`trade.ts:2505`), `activeAfterBuild` (`trade.ts:2620`), not-attempted release (`trade.ts:2721-2726`), ambiguous (`trade.ts:2764-2771`), rejection (`trade.ts:2778-2788`), after-revoke audit (`trade.ts:2837-2849`). Reconcile callers (`trade.ts:1194`, `trade.ts:2450`) never release. The venue, the signer and the audit sink are not called; replay records the route decision. |
+| `packages/plugin-trading/src/routes/trade-recovery.ts` | B | `beginTradeRecovery`, `checkpointTradeSubmissionStart` (`prepared -> submitting`, `trade-recovery.ts:97`), `checkpointTradeResult` (`submitted` or `rejected`, `trade-recovery.ts:120`), `checkpointTradeAmbiguous` (`trade-recovery.ts:149`), and the stale-claim reconcile CAS `checkpointReconciledTradeResult` (`submitting`/`ambiguous -> submitted`, `trade-recovery.ts:172-206`). Replay runs all of them against the real `trade_order_recoveries` table. Audit draining (`drainTradeRecoveryAudit`) is A: delivery of `trade.order.submitted`, not settlement. |
+| `packages/policy-engine/src/evaluators.ts` | A | Generic signing-policy evaluators; neither order route reaches them (see the 9172115c section). Kept in coverage so a future change is re-reviewed. |
+
+### Current behavior (live model, replayed)
+
+- `reserve`: fence, then `checkOrderAllowed`, then atomic `reserveSpend`.
+- `dispatch`: the pre-POST re-check. Revoked or expired releases
+  (`revoked-before-submit`), otherwise the `submitting` checkpoint. Submission
+  start is linearized at the re-check; a revoke after it is an in-flight revoke.
+- `preDispatchFail`: release before any venue call.
+- `venue(kind)`: `filled` keeps the spend (`filled`); `rejected` and
+  `notAttempted` release; `thrown` keeps the spend as `ambiguous`; `resting`
+  and a bare `{status:"err"}` keep the spend as `submitted`. Accepted results
+  re-check the session and write `submitted-after-revoke` when it is no longer
+  active (revoked or expired).
+- `reconcile`: the stale-claim CAS, `submitting`/`ambiguous -> submitted`, no
+  release. A second reconcile is a no-op.
+- `revoke` and `expire` are enabled at any point, including in flight.
+- `clampRelease` models the zero clamp. Conservation keeps it unengaged on every
+  model path; replay checks the clamp directly once per run (reserve 20,
+  release 40, ledger 0).
+
+### Kill-switch invariant: replacement and strength argument
+
+The old conjunct `fillsAfterRevoke == 0` is replaced by two conjuncts:
+
+1. `noSubmitAfterRevoke`: `submitsAfterRevoke == 0`, where the counter grows
+   when `dispatch` starts a submission while `active` is false.
+2. `fillsAudited`: every order with `acceptedAfterRevoke` (the direct route
+   observed an accepted result while revoked) has `afterRevokeAudit`.
+
+Strength. In the old model a fill required a `settle` while `active`, so
+`fillsAfterRevoke == 0` asserted "no order submitted after revoke ever fills".
+Every old fill corresponds to a new `dispatch` (submission start) followed by
+`venue`. An order whose submission starts after revoke violates (1) at the
+start, before any venue outcome exists, so every trace the old invariant
+rejected for an order submitted after revoke is still rejected, one step
+earlier. That covers the case the checklist requires. The only fills the new
+model admits after revoke are orders whose submission started before revoke
+(in flight). The old model could not express them, because the old `settle`
+released every pending order after revoke, which the code does not do
+(`trade.ts:1661`). For those, (2) adds an obligation the old model lacked: the
+audit must exist. `submitsAfterRevoke` is replay-compared against the real
+session row status at the `submitting` checkpoint.
+
+Known gap, carried to #968 (design I6(b), D3b): the reconcile path checkpoints
+`submitted` without an after-revoke check. The model tracks it as the ghost
+`reconciledAfterRevoke`, replay-compared, and deliberately leaves it out of
+`inv`, because it is reachable in the code today. `trading_settlement_planned.qnt`
+puts it under `inv`.
+
+### Witnesses
+
+Reachable: `tradingSessionReachableTest` (fill, rejection, pre-dispatch
+release), `unknownReconciledReachableTest` (thrown -> ambiguous -> reconciled,
+spend kept), `bareErrSubmittedReachableTest`, `revokeInFlightReachableTest`
+(fill after revoke with its audit), `expireInFlightReachableTest`.
+Rejected: `tradingSessionRejectTest` (allowlist, per-order cap, joint cap
+overshoot, reserve after revoke and after expiry),
+`submitAfterRevokeRejectTest`, `ambiguousReleaseRejectTest` (no transition
+releases it, and a released ledger breaks conservation),
+`doubleReconcileRejectTest`, `unauditedFillRejectTest` (`fillsAudited` is false
+once the audit is removed).
+
+### Planned behavior (model-only)
+
+`trading_settlement_planned.qnt` holds the target transitions: D1 bare err as
+`unknown`; D6 `prepared -> aborted` competing with the `prepared -> submitting`
+CAS (abort only from `prepared`, release exactly once); release of an unknown
+outcome only after proof of non-dispatch; D3b after-revoke audit on
+reconciliation. It is checked by `check:quint` (`--invariant=inv` and witness
+tests) and has no replay adapter. `itf-replay.ts` never generates traces from
+it.
+
+### Replay and mutants
+
+`trading-session-adapter.ts` drives `TradeSessionManager` and the recovery
+journal on in-memory PGLite, over three corpora (`step`, `orderStep` and
+`inFlightStep`). The ledger is read from `trade_sessions.daily_spend_usd`, and
+the order state from `trade_order_recoveries.state`. Required clean outcomes
+include `dispatch:revoked-before-submit`, `venue:ambiguous`,
+`venue:filled_after_revoke`, `venue:submitted_after_revoke` and
+`reconcile:reconciled`. Mutants, all killed: `trading_ignore_revoke`,
+`trading_release_leak`, `trading_unknown_releases_spend`,
+`trading_missing_pre_submit_recheck`, `trading_missing_post_submit_recheck`,
+`trading_fence_ignores_expiry` and `trading_fill_after_revoke_unaudited`.
+
+### What the #968 implementation must do
+
+- Ship D1 (bare err -> unknown/ambiguous), D6 (`aborted` state, abort CAS) and,
+  if in scope, the proof-of-non-dispatch release. In the same PR, move each
+  one from `trading_settlement_planned.qnt` into `trading_session_policy.qnt`
+  and replay it: `venue(bareErr)` becomes `ambiguous`.
+- Ship D3/D3b. The after-revoke decision must read SQL, not the cache, and be
+  recorded at the `submitted` checkpoint by both the direct and the reconcile
+  path. Then add `reconciledAfterRevoke implies afterRevokeAudit` to `inv`.
+- Bump `last_checked_sha` only after re-reading all four covered files.
+
+## Trade settlement r1 remodel at 5da98315 (#968 review round 1)
+
+Pin: `last_checked_sha` moves to 5da98315 for both trading specs. `git diff
+9172115c 5da98315` is empty for every covered file, now six:
+`trade-sessions/src/index.ts`, `policy-engine/src/evaluators.ts`,
+`policy-engine/src/trade-order.ts` (new), `plugin-trading/src/routes/trade.ts`,
+`plugin-trading/src/routes/trade-recovery.ts` and
+`venue-hyperliquid/src/index.ts` (new). All six were re-read at 5da98315.
+Line numbers below refer to 5da98315.
+
+### Scope of the live safety claim
+
+`inv` (conservation, cap, per-order cap, `noSubmitAfterRevoke`,
+`fillsAudited`) is unchanged and is NOT weakened. It is claimed only on the
+coherent schedules `step`, `orderStep` and `inFlightStep`: a coherent session
+cache, and no direct rejection that arrives after reconcile has claimed the
+row. On those schedules every replayed state matches the code. The new
+`gapStep` schedule adds the two current divergences below and is checked
+against `invCurrentCode`, which is exactly the guarantee the code gives on
+every schedule. `invCurrentCode` is `inv` with conservation reduced by the
+late-released notionals (T2), and the two revocation conjuncts conditioned on
+no stale cache ever having existed (T1). `gapStep` violates `inv`
+(`quint run --invariant=inv --step=gapStep` finds a counterexample), which
+confirms that both findings are real and not just modeling slack.
+
+### FINDING T1 (design gap, #968 slice B, D3): cache-first revocation
+
+`getActive` (`trade-sessions/src/index.ts:384-393`) reads Redis first. The
+routes use it for admission (`trade.ts:1266`), the pre-POST re-check
+(`trade.ts:1537`, `trade.ts:2620`) and the post-submit audit decision
+(`trade.ts:1661`, `trade.ts:2837`). The routes supply Redis (`trade.ts:331-332`).
+`revokeSession` deletes the key after its transaction
+(`index.ts:455-457`). A post-commit `writeRedis` of an earlier active snapshot
+(`reserveSpend` at `index.ts:497-499`, `releaseSpend` at `index.ts:550-551`)
+can land after that delete, and a failed delete is swallowed
+(`index.ts:609-611`). Then:
+
+- the pre-POST re-check passes and a submission starts after revoke
+  (`staleCacheSubmitReachableTest`);
+- the post-submit re-check passes and no `submitted-after-revoke` audit is
+  written for a fill after revoke.
+
+Bound: the stale entry is treated as inactive once it expires, because
+`refreshExpiry` checks `expiresAt` (`index.ts:572-583`), and the Redis TTL is
+the remaining session lifetime (`index.ts:595-607`). New spend is still
+refused by the SQL fence and `reserveSpend` (`index.ts:476-535`), so T1 does
+not break the cap or conservation. Model: `cacheStale`, `staleCacheWrite`,
+`observedLive`. Replay: a real `TradeSessionManager` with an in-memory Redis,
+and the adapter re-writes the manager's own last active snapshot after revoke.
+Mutant `trading_stale_cache_authoritative` (SQL-only reads) is killed.
+Planned fix: `trading_settlement_planned.qnt` `submitStart` reads SQL;
+`staleCacheRejectTest` and `inv` conjunct `submitsAfterRevoke == 0` with
+`staleCacheWrite` enabled.
+
+### FINDING T2 (code bug, #968 slice C, D5): late direct rejection after reconcile
+
+While a direct call is outstanding, its `submitting` row can go stale and be
+claimed by reconcile (`trade-recovery.ts:172-206`, a lease of 30 s at
+`trade-recovery.ts:13`, entered from `trade.ts:1148-1204` and
+`trade.ts:2431-2473`). Reconcile writes `submitted` and keeps the spend. If
+the direct call then returns a definitive rejection, the route calls
+`releaseSpend` first (`trade.ts:1620-1625`; Polymarket `trade.ts:2778-2788`,
+and not-attempted `trade.ts:2721-2726`) and only then runs its token CAS
+(`trade.ts:1633-1639`, `trade-recovery.ts:120-146`). The CAS misses and the
+release is not rolled back. The row says `submitted` with no reservation, so
+the ledger under-counts by the notional and a later order can exceed the true
+daily exposure. `lateRejectionAfterReconcileReachableTest` reaches it;
+replay reproduces it on PGLite (`venue:late_rejected`, `lateReleased`).
+Planned fix: release only in the same transaction as the owning token CAS
+(design D5 single-statement settlement); `lateRejectionRejectTest`.
+
+Not a finding: a late accepted result after reconcile runs the post-submit
+re-check and writes the after-revoke audit (`trade.ts:1661-1673`) before its
+checkpoint CAS fails and the route throws
+`TRADE_RECOVERY_RESULT_CHECKPOINT_FAILED` (`trade.ts:1686-1695`). A late
+thrown result loses `checkpointTradeAmbiguous` (`trade.ts:1611`) with no
+other effect. Both are modeled (`late_accepted*`, `late_ambiguous`) and
+replayed (`lateAcceptedAfterReconcileReachableTest`). The direct call is
+`pending` and consumed exactly once.
+
+### FINDING T3 (observation): stale snapshot rewrites revoked as expired
+
+`refreshExpiry` on a cached active snapshot whose `expiresAt` has passed
+updates the SQL status to `expired` unconditionally by id
+(`index.ts:572-580`), which can overwrite `revoked`. `revokedAt` and
+`revokedBy` survive. No spend or submission effect. The replay therefore
+treats `revokedAt` as the revocation fact. Fold it into D4 (#968 slice B).
+
+### Venue outcome mapping (r1 P2, Hyperliquid normalizer pin)
+
+`venue-hyperliquid/src/index.ts` at 5da98315: `postExchange` throws on non-2xx
+(`index.ts:1178-1189`), which gives `thrown`. `submitOrder` does not call
+`throwIfExchangeRejected` (`index.ts:1206-1216`). `normalizeOrderResult`
+(`index.ts:1653-1673`) maps `statuses[0].error` to `rejected`, `filled` and
+`resting` to those names, and any other body to its `status` string, so a
+bare HTTP 200 `{status:"err"}` is `err`. The route releases only on `rejected`
+(`trade.ts:1620`), so bare err is checkpointed `submitted` and keeps its
+spend. Replay now feeds raw `/exchange` bodies through the real `submitOrder`
+over a stub transport. Mutant `trading_bare_err_rejected` is killed.
+Polymarket classification (`trade.ts:2721`, `trade.ts:2778-2781`) is not
+replayed from raw responses.
+
+### Admission boundary (r1 P2)
+
+`reserve` is split into `admit` (route admission before the fence) and
+`fence` (`withActiveSubmissionFence` plus `reserveSpend`). Replay drives the
+Hyperliquid admission through the real `evaluateTradeOrder`
+(`policy-engine/src/trade-order.ts:165`, called at `trade.ts:1308`) on the
+cache-first `getActive` snapshot (`trade.ts:1266`). Boundary: the Hyperliquid
+builder-perp leverage clamp, the preliminary market-order check
+(`trade.ts:1356`) and price sizing (`trade.ts:1370-1381`) are fixed (leverage
+1, given notional). Polymarket admission (`checkActiveOrder` to
+`checkOrderAllowed` with a token and condition, `trade.ts:2238`,
+`trade.ts:2324`, `index.ts:401-429`) is not replayed. It shares the fence,
+reservation, journal and release calls replayed here.
+
+### Planned module (r1 P2, contradictory evidence)
+
+`trading_settlement_planned.qnt` now fixes whether the venue received the
+order at submit (`venueSaw`). A sighting is monotone. An ordinary lookup miss
+is inconclusive (design T15) and never proof. `proveNotSent` requires no
+sighting and that the venue did not see the order.
+`contradictoryEvidenceRejectTest` covers both orders: sighted then a proof
+attempt, and a proof attempt on an order the venue received. Neither
+releases. `inv` adds evidence consistency (`proven_absent` implies not seen,
+`sighted` implies seen).
+
+### Decisions
+
+- **Q8, D3b REQUIRED in #968.** After D5 lands (slice C), slice B must ship D3
+  (both venues' revocation checks read SQL) and D3b (both checkpoint owners,
+  the direct route and reconcile, record the after-revoke obligation in the
+  checkpoint transaction, with deduplicated audit delivery). The live ghost
+  `reconciledAfterRevoke` then moves into `inv`, and a missing-reconcile-audit
+  mutant is added.
+- **Follow-up, `rootDir`.** `packages/invariants/tsconfig.json` keeps
+  `rootDir: ".."` for this slice, because the adapter imports
+  `plugin-trading/src/routes/trade-recovery.ts` by relative path. When package
+  changes are in scope, move to a private `@stwd/plugin-trading` recovery
+  subpath export with an explicit workspace dependency, and restore
+  `rootDir: "src"`.
+
+### Mutants (adapter-side substitutions, not production edits)
+
+Killed against the full corpus: `trading_ignore_revoke`,
+`trading_release_leak`, `trading_unknown_releases_spend`,
+`trading_missing_pre_submit_recheck`, `trading_missing_post_submit_recheck`,
+`trading_fence_ignores_expiry`, `trading_fill_after_revoke_unaudited`,
+`trading_late_result_dropped`, `trading_stale_cache_authoritative` and
+`trading_bare_err_rejected`. The contradictory-evidence release has no live
+code to mutate (the planned module has no adapter). Its rejection is the
+`contradictoryEvidenceRejectTest` witness plus the planned `inv`.

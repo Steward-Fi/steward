@@ -123,5 +123,5 @@ describe("ITF replay against real Steward code", () => {
       expect({ mutant: r.mutant, killed: r.killed }).toEqual({ mutant: r.mutant, killed: true });
       expect(r.detail).toContain("divergence");
     }
-  }, 60_000);
+  }, 180_000);
 });
