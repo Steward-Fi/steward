@@ -225,6 +225,26 @@ interface TraceCorpus {
   readonly spendRecovery: readonly ItfTrace[];
 }
 
+/**
+ * Run the first witness of each trading outcome before redundant schedules.
+ * Each mutant starts with a fresh PGLite journal and stops at its first
+ * divergence. Keep every trace, in order within each group, and never reorder
+ * steps inside a trace. Clean replay still checks the complete corpus.
+ */
+function tradingWitnessesFirst(traces: ItfTrace[]): ItfTrace[] {
+  const seen = new Set<string>();
+  const witnesses: ItfTrace[] = [];
+  const rest: ItfTrace[] = [];
+  for (const trace of traces) {
+    const before = seen.size;
+    for (const { vars } of trace.states) {
+      if (typeof vars.lastOutcome === "string") seen.add(vars.lastOutcome);
+    }
+    (seen.size > before ? witnesses : rest).push(trace);
+  }
+  return witnesses.concat(rest);
+}
+
 /** Generates the live MBT trace corpus for all replayed protocols. */
 export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
   const seed = opts.seed ?? DEFAULT_SEED;
@@ -262,7 +282,7 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
       traces: opts.policyTraces ?? 300,
       maxSteps,
     }),
-    trading: [
+    trading: tradingWitnessesFirst([
       // Full step: includes the kill switch and expiry.
       ...generateMbtTraces({
         spec: "trading_session_policy.qnt",
@@ -322,7 +342,7 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         step: "gapStep",
         invariant: "invCurrentCode",
       }),
-    ],
+    ]),
     spendRecovery: [
       // Full step: signed-only, operator broadcast, replacement, checkpoint failure.
       ...generateMbtTraces({ spec: "spend_recovery.qnt", seed, traces: 30, maxSteps: 20 }),
