@@ -20,7 +20,7 @@ import {
   expectAccountingRecordedOnce,
   redisConfiguredForRun,
 } from "./configured-redis-accounting";
-import { fixtureSecrets, redactedTail, runSecretStatement } from "./pg-output-redaction";
+import { isolatedRlsDatabase } from "./isolated-rls-database";
 import { ERROR_CODE_HEADER, protectedQuorumPgClient } from "./protected-quorum-pg-client";
 
 setDefaultTimeout(30000);
@@ -57,34 +57,10 @@ const mountedSecrets = [
   process.env.STEWARD_AUDIT_HMAC_KEY,
 ].filter((value): value is string => typeof value === "string" && value.length > 0);
 
-// Integration's service login is the migration administrator. Never run the
-// operations under test as that identity or change the shared service schema.
-const suffix = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
-const database = `quorum_claim_${suffix}`;
-const roles = {
-  app: `app_${suffix}`,
-  platform: `platform_${suffix}`,
-  migration: `migration_${suffix}`,
-  bootstrap: `bootstrap_${suffix}`,
-};
-const passwords = Object.fromEntries(
-  [roles.app, roles.platform, roles.migration].map((role) => [role, crypto.randomUUID()]),
-);
-const isolatedUrl = new URL(source);
-isolatedUrl.pathname = `/${database}`;
-function login(role: string) {
-  const url = new URL(isolatedUrl);
-  url.username = role;
-  url.password = passwords[role];
-  return url.href;
-}
-const options = {
-  max: 1,
-  lockTimeoutMs: 8000,
-  statementTimeoutMs: 15000,
-  connectTimeoutSeconds: 5,
-};
-const control = createPostgresClient(source, options);
+const isolated = isolatedRlsDatabase(source, "quorum_claim", {
+  additionalSecrets: [masterPassword, ...mountedSecrets],
+});
+const { database, suffix, isolatedUrl, login, roles, options } = isolated;
 const inspector = createPostgresClient(isolatedUrl.href, options);
 const platform = createPostgresClient(login(roles.platform), options);
 const { client: app } = createDb(login(roles.app), options);
@@ -95,113 +71,14 @@ const { client: app2 } = createDb(login(roles.app), options);
 // that PostgreSQL cannot see, so the mounted cases get their own pool.
 const { client: requestPool, db: requestDb } = createDb(login(roles.app), { ...options, max: 8 });
 
-// Every connection string and generated password this fixture knows about.
-function knownSecrets(): string[] {
-  const roleUrls = [roles.app, roles.platform, roles.migration].map(login);
-  return fixtureSecrets(
-    [source, isolatedUrl, ...roleUrls],
-    [...Object.values(passwords), masterPassword, ...mountedSecrets],
-  );
-}
-
-async function command(label: string, args: string[], env: Record<string, string>) {
-  const child = Bun.spawn(args, {
-    cwd: new URL("../../../../", import.meta.url).pathname,
-    env: { ...process.env, ...env },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [code, stdout, stderr] = await Promise.all([
-    child.exited,
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-  ]);
-  if (code !== 0) {
-    const tail = (text: string) => redactedTail(text, knownSecrets());
-    throw new Error(
-      `${label} failed with exit code ${code}\n--- stderr tail ---\n${tail(stderr)}\n--- stdout tail ---\n${tail(stdout)}`,
-    );
-  }
-}
-
 let appPid: number;
 let app2Pid: number;
 let platformPid: number;
-let createdDatabase = false;
 // Fixture agents are unique per test; remove what each one wrote to Redis.
 const accountedAgents: string[] = [];
 describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
   beforeAll(async () => {
-    await control.unsafe(`create database ${database}`);
-    createdDatabase = true;
-    // Mirror the canonical docker-compose activation chain
-    // (docs/runbooks/institutional-self-hosting.md 3.2, docker-compose.yml):
-    // admin through 0112, bootstrap, prepare-0113, migrator through 0113,
-    // upgrade-pre, migrator through 0129 (the already-deployed release), then
-    // 0130 and 0131 as the restricted migrator, bootstrap-final, upgrade-final, activate.
-    const migrate = (label: string, url: string, throughTag?: string) =>
-      command(
-        label,
-        throughTag
-          ? [
-              "bun",
-              "-e",
-              `import { runMigrations } from "./packages/db/src/migrate"; await runMigrations({throughTag: ${JSON.stringify(throughTag)}});`,
-            ]
-          : ["bun", "packages/db/src/migrate.ts"],
-        { DATABASE_URL: url },
-      );
-    const operator = (file: string, connectionString: string) => {
-      const url = new URL(connectionString);
-      const password = decodeURIComponent(url.password);
-      url.password = "";
-      return command(
-        file,
-        [
-          "psql",
-          "--no-psqlrc",
-          "--dbname",
-          url.href,
-          ...Object.entries(roles).flatMap(([kind, role]) => [
-            "-v",
-            `steward_${kind}_role=${role}`,
-          ]),
-          "-f",
-          `scripts/postgres/${file}.sql`,
-        ],
-        { PGPASSWORD: password },
-      );
-    };
-    await migrate(
-      "admin migration through 0112",
-      isolatedUrl.href,
-      "0112_rls_activation_release_gates",
-    );
-    await operator("rls-bootstrap", isolatedUrl.href);
-    for (const role of [roles.app, roles.platform, roles.migration]) {
-      await runSecretStatement(`alter role ${role} password`, () =>
-        control.unsafe(`alter role ${role} password '${passwords[role]}'`),
-      );
-    }
-    await operator("rls-prepare-personal-lifecycle", isolatedUrl.href);
-    await migrate(
-      "restricted migration through 0113",
-      login(roles.migration),
-      "0113_personal_tenant_account_lifecycle",
-    );
-    await operator("rls-upgrade-personal-lifecycle", isolatedUrl.href);
-    await migrate(
-      "restricted migration through 0129",
-      login(roles.migration),
-      "0129_delegation_chains",
-    );
-    await operator("rls-bootstrap", isolatedUrl.href);
-    await operator("rls-upgrade-personal-lifecycle", isolatedUrl.href);
-    await migrate("restricted 0130 and 0131 migrations", login(roles.migration));
-    await operator("rls-bootstrap", isolatedUrl.href);
-    await operator("rls-upgrade-personal-lifecycle", isolatedUrl.href);
-    // Activation requires both current_user and session_user to be the migrator.
-    await operator("rls-activate", login(roles.migration));
+    await isolated.activate();
     for (const [client, role] of [
       [app, roles.app],
       [platform, roles.platform],
@@ -240,18 +117,11 @@ describe("protected deciding vote and private dispatch (#966 slice 3)", () => {
     process.env.DATABASE_URL = source;
     for (const agentId of accountedAgents) await clearAgentAccounting(agentId);
     if (redisConfiguredForRun()) await disconnectConfiguredRedis();
-    try {
-      await Promise.all(
+    await isolated.dispose(() =>
+      Promise.all(
         [app, app2, requestPool, platform, inspector].map((client) => client.end({ timeout: 2 })),
-      );
-      if (createdDatabase) {
-        await control.unsafe(`drop database ${database} with (force)`);
-        for (const role of Object.values(roles))
-          await control.unsafe(`drop role if exists ${role}`);
-      }
-    } finally {
-      await control.end();
-    }
+      ),
+    );
   }, 30_000);
 
   async function currentBackendPid() {

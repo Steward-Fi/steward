@@ -191,6 +191,7 @@ describe.skipIf(!HAS_REAL_PG)("collateral transfer durable replay on real Postgr
     await isolated.activate();
     // Seed and audit helpers use the process-wide getDb() pool.
     await closeDb();
+    // Swapping DATABASE_URL relies on per-file process isolation in CI and the unit matrix.
     process.env.DATABASE_URL = isolated.isolatedUrl.href;
     adminHandle = createDb(isolated.isolatedUrl.href);
     const databaseRows = await adminHandle.client`
