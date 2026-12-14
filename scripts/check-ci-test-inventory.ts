@@ -66,6 +66,12 @@ const ROTATION_FILE = "packages/vault/src/__tests__/rotate-master-password.real-
 const ROTATION_ENV =
   'STEWARD_ROTATION_REAL_PG_URL="${DATABASE_URL:+${DATABASE_URL%/*}/steward_rotation}" ';
 
+const ROTATION_SETUP = "Prepare isolated master password rotation database";
+const ROTATION_SETUP_RUN = [
+  `bun -e 'const db = new Bun.SQL(process.env.DATABASE_URL); await db.unsafe("CREATE DATABASE steward_rotation"); await db.close()'`,
+  'DATABASE_URL="${DATABASE_URL%/*}/steward_rotation" bun packages/db/src/migrate.ts',
+].join("\n");
+
 export const REAL_PG_PROOFS: RealPgProofRegistry = {
   guarded: [
     "packages/api/src/__tests__/delegation-chains-race.real-pg.test.ts",
@@ -74,21 +80,19 @@ export const REAL_PG_PROOFS: RealPgProofRegistry = {
     "packages/api/src/__tests__/protected-agent-quorum-claim.real-pg.test.ts",
     "packages/api/src/__tests__/webhook-audit-atomicity-postgres.integration.test.ts",
     "packages/plugin-trading/src/__tests__/operator-deposit-wallet-race.real-pg.test.ts",
+    "packages/plugin-trading/src/__tests__/operator-transfer-real-pg.test.ts",
     "packages/plugin-trading/src/__tests__/trade-polymarket-loser.real-pg.test.ts",
     "packages/plugin-trading/src/__tests__/trade-reconcile-cas.real-pg.test.ts",
     "packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts",
     ROTATION_FILE,
     "packages/vault/src/__tests__/transaction-id-race.real-pg.test.ts",
+    "packages/webhooks/src/__tests__/persistent-queue-real-pg.test.ts",
   ],
   // Empty today. Kept so a new proof can land with a dedicated step before its
   // pass count is pinned, without weakening the guarded bucket.
   unguarded: {},
-  outsideCi: {
-    "packages/plugin-trading/src/__tests__/operator-transfer-real-pg.test.ts":
-      "fails on migrated Postgres: audit_events RLS is inactive, so the foreign tenant sees audit rows",
-    "packages/webhooks/src/__tests__/persistent-queue-real-pg.test.ts":
-      "fails on real Postgres: stale claims return no result, but the test expects a failed delivery",
-  },
+  // Empty today. Future proofs outside CI must still document why they are excluded.
+  outsideCi: {},
 };
 
 const REAL_PG_PROOF_JOB = "integration";
@@ -773,6 +777,20 @@ export function assertRealPgProofInventory(
           throw new Error(
             `${workflowPath} step for ${file} does not use the ${RACE_ENV_ANCHOR} anchor`,
           );
+        }
+        if (file === ROTATION_FILE) {
+          const setup = jobSteps[owner.index - 1];
+          if (
+            setup?.parsed.name !== ROTATION_SETUP ||
+            setup.run?.replace(/\n$/, "") !== ROTATION_SETUP_RUN ||
+            setup.parsed.env?.DATABASE_URL !== owner.parsed.env?.DATABASE_URL ||
+            Object.keys(setup.parsed.env ?? {}).length !== 1
+          ) {
+            throw new Error(
+              `${workflowPath} must run "${ROTATION_SETUP}" immediately before ${file}`,
+            );
+          }
+          assertStepKeys(workflowPath, setup, GUARDED_STEP_KEYS);
         }
         const rejected = guardedRunRejection(owner, file);
         if (rejected !== undefined) {

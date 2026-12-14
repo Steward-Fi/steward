@@ -520,6 +520,21 @@ describe("CI test inventory", () => {
     });
   });
 
+  test("rotation requires its isolated database setup immediately before the proof", () => {
+    const setup = "Prepare isolated master password rotation database";
+    const diagnostic = `must run "${setup}" immediately before ${ROTATION_FILE}`;
+    expectBothRejected((source) => removeStep(source, `      - name: ${setup}`), diagnostic);
+    expectBothRejected(
+      (source) => replaceOnce(source, "CREATE DATABASE steward_rotation", "SELECT 1"),
+      diagnostic,
+    );
+    const proof = "      - name: Master password rotation (real Postgres)";
+    expectBothRejected(
+      (source) => replaceOnce(source, proof, `      - run: echo intervening\n${proof}`),
+      diagnostic,
+    );
+  });
+
   test("only the rotation proof can select the isolated rotation database", () => {
     const prefix =
       'STEWARD_ROTATION_REAL_PG_URL="${DATABASE_URL:+${DATABASE_URL%/*}/steward_rotation}" ';
