@@ -1019,7 +1019,9 @@ describe("MFA code exhaustion", () => {
   // holding counter reads lines requests up on the same snapshot and counting
   // factor reads counts verifications.
   async function until(condition: () => boolean) {
-    for (let i = 0; i < 5000 && !condition(); i++) await Bun.sleep(1);
+    for (let i = 0; i < 5000 && !condition(); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
     expect(condition()).toBe(true);
   }
 
@@ -1137,7 +1139,8 @@ describe("MFA code exhaustion", () => {
         const refused = responses.filter((res) => res.status === 429);
         expect(refused).toHaveLength(3);
         for (const res of refused) {
-          expect(await res.json()).toEqual({
+          const body: unknown = await res.json();
+          expect(body).toEqual({
             ok: false,
             code: retry,
             error: "Too many invalid codes. Please try again later.",
