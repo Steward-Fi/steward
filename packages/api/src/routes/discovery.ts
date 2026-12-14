@@ -6,8 +6,8 @@ import {
   IdentityJwtConfigurationError,
   isAsymmetricIdentityJwtConfigured,
 } from "@stwd/auth";
-import { getDb, tenants } from "@stwd/db";
-import { eq } from "drizzle-orm";
+import { getDb } from "@stwd/db";
+import { sql } from "drizzle-orm";
 import { Hono } from "hono";
 
 const IDENTITY_DISCOVERY_UNAVAILABLE = "Identity discovery unavailable";
@@ -54,13 +54,18 @@ function discoveryMetadata(requestUrl: string, tenantId?: string) {
 
 export const identityDiscoveryRoutes = new Hono();
 
+// Discovery is pre-authentication, so there is no tenant RLS context. Under
+// FORCE RLS a direct `tenants` read as the app role sees zero rows; resolve
+// existence through the fixed-shape SECURITY DEFINER subject granted to the
+// app role (same primitive the auth routes use).
 async function tenantExists(tenantId: string): Promise<boolean> {
-  const [row] = await getDb()
-    .select({ id: tenants.id })
-    .from(tenants)
-    .where(eq(tenants.id, tenantId))
-    .limit(1);
-  return Boolean(row);
+  const result = await getDb().execute(
+    sql`SELECT tenant_id FROM steward_bootstrap.auth_tenant_subject(${tenantId}, NULL::uuid)`,
+  );
+  const rows = (
+    Array.isArray(result) ? result : ((result as { rows?: unknown[] } | null)?.rows ?? [])
+  ) as unknown[];
+  return rows.length > 0;
 }
 
 identityDiscoveryRoutes.get("/.well-known/jwks.json", async (c) => {

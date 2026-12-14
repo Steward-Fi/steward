@@ -23,6 +23,38 @@ import { redactedThrownDiagnostics } from "@stwd/shared";
 import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import { and, eq } from "drizzle-orm";
 import type { Context, Next } from "hono";
+import { internalJobTenantIds, runInternalJobForTenant } from "../services/tenant-job";
+
+// CORS runs before authentication, so there is no tenant RLS context on the
+// shared app connection. Under FORCE RLS, direct tenant_configs /
+// tenant_app_clients reads would see zero rows and deny every origin. Read each
+// tenant's allowlist inside a transaction-local tenant capability instead, and
+// enumerate tenants through the platform-authority bootstrap API.
+const RLS_TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const CORS_JOB = "tenant-cors";
+
+async function readTenantOriginsUnderRls(tenantId: string): Promise<string[] | null> {
+  if (!RLS_TENANT_ID_RE.test(tenantId)) return null;
+  return runInternalJobForTenant(tenantId, CORS_JOB, async () => {
+    const db = getDb();
+    const [row] = await db
+      .select({ allowedOrigins: tenantConfigsTable.allowedOrigins })
+      .from(tenantConfigsTable)
+      .where(eq(tenantConfigsTable.tenantId, tenantId));
+    const clientRows = await db
+      .select({ allowedOrigins: tenantAppClientsTable.allowedOrigins })
+      .from(tenantAppClientsTable)
+      .where(
+        and(eq(tenantAppClientsTable.tenantId, tenantId), eq(tenantAppClientsTable.enabled, true)),
+      );
+    if (!row && clientRows.length === 0) return null;
+    const origins = new Set<string>(row?.allowedOrigins ?? []);
+    for (const client of clientRows) {
+      for (const origin of client.allowedOrigins ?? []) origins.add(origin);
+    }
+    return [...origins];
+  });
+}
 
 // ─── Cache ────────────────────────────────────────────────────────────────────
 
@@ -54,29 +86,12 @@ async function getTenantOrigins(tenantId: string): Promise<string[]> {
   const cached = originsCache.get(tenantId);
   if (cached && cached.expiresAt > now) return cached.origins;
 
-  const db = getDb();
-  const [row] = await db
-    .select({ allowedOrigins: tenantConfigsTable.allowedOrigins })
-    .from(tenantConfigsTable)
-    .where(eq(tenantConfigsTable.tenantId, tenantId));
-
-  const clientRows = await db
-    .select({ allowedOrigins: tenantAppClientsTable.allowedOrigins })
-    .from(tenantAppClientsTable)
-    .where(
-      and(eq(tenantAppClientsTable.tenantId, tenantId), eq(tenantAppClientsTable.enabled, true)),
-    );
-
-  if (!row && clientRows.length === 0) {
+  const loaded = await readTenantOriginsUnderRls(tenantId);
+  if (!loaded) {
     cacheTenantOrigins(tenantId, [], NEGATIVE_CACHE_TTL_MS, now);
     return [];
   }
-
-  const origins = new Set<string>(row?.allowedOrigins ?? []);
-  for (const client of clientRows) {
-    for (const origin of client.allowedOrigins ?? []) origins.add(origin);
-  }
-  const originList = [...origins];
+  const originList = loaded;
   cacheTenantOrigins(tenantId, originList, CACHE_TTL_MS, now);
   return originList;
 }
@@ -111,21 +126,9 @@ async function getAllAllowedOrigins(): Promise<Set<string>> {
     return globalOriginsCache.origins;
   }
 
-  const db = getDb();
-  const tenantRows = await db
-    .select({ allowedOrigins: tenantConfigsTable.allowedOrigins })
-    .from(tenantConfigsTable);
-  const clientRows = await db
-    .select({ allowedOrigins: tenantAppClientsTable.allowedOrigins })
-    .from(tenantAppClientsTable)
-    .where(eq(tenantAppClientsTable.enabled, true));
-
   const origins = new Set<string>();
-  for (const row of tenantRows) {
-    for (const origin of row.allowedOrigins ?? []) origins.add(origin);
-  }
-  for (const row of clientRows) {
-    for (const origin of row.allowedOrigins ?? []) origins.add(origin);
+  for (const tenantId of await internalJobTenantIds()) {
+    for (const origin of (await readTenantOriginsUnderRls(tenantId)) ?? []) origins.add(origin);
   }
 
   globalOriginsCache = { origins, expiresAt: now + CACHE_TTL_MS };

@@ -14,6 +14,18 @@ mock.module("@stwd/db", () => ({
   tenantConfigs: {},
 }));
 
+// Origin storage is now read through RLS-scoped tenant jobs; count those too.
+mock.module("../services/tenant-job", () => ({
+  internalJobTenantIds: async () => {
+    databaseReads += 1;
+    throw new Error("database deliberately unavailable");
+  },
+  runInternalJobForTenant: async () => {
+    databaseReads += 1;
+    throw new Error("database deliberately unavailable");
+  },
+}));
+
 describe("tenant CORS development wildcard", () => {
   let tenantCors: typeof import("../middleware/tenant-cors").tenantCors;
 
