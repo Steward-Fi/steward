@@ -35,6 +35,8 @@ const LITERAL_PG_ENV =
   '        env:\n          DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"';
 const DEPOSIT_FILE =
   "packages/plugin-trading/src/__tests__/operator-deposit-wallet-race.real-pg.test.ts";
+const VAULT_CUSTODY_FILE = "packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts";
+const ROTATION_FILE = "packages/vault/src/__tests__/rotate-master-password.real-pg.test.ts";
 const UNREGISTERED_FILE = "packages/api/src/__tests__/new-lock.integration.test.ts";
 const INTEGRATION_HEADER = "  integration:\n    name: Integration Tests (Postgres)";
 const REDIS_REVOCATION_STEP = [
@@ -99,7 +101,7 @@ function bothWorkflows(write: WorkflowWriter, mutate: (source: string) => string
  * Applies one mutation to both workflows together so the parity check cannot
  * mask a missing semantic check, then requires the specific diagnostic.
  */
-function expectBothRejected(mutate: (source: string) => string, message: string): void {
+function expectBothRejected(mutate: (source: string) => string, message: string | RegExp): void {
   withRealPgFixture((root, write) => {
     bothWorkflows(write, mutate);
     expect(() => assertRealPgProofInventory(root)).toThrow(message);
@@ -435,6 +437,69 @@ describe("CI test inventory", () => {
     );
   });
 
+  test("real-PG unguarded commands are one shell line split only on ASCII space and tab", () => {
+    const [vaultCustody, vaultTransaction] = VAULT_RUN.replace("        run: bun test ", "").split(
+      " ",
+    );
+    const vaultMessage = `.github/workflows/pr.yml step for ${VAULT_CUSTODY_FILE} must be exactly`;
+    expectBothRejected(
+      (source) =>
+        replaceOnce(
+          source,
+          VAULT_RUN,
+          `        run: |\n          bun test ${vaultCustody}\n          ${vaultTransaction}`,
+        ),
+      vaultMessage,
+    );
+    expectBothRejected(
+      (source) =>
+        replaceOnce(
+          source,
+          VAULT_RUN,
+          `        run: bun test ${vaultCustody}\u00a0${vaultTransaction}`,
+        ),
+      vaultMessage,
+    );
+    expectBothRejected(
+      (source) =>
+        replaceOnce(
+          source,
+          DELEGATION_RUN,
+          `        run: |\n          bun test\n          ./${DELEGATION_FILE}`,
+        ),
+      `.github/workflows/pr.yml has an unregistered race_postgres_env step: job integration step "Delegation chain race proof (real Postgres)"`,
+    );
+    // A literal block with exactly one line (one trailing newline) and tabs is still one command.
+    withRealPgFixture((root, write) => {
+      bothWorkflows(write, (source) =>
+        replaceOnce(
+          source,
+          VAULT_RUN,
+          `        run: |\n          bun test\t${vaultCustody}  ${vaultTransaction}`,
+        ),
+      );
+      expect(() => assertRealPgProofInventory(root)).not.toThrow();
+    });
+  });
+
+  test("real-PG step pairing tolerates comments but stays fail-closed on unknown layouts", () => {
+    withRealPgFixture((root, write) => {
+      bothWorkflows(write, (source) =>
+        source
+          .replace(/^ {4}steps:$/m, "    steps: # checkout")
+          .replace(
+            PM_STEP_HEADER,
+            `      - name: Echo\n        run: echo ok # *race_postgres_env\n\n${PM_STEP_HEADER}`,
+          ),
+      );
+      expect(() => assertRealPgProofInventory(root)).not.toThrow();
+    });
+    expectBothRejected(
+      (source) => source.replace(/^ {4}steps:$/m, '    "steps":'),
+      /\.github\/workflows\/pr\.yml job \S+ has 0 raw steps but \d+ decoded steps/,
+    );
+  });
+
   test("real-PG outsideCi proofs fail once a workflow runs them directly against Postgres", () => {
     expectBothRejected(
       (source) =>
@@ -449,7 +514,37 @@ describe("CI test inventory", () => {
             PM_STEP_HEADER,
           ].join("\n"),
         ),
-      `.github/workflows/pr.yml job integration step "Operator deposit wallet race (real Postgres)" runs outsideCi proof ${DEPOSIT_FILE} against Postgres; reclassify it`,
+      `.github/workflows/pr.yml job integration step "Operator deposit wallet race (real Postgres)" directly runs outsideCi proof ${DEPOSIT_FILE}; reclassify it`,
+    );
+    expectBothRejected(
+      (source) =>
+        replaceOnce(
+          source,
+          PM_STEP_HEADER,
+          [
+            "      - name: Master password rotation (real Postgres)",
+            `        run: bun test ./${ROTATION_FILE}`,
+            "        env:",
+            '          STEWARD_ROTATION_REAL_PG_URL: "postgres://localhost/test"',
+            "",
+            PM_STEP_HEADER,
+          ].join("\n"),
+        ),
+      `.github/workflows/pr.yml job integration step "Master password rotation (real Postgres)" directly runs outsideCi proof ${ROTATION_FILE}; reclassify it`,
+    );
+    expectBothRejected(
+      (source) =>
+        replaceOnce(
+          source,
+          PM_STEP_HEADER,
+          [
+            "      - name: Operator deposit wallet race inline (real Postgres)",
+            `        run: DATABASE_URL=postgres://localhost/test bun test ./${DEPOSIT_FILE}`,
+            "",
+            PM_STEP_HEADER,
+          ].join("\n"),
+        ),
+      `.github/workflows/pr.yml job integration step "Operator deposit wallet race inline (real Postgres)" directly runs outsideCi proof ${DEPOSIT_FILE}; reclassify it`,
     );
   });
 
