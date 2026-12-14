@@ -4,6 +4,7 @@ import {
   encodeEventTopics,
   encodeFunctionData,
   getAddress,
+  type Hex,
   parseAbiParameters,
   zeroHash,
 } from "viem";
@@ -64,7 +65,7 @@ describe("ERC-8004 identity client", () => {
         logs: [{ address: config.identityRegistry, topics, data }],
       }),
     };
-    let sentData = zeroHash;
+    let sentData: Hex = zeroHash;
     const signer: Eip8004Signer = {
       sendTransaction: async ({ to, data }) => {
         expect(to).toBe(config.identityRegistry);
@@ -82,7 +83,7 @@ describe("ERC-8004 identity client", () => {
     expect(result.tokenId).toBe("42");
     expect(result.txHash).toBe(txHash);
     expect(result.agentURI).toBe(agentURI);
-    expect(decodeRegisteredLog({ data, topics })?.args.agentId).toBe(42n);
+    expect(decodeRegisteredLog({ data, topics: topics as Hex[] })?.args.agentId).toBe(42n);
   });
 
   test("getRegistration returns null when token is genuinely absent", async () => {

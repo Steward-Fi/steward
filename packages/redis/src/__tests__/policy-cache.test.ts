@@ -134,7 +134,6 @@ describeRedis("Policy Cache", () => {
     expect(result).toBeNull();
 
     // Key should be deleted
-    const exists = await redis.exists(key);
-    expect(exists).toBe(0);
+    expect(await redis.get(key)).toBeNull();
   });
 });

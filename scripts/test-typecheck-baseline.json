@@ -1,11 +1,7 @@
 {
   "description": "Known type errors in test files, per package and file. Counts may only go down. Regenerate with: bun scripts/check-test-types.ts --update",
   "packages": {
-    "packages/adapters": {
-      "packages/adapters/src/__tests__/earn.test.ts": 1,
-      "packages/adapters/src/__tests__/kyc-tos-custodial.test.ts": 1,
-      "packages/adapters/src/__tests__/swap.test.ts": 2
-    },
+    "packages/adapters": {},
     "packages/agent-trader": {
       "packages/agent-trader/src/__tests__/webhook-signature.test.ts": 15
     },
@@ -177,9 +173,7 @@
       "packages/plugin-capabilities/src/github-app-issuer.ts": 1,
       "packages/proxy/src/handlers/proxy.ts": 1
     },
-    "packages/attestation": {
-      "packages/attestation/src/__tests__/attestation.test.ts": 3
-    },
+    "packages/attestation": {},
     "packages/auth": {
       "packages/auth/src/__tests__/email.test.ts": 43,
       "packages/auth/src/__tests__/jwt.test.ts": 4,
@@ -207,9 +201,7 @@
       "packages/eliza-plugin/src/__tests__/service-config.test.ts": 3,
       "packages/eliza-plugin/src/__tests__/submit-trade.test.ts": 7
     },
-    "packages/erc8004": {
-      "packages/erc8004/src/__tests__/identity.test.ts": 3
-    },
+    "packages/erc8004": {},
     "packages/erc8183": {},
     "packages/invariants": {},
     "packages/mcp": {},
@@ -248,21 +240,12 @@
       "packages/plugin-trading/src/__tests__/trade-venue-submit-fence.test.ts": 14
     },
     "packages/plugin-wxmr": {},
-    "packages/policy-engine": {
-      "packages/policy-engine/src/__tests__/calldata-policy.test.ts": 1,
-      "packages/policy-engine/src/__tests__/capability-intent.test.ts": 3,
-      "packages/policy-engine/src/__tests__/permissioned-x.test.ts": 1,
-      "packages/policy-engine/src/__tests__/plugin-policy-rules.test.ts": 2
-    },
+    "packages/policy-engine": {},
     "packages/provider-aws": {},
-    "packages/provider-github": {
-      "packages/provider-github/src/__tests__/operations.test.ts": 1
-    },
+    "packages/provider-github": {},
     "packages/provider-google": {},
     "packages/provider-slack": {},
-    "packages/provider-x": {
-      "packages/provider-x/src/__tests__/operations.test.ts": 1
-    },
+    "packages/provider-x": {},
     "packages/proxy": {
       "packages/proxy/src/__tests__/auth.test.ts": 2,
       "packages/proxy/src/__tests__/github-credential-route.test.ts": 5,
@@ -303,10 +286,7 @@
     "packages/react-native": {
       "packages/react-native/src/__tests__/storage.test.ts": 13
     },
-    "packages/redis": {
-      "packages/redis/src/__tests__/client-tls.test.ts": 1,
-      "packages/redis/src/__tests__/policy-cache.test.ts": 1
-    },
+    "packages/redis": {},
     "packages/sdk": {
       "packages/sdk/src/__tests__/agent-client-mock-server.ts": 2,
       "packages/sdk/src/__tests__/agent-client.test.ts": 10,
@@ -345,12 +325,8 @@
       "packages/shared/src/__tests__/x-provider-action.test.ts": 1,
       "packages/shared/src/__tests__/x-summon-attestation.test.ts": 1
     },
-    "packages/signer-frost": {
-      "packages/signer-frost/src/__tests__/frost-e2e.test.ts": 2
-    },
-    "packages/solana-signer": {
-      "packages/solana-signer/src/__tests__/harness.ts": 1
-    },
+    "packages/signer-frost": {},
+    "packages/solana-signer": {},
     "packages/trade-sessions": {},
     "packages/vault": {
       "packages/vault/src/__tests__/aws-kms-external-custody.test.ts": 4,

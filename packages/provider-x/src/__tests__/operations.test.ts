@@ -13,6 +13,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   CanonError,
+  type CanonErrorCode,
   computeXActionDigest,
   X_GOLDEN_VECTORS,
   type XCanonicalActionV1,
@@ -20,7 +21,7 @@ import {
 } from "@stwd/shared";
 import { buildXAction, isXOperationKey, X_OPERATION_RISK } from "../operations.js";
 
-function expectCanon(fn: () => unknown, code: string) {
+function expectCanon(fn: () => unknown, code: CanonErrorCode) {
   try {
     fn();
     throw new Error(`expected CanonError ${code} but none thrown`);
