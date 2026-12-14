@@ -542,4 +542,77 @@ describe("downstream OIDC provider: authorization code + S256 PKCE", () => {
     const body = (await tokenRes.json()) as { error: string };
     expect(body.error).toBe("access_denied");
   });
+
+  describe("client tenant binding re-check at token redemption", () => {
+    const OTHER_TENANT_ID = "oidc-pkce-other-tenant";
+    let defaultClients: string | undefined;
+
+    function setClientBinding(tenantId: string | null): void {
+      process.env.STEWARD_OIDC_CLIENTS = JSON.stringify([
+        {
+          client_id: CLIENT_ID,
+          redirect_uris: [REDIRECT_URI],
+          ...(tenantId ? { tenant_id: tenantId } : {}),
+        },
+      ]);
+    }
+
+    function redeem(code: string, verifier: string): Promise<Response> {
+      return token({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: REDIRECT_URI,
+        client_id: CLIENT_ID,
+        code_verifier: verifier,
+      });
+    }
+
+    beforeAll(() => {
+      defaultClients = process.env.STEWARD_OIDC_CLIENTS;
+    });
+
+    afterEach(() => {
+      process.env.STEWARD_OIDC_CLIENTS = defaultClients;
+    });
+
+    it("rejects a code when the client was re-bound to another tenant and burns it", async () => {
+      setClientBinding(TENANT_ID);
+      const verifier = newVerifier();
+      const { code } = await mintCode(verifier);
+
+      setClientBinding(OTHER_TENANT_ID);
+      const rebound = await redeem(code, verifier);
+      expect(rebound.status).toBe(400);
+      const body = (await rebound.json()) as { error: string; error_description: string };
+      expect(body.error).toBe("invalid_grant");
+      expect(body.error_description).not.toContain(OTHER_TENANT_ID);
+      expect(body.error_description).not.toContain(TENANT_ID);
+
+      // Restoring the original binding does not revive the code: it was consumed.
+      setClientBinding(TENANT_ID);
+      const retry = await redeem(code, verifier);
+      expect(retry.status).toBe(400);
+      expect(await retry.json()).toMatchObject({ error: "invalid_grant" });
+    });
+
+    it("still redeems a code when the client tenant binding is unchanged", async () => {
+      setClientBinding(TENANT_ID);
+      const verifier = newVerifier();
+      const { code } = await mintCode(verifier);
+      const response = await redeem(code, verifier);
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { access_token: string };
+      expect(decodeJwt(body.access_token).tenant_id).toBe(TENANT_ID);
+    });
+
+    it("still redeems a code for an unbound client", async () => {
+      setClientBinding(null);
+      const verifier = newVerifier();
+      const { code } = await mintCode(verifier);
+      const response = await redeem(code, verifier);
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { access_token: string };
+      expect(decodeJwt(body.access_token).tenant_id).toBe(TENANT_ID);
+    });
+  });
 });
