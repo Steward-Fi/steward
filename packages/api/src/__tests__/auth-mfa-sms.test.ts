@@ -1014,6 +1014,248 @@ describe("MFA code exhaustion", () => {
     expect(await backend.get(key)).toBe("5");
   });
 
+  // Reserve-before-verify harness. Every TOTP path reads the attempt counter
+  // once (the pre-check) and reads the stored factor once per verification, so
+  // holding counter reads lines requests up on the same snapshot and counting
+  // factor reads counts verifications.
+  async function until(condition: () => boolean) {
+    for (let i = 0; i < 5000 && !condition(); i++) await Bun.sleep(1);
+    expect(condition()).toBe(true);
+  }
+
+  function raceHarness(scope: string, userId: string) {
+    const backend = _getAuthMfaBackendForTests();
+    const key = `totp-verify-attempts:${hashSha256Hex(scope)}`;
+    const get = backend.get.bind(backend);
+    const del = backend.delete.bind(backend);
+    const heldReads: Array<() => void> = [];
+    const heldClears: Array<() => void> = [];
+    let holdClears = false;
+    let holdReads = true;
+    let verifications = 0;
+    const getSpy = spyOn(backend, "get").mockImplementation(async (k) => {
+      if (k === `totp:enabled:${userId}`) verifications++;
+      if (k !== key) return get(k);
+      const snapshot = await get(k);
+      if (holdReads) await new Promise<void>((resolve) => heldReads.push(resolve));
+      return snapshot;
+    });
+    const deleteSpy = spyOn(backend, "delete").mockImplementation(async (k) => {
+      if (k === key && holdClears) {
+        await new Promise<void>((resolve) => heldClears.push(resolve));
+      }
+      return del(k);
+    });
+    return {
+      heldReads,
+      heldClears,
+      stopHoldingReads: () => {
+        holdReads = false;
+      },
+      holdClearsOnSuccess: () => {
+        holdClears = true;
+      },
+      verifications: () => verifications,
+      count: () => get(key),
+      restore: () => {
+        getSpy.mockRestore();
+        deleteSpy.mockRestore();
+      },
+    };
+  }
+
+  async function enrollTotp(token: string) {
+    const enroll = await post("/mfa/totp/enroll", {}, token);
+    const { secret } = (await enroll.json()) as { secret: string };
+    expect(
+      (await post("/mfa/totp/verify", { code: await generateTotp(secret) }, token)).status,
+    ).toBe(200);
+    // Exclude the verification window plus one step in case the clock rolls over.
+    let wrong = "000000";
+    while ((await verifyTotp(secret, wrong, { windowSteps: 2 })).valid) {
+      wrong = String(Number(wrong) + 1).padStart(6, "0");
+    }
+    return { secret, wrong };
+  }
+
+  it("reserves login TOTP attempts before verifying: eight concurrent wrong codes verify five", async () => {
+    const phone = "+14155550911";
+    const { token } = await login(phone);
+    const { wrong } = await enrollTotp(token);
+    const { mfa, user } = await login(phone);
+    const race = raceHarness(`login:${user.id}:${mfa.challengeId}`, user.id);
+    try {
+      const pending = Array.from({ length: 8 }, () =>
+        post("/mfa/totp/complete", { challengeId: mfa.challengeId, code: wrong }),
+      );
+      // All eight pass the pre-check on the same empty snapshot.
+      await until(() => race.heldReads.length === 8);
+      for (const release of race.heldReads) release();
+      const responses = await Promise.all(pending);
+      const bodies = await Promise.all(responses.map((res) => res.json()));
+      expect(race.verifications()).toBe(5);
+      expect(responses.filter((res) => res.status === 401)).toHaveLength(4);
+      expect(responses.filter((res) => res.status === 429)).toHaveLength(4);
+      for (const body of bodies) {
+        expect(body).toEqual(
+          (body as { code?: string }).code
+            ? { ok: false, code: restart, error: restartError }
+            : { ok: false, error: "Invalid code" },
+        );
+      }
+      expect(await race.count()).toBe("8");
+    } finally {
+      race.restore();
+    }
+    await expectChallengeError(
+      await post("/mfa/totp/complete", { challengeId: mfa.challengeId, code: wrong }),
+      401,
+      "Invalid or expired MFA challenge",
+    );
+  });
+
+  for (const [phone, path, scope] of [
+    ["+14155550912", "totp/step-up", "step-up"],
+    ["+14155550915", "recovery-codes/regenerate", "manage:%s:recovery-regenerate"],
+    ["+14155550916", "totp/unenroll", "manage:%s:totp-unenroll"],
+  ] as const) {
+    it(`reserves ${path} attempts before verifying: eight concurrent wrong codes verify five`, async () => {
+      // No stored factor, so the code cannot accidentally verify.
+      const { token, user } = await login(phone);
+      const attemptScope =
+        scope === "step-up" ? `step-up:${user.id}` : scope.replace("%s", user.id);
+      const race = raceHarness(attemptScope, user.id);
+      try {
+        const pending = Array.from({ length: 8 }, () =>
+          post(`/mfa/${path}`, { code: "000000" }, token),
+        );
+        await until(() => race.heldReads.length === 8);
+        for (const release of race.heldReads) release();
+        const responses = await Promise.all(pending);
+        expect(race.verifications()).toBe(5);
+        expect(responses.filter((res) => res.status === 401)).toHaveLength(5);
+        const refused = responses.filter((res) => res.status === 429);
+        expect(refused).toHaveLength(3);
+        for (const res of refused) {
+          expect(await res.json()).toEqual({
+            ok: false,
+            code: retry,
+            error: "Too many invalid codes. Please try again later.",
+          });
+        }
+        expect(await race.count()).toBe("8");
+        // Sequential requests after exhaustion are refused by the read-only
+        // pre-check without verifying and do not grow the counter.
+        race.stopHoldingReads();
+        expect((await post(`/mfa/${path}`, { code: "000000" }, token)).status).toBe(429);
+        expect(race.verifications()).toBe(5);
+        expect(await race.count()).toBe("8");
+      } finally {
+        race.restore();
+      }
+    });
+  }
+
+  it("keeps the reservation when verification fails closed on a store error", async () => {
+    const { token, user } = await login("+14155550917");
+    const backend = _getAuthMfaBackendForTests();
+    const key = `totp-verify-attempts:${hashSha256Hex(`step-up:${user.id}`)}`;
+    const get = backend.get.bind(backend);
+    const spy = spyOn(backend, "get").mockImplementation(async (k) => {
+      if (k === `totp:enabled:${user.id}`) throw new Error("store unavailable");
+      return get(k);
+    });
+    try {
+      const res = await post("/mfa/totp/step-up", { code: "000000" }, token);
+      expect(res.status).toBe(500);
+      expect(await get(key)).toBe("1");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  for (const [phone, winner] of [
+    ["+14155550913", "correct"],
+    ["+14155550914", "wrong"],
+  ] as const) {
+    it(`gives the fifth step-up slot to exactly one racing code (${winner} first)`, async () => {
+      const enrolled = await login(phone);
+      const { secret } = await enrollTotp(enrolled.token);
+      // Enabling TOTP revokes earlier sessions; complete a fresh MFA login on
+      // the next step so neither code replays the enrollment step.
+      const { mfa, user } = await login(phone);
+      const originalNow = Date.now;
+      const start = originalNow();
+      const time = start + 90_000;
+      let wrong = "000000";
+      while (
+        (await verifyTotp(secret, wrong, { windowSteps: 2 })).valid ||
+        (await verifyTotp(secret, wrong, { time, windowSteps: 2 })).valid
+      ) {
+        wrong = String(Number(wrong) + 1).padStart(6, "0");
+      }
+      let race: ReturnType<typeof raceHarness> | undefined;
+      try {
+        Date.now = () => start + 30_000;
+        const completed = await post("/mfa/totp/complete", {
+          challengeId: mfa.challengeId,
+          code: await generateTotp(secret, { time: start + 30_000 }),
+        });
+        expect(completed.status).toBe(200);
+        const { token } = (await completed.json()) as { token: string };
+        for (let i = 0; i < 4; i++) {
+          expect((await post("/mfa/totp/step-up", { code: wrong }, token)).status).toBe(401);
+        }
+        const correct = await generateTotp(secret, { time });
+        Date.now = () => time;
+        const held = raceHarness(`step-up:${user.id}`, user.id);
+        race = held;
+        held.holdClearsOnSuccess();
+        const first = post(
+          "/mfa/totp/step-up",
+          { code: winner === "correct" ? correct : wrong },
+          token,
+        );
+        await until(() => held.heldReads.length === 1);
+        const rest = [
+          ...(winner === "correct" ? [] : [post("/mfa/totp/step-up", { code: correct }, token)]),
+          ...Array.from({ length: winner === "correct" ? 3 : 2 }, () =>
+            post("/mfa/totp/step-up", { code: wrong }, token),
+          ),
+        ];
+        // All four read the same "4" snapshot and pass the pre-check.
+        await until(() => held.heldReads.length === 4);
+        held.heldReads[0]?.();
+        if (winner === "correct") {
+          // The correct code reserved slot 5, verified, and is about to clear.
+          await until(() => held.heldClears.length === 1);
+        } else {
+          expect((await first).status).toBe(401);
+        }
+        for (const release of held.heldReads.slice(1)) release();
+        const restResponses = await Promise.all(rest);
+        for (const release of held.heldClears) release();
+        const firstResponse = await first;
+        // Only the holder of slot 5 ever reaches verification.
+        expect(held.verifications()).toBe(1);
+        if (winner === "correct") {
+          expect(firstResponse.status).toBe(200);
+          expect(restResponses.map((res) => res.status)).toEqual([429, 429, 429]);
+          expect(await held.count()).toBeNull();
+        } else {
+          // The correct code arrived after the budget was spent and is refused
+          // without being verified or burned.
+          expect(restResponses.map((res) => res.status)).toEqual([429, 429, 429]);
+          expect(await restResponses[0]?.json()).toMatchObject({ code: retry });
+          expect(await held.count()).toBe("8");
+        }
+      } finally {
+        race?.restore();
+        Date.now = originalNow;
+      }
+    });
+  }
+
   it("leaves TOTP management retryable after exhaustion", async () => {
     const phone = "+14155550903";
     const { token } = await login(phone);
