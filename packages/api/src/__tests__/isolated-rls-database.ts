@@ -35,8 +35,11 @@ export interface IsolatedRlsControl {
 /**
  * Close the test clients, then always attempt the drop. A failure to close a
  * client must not leak the isolated database or roles: `with (force)`
- * terminates any connection left open. The control connection is always ended,
- * and failures are reported in operation order.
+ * terminates any connection left open. The database is dropped first because
+ * the roles own objects in it, then every role drop is attempted on its own so
+ * one failure does not leak the rest. The control connection is always ended.
+ * A single failure is rethrown unchanged; several are aggregated in operation
+ * order (close, database, roles, end).
  */
 export async function disposeIsolatedRlsDatabase(
   control: IsolatedRlsControl,
@@ -53,20 +56,29 @@ export async function disposeIsolatedRlsDatabase(
   },
 ) {
   const errors: unknown[] = [];
+  let closeFailed = false;
   try {
     await closeClients?.();
   } catch (error) {
     errors.push(error);
+    closeFailed = true;
   }
   if (createdDatabase) {
-    try {
-      await control.unsafe(`drop database ${database} with (force)`);
-      for (const role of Object.values(roles)) await control.unsafe(`drop role if exists ${role}`);
-    } catch (error) {
-      errors.push(error);
+    const drops = [
+      `drop database ${database} with (force)`,
+      ...Object.values(roles).map((role) => `drop role if exists ${role}`),
+    ];
+    for (const drop of drops) {
+      try {
+        await control.unsafe(drop);
+      } catch (error) {
+        errors.push(error);
+      }
     }
   }
-  let message = "Closing isolated RLS clients and dropping the isolated database both failed";
+  let message = closeFailed
+    ? "Closing isolated RLS clients and dropping the isolated database both failed"
+    : "Dropping the isolated RLS database and roles failed";
   try {
     await control.end();
   } catch (error) {
