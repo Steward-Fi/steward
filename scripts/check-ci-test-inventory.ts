@@ -64,21 +64,19 @@ export interface RealPgProofRegistry {
 
 export const REAL_PG_PROOFS: RealPgProofRegistry = {
   guarded: [
+    "packages/api/src/__tests__/delegation-chains-race.real-pg.test.ts",
     "packages/api/src/__tests__/protected-agent-deletion-guard.real-pg.test.ts",
     "packages/api/src/__tests__/protected-agent-lock-order.real-pg.test.ts",
     "packages/api/src/__tests__/protected-agent-quorum-claim.real-pg.test.ts",
     "packages/api/src/__tests__/webhook-audit-atomicity-postgres.integration.test.ts",
     "packages/plugin-trading/src/__tests__/trade-polymarket-loser.real-pg.test.ts",
     "packages/plugin-trading/src/__tests__/trade-reconcile-cas.real-pg.test.ts",
+    "packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts",
+    "packages/vault/src/__tests__/transaction-id-race.real-pg.test.ts",
   ],
-  unguarded: {
-    "packages/api/src/__tests__/delegation-chains-race.real-pg.test.ts":
-      "defines the race env anchor but has no pass/skip guard yet",
-    "packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts":
-      "shares a multi-file vault step without a pass/skip guard yet",
-    "packages/vault/src/__tests__/transaction-id-race.real-pg.test.ts":
-      "shares a multi-file vault step without a pass/skip guard yet",
-  },
+  // Empty today. Kept so a new proof can land with a dedicated step before its
+  // pass count is pinned, without weakening the guarded bucket.
+  unguarded: {},
   outsideCi: {
     "packages/plugin-trading/src/__tests__/operator-deposit-wallet-race.real-pg.test.ts":
       "only runs in the unit matrix, where it skips without DATABASE_URL",
