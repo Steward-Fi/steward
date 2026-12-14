@@ -28,6 +28,7 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import type { LookupAddress, LookupAllOptions, LookupOneOptions, LookupOptions } from "node:dns";
 import { fileURLToPath } from "node:url";
 import { signAgentToken } from "@stwd/auth";
 import { agents, closeDb, eq, getDb, runPluginMigrations, tenants } from "@stwd/db";
@@ -122,6 +123,20 @@ function capRule(
   };
 }
 
+function publicLookupFixture(host: string, options: LookupAllOptions): Promise<LookupAddress[]>;
+function publicLookupFixture(
+  host: string,
+  options?: number | LookupOneOptions,
+): Promise<LookupAddress>;
+function publicLookupFixture(
+  host: string,
+  options: LookupOptions,
+): Promise<LookupAddress | LookupAddress[]>;
+async function publicLookupFixture(_host: string, options?: number | LookupOptions) {
+  const record = { address: "93.184.216.34", family: 4 };
+  return typeof options === "object" && options.all ? [record] : record;
+}
+
 beforeAll(async () => {
   for (const key of TEST_ENV_KEYS) originalEnv.set(key, process.env[key]);
   process.env.NODE_ENV = "test";
@@ -162,10 +177,10 @@ beforeAll(async () => {
   } = await import("@stwd/proxy/src/handlers/proxy"));
 
   // deterministic public ip so the DNS-level SSRF guard passes with no network.
-  setResolveProxyHostForTests(async () => [{ address: "93.184.216.34", family: 4 }]);
+  setResolveProxyHostForTests(publicLookupFixture);
   setCheckProxyRateLimitForTests(async () => {
     proxyRateLimitChecks += 1;
-    return { allowed: true, resetMs: 0 };
+    return { allowed: true, remaining: 1, resetMs: 0 };
   });
   // the stub broker: capture the forwarded request (to assert the injected token +
   // that the agent body reached the broker), return the seeded JSON body. The
@@ -506,7 +521,7 @@ describe("session-broker e2e: full arc through the real proxy", () => {
     });
 
     expect(res.status).toBe(403);
-    expect((await res.json()) as { error: string }).toEqual({
+    expect((await res.json()) as { ok: boolean; error: string }).toEqual({
       ok: false,
       error: "invalid capability route",
     });

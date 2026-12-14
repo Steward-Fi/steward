@@ -24,6 +24,7 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import type { LookupAddress, LookupAllOptions, LookupOneOptions, LookupOptions } from "node:dns";
 import { fileURLToPath } from "node:url";
 import { agents, closeDb, eq, getDb, runPluginMigrations, tenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
@@ -99,6 +100,20 @@ function capRule(
   };
 }
 
+function publicLookupFixture(host: string, options: LookupAllOptions): Promise<LookupAddress[]>;
+function publicLookupFixture(
+  host: string,
+  options?: number | LookupOneOptions,
+): Promise<LookupAddress>;
+function publicLookupFixture(
+  host: string,
+  options: LookupOptions,
+): Promise<LookupAddress | LookupAddress[]>;
+async function publicLookupFixture(_host: string, options?: number | LookupOptions) {
+  const record = { address: "93.184.216.34", family: 4 };
+  return typeof options === "object" && options.all ? [record] : record;
+}
+
 beforeAll(async () => {
   for (const key of TEST_ENV_KEYS) originalEnv.set(key, process.env[key]);
   process.env.NODE_ENV = "test";
@@ -138,10 +153,10 @@ beforeAll(async () => {
 
   // deterministic public ip so route-match -> decrypt -> inject -> forward runs
   // with no external network (mirrors the #149 e2e).
-  setResolveProxyHostForTests(async () => [{ address: "93.184.216.34", family: 4 }]);
+  setResolveProxyHostForTests(publicLookupFixture);
   setCheckProxyRateLimitForTests(async () => {
     proxyRateLimitChecks += 1;
-    return { allowed: true, resetMs: 0 };
+    return { allowed: true, remaining: 1, resetMs: 0 };
   });
   setForwardProxyRequestForTests(async (url, method, headers, body) => {
     const bodyText = body ? await new Response(body).text() : null;

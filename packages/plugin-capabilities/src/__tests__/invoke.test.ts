@@ -155,7 +155,9 @@ async function seedCapabilityWithGrant(opts?: {
   return cap.id;
 }
 
-async function invocationRows(capabilityId: string | null) {
+async function invocationRows(
+  capabilityId: string | null,
+): Promise<(typeof capabilityInvocations.$inferSelect)[]> {
   const db = harness!.db;
   const rows = await db
     .select()

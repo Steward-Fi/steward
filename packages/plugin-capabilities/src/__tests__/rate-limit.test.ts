@@ -262,7 +262,7 @@ describe("enforceCapabilityRateLimit", () => {
       isRedisConfigured: () => true,
       withCapabilityTenantDatabase: <T>(
         _tenantId: string,
-        use: (db: typeof harness.db) => Promise<T>,
+        use: (db: Harness["db"]) => Promise<T>,
       ) => {
         postgresSelections.push(String(runtimeEnvironmentValue("KV_REST_API_URL")));
         return use(harness!.db);
@@ -308,9 +308,9 @@ describe("enforceCapabilityRateLimit", () => {
       db: harness.db,
       getRedisClient: () => null,
       isRedisConfigured: () => false,
-      withCapabilityTenantDatabase: (
+      withCapabilityTenantDatabase: <T>(
         _tenantId: string,
-        use: (db: typeof harness.db) => Promise<unknown>,
+        use: (db: Harness["db"]) => Promise<T>,
       ) => use(harness!.db),
     };
     for (let i = 0; i < CAPABILITY_ISSUE_RATE_LIMIT.maxRequests; i++) {
@@ -352,9 +352,9 @@ describe("enforceCapabilityRateLimit", () => {
       db: harness.db,
       getRedisClient: () => null,
       isRedisConfigured: () => false,
-      withCapabilityTenantDatabase: (
+      withCapabilityTenantDatabase: <T>(
         _tenantId: string,
-        use: (db: typeof harness.db) => Promise<unknown>,
+        use: (db: Harness["db"]) => Promise<T>,
       ) => use(harness!.db),
     };
     const app = new Hono();
