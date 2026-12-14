@@ -26,6 +26,60 @@ export function isolatedRlsNames(prefix: string, suffix: string) {
   };
 }
 
+/** The part of the control client that teardown uses. */
+export interface IsolatedRlsControl {
+  unsafe(query: string): PromiseLike<unknown>;
+  end(): PromiseLike<unknown>;
+}
+
+/**
+ * Close the test clients, then always attempt the drop. A failure to close a
+ * client must not leak the isolated database or roles: `with (force)`
+ * terminates any connection left open. The control connection is always ended,
+ * and a close failure is rethrown (aggregated with a drop failure) so it stays
+ * visible.
+ */
+export async function disposeIsolatedRlsDatabase(
+  control: IsolatedRlsControl,
+  {
+    database,
+    roles,
+    createdDatabase,
+    closeClients,
+  }: {
+    database: string;
+    roles: Record<string, string>;
+    createdDatabase: boolean;
+    closeClients?: () => Promise<unknown>;
+  },
+) {
+  let closeFailed = false;
+  let closeError: unknown;
+  try {
+    try {
+      await closeClients?.();
+    } catch (error) {
+      closeFailed = true;
+      closeError = error;
+    }
+    if (createdDatabase) {
+      await control.unsafe(`drop database ${database} with (force)`);
+      for (const role of Object.values(roles)) await control.unsafe(`drop role if exists ${role}`);
+    }
+  } catch (dropError) {
+    if (closeFailed) {
+      throw new AggregateError(
+        [closeError, dropError],
+        "Closing isolated RLS clients and dropping the isolated database both failed",
+      );
+    }
+    throw dropError;
+  } finally {
+    await control.end();
+  }
+  if (closeFailed) throw closeError;
+}
+
 /** Replay the deployment chain on a disposable database, never the shared CI schema. */
 export function isolatedRlsDatabase(
   source: string,
@@ -156,17 +210,13 @@ export function isolatedRlsDatabase(
     // Activation requires both current_user and session_user to be the migrator.
     await operator("rls-activate", login(roles.migration));
   }
-  async function dispose(closeClients?: () => Promise<unknown>) {
-    try {
-      await closeClients?.();
-      if (createdDatabase) {
-        await control.unsafe(`drop database ${database} with (force)`);
-        for (const role of Object.values(roles))
-          await control.unsafe(`drop role if exists ${role}`);
-      }
-    } finally {
-      await control.end();
-    }
+  function dispose(closeClients?: () => Promise<unknown>) {
+    return disposeIsolatedRlsDatabase(control, {
+      database,
+      roles,
+      createdDatabase,
+      closeClients,
+    });
   }
   return { database, suffix, isolatedUrl, login, roles, options, activate, dispose };
 }
