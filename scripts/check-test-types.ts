@@ -10,20 +10,34 @@
  *
  * The check fails when:
  * - any (package, file) error count is higher than its baseline entry
- *   (a file missing from the baseline has a budget of 0), or
- * - a package with test files has no `tsconfig.test.json`, or
- * - `tsc` exits non-zero without reporting a parseable diagnostic.
+ *   (a file missing from the baseline has a budget of 0),
+ * - a package with test files under `src` has no `tsconfig.test.json`
+ *   (discovery starts from the test files, not from the base tsconfig),
+ * - a `tsconfig.test.json` is not the canonical minimal shape, weakens any
+ *   checking option relative to the package `tsconfig.json`, or does not
+ *   include every discovered test file,
+ * - `tsc` exits abnormally (a signal, or a status other than 0/1/2), or exits
+ *   non-zero without a parseable diagnostic, or
+ * - with `--base <ref>`, the committed baseline raises any file's budget or
+ *   adds a new file with a positive budget compared with the baseline at
+ *   `<ref>` (allowed only when `<ref>` has no baseline yet).
  *
  * Counts that go down pass with a reminder to lower the baseline. Run with
- * `--update` to rewrite the baseline from the current results.
+ * `--update` to rewrite the baseline from the current results; it refuses to
+ * write after any failure so an incomplete run can never become the budget.
+ *
+ * Diagnostics are parsed from native `tsc --pretty false` output. Backslash
+ * separators are normalized, but drive-absolute Windows paths are only
+ * resolved correctly when the script itself runs on Windows.
  *
  * Run after `bun run typecheck`: workspace dependencies resolve through built
  * `dist` types exactly as in the package builds.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
+import ts from "typescript";
 
 export const BASELINE_PATH = "scripts/test-typecheck-baseline.json";
 export const TEST_TSCONFIG = "tsconfig.test.json";
@@ -45,21 +59,23 @@ export interface Comparison {
 
 const toPosix = (p: string) => p.split(sep).join("/");
 
-function hasTestFile(dir: string): boolean {
-  if (!existsSync(dir)) return false;
+/** Test files (absolute paths) under `dir`, skipping node_modules and dist. */
+export function findTestFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  const found: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === "node_modules" || entry.name === "dist") continue;
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (hasTestFile(full)) return true;
-    } else if (TEST_FILE_PATTERN.test(entry.name)) {
-      return true;
-    }
+    if (entry.isDirectory()) found.push(...findTestFiles(full));
+    else if (TEST_FILE_PATTERN.test(entry.name)) found.push(full);
   }
-  return false;
+  return found.sort();
 }
 
-/** Workspace packages (repo-relative dirs) that contain test files under src. */
+/**
+ * Workspace packages (repo-relative dirs). A package is test-bearing when it
+ * has a test file under `src`, independent of whether it has any tsconfig.
+ */
 export function discoverPackages(root: string): { withConfig: string[]; missingConfig: string[] } {
   const withConfig: string[] = [];
   const missingConfig: string[] = [];
@@ -71,12 +87,139 @@ export function discoverPackages(root: string): { withConfig: string[]; missingC
       if (!statSync(dir).isDirectory() || !existsSync(join(dir, "package.json"))) continue;
       const rel = toPosix(relative(root, dir));
       if (existsSync(join(dir, TEST_TSCONFIG))) withConfig.push(rel);
-      else if (existsSync(join(dir, "tsconfig.json")) && hasTestFile(join(dir, "src"))) {
-        missingConfig.push(rel);
-      }
+      else if (findTestFiles(join(dir, "src")).length > 0) missingConfig.push(rel);
     }
   }
   return { withConfig, missingConfig };
+}
+
+// Only these keys may appear in a tsconfig.test.json. Everything else is
+// inherited from the package tsconfig.json so the test check cannot drift.
+const ALLOWED_TOP_LEVEL = new Set(["extends", "compilerOptions", "include", "exclude"]);
+const ALLOWED_COMPILER_OPTIONS = new Set(["noEmit", "rootDir", "types"]);
+const ALLOWED_EXCLUDES = new Set(["dist", "node_modules"]);
+// Flags enabled by `strict` unless set explicitly.
+const STRICT_FAMILY = [
+  "noImplicitAny",
+  "noImplicitThis",
+  "strictNullChecks",
+  "strictFunctionTypes",
+  "strictBindCallApply",
+  "strictPropertyInitialization",
+  "strictBuiltinIteratorReturn",
+  "alwaysStrict",
+  "useUnknownInCatchVariables",
+] as const;
+// Opt-in checks: when the base enables one, the test config must too.
+const OPT_IN_CHECKS = [
+  "strict",
+  "noUncheckedIndexedAccess",
+  "exactOptionalPropertyTypes",
+  "noImplicitReturns",
+  "noFallthroughCasesInSwitch",
+  "noImplicitOverride",
+  "noPropertyAccessFromIndexSignature",
+  "noUnusedLocals",
+  "noUnusedParameters",
+] as const;
+// Options that skip checking: the test config may enable one only when the
+// base already does.
+const LOOSENING = ["skipLibCheck", "skipDefaultLibCheck"] as const;
+
+function parseConfig(path: string): {
+  options: ts.CompilerOptions;
+  fileNames: string[];
+  errors: string[];
+} {
+  const host = ts.sys;
+  const read = ts.readConfigFile(path, host.readFile);
+  const format = (d: ts.Diagnostic) => ts.flattenDiagnosticMessageText(d.messageText, "\n");
+  if (read.error) return { options: {}, fileNames: [], errors: [format(read.error)] };
+  const parsed = ts.parseJsonConfigFileContent(
+    read.config,
+    host,
+    resolve(path, ".."),
+    undefined,
+    path,
+  );
+  return {
+    options: parsed.options,
+    fileNames: parsed.fileNames,
+    // TS18003 (no inputs) is reported by the coverage check instead.
+    errors: parsed.errors.filter((d) => d.code !== 18003).map(format),
+  };
+}
+
+const flag = (options: ts.CompilerOptions, name: string) => options[name] === true;
+const strictFlag = (options: ts.CompilerOptions, name: string) =>
+  typeof options[name] === "boolean" ? options[name] === true : options.strict === true;
+
+/**
+ * Validates one package's tsconfig.test.json. Returns a list of problems;
+ * empty means the config is canonical, at least as strict as the package
+ * base, and covers every test file under `src`.
+ */
+export function validateTestConfig(root: string, packageDir: string): string[] {
+  const dir = join(root, packageDir);
+  const problems: string[] = [];
+  const testPath = join(dir, TEST_TSCONFIG);
+  const basePath = join(dir, "tsconfig.json");
+  if (!existsSync(basePath)) {
+    return [`no tsconfig.json for ${TEST_TSCONFIG} to extend`];
+  }
+
+  const raw = ts.readConfigFile(testPath, ts.sys.readFile);
+  if (raw.error || typeof raw.config !== "object" || raw.config === null) {
+    return [`${TEST_TSCONFIG} is not valid JSON`];
+  }
+  const config = raw.config as Record<string, unknown>;
+  for (const key of Object.keys(config)) {
+    if (!ALLOWED_TOP_LEVEL.has(key)) problems.push(`disallowed top-level key "${key}"`);
+  }
+  if (config.extends !== "./tsconfig.json") problems.push(`must extend "./tsconfig.json"`);
+  const compilerOptions = (config.compilerOptions ?? {}) as Record<string, unknown>;
+  for (const key of Object.keys(compilerOptions)) {
+    if (!ALLOWED_COMPILER_OPTIONS.has(key))
+      problems.push(`disallowed compilerOptions key "${key}"`);
+  }
+
+  if (JSON.stringify(config.include) !== JSON.stringify(["src"])) {
+    problems.push(`include must be exactly ["src"]`);
+  }
+  const exclude = config.exclude ?? [];
+  if (!Array.isArray(exclude) || exclude.some((entry) => !ALLOWED_EXCLUDES.has(entry as string))) {
+    problems.push(`exclude may only list ${[...ALLOWED_EXCLUDES].join(", ")}`);
+  }
+
+  const test = parseConfig(testPath);
+  const base = parseConfig(basePath);
+  for (const error of [...test.errors, ...base.errors]) problems.push(`config error: ${error}`);
+
+  if (test.options.noEmit !== true) problems.push("noEmit must be true");
+  if (test.options.noCheck !== undefined) problems.push("noCheck is not allowed");
+  for (const name of STRICT_FAMILY) {
+    if (strictFlag(base.options, name) && !strictFlag(test.options, name)) {
+      problems.push(`${name} is weaker than the package tsconfig.json`);
+    }
+  }
+  for (const name of OPT_IN_CHECKS) {
+    if (flag(base.options, name) && !flag(test.options, name)) {
+      problems.push(`${name} is weaker than the package tsconfig.json`);
+    }
+  }
+  for (const name of LOOSENING) {
+    if (flag(test.options, name) && !flag(base.options, name)) {
+      problems.push(`${name} is weaker than the package tsconfig.json`);
+    }
+  }
+
+  const included = new Set(test.fileNames.map((file) => resolve(file)));
+  for (const file of findTestFiles(join(dir, "src"))) {
+    if (!included.has(resolve(file))) {
+      problems.push(`does not include ${toPosix(relative(root, file))}`);
+    }
+  }
+  return problems;
 }
 
 const DIAGNOSTIC = /^(.+?)\(\d+,\d+\): error TS\d+:/;
@@ -96,8 +239,10 @@ export function parseTscOutput(
   for (const line of output.split(/\r?\n/)) {
     let file: string | undefined;
     const match = DIAGNOSTIC.exec(line);
-    if (match?.[1]) file = toPosix(relative(root, resolve(root, packageDir, match[1])));
-    else if (GLOBAL_DIAGNOSTIC.test(line)) file = `${packageDir}/${TEST_TSCONFIG}`;
+    if (match?.[1]) {
+      const reported = match[1].replaceAll("\\", "/");
+      file = toPosix(relative(root, resolve(root, packageDir, reported)));
+    } else if (GLOBAL_DIAGNOSTIC.test(line)) file = `${packageDir}/${TEST_TSCONFIG}`;
     if (file) counts[file] = (counts[file] ?? 0) + 1;
   }
   return counts;
@@ -139,29 +284,47 @@ export function serializeBaseline(current: Counts): string {
   return `${JSON.stringify(baseline, null, 2)}\n`;
 }
 
-export function readBaseline(path: string): Counts {
-  if (!existsSync(path)) return {};
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<Baseline>;
+export function parseBaseline(text: string, label: string): Counts {
+  const parsed = JSON.parse(text) as Partial<Baseline>;
   const packages = parsed.packages;
   if (!packages || typeof packages !== "object") {
-    throw new Error(`${path}: missing "packages" object`);
+    throw new Error(`${label}: missing "packages" object`);
   }
   for (const [pkg, files] of Object.entries(packages)) {
     for (const [file, count] of Object.entries(files ?? {})) {
       if (!Number.isInteger(count) || count < 0) {
-        throw new Error(`${path}: ${pkg} ${file} has invalid count ${String(count)}`);
+        throw new Error(`${label}: ${pkg} ${file} has invalid count ${String(count)}`);
       }
     }
   }
   return packages;
 }
 
-export type TscRunner = (
-  packageDir: string,
-) => Promise<{ code: number; output: string; durationMs: number }>;
+export function readBaseline(path: string): Counts {
+  if (!existsSync(path)) return {};
+  return parseBaseline(readFileSync(path, "utf8"), path);
+}
 
-export function defaultTscRunner(root: string): TscRunner {
-  const tsc = join(root, "node_modules", ".bin", "tsc");
+export interface TscResult {
+  /** Exit status, or null when the process was killed by a signal. */
+  code: number | null;
+  signal?: NodeJS.Signals | null;
+  output: string;
+  durationMs: number;
+}
+
+export type TscRunner = (packageDir: string) => Promise<TscResult>;
+
+// tsc's documented ExitStatus values that still mean "the compiler finished":
+// 0 Success, 1 DiagnosticsPresent_OutputsSkipped, 2 DiagnosticsPresent_OutputsGenerated.
+// Anything else (3 InvalidProject, 4 ProjectReferenceCycle, 134/137 from a
+// crash or OOM kill, a signal) means the diagnostics list may be truncated.
+const COMPLETE_EXIT_CODES = new Set([0, 1, 2]);
+
+export function defaultTscRunner(
+  root: string,
+  tsc = join(root, "node_modules", ".bin", "tsc"),
+): TscRunner {
   return (packageDir) =>
     new Promise((resolvePromise, reject) => {
       const started = performance.now();
@@ -177,10 +340,35 @@ export function defaultTscRunner(root: string): TscRunner {
         output += chunk;
       });
       child.on("error", reject);
-      child.on("close", (code) =>
-        resolvePromise({ code: code ?? 1, output, durationMs: performance.now() - started }),
+      child.on("close", (code, signal) =>
+        resolvePromise({ code, signal, output, durationMs: performance.now() - started }),
       );
     });
+}
+
+/**
+ * Reads the baseline committed at `ref`. Returns null when `ref` is a valid
+ * commit that has no baseline yet (the bootstrap case) and throws when `ref`
+ * itself cannot be resolved, so a typo can never silently disable the check.
+ */
+export function readBaselineAtRef(root: string, ref: string): Counts | null {
+  if (!/^[\w./~^-]+$/.test(ref) || ref.startsWith("-")) {
+    throw new Error(`--base ${JSON.stringify(ref)} is not a plain git revision`);
+  }
+  const git = (...args: string[]) =>
+    spawnSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  if (git("rev-parse", "--verify", "--quiet", `${ref}^{commit}`).status !== 0) {
+    throw new Error(`--base ${ref} does not resolve to a commit`);
+  }
+  if (git("cat-file", "-e", `${ref}:${BASELINE_PATH}`).status !== 0) return null;
+  const shown = git("show", `${ref}:${BASELINE_PATH}`);
+  if (shown.status !== 0) throw new Error(`git show ${ref}:${BASELINE_PATH} failed`);
+  return parseBaseline(shown.stdout, `${ref}:${BASELINE_PATH}`);
+}
+
+/** Budget increases from `base` to `head`, including new files with a positive budget. */
+export function budgetIncreases(base: Counts, head: Counts): string[] {
+  return compare(base, head).increases;
 }
 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>) {
@@ -199,6 +387,8 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 export interface RunOptions {
   root: string;
   update?: boolean;
+  /** Git revision whose committed baseline bounds this tree's baseline. */
+  base?: string;
   concurrency?: number;
   runner?: TscRunner;
   log?: (line: string) => void;
@@ -217,30 +407,59 @@ export async function run(options: RunOptions): Promise<number> {
     log(`FAIL ${pkg}: has test files but no ${TEST_TSCONFIG}`);
     failed = true;
   }
+  const checked: string[] = [];
+  for (const pkg of withConfig) {
+    const problems = validateTestConfig(root, pkg);
+    for (const problem of problems) log(`FAIL ${pkg}/${TEST_TSCONFIG}: ${problem}`);
+    if (problems.length > 0) failed = true;
+    else checked.push(pkg);
+  }
 
   const current: Counts = {};
-  const results = await mapLimit(withConfig, concurrency, async (pkg) => ({
+  const results = await mapLimit(checked, concurrency, async (pkg) => ({
     pkg,
     ...(await runner(pkg)),
   }));
-  for (const { pkg, code, output, durationMs } of results) {
+  for (const { pkg, code, signal, output, durationMs } of results) {
     const counts = parseTscOutput(output, root, pkg);
     const total = Object.values(counts).reduce((a, b) => a + b, 0);
     current[pkg] = counts;
     log(`${pkg}: ${total} error(s) in ${(durationMs / 1000).toFixed(1)}s`);
-    if (code !== 0 && total === 0) {
+    if (signal || code === null || !COMPLETE_EXIT_CODES.has(code)) {
+      const how = signal ? `was killed by ${signal}` : `exited ${String(code)}`;
+      log(`FAIL ${pkg}: tsc ${how}; its diagnostics may be incomplete:\n${output.trim()}`);
+      failed = true;
+    } else if (code !== 0 && total === 0) {
       log(`FAIL ${pkg}: tsc exited ${code} without a parseable diagnostic:\n${output.trim()}`);
       failed = true;
     }
   }
 
   if (update) {
+    if (failed) {
+      log(`FAIL: not updating ${BASELINE_PATH} because the run is incomplete or invalid`);
+      return 1;
+    }
     writeFileSync(baselinePath, serializeBaseline(current));
     log(`Updated ${BASELINE_PATH}`);
-    return failed ? 1 : 0;
+    return 0;
   }
 
-  const { increases, decreases } = compare(readBaseline(baselinePath), current);
+  const committed = readBaseline(baselinePath);
+  if (options.base) {
+    const base = readBaselineAtRef(root, options.base);
+    if (base === null) {
+      log(
+        `${options.base} has no ${BASELINE_PATH}; accepting the committed baseline as the bootstrap`,
+      );
+    } else {
+      const raised = budgetIncreases(base, committed);
+      for (const line of raised) log(`FAIL baseline budget raised versus ${options.base}: ${line}`);
+      if (raised.length > 0) failed = true;
+    }
+  }
+
+  const { increases, decreases } = compare(committed, current);
   for (const line of increases) log(`FAIL new test type error(s): ${line}`);
   if (increases.length > 0) failed = true;
   if (decreases.length > 0) {
@@ -253,12 +472,29 @@ export async function run(options: RunOptions): Promise<number> {
     .flatMap((files) => Object.values(files))
     .reduce((a, b) => a + b, 0);
   log(
-    `${failed ? "FAIL" : "OK"}: ${withConfig.length} package(s), ${total} baselined test type error(s)`,
+    `${failed ? "FAIL" : "OK"}: ${checked.length} package(s), ${total} baselined test type error(s)`,
   );
   return failed ? 1 : 0;
 }
 
+export function parseArgs(argv: string[]): { update: boolean; base?: string } {
+  let update = false;
+  let base: string | undefined;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--update") update = true;
+    else if (arg === "--base") {
+      base = argv[i + 1];
+      i += 1;
+      if (!base) throw new Error("--base requires a git revision");
+    } else if (arg?.startsWith("--base=")) base = arg.slice("--base=".length);
+    else throw new Error(`unknown argument ${JSON.stringify(arg)}`);
+  }
+  if (update && base) throw new Error("--update and --base cannot be combined");
+  return { update, base };
+}
+
 if (import.meta.main) {
   const root = resolve(import.meta.dir, "..");
-  process.exit(await run({ root, update: process.argv.includes("--update") }));
+  process.exit(await run({ root, ...parseArgs(process.argv.slice(2)) }));
 }
