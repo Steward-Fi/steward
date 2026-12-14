@@ -117,7 +117,7 @@ async function renderLogin(): Promise<void> {
     root = null;
   }
   container = window.document.createElement("div") as unknown as HTMLDivElement;
-  window.document.body.replaceChildren(container as unknown as Node);
+  document.body.replaceChildren(container);
   root = createRoot(container);
   await React.act(async () => {
     root?.render(
@@ -178,7 +178,7 @@ describe("passkey conditional-mediation autofill regression", () => {
     );
     if (!btn) throw new Error("passkey button not found");
     await React.act(async () => {
-      (btn as unknown as Element).dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+      btn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     expect(signInWithPasskey).toHaveBeenCalledTimes(1);
     expect(signInWithPasskey).toHaveBeenCalledWith("brand-new-user@example.com");

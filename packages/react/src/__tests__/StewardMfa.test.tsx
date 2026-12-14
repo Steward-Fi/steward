@@ -11,6 +11,12 @@ const { StewardAuthContext } = await import("../provider.js");
 
 type AuthCtx = React.ContextType<typeof StewardAuthContext>;
 
+// Auth methods the MFA components never call. Throwing keeps an unexpected
+// call loud instead of silently resolving.
+function unusedInMfaTests(name: string): Promise<never> {
+  return Promise.reject(new Error(`${name} is not used by the MFA tests`));
+}
+
 function authCtx(): NonNullable<AuthCtx> {
   return {
     isAuthenticated: true,
@@ -132,8 +138,24 @@ function authCtx(): NonNullable<AuthCtx> {
     isTenantsLoading: false,
     listTenants: async () => [],
     switchTenant: async () => true,
-    joinTenant: async () => ({ tenantId: "tenant-1", name: "Tenant", role: "owner" }),
+    joinTenant: async () => ({
+      tenantId: "tenant-1",
+      tenantName: "Tenant",
+      role: "owner",
+      joinedAt: "2026-01-01T00:00:00.000Z",
+    }),
     leaveTenant: async () => {},
+    guestState: { isGuest: false, isExpired: false, expiryMessage: null },
+    signInAsGuest: () => unusedInMfaTests("signInAsGuest"),
+    upgradeGuestWithEmail: () => unusedInMfaTests("upgradeGuestWithEmail"),
+    deleteGuest: () => unusedInMfaTests("deleteGuest"),
+    sendSmsOtp: () => unusedInMfaTests("sendSmsOtp"),
+    verifySmsOtp: () => unusedInMfaTests("verifySmsOtp"),
+    sendWhatsAppOtp: () => unusedInMfaTests("sendWhatsAppOtp"),
+    verifyWhatsAppOtp: () => unusedInMfaTests("verifyWhatsAppOtp"),
+    signInWithTelegram: () => unusedInMfaTests("signInWithTelegram"),
+    signInWithFarcaster: () => unusedInMfaTests("signInWithFarcaster"),
+    getIdentityToken: () => unusedInMfaTests("getIdentityToken"),
   };
 }
 

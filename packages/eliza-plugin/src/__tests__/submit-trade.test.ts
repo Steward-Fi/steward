@@ -9,6 +9,23 @@ function setTradeEnv() {
   process.env.STEWARD_TRADE_SESSION_ID = "ses_test";
 }
 
+function requireInit(init: RequestInit | undefined): RequestInit {
+  if (init === undefined) throw new Error("fetch was called without a RequestInit");
+  return init;
+}
+
+function headerRecord(headers: HeadersInit | undefined): Record<string, string> {
+  if (headers === undefined || headers instanceof Headers || Array.isArray(headers)) {
+    throw new Error("expected fetch headers to be a plain record");
+  }
+  return headers;
+}
+
+function stringBody(body: BodyInit | null | undefined): string {
+  if (typeof body !== "string") throw new Error("expected fetch body to be a JSON string");
+  return body;
+}
+
 function mockMemory(text: string) {
   return { content: { text } } as any;
 }
@@ -77,7 +94,7 @@ describe("SUBMIT_TRADE action", () => {
     const nearMiss = `https://steward.example/${"/".repeat(200_000)}x`;
     process.env.STEWARD_API_URL = nearMiss;
     const fetchMock = vi.fn(
-      async () =>
+      async (_url: string, _init?: RequestInit) =>
         new Response(JSON.stringify({ ok: true, data: { status: "active" } }), { status: 200 }),
     );
     vi.stubGlobal("fetch", fetchMock);
@@ -118,7 +135,7 @@ describe("SUBMIT_TRADE action", () => {
 
   it("posts parsed order with Bearer JWT and returns confirmation", async () => {
     const fetchMock = vi.fn(
-      async () =>
+      async (_url: string, _init?: RequestInit) =>
         new Response(
           JSON.stringify({
             ok: true,
@@ -138,12 +155,13 @@ describe("SUBMIT_TRADE action", () => {
     expect(result?.text).toBe(
       "submitted: long 0.01 BTC at market via hyperliquid. order id oid_1.",
     );
-    const [, request] = fetchMock.mock.calls[0];
-    expect(fetchMock.mock.calls[0][0]).toBe("https://steward.example/v1/trade/hyperliquid/order");
-    expect(request.headers.Authorization).toBe("Bearer jwt-test");
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    const request = requireInit(init);
+    expect(url).toBe("https://steward.example/v1/trade/hyperliquid/order");
+    expect(headerRecord(request.headers).Authorization).toBe("Bearer jwt-test");
     expect(request.redirect).toBe("error");
     expect(request.signal).toBeInstanceOf(AbortSignal);
-    expect(JSON.parse(request.body)).toMatchObject({
+    expect(JSON.parse(stringBody(request.body))).toMatchObject({
       sessionId: "ses_test",
       coin: "BTC",
       side: "buy",

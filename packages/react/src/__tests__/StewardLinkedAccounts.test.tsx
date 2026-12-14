@@ -101,22 +101,20 @@ let mountedProps: Record<string, unknown> = {};
 
 function renderAccounts() {
   root?.render(
-    React.createElement(
-      StewardProvider,
-      { client: client as any },
-      React.createElement(
+    <StewardProvider client={client as any} agentId="agent-1">
+      {React.createElement(
         StewardAuthContext.Provider,
         { value: authContext() as any },
         React.createElement(StewardLinkedAccounts, mountedProps),
-      ),
-    ),
+      )}
+    </StewardProvider>,
   );
 }
 
 async function mount(props: Record<string, unknown> = {}) {
   mountedProps = props;
   container = browser.document.createElement("div") as unknown as HTMLDivElement;
-  browser.document.body.replaceChildren(container as unknown as Node);
+  document.body.replaceChildren(container);
   root = createRoot(container);
   await React.act(async () => renderAccounts());
 }
@@ -135,7 +133,7 @@ function button(label: string): HTMLButtonElement {
 
 async function click(label: string) {
   await React.act(async () => {
-    button(label).dispatchEvent(new browser.MouseEvent("click", { bubbles: true }));
+    button(label).dispatchEvent(new MouseEvent("click", { bubbles: true }));
   });
 }
 
@@ -155,7 +153,10 @@ beforeEach(() => {
   authTenantId = "tenant-1";
   mountedProps = {};
   resetClient();
-  globalThis.fetch = mock(async () => Response.json({ ok: true, data: {} }));
+  globalThis.fetch = Object.assign(
+    mock(async (..._args: Parameters<typeof fetch>) => Response.json({ ok: true, data: {} })),
+    { preconnect: originalFetch.preconnect },
+  );
 });
 
 afterEach(async () => {

@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { Window } from "happy-dom";
 import * as React from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -35,7 +35,7 @@ async function mount(
 ): Promise<void> {
   browser.location.href = href;
   container = browser.document.createElement("div") as unknown as HTMLDivElement;
-  browser.document.body.replaceChildren(container as unknown as Node);
+  document.body.replaceChildren(container);
   root = createRoot(container);
   await React.act(async () => {
     root?.render(
@@ -52,8 +52,23 @@ async function mount(
   });
 }
 
+type OpenerStub = { postMessage: (message: unknown, targetOrigin: string) => void };
+
+// happy-dom defines `opener` as a getter-only accessor, so tests replace it
+// with a writable data property and afterAll puts the original accessor back.
+const originalOpener = Object.getOwnPropertyDescriptor(browser, "opener");
+
+function setOpener(value: OpenerStub | null): void {
+  Object.defineProperty(browser, "opener", { value, writable: true, configurable: true });
+}
+
 beforeAll(() => {
-  Object.defineProperty(browser, "opener", { value: null, writable: true, configurable: true });
+  setOpener(null);
+});
+
+afterAll(() => {
+  if (originalOpener) Object.defineProperty(browser, "opener", originalOpener);
+  else Reflect.deleteProperty(browser, "opener");
 });
 
 beforeEach(() => {
@@ -64,7 +79,7 @@ beforeEach(() => {
 afterEach(async () => {
   if (root) await React.act(async () => root?.unmount());
   root = null;
-  browser.opener = null;
+  setOpener(null);
   mock.restore();
 });
 
@@ -76,7 +91,7 @@ describe("<StewardOAuthCallback /> mounted behavior", () => {
     test(`rejects token credentials in ${suffix.startsWith("#") ? "fragment" : "query"}`, async () => {
       const onError = mock((_error: Error) => {});
       const postMessage = mock(() => {});
-      browser.opener = { postMessage } as unknown as Window;
+      setOpener({ postMessage });
       await mount(`https://app.example.test/auth/callback${suffix}`, { onError });
       expect(container.textContent).toContain("Token-in-URL OAuth callbacks are disabled");
       expect(onError).toHaveBeenCalledTimes(1);
@@ -89,7 +104,7 @@ describe("<StewardOAuthCallback /> mounted behavior", () => {
   test("posts and reports one exact code/state result", async () => {
     const onSuccess = mock((_result: { code: string; state: string }) => {});
     const postMessage = mock(() => {});
-    browser.opener = { postMessage } as unknown as Window;
+    setOpener({ postMessage });
     await mount("https://app.example.test/auth/callback?code=one-time-code&state=bound-state", {
       onSuccess,
     });
@@ -106,7 +121,7 @@ describe("<StewardOAuthCallback /> mounted behavior", () => {
   test("sanitizes provider errors and invokes the error callback once", async () => {
     const onError = mock((_error: Error) => {});
     const postMessage = mock(() => {});
-    browser.opener = { postMessage } as unknown as Window;
+    setOpener({ postMessage });
     await mount(
       "https://app.example.test/auth/callback?error=access_denied&error_description=User%20cancelled",
       { onError },
@@ -156,7 +171,7 @@ describe("<StewardOAuthCallback /> mounted behavior", () => {
     const onSuccess = mock(() => {});
     const onError = mock(() => {});
     const postMessage = mock(() => {});
-    browser.opener = { postMessage } as unknown as Window;
+    setOpener({ postMessage });
     await mount(
       "https://app.example.test/auth/callback?token=hostile&error=hostile&code=hostile&state=hostile",
       { onSuccess, onError },

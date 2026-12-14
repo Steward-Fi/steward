@@ -23,8 +23,8 @@ import { renderToString } from "react-dom/server";
 
 let mockEvmConnected = true;
 let mockSolConnected = true;
-const signMessageAsync = mock(async () => "0xdeadbeef" as const);
-const solSignMessage = mock(async () => new Uint8Array([1, 2, 3, 4]));
+const signMessageAsync = mock(async (_args: { message: string }) => "0xdeadbeef" as const);
+const solSignMessage = mock(async (_message: Uint8Array) => new Uint8Array([1, 2, 3, 4]));
 
 mock.module("wagmi", () => ({
   useAccount: () => ({

@@ -1,11 +1,14 @@
 import { describe, expect, mock, test } from "bun:test";
+import type { StewardClient } from "@stwd/sdk";
 import { getAllTransactions } from "../utils/transactions.js";
+
+type ListTransactionsOptions = NonNullable<Parameters<StewardClient["listTransactions"]>[1]>;
 
 describe("getAllTransactions", () => {
   test("exhausts 200-row pages before returning", async () => {
     const first = Array.from({ length: 200 }, (_, i) => ({ id: `tx-${i}` }));
     const second = [{ id: "tx-200" }];
-    const listTransactions = mock(async (_agentId: string, opts: { offset?: number }) => ({
+    const listTransactions = mock(async (_agentId: string, opts: ListTransactionsOptions) => ({
       transactions: opts.offset === 0 ? first : second,
       limit: 200,
       offset: opts.offset ?? 0,
@@ -23,7 +26,7 @@ describe("getAllTransactions", () => {
   test("restarts once when offset pagination shifts under a new transaction", async () => {
     const first = Array.from({ length: 200 }, (_, i) => ({ id: `tx-${i}` }));
     let calls = 0;
-    const listTransactions = mock(async (_agentId: string, opts: { offset?: number }) => {
+    const listTransactions = mock(async (_agentId: string, opts: ListTransactionsOptions) => {
       calls += 1;
       if (calls === 1) return { transactions: first, limit: 200, offset: 0 };
       if (calls === 2) {
