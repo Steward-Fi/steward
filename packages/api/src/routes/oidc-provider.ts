@@ -456,8 +456,21 @@ oidcProviderRoutes.post("/token", async (c) => {
   }
   if (stored?.v !== 1) return oidcError(c, "invalid_grant", "Authorization code is invalid", 400);
 
-  if (!constantTimeEqual(clientId, stored.clientId) || !getOidcClient(clientId)) {
+  // One registry lookup serves both the still-registered check and the tenant
+  // re-check. The registry is re-read from config on every lookup, so a client
+  // re-bound to another tenant after /authorize must not redeem a code issued
+  // for the old tenant. The code is already burned above, so this fails closed.
+  const client = constantTimeEqual(clientId, stored.clientId) ? getOidcClient(clientId) : null;
+  if (!client) {
     return oidcError(c, "invalid_grant", "client_id does not match the authorization code", 400);
+  }
+  if (client.tenantId && client.tenantId !== stored.tenantId) {
+    return oidcError(
+      c,
+      "invalid_grant",
+      "Authorization code is not valid for this client's current tenant binding",
+      400,
+    );
   }
   if (!constantTimeEqual(redirectUri, stored.redirectUri)) {
     return oidcError(c, "invalid_grant", "redirect_uri does not match the authorization code", 400);

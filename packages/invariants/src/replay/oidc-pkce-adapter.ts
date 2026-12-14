@@ -12,7 +12,8 @@
  *
  * Fixtures: two tenants, two users (u1 in t1, u2 in t2) re-created per trace,
  * membership revoke/restore as `user_tenants` row deletion/insertion, and a
- * client registry in `STEWARD_OIDC_CLIENTS`. Time is frozen with
+ * client registry in `STEWARD_OIDC_CLIENTS`, rewritten on every model
+ * `rebind` (an operator edit of a client's `tenant_id`). Time is frozen with
  * `setSystemTime` at `BASE + clock * 61s`, so a code is expired after two ticks
  * as the 120s TTL makes it in the model. Model traces therefore sample code
  * age (time since the code was issued at `/authorize`) at 0s, 61s and 122s or
@@ -24,7 +25,8 @@
  *
  * After every step the adapter asserts the response verdict equals the model
  * outcome, that every issued model code is redeemable in the store iff it is
- * live in the model, that a stored code binds the model's user, tenant,
+ * live in the model, that the registry binds each client to the model's
+ * current tenant, that a stored code binds the model's user, tenant,
  * client, redirect, challenge and nonce, and that minted tokens carry the
  * model's subject, tenant, audience and nonce.
  *
@@ -47,8 +49,12 @@
  *   boundary probe can kill it; the 61s tick resolution cannot.
  * - `oidc_authorize_any_redirect`: the registry also accepts the attacker
  *   redirect for every client.
- * - `oidc_client_tenant_unbound`: the tenant binding of the bound client is
- *   dropped from the registry.
+ * - `oidc_client_tenant_unbound`: every client tenant binding is dropped from
+ *   the registry, at `/authorize` and `/token` alike.
+ * - `oidc_skip_token_tenant_recheck`: for the duration of a `/token` request
+ *   only, the presented client is unbound in the registry, so the redemption
+ *   re-check of the client's current tenant binding never fires. `/authorize`
+ *   still sees the real binding.
  */
 import { setSystemTime } from "bun:test";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -59,6 +65,7 @@ import { and, eq } from "drizzle-orm";
 import { decodeJwt, exportPKCS8, generateKeyPair } from "jose";
 import {
   asInt,
+  asMap,
   asRecord,
   asStr,
   type ItfState,
@@ -78,6 +85,7 @@ export const OIDC_MUTANTS = [
   "oidc_expiry_off_by_one",
   "oidc_authorize_any_redirect",
   "oidc_client_tenant_unbound",
+  "oidc_skip_token_tenant_recheck",
 ] as const;
 export type OidcMutant = (typeof OIDC_MUTANTS)[number];
 
@@ -150,6 +158,12 @@ interface ModelCode {
   consumed: boolean;
 }
 
+function readBindings(v: ItfValue | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, raw] of asMap(v, "binding")) out[asStr(k, "client")] = asStr(raw, "tenant");
+  return out;
+}
+
 function readCodes(v: ItfValue | undefined): Map<number, ModelCode> {
   if (!(v instanceof Map)) throw new Error("Expected map for codes");
   const out = new Map<number, ModelCode>();
@@ -169,14 +183,26 @@ function readCodes(v: ItfValue | undefined): Map<number, ModelCode> {
   return out;
 }
 
-function registry(mutant: OidcMutant | "none", tenantIds: Record<string, string>): string {
+/** Initial model registry binding per client ("" = unbound). */
+const INITIAL_BINDINGS: Readonly<Record<string, string>> = { rp: "", rp2: "t2" };
+
+function registry(
+  mutant: OidcMutant | "none",
+  tenantIds: Record<string, string>,
+  bindings: Readonly<Record<string, string>>,
+): string {
   const extra = mutant === "oidc_authorize_any_redirect" ? [REDIRECT_URI.evil] : [];
+  const tenantOf = (client: string): { tenant_id?: string } => {
+    const tenant = bindings[client] ?? "";
+    if (mutant === "oidc_client_tenant_unbound" || tenant === "") return {};
+    return { tenant_id: tenantIds[tenant] };
+  };
   return JSON.stringify([
-    { client_id: CLIENT_ID.rp, redirect_uris: [REDIRECT_URI.cb, ...extra] },
+    { client_id: CLIENT_ID.rp, redirect_uris: [REDIRECT_URI.cb, ...extra], ...tenantOf("rp") },
     {
       client_id: CLIENT_ID.rp2,
       redirect_uris: [REDIRECT_URI.cb2, ...extra],
-      ...(mutant === "oidc_client_tenant_unbound" ? {} : { tenant_id: tenantIds.t2 }),
+      ...tenantOf("rp2"),
     },
   ]);
 }
@@ -200,6 +226,9 @@ function tokenOutcome(status: number, error: string, description: string): strin
   if (status === 403 && error === "access_denied") return "access_denied";
   if (error !== "invalid_grant") return `unmapped:${String(status)}:${error}:${description}`;
   if (description.startsWith("Authorization code is invalid")) return "invalid_grant";
+  if (description.startsWith("Authorization code is not valid for this client's current tenant")) {
+    return "client_tenant_mismatch";
+  }
   if (description.startsWith("client_id")) return "client_mismatch";
   if (description.startsWith("redirect_uri")) return "redirect_mismatch";
   if (description.startsWith("code_verifier")) return "verifier_invalid";
@@ -212,6 +241,8 @@ class OidcSut {
   private sessions = new Map<string, string>();
   private rawCodes = new Map<number, string>();
   clock = 0;
+  /** Current model registry binding per client ("" = unbound). */
+  private bindings: Record<string, string> = { ...INITIAL_BINDINGS };
   /** The token request in flight, for store-seam mutants. */
   presented: { verifier: string; redirect: string; client: string } | null = null;
 
@@ -225,8 +256,23 @@ class OidcSut {
     return new Date(BASE + clock * TICK_MS);
   }
 
+  /** Rewrites `STEWARD_OIDC_CLIENTS`; overrides apply to one request only. */
+  private writeRegistry(overrides: Readonly<Record<string, string>> = {}): void {
+    process.env.STEWARD_OIDC_CLIENTS = registry(this.mutant, this.tenantIds, {
+      ...this.bindings,
+      ...overrides,
+    });
+  }
+
+  rebind(client: string, tenant: string): void {
+    this.bindings[client] = tenant;
+    this.writeRegistry();
+  }
+
   async reset(): Promise<void> {
     this.clock = 0;
+    this.bindings = { ...INITIAL_BINDINGS };
+    this.writeRegistry();
     setSystemTime(this.at(0));
     this.rawCodes.clear();
     this.userIds.clear();
@@ -400,6 +446,9 @@ class OidcSut {
       owner !== undefined &&
       !(await this.isMember(owner));
     if (restore && owner) await this.setMember(owner, true);
+    // Mutant: the token handler does not see the client's current binding.
+    const skipRecheck = this.mutant === "oidc_skip_token_tenant_recheck";
+    if (skipRecheck) this.writeRegistry({ [asStr(e.client, "client")]: "" });
     try {
       const res = await this.api.routes.request(`${ISSUER}/token`, {
         method: "POST",
@@ -417,6 +466,7 @@ class OidcSut {
       };
     } finally {
       if (restore && owner) await this.setMember(owner, false);
+      if (skipRecheck) this.writeRegistry();
       this.presented = null;
     }
   }
@@ -440,6 +490,14 @@ class OidcSut {
     if (outcome !== expected) fail(`outcome ${outcome}, model ${expected}`);
     const clock = asInt(state.vars.clock, "clock");
     if (clock !== this.clock) fail(`clock ${String(this.clock)}, model ${String(clock)}`);
+    const modelBindings = readBindings(state.vars.binding);
+    for (const client of Object.keys(INITIAL_BINDINGS)) {
+      if ((modelBindings[client] ?? "") !== (this.bindings[client] ?? "")) {
+        fail(
+          `client ${client} bound to '${this.bindings[client] ?? ""}', model '${modelBindings[client] ?? ""}'`,
+        );
+      }
+    }
 
     const codes = readCodes(state.vars.codes);
     if (codes.size !== this.rawCodes.size) {
@@ -574,7 +632,7 @@ export async function replayOidcPkce(
   setPGLiteOverride(db, async () => client.close());
   const suffix = randomUUID().slice(0, 8);
   const tenantIds = { t1: `oidc-t1-${suffix}`, t2: `oidc-t2-${suffix}` };
-  process.env.STEWARD_OIDC_CLIENTS = registry(mutant, tenantIds);
+  process.env.STEWARD_OIDC_CLIENTS = registry(mutant, tenantIds, INITIAL_BINDINGS);
   const sut = new OidcSut(api, mutant, tenantIds);
   const undo = installStoreMutant(sut, api.store(), mutant);
   try {
@@ -598,6 +656,9 @@ export async function replayOidcPkce(
             break;
           case "tick":
             sut.tick();
+            break;
+          case "rebind":
+            sut.rebind(asStr(e.client, "client"), asStr(e.tenant, "tenant"));
             break;
           case "revoke":
           case "restore":

@@ -6130,7 +6130,7 @@
           "Auth"
         ],
         "summary": "Redeem an OIDC authorization code with a PKCE code_verifier",
-        "description": "Public-client token endpoint (token_endpoint_auth_method=none). Atomically consumes the single-use code before any validation so replays fail closed, requires exact client_id and redirect_uri matches, verifies BASE64URL(SHA256(code_verifier)) against the stored S256 challenge in constant time, and returns no-store RS256/ES256 id_token and access_token with aud=client_id, verifiable via /.well-known/jwks.json.",
+        "description": "Public-client token endpoint (token_endpoint_auth_method=none). Atomically consumes the single-use code before any validation so replays fail closed, requires exact client_id and redirect_uri matches, re-checks that the client is still registered and that its current tenant binding (when set) still matches the tenant the code was issued for (invalid_grant otherwise), verifies BASE64URL(SHA256(code_verifier)) against the stored S256 challenge in constant time, and returns no-store RS256/ES256 id_token and access_token with aud=client_id, verifiable via /.well-known/jwks.json.",
         "security": [],
         "requestBody": {
           "required": true,
