@@ -495,9 +495,18 @@ const GUARDED_TEMPLATE = [
   "! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' \"$RUNNER_TEMP/<log>.log\"",
 ].join("\n");
 
+/**
+ * A line refers to the race env anchor or alias only outside a comment. YAML
+ * and shell share the "#" after whitespace comment rule, so the existing
+ * unquoted-comment stripper covers both structural and run lines.
+ */
+function mentionsRaceEnv(line: string): boolean {
+  return RACE_ENV_MENTION.test(stripUnquotedShellComment(line));
+}
+
 function rawStepBlocks(job: string): string[][] {
   const lines = job.split(/\r?\n/);
-  const stepsStart = lines.indexOf("    steps:");
+  const stepsStart = lines.findIndex((line) => /^ {4}steps:\s*(?:#.*)?$/.test(line));
   if (stepsStart < 0) return [];
   const blocks: string[][] = [];
   for (const line of lines.slice(stepsStart + 1)) {
@@ -541,14 +550,14 @@ function pairWorkflowSteps(workflowPath: string, source: string, parsed: ParsedW
         lines,
         parsed: step ?? {},
         run: typeof step?.run === "string" ? step.run : undefined,
-        raceEnvMention: lines.some((line) => RACE_ENV_MENTION.test(line)),
+        raceEnvMention: lines.some(mentionsRaceEnv),
         raceEnv: lines.some((line) => RACE_ENV_VALUE.test(line)),
       });
     });
   }
-  const mentions = source.split(/\r?\n/).filter((line) => RACE_ENV_MENTION.test(line)).length;
+  const mentions = source.split(/\r?\n/).filter(mentionsRaceEnv).length;
   const stepMentions = paired.reduce(
-    (count, step) => count + step.lines.filter((line) => RACE_ENV_MENTION.test(line)).length,
+    (count, step) => count + step.lines.filter(mentionsRaceEnv).length,
     0,
   );
   if (mentions !== stepMentions) {
@@ -613,9 +622,16 @@ function guardedRunRejection(step: PairedStep, file: string): string | undefined
   return undefined;
 }
 
-/** Returns the registered files an unguarded command runs, or undefined if it has any other token. */
+/**
+ * Returns the registered files an unguarded command runs, or undefined if it
+ * has any other token. The decoded run must be exactly one shell line (at most
+ * one trailing newline) and is split only on ASCII space and tab, which is how
+ * the shell separates words; any other whitespace stays inside a token.
+ */
 function unguardedCommandFiles(run: string | undefined, registered: ReadonlySet<string>) {
-  const tokens = (run ?? "").trim().split(/\s+/);
+  const line = (run ?? "").replace(/\n$/, "");
+  if (/[\r\n]/.test(line)) return undefined;
+  const tokens = line.split(/[ \t]+/).filter((token) => token.length > 0);
   if (tokens.length < 3 || tokens[0] !== "bun" || tokens[1] !== "test") return undefined;
   const files: string[] = [];
   for (const token of tokens.slice(2)) {
@@ -724,12 +740,12 @@ export function assertRealPgProofInventory(
     }
 
     for (const file of outsideCi) {
-      const direct = jobSteps.find(
-        (step) => step.run?.includes(file) && (step.raceEnvMention || resolvesPostgresUrl(step)),
-      );
+      // Any direct invocation is a dedicated owner, whatever env selects the
+      // database (DATABASE_URL, a suite-specific URL, or an inline prefix).
+      const direct = jobSteps.find((step) => step.run?.includes(file));
       if (direct) {
         throw new Error(
-          `${workflowPath} ${stepLabel(direct)} runs outsideCi proof ${file} against Postgres; reclassify it`,
+          `${workflowPath} ${stepLabel(direct)} directly runs outsideCi proof ${file}; reclassify it`,
         );
       }
     }
