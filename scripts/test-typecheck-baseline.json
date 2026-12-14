@@ -2,9 +2,7 @@
   "description": "Known type errors in test files, per package and file. Counts may only go down. Regenerate with: bun scripts/check-test-types.ts --update",
   "packages": {
     "packages/adapters": {},
-    "packages/agent-trader": {
-      "packages/agent-trader/src/__tests__/webhook-signature.test.ts": 15
-    },
+    "packages/agent-trader": {},
     "packages/api": {
       "packages/api/src/__tests__/account-wallet-lifecycle-postgres.integration.test.ts": 2,
       "packages/api/src/__tests__/adapters-policy-gate.test.ts": 1,
@@ -262,10 +260,7 @@
       "packages/proxy/src/__tests__/x-summon-provenance.test.ts": 3,
       "packages/proxy/src/__tests__/zz-proxy-spend-limit.test.ts": 14
     },
-    "packages/proxy-client": {
-      "packages/proxy-client/src/__tests__/proxy-e2e.test.ts": 5,
-      "packages/proxy-client/src/__tests__/signature.test.ts": 1
-    },
+    "packages/proxy-client": {},
     "packages/react": {
       "packages/react/src/__tests__/ApprovalQueue.interaction.test.tsx": 12,
       "packages/react/src/__tests__/GlobalWallet.test.ts": 1,
@@ -284,9 +279,7 @@
       "packages/react/src/__tests__/hooks.usePolicies.test.tsx": 1,
       "packages/react/src/__tests__/transactions.util.test.ts": 1
     },
-    "packages/react-native": {
-      "packages/react-native/src/__tests__/storage.test.ts": 13
-    },
+    "packages/react-native": {},
     "packages/redis": {},
     "packages/sdk": {
       "packages/sdk/src/__tests__/agent-client-mock-server.ts": 2,
@@ -353,13 +346,8 @@
       "packages/webhooks/src/secret-codec.ts": 1,
       "scripts/rotate-master-password.ts": 1
     },
-    "packages/venue-hyperliquid": {
-      "packages/venue-hyperliquid/src/index.test.ts": 7
-    },
-    "packages/venue-polymarket": {
-      "packages/venue-polymarket/src/index.test.ts": 7,
-      "packages/venue-polymarket/src/order-identity.test.ts": 1
-    },
+    "packages/venue-hyperliquid": {},
+    "packages/venue-polymarket": {},
     "packages/webhooks": {}
   }
 }

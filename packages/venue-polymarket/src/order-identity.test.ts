@@ -15,8 +15,8 @@ import {
   toHex,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import type { EthersSignerLike, PolymarketAccount } from "./credentials";
-import { PolymarketExecutionAdapter } from "./execution";
+import type { EthersSignerLike, PolymarketAccount } from "./credentials.js";
+import { PolymarketExecutionAdapter } from "./execution.js";
 
 // Deterministic, non-secret fixture key derived from a label.
 const fixtureKey = keccak256(toHex("steward polymarket order identity fixture"));
@@ -64,7 +64,7 @@ function fixtureSigner(): EthersSignerLike & { domains: TypedDataDomain[] } {
   };
 }
 
-function independentDigest(signed: Signed, verifyingContract: string): Hex {
+function independentDigest(signed: Signed, verifyingContract: Hex): Hex {
   const n = (k: string) => BigInt(String(signed[k]));
   return hashTypedData({
     domain: { name: "Polymarket CTF Exchange", version: "1", chainId: 137, verifyingContract },
@@ -126,7 +126,7 @@ describe("PolymarketExecutionAdapter.orderIdentity (real SDKs)", () => {
   const cases = [
     { name: "normal CTF market", negRisk: false, exchange: CTF_EXCHANGE },
     { name: "neg-risk market", negRisk: true, exchange: NEG_RISK_CTF_EXCHANGE },
-  ];
+  ] as const;
   for (const { name, negRisk, exchange } of cases) {
     test(`${name}: identity is the signed EIP-712 digest under the signing exchange`, async () => {
       const { adapter, signed, signer } = await buildFixture(negRisk);

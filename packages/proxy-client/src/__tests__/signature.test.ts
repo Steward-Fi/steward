@@ -9,14 +9,11 @@
 
 import { describe, expect, test } from "bun:test";
 import { createProxyAuthorizationSignature } from "@stwd/proxy/src/middleware/auth";
-import { buildCanonicalRequest, signProxyRequest } from "../signature";
+import { buildCanonicalRequest, signProxyRequest } from "../signature.js";
 
 const SECRET = "golden-vector-signing-secret-with-enough-bytes";
 
-const VECTORS: Array<{
-  name: string;
-  input: Parameters<typeof signProxyRequest>[0];
-}> = [
+const VECTORS = [
   {
     name: "GET no body, timestamp only",
     input: {
@@ -62,7 +59,10 @@ const VECTORS: Array<{
       body: "{}",
     },
   },
-];
+] satisfies Array<{
+  name: string;
+  input: Parameters<typeof signProxyRequest>[0];
+}>;
 
 describe("proxy-client signer golden vectors", () => {
   for (const vector of VECTORS) {

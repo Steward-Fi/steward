@@ -2,14 +2,14 @@ import { describe, expect, it } from "bun:test";
 import { createServer } from "node:net";
 import { signWebhookPayload } from "@stwd/sdk";
 import type { WebhookEvent } from "@stwd/shared";
-import { createWebhookServer } from "../webhook";
+import { createWebhookServer } from "../webhook.js";
 import {
   createConfiguredWebhookDeliveryStore,
   createUpstashReplaySetClient,
   MemoryWebhookDeliveryStore,
   RedisWebhookDeliveryStore,
   type WebhookDeliveryStore,
-} from "../webhook-delivery-store";
+} from "../webhook-delivery-store.js";
 
 const SECRET = "agent-trader-webhook-secret";
 
@@ -47,14 +47,20 @@ async function getFreePort(): Promise<number> {
   });
 }
 
+function mockFetch(
+  handler: (...args: Parameters<typeof fetch>) => Promise<Response>,
+): typeof fetch {
+  return Object.assign(handler, { preconnect() {} });
+}
+
 function makeEvent(): WebhookEvent {
   return {
     type: "tx_confirmed",
     tenantId: "tenant-1",
     agentId: "agent-1",
-    timestamp: new Date().toISOString(),
+    timestamp: new Date(),
     data: { txHash: "0xabc" },
-  } as WebhookEvent;
+  };
 }
 
 describe("agent trader webhook receiver signatures", () => {
@@ -66,7 +72,9 @@ describe("agent trader webhook receiver signatures", () => {
     const port = await getFreePort();
     const server = createWebhookServer(port, SECRET);
     const received: WebhookEvent[] = [];
-    server.on("tx_confirmed", (event) => received.push(event));
+    server.on("tx_confirmed", (event) => {
+      received.push(event);
+    });
 
     await server.start();
     try {
@@ -87,7 +95,9 @@ describe("agent trader webhook receiver signatures", () => {
     const port = await getFreePort();
     const server = createWebhookServer(port, SECRET);
     const received: WebhookEvent[] = [];
-    server.on("tx_confirmed", (event) => received.push(event));
+    server.on("tx_confirmed", (event) => {
+      received.push(event);
+    });
 
     const body = JSON.stringify(makeEvent());
     const headers = await v2Headers(body, "tx_confirmed");
@@ -112,7 +122,9 @@ describe("agent trader webhook receiver signatures", () => {
     const port = await getFreePort();
     const server = createWebhookServer(port, SECRET);
     const received: WebhookEvent[] = [];
-    server.on("tx_confirmed", (event) => received.push(event));
+    server.on("tx_confirmed", (event) => {
+      received.push(event);
+    });
 
     const body = JSON.stringify(makeEvent());
     const headers = await v2Headers(body, "tx_confirmed", "delivery-replay-1");
@@ -137,8 +149,12 @@ describe("agent trader webhook receiver signatures", () => {
     const firstServer = createWebhookServer(firstPort, SECRET, { deliveryStore: sharedStore });
     const secondServer = createWebhookServer(secondPort, SECRET, { deliveryStore: sharedStore });
     const received: WebhookEvent[] = [];
-    firstServer.on("tx_confirmed", (event) => received.push(event));
-    secondServer.on("tx_confirmed", (event) => received.push(event));
+    firstServer.on("tx_confirmed", (event) => {
+      received.push(event);
+    });
+    secondServer.on("tx_confirmed", (event) => {
+      received.push(event);
+    });
 
     const body = JSON.stringify(makeEvent());
     const headers = await v2Headers(body, "tx_confirmed", "delivery-shared-store-1");
@@ -167,7 +183,9 @@ describe("agent trader webhook receiver signatures", () => {
     };
     const server = createWebhookServer(port, SECRET, { deliveryStore: failingStore });
     const received: WebhookEvent[] = [];
-    server.on("tx_confirmed", (event) => received.push(event));
+    server.on("tx_confirmed", (event) => {
+      received.push(event);
+    });
 
     const body = JSON.stringify(makeEvent());
     const headers = await v2Headers(body, "tx_confirmed", "delivery-store-error-1");
@@ -203,7 +221,9 @@ describe("agent trader webhook receiver signatures", () => {
     const port = await getFreePort();
     const server = createWebhookServer(port, SECRET);
     const received: WebhookEvent[] = [];
-    server.on("tx_confirmed", (event) => received.push(event));
+    server.on("tx_confirmed", (event) => {
+      received.push(event);
+    });
 
     const body = JSON.stringify(makeEvent());
     const headers = await v2Headers(body, "tx_failed", "delivery-type-confusion-1");
@@ -226,7 +246,9 @@ describe("agent trader webhook receiver signatures", () => {
     const port = await getFreePort();
     const server = createWebhookServer(port, SECRET);
     const received: WebhookEvent[] = [];
-    server.on("tx_confirmed", (event) => received.push(event));
+    server.on("tx_confirmed", (event) => {
+      received.push(event);
+    });
 
     const body = JSON.stringify(makeEvent());
     const timestamp = Math.floor(Date.now() / 1000).toString();
@@ -255,7 +277,9 @@ describe("agent trader webhook receiver signatures", () => {
     const port = await getFreePort();
     const server = createWebhookServer(port, SECRET);
     const received: WebhookEvent[] = [];
-    server.on("tx_confirmed", (event) => received.push(event));
+    server.on("tx_confirmed", (event) => {
+      received.push(event);
+    });
 
     const body = JSON.stringify(makeEvent());
     const headers = await v2Headers(body, "tx_confirmed");
@@ -283,7 +307,9 @@ describe("agent trader webhook receiver signatures", () => {
       allowedAgentIds: ["agent-1"],
     });
     const received: WebhookEvent[] = [];
-    server.on("tx_confirmed", (event) => received.push(event));
+    server.on("tx_confirmed", (event) => {
+      received.push(event);
+    });
 
     const body = JSON.stringify({ ...makeEvent(), tenantId: "attacker-tenant" });
     const headers = await v2Headers(body, "tx_confirmed");
@@ -310,7 +336,9 @@ describe("agent trader webhook receiver signatures", () => {
       allowedAgentIds: ["agent-1"],
     });
     const received: WebhookEvent[] = [];
-    server.on("tx_confirmed", (event) => received.push(event));
+    server.on("tx_confirmed", (event) => {
+      received.push(event);
+    });
 
     const body = JSON.stringify({ ...makeEvent(), agentId: "attacker-agent" });
     const headers = await v2Headers(body, "tx_confirmed");
@@ -486,13 +514,15 @@ describe("agent trader webhook receiver signatures", () => {
 
   it("times out and aborts a stalled Upstash replay claim with a sanitized error", async () => {
     let aborted = false;
-    const stalledFetch = ((_input: unknown, init?: RequestInit) =>
-      new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => {
-          aborted = true;
-          reject(new Error("secret backend diagnostic containing test-token"));
-        });
-      })) as typeof fetch;
+    const stalledFetch = mockFetch(
+      (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            aborted = true;
+            reject(new Error("secret backend diagnostic containing test-token"));
+          });
+        }),
+    );
     const client = createUpstashReplaySetClient("https://example.upstash.io", "test-token", {
       fetchImpl: stalledFetch,
       timeoutMs: 5,
@@ -514,7 +544,7 @@ describe("agent trader webhook receiver signatures", () => {
         cancelled = true;
       },
     });
-    const oversizedFetch = (async () => new Response(body, { status: 200 })) as typeof fetch;
+    const oversizedFetch = mockFetch(async () => new Response(body, { status: 200 }));
     const client = createUpstashReplaySetClient("https://example.upstash.io", "test-token", {
       fetchImpl: oversizedFetch,
       maxResponseBytes: 16,
@@ -533,7 +563,7 @@ describe("agent trader webhook receiver signatures", () => {
         cancelled = true;
       },
     });
-    const stalledBodyFetch = (async () => new Response(body, { status: 200 })) as typeof fetch;
+    const stalledBodyFetch = mockFetch(async () => new Response(body, { status: 200 }));
     const client = createUpstashReplaySetClient("https://example.upstash.io", "test-token", {
       fetchImpl: stalledBodyFetch,
       timeoutMs: 5,
@@ -549,7 +579,9 @@ describe("agent trader webhook receiver signatures", () => {
     const port = await getFreePort();
     const server = createWebhookServer(port, SECRET, { maxBodyBytes: 1024 });
     const received: WebhookEvent[] = [];
-    server.on("tx_confirmed", (event) => received.push(event));
+    server.on("tx_confirmed", (event) => {
+      received.push(event);
+    });
 
     await server.start();
     try {
