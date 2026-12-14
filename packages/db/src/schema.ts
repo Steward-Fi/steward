@@ -3282,6 +3282,10 @@ export type DelegationResourceScopeColumn = {
   chains?: number[];
 };
 
+/** Principal types that may issue a delegation grant (migration 0132). */
+export const DELEGATION_GRANTOR_TYPES = ["agent", "api-key", "user", "system"] as const;
+export type DelegationGrantorType = (typeof DELEGATION_GRANTOR_TYPES)[number];
+
 /**
  * Hierarchical delegation grants (Pillar 3-A). A child grant is a monotonic
  * attenuation of its parent: scope, expiry, budget, and depth can only narrow,
@@ -3298,6 +3302,9 @@ export const delegationGrants = pgTable(
     parentGrantId: uuid("parent_grant_id"),
     rootGrantId: uuid("root_grant_id").notNull(),
     grantorId: varchar("grantor_id", { length: 255 }).notNull(),
+    // Migration 0132. Principal type of grantorId; ids are only comparable
+    // together with their type ('api-key' is also a valid agent id string).
+    grantorType: varchar("grantor_type", { length: 16 }).$type<DelegationGrantorType>().notNull(),
     granteeId: varchar("grantee_id", { length: 255 }).notNull(),
     beneficiaryId: varchar("beneficiary_id", { length: 255 }).notNull(),
     resourceScope: jsonb("resource_scope").$type<DelegationResourceScopeColumn>().notNull(),
@@ -3330,6 +3337,10 @@ export const delegationGrants = pgTable(
       table.tenantId,
       table.granteeId,
       table.status,
+    ),
+    grantorTypeCheck: check(
+      "delegation_grants_grantor_type_chk",
+      sql`${table.grantorType} IN ('agent', 'api-key', 'user', 'system')`,
     ),
     statusCheck: check(
       "delegation_grants_status_chk",

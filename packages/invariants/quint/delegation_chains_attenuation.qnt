@@ -1,5 +1,5 @@
-// covered_files: packages/shared/src/delegation.ts, packages/api/src/services/delegation-chains.ts, packages/api/src/routes/delegations.ts, packages/db/drizzle/0129_delegation_chains.sql, packages/db/src/audit-chain.ts, packages/api/src/services/context.ts, packages/api/src/app.ts
-// last_checked_sha: c6f3745d
+// covered_files: packages/shared/src/delegation.ts, packages/api/src/services/delegation-chains.ts, packages/api/src/routes/delegations.ts, packages/db/drizzle/0129_delegation_chains.sql, packages/db/drizzle/0132_delegation_grantor_type.sql, packages/db/src/audit-chain.ts, packages/api/src/services/context.ts, packages/api/src/app.ts
+// last_checked_sha: a8cbbc68
 //
 // Hierarchical delegation grants (#955): attenuated child creation, use
 // (budget reservation, settle, release), cascading revocation and expiry,
@@ -253,6 +253,10 @@ module delegation_chains_attenuation {
   }
 
   // ---------------------------------------------------------------- revoke
+  // `minter == actor` is the route's direct-issuer shortcut. Since migration
+  // 0132 it compares the typed pair (grantorType "agent", grantorId); "admin"
+  // (the API key) is never an agent id, so the untyped string and the typed
+  // pair agree on this actor set (DRIFT.md O1, fixed).
   pure def revokeAuth(gs: int -> Grant, actor: str, target: int): bool =
     actor == "admin" or gs.get(target).minter == actor or
       chainOf(gs, target).exclude(Set(target)).exists(a =>

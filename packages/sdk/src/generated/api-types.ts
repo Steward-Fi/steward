@@ -6728,6 +6728,8 @@ export interface paths {
                                 parentGrantId?: string | null;
                                 rootGrantId: string;
                                 grantorId?: string;
+                                /** @enum {string} */
+                                grantorType?: "agent" | "api-key" | "user" | "system";
                                 granteeId: string;
                                 beneficiaryId?: string;
                                 resourceScope: {
@@ -6889,6 +6891,8 @@ export interface paths {
                                 parentGrantId?: string | null;
                                 rootGrantId: string;
                                 grantorId?: string;
+                                /** @enum {string} */
+                                grantorType?: "agent" | "api-key" | "user" | "system";
                                 granteeId: string;
                                 beneficiaryId?: string;
                                 resourceScope: {
@@ -7047,6 +7051,8 @@ export interface paths {
                                     parentGrantId?: string | null;
                                     rootGrantId: string;
                                     grantorId?: string;
+                                    /** @enum {string} */
+                                    grantorType?: "agent" | "api-key" | "user" | "system";
                                     granteeId: string;
                                     beneficiaryId?: string;
                                     resourceScope: {

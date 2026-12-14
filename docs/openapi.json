@@ -13570,6 +13570,15 @@
                           "grantorId": {
                             "type": "string"
                           },
+                          "grantorType": {
+                            "type": "string",
+                            "enum": [
+                              "agent",
+                              "api-key",
+                              "user",
+                              "system"
+                            ]
+                          },
                           "granteeId": {
                             "type": "string"
                           },
@@ -13990,6 +13999,15 @@
                         },
                         "grantorId": {
                           "type": "string"
+                        },
+                        "grantorType": {
+                          "type": "string",
+                          "enum": [
+                            "agent",
+                            "api-key",
+                            "user",
+                            "system"
+                          ]
                         },
                         "granteeId": {
                           "type": "string"
@@ -14418,6 +14436,15 @@
                             },
                             "grantorId": {
                               "type": "string"
+                            },
+                            "grantorType": {
+                              "type": "string",
+                              "enum": [
+                                "agent",
+                                "api-key",
+                                "user",
+                                "system"
+                              ]
                             },
                             "granteeId": {
                               "type": "string"

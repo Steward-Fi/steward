@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Delegation grant responses now carry `grantorType` (`agent`, `api-key`, `user`, or `system`) next to `grantorId` in generated API types. An agent may revoke a grant directly as its issuer only when `grantorType` is `agent`; an agent whose id merely equals `api-key` or a user id no longer inherits revoke rights over that principal's grants.
 - Document the two `409` refusals on the vault transaction lifecycle route in generated API types: `Confirmed transactions cannot be relabeled as failed` and `txHash does not match transaction`. Failure-class lifecycle events (`transaction.failed`, `transaction.provider_error`, `transaction.execution_reverted`) are now refused on an already confirmed transaction or with a conflicting `txHash`.
 - Expose `StewardApiError.code` from `verifyUserPhoneAccountLinkOtp` when phone link verification attempts are exhausted.
 - Expose `StewardApiError.code` for OTP and MFA verification errors and document challenge versus temporary attempt exhaustion in generated API types.

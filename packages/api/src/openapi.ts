@@ -531,6 +531,7 @@ const delegationGrantSchema: JsonSchema = {
     parentGrantId: nullableStringSchema,
     rootGrantId: stringSchema,
     grantorId: stringSchema,
+    grantorType: { type: "string", enum: ["agent", "api-key", "user", "system"] },
     granteeId: stringSchema,
     beneficiaryId: stringSchema,
     resourceScope: delegationScopeSchema,

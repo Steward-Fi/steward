@@ -189,6 +189,7 @@ const REPLAYED_SOURCES = [
   "packages/api/src/services/delegation-chains.ts",
   "packages/api/src/routes/delegations.ts",
   "packages/db/drizzle/0129_delegation_chains.sql",
+  "packages/db/drizzle/0132_delegation_grantor_type.sql",
   "bun.lock",
 ];
 
