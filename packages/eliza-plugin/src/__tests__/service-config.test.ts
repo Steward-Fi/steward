@@ -82,7 +82,7 @@ describe("StewardService fail-closed configuration", () => {
 
   it("accepts explicit loopback development config without implicitly registering", async () => {
     const fetch = vi.fn(
-      async () =>
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
         new Response(JSON.stringify({ ok: false, error: "agent not found" }), {
           status: 404,
           headers: { "content-type": "application/json" },

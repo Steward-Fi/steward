@@ -1,8 +1,22 @@
+import type { ActionParameters } from "@elizaos/core";
 import { describe, expect, it, vi } from "vitest";
 import { providerAction } from "../actions/provider-action.js";
 import { providerActionsProvider } from "../providers/provider-actions.js";
 
 const ACTION_ID = "pa_00000000-0000-4000-8000-000000000001";
+
+function assertDefined<T>(value: T | undefined, label: string): asserts value is T {
+  if (value === undefined) throw new Error(`${label} was undefined`);
+}
+
+// Builds `{ [key]: value }` for values the static parameter type forbids (bigint,
+// Date, cycles, accessors). Reflect.set performs the same plain data-property
+// write as an object literal, so the handler sees the identical runtime shape.
+function runtimeArguments(key: string, value: unknown): ActionParameters {
+  const target: ActionParameters = {};
+  if (!Reflect.set(target, key, value)) throw new Error(`could not set ${key}`);
+  return target;
+}
 
 function runtime(service: Record<string, unknown>) {
   return {
@@ -31,6 +45,7 @@ describe("STEWARD_PROVIDER_ACTION", () => {
         credential: "must-not-forward",
       },
     });
+    assertDefined(result, "result");
 
     expect(result.success).toBe(true);
     expect(result.text).toContain("blocked pending human approval");
@@ -58,6 +73,7 @@ describe("STEWARD_PROVIDER_ACTION", () => {
       undefined,
       { parameters: { operationKey: "github.issue.list" } },
     );
+    assertDefined(result, "result");
     expect(result.success).toBe(false);
     expect(invokeProviderAction).not.toHaveBeenCalled();
   });
@@ -77,6 +93,7 @@ describe("STEWARD_PROVIDER_ACTION", () => {
         },
       },
     );
+    assertDefined(result, "result");
     expect(result.success).toBe(false);
     expect(result.error).toContain("credentials");
     expect(invokeProviderAction).not.toHaveBeenCalled();
@@ -116,6 +133,7 @@ describe("STEWARD_PROVIDER_ACTION", () => {
           },
         },
       );
+      assertDefined(result, "result");
       expect(result.success, key).toBe(false);
       expect(result.error, key).toContain("credentials");
     }
@@ -153,6 +171,7 @@ describe("STEWARD_PROVIDER_ACTION", () => {
         },
       },
     );
+    assertDefined(result, "result");
 
     expect(result.success).toBe(true);
     expect(invokeProviderAction).toHaveBeenCalledWith(
@@ -210,6 +229,7 @@ describe("STEWARD_PROVIDER_ACTION", () => {
         },
       },
     );
+    assertDefined(result, "result");
 
     expect(result.success).toBe(true);
     expect(ownKeysCalls).toBe(1);
@@ -266,6 +286,7 @@ describe("STEWARD_PROVIDER_ACTION", () => {
     const missing = await providerAction.handler(runtime(service), {} as any, undefined, {
       parameters,
     });
+    assertDefined(missing, "missing");
     expect(missing.success).toBe(false);
     expect(missing.text).toContain("not submitted");
     expect(invokeProviderAction).not.toHaveBeenCalled();
@@ -276,6 +297,7 @@ describe("STEWARD_PROVIDER_ACTION", () => {
       undefined,
       { parameters },
     );
+    assertDefined(denied, "denied");
     expect(denied.success).toBe(false);
     expect(denied.text).toContain("denied and persisted");
     expect(denied.text).not.toContain("not submitted");
@@ -292,10 +314,11 @@ describe("STEWARD_PROVIDER_ACTION", () => {
           workspaceId: "workspace-a",
           providerAccountId: "account-a",
           operationKey: "github.issue.list",
-          arguments: { unsupportedRuntimeValue: 1n },
+          arguments: runtimeArguments("unsupportedRuntimeValue", 1n),
         },
       },
     );
+    assertDefined(result, "result");
     expect(result.success).toBe(false);
     expect(result.error).toContain("plain JSON");
     expect(invokeProviderAction).not.toHaveBeenCalled();
@@ -314,11 +337,12 @@ describe("STEWARD_PROVIDER_ACTION", () => {
             workspaceId: "workspace-a",
             providerAccountId: "account-a",
             operationKey: "github.issue.list",
-            arguments: { unsupportedRuntimeValue },
+            arguments: runtimeArguments("unsupportedRuntimeValue", unsupportedRuntimeValue),
             idempotencyKey: "explicit-retry-key",
           },
         },
       );
+      assertDefined(explicitRetry, "explicitRetry");
       expect(explicitRetry.success).toBe(false);
       expect(explicitRetry.error).toContain("plain JSON");
     }
@@ -357,11 +381,12 @@ describe("STEWARD_PROVIDER_ACTION", () => {
             workspaceId: "workspace-a",
             providerAccountId: "account-a",
             operationKey: "github.issue.list",
-            arguments: { public: argumentsValue },
+            arguments: runtimeArguments("public", argumentsValue),
             idempotencyKey: `explicit-retry-${name}`,
           },
         },
       );
+      assertDefined(result, "result");
       expect(result.success, name).toBe(false);
       expect(result.error, name).toContain("plain JSON");
     }
