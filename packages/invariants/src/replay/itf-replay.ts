@@ -13,6 +13,8 @@
  * - `onchain_protected_signer.qnt` -> production officer decision + private handoff on an in-memory store
  * - `spend_recovery.qnt` -> api accounting effects, receipt poller, replace/lifecycle
  *   routes and `executeLocalEvmBroadcast` (in-memory PGLite, fake Upstash)
+ * - `delegation_chains_attenuation.qnt` -> `/v2/delegations` routes and
+ *   `DelegationChainService` (in-memory PGLite)
  *
  * State and verdict parity is asserted after EVERY transition.
  *
@@ -30,6 +32,12 @@ import {
   type CredentialProxyMutant,
   replayCredentialProxyCapability,
 } from "./credential-proxy-capability-adapter";
+import {
+  DELEGATION_MUTANTS,
+  DELEGATION_REPLAYED_WITNESSES,
+  type DelegationMutant,
+  replayDelegationChains,
+} from "./delegation-chains-adapter";
 import {
   generateMbtTraces,
   generateTestWitnessTraces,
@@ -62,7 +70,8 @@ export type ReplayMutant =
   | CredentialProxyMutant
   | AuthMutant
   | SignerMutant
-  | SpendRecoveryMutant;
+  | SpendRecoveryMutant
+  | DelegationMutant;
 
 export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...POLICY_MUTANTS,
@@ -71,6 +80,7 @@ export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...AUTH_MUTANTS,
   ...SIGNER_MUTANTS,
   ...SPEND_RECOVERY_MUTANTS,
+  ...DELEGATION_MUTANTS,
 ];
 
 export interface ReplaySummary {
@@ -80,7 +90,8 @@ export interface ReplaySummary {
     | "credential_proxy_capability"
     | "auth_session_tenant_switch"
     | "onchain_protected_signer"
-    | "spend_recovery";
+    | "spend_recovery"
+    | "delegation_chains_attenuation";
   readonly seed: string;
   readonly traces: number;
   readonly stepsReplayed: number;
@@ -216,6 +227,48 @@ const REQUIRED_SPEND_RECOVERY_OUTCOMES = [
   "charged_again_after_orphan",
 ];
 
+const REQUIRED_DELEGATION_OUTCOMES = [
+  "createRoot:ok",
+  "createRoot:forbidden",
+  "createChild:ok",
+  "createChild:scope_widened",
+  "createChild:budget_widened",
+  "createChild:expiry_widened",
+  "createChild:depth_widened",
+  "createChild:depth_exceeded",
+  "createChild:delegation_forbidden",
+  "createChild:invalid_scope",
+  "createChild:ancestor_revoked",
+  "createChild:ancestor_expired",
+  "createChild:not_found",
+  "reserve:ok",
+  "reserve:replayed",
+  "reserve:conflict",
+  "reserve:budget_exceeded",
+  "reserve:ancestor_revoked",
+  "reserve:ancestor_expired",
+  "reserve:not_found",
+  "settled:ok",
+  "settled:idempotent",
+  "settled:conflict",
+  "settled:not_found",
+  "released:ok",
+  "released:idempotent",
+  "released:conflict",
+  "released:not_found",
+  "createRoot:depth_exceeded",
+  "createRoot:invalid_scope",
+  "revoke:ok",
+  "revoke:not_found",
+  "revokeBegin:ok",
+  "revokeCommit:ok",
+  "tick:ok",
+  // Derived: D1 out-of-scope reserve, D2 stale cascade and orphan settle.
+  "reserve_out_of_scope",
+  "stale_cascade_missed",
+  "orphan_settled",
+];
+
 interface TraceCorpus {
   readonly auth: readonly ItfTrace[];
   readonly signer: readonly ItfTrace[];
@@ -223,6 +276,7 @@ interface TraceCorpus {
   readonly trading: readonly ItfTrace[];
   readonly credentialProxy: readonly ItfTrace[];
   readonly spendRecovery: readonly ItfTrace[];
+  readonly delegation: readonly ItfTrace[];
 }
 
 /**
@@ -376,6 +430,41 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         invariant: "invCurrentCode",
       }),
     ],
+    delegation: [
+      // Deterministic witnesses whose every step is a CURRENT request. Forced
+      // (record) and PLANNED-only witnesses are excluded by name.
+      ...generateTestWitnessTraces("delegation_chains_attenuation.qnt").filter((t) =>
+        DELEGATION_REPLAYED_WITNESSES.some((name) => t.source.startsWith(`${name}_`)),
+      ),
+      // Use path: reservations, settle/release, revoke and expiry by holders.
+      ...generateMbtTraces({
+        spec: "delegation_chains_attenuation.qnt",
+        seed,
+        traces: 80,
+        maxSteps: 14,
+        step: "useStep",
+        invariant: "invCurrentCode",
+      }),
+      // CURRENT relation, including the row-locks-only revoke split (D2).
+      ...generateMbtTraces({
+        spec: "delegation_chains_attenuation.qnt",
+        seed,
+        traces: 120,
+        maxSteps: 20,
+        step: "stepCurrentCode",
+        invariant: "invCurrentCode",
+      }),
+      // Race schedule: a revoke of the root begins, the child's holder
+      // sub-delegates in the window, then uses and the stale commit.
+      ...generateMbtTraces({
+        spec: "delegation_chains_attenuation.qnt",
+        seed,
+        traces: 60,
+        maxSteps: 12,
+        step: "raceStep",
+        invariant: "invCurrentCode",
+      }),
+    ],
     credentialProxy: [
       // Full step: exercises tick/grant-expiry, readSecret, and mixed rejections.
       ...generateMbtTraces({
@@ -414,6 +503,10 @@ function isCredentialProxyMutant(m: ReplayMutant): m is CredentialProxyMutant {
 
 function isSpendRecoveryMutant(m: ReplayMutant): m is SpendRecoveryMutant {
   return m === "none" || (SPEND_RECOVERY_MUTANTS as readonly string[]).includes(m);
+}
+
+function isDelegationMutant(m: ReplayMutant): m is DelegationMutant {
+  return m === "none" || (DELEGATION_MUTANTS as readonly string[]).includes(m);
 }
 
 function assertCoverage(protocol: string, outcomes: Record<string, number>, required: string[]) {
@@ -542,6 +635,20 @@ export async function replayCorpus(
       protocol: "spend_recovery",
       seed,
       traces: corpus.spendRecovery.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
+  if (isDelegationMutant(mutant)) {
+    const res = await replayDelegationChains(corpus.delegation, mutant);
+    if (mutant === "none") {
+      assertCoverage("delegation_chains_attenuation", res.outcomes, REQUIRED_DELEGATION_OUTCOMES);
+    }
+    summaries.push({
+      protocol: "delegation_chains_attenuation",
+      seed,
+      traces: corpus.delegation.length,
       stepsReplayed: res.steps,
       mutant,
       outcomes: res.outcomes,

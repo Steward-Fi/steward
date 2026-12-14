@@ -1549,3 +1549,177 @@ including both expiry predicates. `trading_session_policy` distinguishes live
 from expired leases but does not model clock sources; `trading_settlement_planned`
 abstracts away leases entirely. No transition changes. Replay ages rows against
 the database clock; the real PostgreSQL route test covers application skew.
+## Delegation chains attenuation at c6f3745d (#955)
+
+`delegation_chains_attenuation.qnt` models hierarchical delegation grants:
+attenuated child creation, use (budget reservation, settle, release),
+cascading revocation and expiry, in two tenants with up to four grants and
+three execution refs. It is model-first: production code is unchanged, and
+the two CURRENT gaps below are recorded as findings, not fixed.
+
+### Surface map
+
+| Concern | Code |
+| --- | --- |
+| Attenuation lattice | `assertAttenuatedScope` (`packages/shared/src/delegation.ts:202-264`): parent `canDelegate`, depth `parent.depth + 1` bounded by parent `maxDepth` and `MAX_DELEGATION_DEPTH = 8` (`delegation.ts:22`), child `maxDepth` in `[depth, parent.maxDepth]`, operations and resources subset, hosts and chains optional subset (absent parent = unrestricted, `delegation.ts:192-196`), expiry `<=` parent (unbounded child of a bounded parent rejected), budget `<=` parent (unbounded under bounded rejected). |
+| Chain validation | `assertValidDelegationChain` (`delegation.ts:271-314`): length bound, cycle set, same tenant, same root, depth equals position, `revoked` before `expired`, expiry `<= now` is expired (`delegation.ts:296-305`), parent links and root. `walkDelegationChain` (`delegation.ts:321-344`) is the bounded cycle-safe walk. |
+| Budget | `assertChainBudgetHeadroom` (`delegation.ts:407-422`): `spent + reserved + amount <= limit` on every bounded ancestor. `resolveEffectiveFromChain` (`delegation.ts:365-401`): approval OR, quorum MAX, earliest expiry, minimum headroom. |
+| Create | `createDelegationGrant` (`packages/api/src/services/delegation-chains.ts:270-385`): root path validates `maxDepth`; child path locks the parent chain (`delegation-chains.ts:321`, `lockChain` at `delegation-chains.ts:221-232` over `lockGrants` ascending id `FOR UPDATE`, `delegation-chains.ts:204-218`), revalidates it, runs the route hook, inherits an omitted expiry (`delegation-chains.ts:328`), attenuates, inserts with `grantorId = actor.actorId` (`delegation-chains.ts:347`). |
+| Use | `reserveDelegationBudget` (`delegation-chains.ts:435-505`): lock chain (`:451`), idempotent replay or `conflict` on `(tenant, executionRef)` (`:464-471`) BEFORE chain revalidation, then revalidate, headroom (`:480`), increment every chain counter (`adjustChainBudget`, `:237-262`), store `ancestorGrantIds` and an expiry equal to the earliest chain expiry. `finishReservation` (`:508-601`): lock grants then the reservation row, idempotent on the same outcome, `settled` refused once the reservation expiry passed (`:554`); no chain revalidation. |
+| Revoke | `revokeDelegationGrant` (`delegation-chains.ts:616-724`): unlocked root-tree id read (`:631-640`), lock that set (`:642`), descendant BFS over the locked rows, revoke active ones (`:666`), release every `reserved` reservation on a revoked grant (`:683-713`). |
+| Routes | `principal` (`packages/api/src/routes/delegations.ts:45-73`): API key acts as `actorId "api-key"` (`:61`), owner/admin sessions as their user id, agent tokens as the agent id. Agents cannot mint roots (`:107`); create, reserve, settle and release require the agent to hold the parent or leaf (`:124,158,176,261`); revoke allows the grantor or an active holder of a strict ancestor (`:216-241`). Mounted behind `tenantAuth` (`packages/api/src/app.ts:288-289,373`). |
+| Schema | `packages/db/drizzle/0129_delegation_chains.sql`: depth and root checks (`:35-44`), same-tenant composite parent FK (`:51-54`), unique `(tenant_id, execution_ref)` (`:74-75`), tenant RLS policies and RLS enabled (`:80-91`). |
+| Concurrency | `withTenantAuditedTransactionOnDb` takes the per-tenant audit advisory lock first unless `deferChainLock` (`packages/db/src/audit-chain.ts:553,583`). Production calls the default (lock first). The race test runs both modes (`delegation-chains-race.real-pg.test.ts:54-79`). |
+
+### Model structure
+
+- `serialStep` / `invSerialCurrent`: the production schedule. Every
+  mutation holds the tenant advisory lock for its whole transaction, so each
+  action is atomic.
+- `stepCurrentCode` / `invCurrentCode`: adds the row-locks-only schedule.
+  `revokeBegin` is the unlocked tree read, `revokeCommit` locks and cascades
+  over that snapshot. Other actions may commit in between.
+- `step` / `inv` (PLANNED): reservations name the operation they authorize
+  and it must be in the leaf scope; `revokeCommit` rediscovers the tree
+  under lock.
+- `raceStep` and `useStep` are CURRENT schedules that seed replay coverage
+  (race window and use path); both are simulated against `invCurrentCode`.
+
+Scaling: per-grant `maxDepth` is picked from 0..2, so the system ceiling 8
+never binds with four grants (covered by `delegation.test.ts`). Resources and
+hosts are fixed; operations carry the subset lattice. Approval obligations
+(`resolveEffectiveFromChain`) are not modeled: no use path in the service
+enforces them (O2).
+
+### Invariants
+
+- `noAmplification`: every live child has a live parent, operations subset,
+  budget and expiry `<=` (unbounded only under unbounded), `maxDepth <=`,
+  parent `canDelegate`, same root.
+- `chainBound`: `depth <= maxDepth <= 8`, root iff depth 0 iff self-rooted,
+  depth is parent depth + 1, the chain is acyclic with exactly `depth + 1`
+  links to its root, and every link was minted by a tenant principal or the
+  parent's holder; roots only by a tenant principal.
+- `revocationCascades`: a grant under a revoked ancestor is revoked, and no
+  `reserved` reservation sits on a chain containing a revoked grant.
+- `useRequiresLiveChain`: a successful child creation, reservation or settle
+  committed on a state in which the used grant's whole chain was live (same
+  tenant, unrevoked, unexpired, rooted).
+- `tenantIsolation`: chains and reservations are single-tenant, execution
+  refs are tenant-scoped, every success is in the caller's tenant.
+- `budgetConserved`: per grant, `reserved` and `spent` equal the sum of
+  reserved and settled holds whose chain contains it, and stay within a
+  bounded limit (the sibling overdraw race).
+- `useWithinScope`: a created child's operations and a reservation's
+  operation are inside the exercising grant's scope.
+
+### CURRENT findings
+
+- **P2 D1: a reservation is not bound to an operation.**
+  `reserveDelegationBudget` takes amount, `executionRef` and expiry only
+  (`delegation-chains.ts:435-445`); `resourceScope` is never consulted at
+  use. A holder of a `sign`-only grant reserves budget the caller can spend
+  on any operation; scope is enforced only at child creation. Exemption
+  `d1ReserveScopeUnchecked` exempts exactly an in-budget reservation on a
+  live chain whose intended operation is outside the leaf scope. Load-bearing
+  witness `d1ScopeReachableTest` (fails `inv`, passes `invCurrentCode`, and
+  the PLANNED reserve returns `scope_widened`).
+- **P2 D2: row-locks-only revoke misses a child created in its window.**
+  The tree read at `delegation-chains.ts:631-640` is unlocked and never
+  repeated after `lockGrants` (`:642`). A child committed between the two
+  (its creator locks only its own ancestor chain, `:321`) is outside the
+  locked set: it stays `active` under a revoked ancestor, a hold it took
+  stays `reserved`, and that hold can still be settled because
+  `finishReservation` does not revalidate the chain (`:508-601`). New
+  reservations on it still fail (`ancestor_revoked`), since reserve
+  revalidates. Latent: production takes the tenant advisory lock first
+  (`audit-chain.ts:583`), which serializes the whole revoke. The real-PG
+  race test claims row-locks-only is sufficient but races only reserve vs
+  revoke (`delegation-chains-race.real-pg.test.ts` case d), not create vs
+  revoke. Exemptions are judged on the current state. `d2StaleCascade`:
+  every active grant under a revoked ancestor is an outstanding miss, and
+  every live hold under a revoked chain belongs to such a grant.
+  `d2SettleOrphan`: the settled grant was such an orphan in the pre-state.
+  The ghost `missed` set holds only outstanding misses: any later write that
+  revokes a missed grant retires it, on both the ordinary and split cascade
+  paths. Load-bearing witness `d2StaleCascadeReachableTest`;
+  `d2RepairReachableTest` shows a later cascade repairs the orphan and strict
+  `inv` holds again with an empty ghost set; `d2RepairedHoldRejectTest`,
+  `d2RepairedSettleRejectTest` and `d2SiblingHoldRejectTest` show the
+  exemptions do not cover a repaired grant or a healthy sibling.
+  `invSerialCurrent` holds on `serialStep` and fails on the D2 witness, and
+  `plannedRaceReachableTest` shows the rediscovery fix closes it.
+- **P3 O1: grantor identity is not namespaced.** The tenant API key's
+  grantor is the literal `"api-key"` (`delegations.ts:61`), user grantors
+  are user ids, agent grantors are agent ids, and agent ids accept any
+  `[a-zA-Z0-9_\-.:]{1,128}` (`packages/api/src/services/context.ts:311`).
+  The revoke hook trusts `target.grantorId === who.agentId`
+  (`delegations.ts:226`), so an agent whose id equals `"api-key"` or a
+  minting user's id can revoke grants it did not issue. Revocation only (no
+  amplification), outside the model's actor set. Suggested fix: store a
+  typed grantor (`actorType:actorId`).
+- **O2 (observation): approval obligations are computed, not enforced.**
+  `resolveEffectiveFromChain` unions `approvalRequired` and takes the max
+  quorum, but only `GET /:id` reports it; reserve and settle do not consult
+  it. Follow-up for whichever consumer turns a reservation into an action.
+- **O3 (observation): replay precedes revalidation.** An idempotent reserve
+  replay returns the stored reservation before the chain is revalidated
+  (`delegation-chains.ts:464-471`). After a revoke the stored row reads
+  `released`, so nothing is spendable; modeled as `replayed`.
+
+Every other unrelated violation still fails `invCurrentCode`: forced
+witnesses for widening, expired-parent use, a missing cascade (no `missed`
+ghost), a revoked chain with a live hold, a cross-tenant link, a cycle, an
+overdraw and an unauthorized link all fail `inv`, `invCurrentCode` and,
+where relevant, `invSerialCurrent`.
+
+### Replay and mutants
+
+`src/replay/delegation-chains-adapter.ts` drives the real `/v2/delegations`
+routes (API key and agent-token principals) and `DelegationChainService` on
+in-memory PGLite with real migrations and audited transactions. Time is
+frozen at `BASE + clock` hours. After every step it compares the response
+code with the model's `event.code` and every grant and reservation row
+(status, counters, depth, maxDepth, expiry, budget, operations, parent,
+root, grantee, grantor, tenant) with the model. The full persisted grant and
+reservation row sets of both trace tenants must equal the model's live ids,
+so an extra or missing row fails parity, and each reservation's persisted
+chain (`grantId` plus `ancestorGrantIds`) must contain the leaf exactly once,
+no duplicates, and equal the modeled chain. Corpus: 9 deterministic
+witnesses (forced and PLANNED-only ones excluded by name), 120
+`stepCurrentCode`, 60 `raceStep` and 80 `useStep` traces at seed 0x5157.
+Coverage requires 38 selected outcomes (not every outcome the corpus
+produces) across create, reserve, settle, release, revoke and the race, plus
+derived `reserve_out_of_scope` (D1), `stale_cascade_missed` and
+`orphan_settled` (D2). `orphan_settled` counts only a settle whose grant was
+an outstanding miss in the pre-state and active under a revoked ancestor; a
+healthy grant settled after an unrelated miss does not count (unit tested in
+`delegation-replay.test.ts`).
+
+Row-locks-only boundary: PGLite has one connection, so `revokeBegin` runs
+the production tree query outside a transaction, and `revokeCommit` runs
+the real `revokeDelegationGrant` with only that query's result pinned to the
+begin-time snapshot. Only a projection of exactly `delegationGrants.id`
+from `delegationGrants` is intercepted, and the commit asserts exactly one
+interception. This emulates which ids the read can see under immutable tree
+membership; it is not a database concurrency proof. Locking, the descendant
+walk, the cascade and the release are production code. The interleaving itself is proven on real
+Postgres only by the existing race test, which does not cover D2.
+
+Mutants wrap the singleton service the routes call (hooks and clock), never
+the shared helpers. All five are killed:
+`delegation_child_broadens_scope` (wideningRejectTest, `scope_widened` vs
+`ok`), `delegation_revoke_not_cascaded` (grant 2 `revoked` vs `active`),
+`delegation_expired_parent_accepted` (`ancestor_expired` vs a later check),
+`delegation_extra_grant_row` (grant row set has an unreported row) and
+`delegation_reservation_chain_mismatch` (leaf persisted twice in the chain).
+
+### What a fix must do
+
+- D1: add an operation (and resource) to the reservation request, check it
+  against the leaf scope under the chain lock, store it, and model and replay
+  it by switching the adapter's `planned` reserve on.
+- D2: after `lockGrants`, re-read the root tree under lock and extend the
+  locked set to a fixed point (or lock the root row first in every create
+  and revoke), and add a create-vs-revoke case to the real-PG race test in
+  both lock modes. Optionally revalidate the chain on settle.
