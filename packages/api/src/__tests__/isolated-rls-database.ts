@@ -36,8 +36,7 @@ export interface IsolatedRlsControl {
  * Close the test clients, then always attempt the drop. A failure to close a
  * client must not leak the isolated database or roles: `with (force)`
  * terminates any connection left open. The control connection is always ended,
- * and a close failure is rethrown (aggregated with a drop failure) so it stays
- * visible.
+ * and failures are reported in operation order.
  */
 export async function disposeIsolatedRlsDatabase(
   control: IsolatedRlsControl,
@@ -53,31 +52,29 @@ export async function disposeIsolatedRlsDatabase(
     closeClients?: () => Promise<unknown>;
   },
 ) {
-  let closeFailed = false;
-  let closeError: unknown;
+  const errors: unknown[] = [];
   try {
+    await closeClients?.();
+  } catch (error) {
+    errors.push(error);
+  }
+  if (createdDatabase) {
     try {
-      await closeClients?.();
-    } catch (error) {
-      closeFailed = true;
-      closeError = error;
-    }
-    if (createdDatabase) {
       await control.unsafe(`drop database ${database} with (force)`);
       for (const role of Object.values(roles)) await control.unsafe(`drop role if exists ${role}`);
+    } catch (error) {
+      errors.push(error);
     }
-  } catch (dropError) {
-    if (closeFailed) {
-      throw new AggregateError(
-        [closeError, dropError],
-        "Closing isolated RLS clients and dropping the isolated database both failed",
-      );
-    }
-    throw dropError;
-  } finally {
-    await control.end();
   }
-  if (closeFailed) throw closeError;
+  let message = "Closing isolated RLS clients and dropping the isolated database both failed";
+  try {
+    await control.end();
+  } catch (error) {
+    errors.push(error);
+    message = "Ending the isolated RLS control connection and earlier cleanup failed";
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, message);
 }
 
 /** Replay the deployment chain on a disposable database, never the shared CI schema. */
