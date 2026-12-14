@@ -12,7 +12,12 @@ const { createStewardGlobalWallet, createStewardGlobalWalletConnector } = await 
 
 describe("global wallet helpers", () => {
   test("wraps a wagmi connector as a RainbowKit wallet entry", () => {
-    const connector = () => ({ id: "connector" });
+    const connector = createStewardGlobalWalletConnector({
+      id: "connector",
+      provider: () => {
+        throw new Error("unused");
+      },
+    });
     const wallet = createStewardGlobalWallet({
       id: "global",
       name: "Global Wallet",

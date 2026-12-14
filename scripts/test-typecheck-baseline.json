@@ -248,11 +248,7 @@
       "packages/proxy/src/__tests__/zz-proxy-spend-limit.test.ts": 14
     },
     "packages/proxy-client": {},
-    "packages/react": {
-      "packages/react/src/__tests__/GlobalWallet.test.ts": 1,
-      "packages/react/src/__tests__/StewardLinkedAccounts.test.tsx": 1,
-      "packages/react/src/__tests__/hooks.usePolicies.test.tsx": 1
-    },
+    "packages/react": {},
     "packages/react-native": {},
     "packages/redis": {},
     "packages/sdk": {

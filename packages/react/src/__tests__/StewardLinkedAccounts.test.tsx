@@ -101,15 +101,13 @@ let mountedProps: Record<string, unknown> = {};
 
 function renderAccounts() {
   root?.render(
-    React.createElement(
-      StewardProvider,
-      { client: client as any },
-      React.createElement(
+    <StewardProvider client={client as any} agentId="agent-1">
+      {React.createElement(
         StewardAuthContext.Provider,
         { value: authContext() as any },
         React.createElement(StewardLinkedAccounts, mountedProps),
-      ),
-    ),
+      )}
+    </StewardProvider>,
   );
 }
 
