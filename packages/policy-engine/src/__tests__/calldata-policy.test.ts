@@ -102,8 +102,8 @@ describe("Institutional ERC-20 and calldata policy guards", () => {
         },
         recentTxCount1h: 0,
         recentTxCount24h: 0,
-        spentLast24h: 0n,
-        spentLast7d: 0n,
+        spentToday: 0n,
+        spentThisWeek: 0n,
       });
 
     // Blind MAX_UINT256 approve blocked

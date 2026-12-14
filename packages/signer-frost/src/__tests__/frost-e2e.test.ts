@@ -53,8 +53,8 @@ function digest(fill: number): Uint8Array {
 describe("FROST-secp256k1 2-of-3 threshold signing (E2E, real sidecars)", () => {
   test("backend advertises canReturnRawKey: false and no raw-key path", () => {
     expect(backend.capabilities.canReturnRawKey).toBe(false);
-    expect((backend as Record<string, unknown>).exportPrivateKey).toBeUndefined();
-    expect((backend as Record<string, unknown>).decrypt).toBeUndefined();
+    expect((backend as unknown as Record<string, unknown>).exportPrivateKey).toBeUndefined();
+    expect((backend as unknown as Record<string, unknown>).decrypt).toBeUndefined();
   });
 
   test("keygen produced a 33-byte compressed group public key", () => {

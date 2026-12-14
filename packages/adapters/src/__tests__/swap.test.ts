@@ -114,8 +114,8 @@ describe("MockSwapAdapter.buildSwap", () => {
       sourceTokenAddress: USDC.address,
     });
     // No signature-bearing fields.
-    expect((intent as Record<string, unknown>).signature).toBeUndefined();
-    expect((intent as Record<string, unknown>).rawTransaction).toBeUndefined();
+    expect((intent as unknown as Record<string, unknown>).signature).toBeUndefined();
+    expect((intent as unknown as Record<string, unknown>).rawTransaction).toBeUndefined();
   });
 
   test("rejects an expired quote", async () => {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Internal
+- Type-check test files in CI through a test-only `tsconfig.test.json`. No runtime or published API change.
+
 ### Added
 - Delegation grant responses now carry `grantorType` (`agent`, `api-key`, `user`, or `system`) next to `grantorId` in generated API types. An agent may revoke a grant directly as its issuer only when `grantorType` is `agent`; an agent whose id merely equals `api-key` or a user id no longer inherits revoke rights over that principal's grants.
 - Caller-chosen agent ids on `POST /agents/protected`, `POST /platform/tenants/:id/agents` and its batch route now return `400` with code `AGENT_ID_RESERVED` for the reserved principal names `api-key`, `system`, `platform` and `user` (any case) and for uuid-shaped ids, which are reserved for user ids. Server-generated ids are unaffected.

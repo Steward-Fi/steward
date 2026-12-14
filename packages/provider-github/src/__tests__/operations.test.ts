@@ -11,6 +11,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   CanonError,
+  type CanonErrorCode,
   canonicalActionBytes,
   computeActionDigest,
   computeRequestHash,
@@ -19,7 +20,7 @@ import {
 } from "@stwd/shared";
 import { buildGithubAction, isGithubOperationKey } from "../operations.js";
 
-function expectCanon(fn: () => unknown, code: string) {
+function expectCanon(fn: () => unknown, code: CanonErrorCode) {
   try {
     fn();
     throw new Error(`expected CanonError ${code} but none thrown`);

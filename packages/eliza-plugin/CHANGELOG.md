@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Internal
+- Type-check test files in CI through a test-only `tsconfig.test.json`. No runtime or published API change.
+
 ### Security
 - Enforce Solana mint allowlist and capability quota policy validation across plugin policy handling.
 

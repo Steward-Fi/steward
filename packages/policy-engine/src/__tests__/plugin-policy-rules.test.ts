@@ -130,7 +130,7 @@ describe("evaluatePolicy — plugin rule fallthrough (uses the process-wide regi
     const pass = await evaluatePolicy(makeRule("test-custom-rule", { minValue: 3 }), makeContext());
     expect(sawRule).toBe(true);
     expect(pass.passed).toBe(true);
-    expect(pass.type).toBe("test-custom-rule");
+    expect(pass.type as string).toBe("test-custom-rule");
     expect(pass.reason).toBe("within bound");
 
     const fail = await evaluatePolicy(makeRule("test-custom-rule", { minValue: 9 }), makeContext());
@@ -254,7 +254,7 @@ describe("evaluatePolicy — plugin rule fallthrough (uses the process-wide regi
     });
     const result = await evaluatePolicy(makeRule("liar-rule", {}, "the-real-id"), makeContext());
     expect(result.policyId).toBe("the-real-id");
-    expect(result.type).toBe("liar-rule");
+    expect(result.type as string).toBe("liar-rule");
     expect(result.passed).toBe(true);
   });
 

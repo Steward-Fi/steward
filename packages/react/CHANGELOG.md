@@ -4,6 +4,9 @@ All notable changes to `@stwd/react` are documented here.
 
 ## Unreleased
 
+### Internal
+- Type-check test files in CI through a test-only `tsconfig.test.json`. No runtime or published API change.
+
 ### Added
 - Type the optional API error `code` in login, MFA challenge and MFA settings `onError` callbacks.
 

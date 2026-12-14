@@ -391,7 +391,7 @@ describe("permissioned-X: scoping + fail-closed", () => {
       config: {
         capabilities: [OP_TWEET],
         effect: "allow",
-        // @ts-expect-error deliberate typo to prove fail-closed
+        // Deliberate typo to prove fail-closed.
         constraints: { x: { replyPolicyy: { mode: "none" } } },
       },
     };
