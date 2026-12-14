@@ -43,9 +43,11 @@ module delegation_chains_attenuation {
     live: bool, tenant: str, grant: int, chain: Set[int], amount: int,
     status: str, expiry: int
   }
+  // The request as issued (the replay adapter is driven from this record).
   type Event = {
     kind: str, code: str, grant: int, ref: int, tenant: str, actor: str,
-    op: str, ops: Set[str]
+    op: str, ops: Set[str], grantee: str, budget: int, expiry: int,
+    maxDepth: int, canDelegate: bool, amount: int
   }
   type Snap = { grants: int -> Grant, resvs: int -> Resv, clock: int }
 
@@ -63,7 +65,8 @@ module delegation_chains_attenuation {
   pure val emptyGrants: int -> Grant = IDS.mapBy(_ => noGrant)
   pure val emptyResvs: int -> Resv = REFS.mapBy(_ => noResv)
   pure def ev(kind: str, code: str): Event = {
-    kind: kind, code: code, grant: 0, ref: 0, tenant: "", actor: "", op: "", ops: Set()
+    kind: kind, code: code, grant: 0, ref: 0, tenant: "", actor: "", op: "", ops: Set(),
+    grantee: "", budget: NONE, expiry: NONE, maxDepth: 0, canDelegate: false, amount: 0
   }
 
   var grants: int -> Grant
@@ -149,6 +152,8 @@ module delegation_chains_attenuation {
     nextId <= 4,
     val code = rootCode(actor, expiry, maxDepth, canDelegate, clock)
     val e = ev("createRoot", code).with("grant", nextId).with("tenant", t).with("actor", actor).with("ops", ops)
+      .with("grantee", grantee).with("budget", budget).with("expiry", expiry).with("maxDepth", maxDepth)
+      .with("canDelegate", canDelegate)
     if (code != "ok") reject(e)
     else record(e, grants.set(nextId, noGrant.with("live", true).with("tenant", t)
       .with("root", nextId).with("maxDepth", maxDepth).with("canDelegate", canDelegate)
@@ -182,7 +187,8 @@ module delegation_chains_attenuation {
     val p = grants.get(parent)
     val code = childCode(grants, actor, t, parent, ops, budget, expiry, maxDepth, canDelegate, clock)
     val e = ev("createChild", code).with("grant", nextId).with("ref", parent).with("tenant", t)
-      .with("actor", actor).with("ops", ops)
+      .with("actor", actor).with("ops", ops).with("grantee", grantee).with("budget", budget)
+      .with("expiry", expiry).with("maxDepth", maxDepth).with("canDelegate", canDelegate)
     if (code != "ok") reject(e)
     else record(e, grants.set(nextId, noGrant.with("live", true).with("tenant", t)
       .with("parent", parent).with("root", p.root).with("depth", p.depth + 1)
@@ -215,7 +221,7 @@ module delegation_chains_attenuation {
     val code = reserveCode(grants, resvs, actor, t, g, ref, amount, op, clock, planned)
     val chain = chainOf(grants, g)
     val e = ev("reserve", code).with("grant", g).with("ref", ref).with("tenant", t)
-      .with("actor", actor).with("op", op)
+      .with("actor", actor).with("op", op).with("amount", amount)
     if (code != "ok") reject(e)
     else record(e, adjust(grants, chain, amount, 0), resvs.set(ref, {
       live: true, tenant: t, grant: g, chain: chain, amount: amount, status: "reserved",
@@ -351,6 +357,47 @@ module delegation_chains_attenuation {
     nondet t = TENANTS.oneOf()
     nondet g = IDS.oneOf()
     any { stepCore(false), revokeBegin(t, g), revokeCommit(false) }
+  }
+  // Race-focused CURRENT schedule for replay coverage: a delegable root and
+  // child, a revoke of the root that begins before the next commit, then
+  // random actions in the window and later the stale commit.
+  action raceStep = {
+    nondet grantee = AGENTS.oneOf()
+    nondet canDelegate = Set(true, false).oneOf()
+    if (nextId == 1) createRoot("admin", "t1", grantee, Set("sign", "transfer"), 3, 4, 2, true)
+    else if (nextId == 2) createChild("admin", "t1", 1, grantee, Set("sign"), 2, OMIT, OMIT, canDelegate)
+    else if (nextId == 3 and pending == 0 and not(grants.get(1).revoked)) revokeBegin("t1", 1)
+    else if (nextId == 3 and pending > 0) {
+      // In the window: the child's holder sub-delegates, or the revoke commits.
+      nondet budget = Set(NONE, 1).oneOf()
+      any {
+        createChild(grants.get(2).grantee, "t1", 2, grantee, Set("sign"), budget, OMIT, OMIT, false),
+        revokeCommit(false),
+      }
+    }
+    else any { stepCore(false), revokeCommit(false) }
+  }
+  // Use-focused CURRENT schedule for replay coverage: the same root and
+  // child, then reservations, settles, releases, revokes and time by the
+  // grant holders in their own tenant.
+  action useStep = {
+    nondet g = Set(1, 2, 3).oneOf()
+    nondet ref = Set(1, 2).oneOf()
+    nondet amount = Set(1, 2).oneOf()
+    nondet op = OPS.oneOf()
+    nondet outcome = Set("settled", "released").oneOf()
+    nondet asAdmin = Set(true, false).oneOf()
+    val actor = if (asAdmin or not(grants.get(g).live)) "admin" else grants.get(g).grantee
+    val rActor = if (asAdmin or not(resvs.get(ref).live)) "admin" else grants.get(resvs.get(ref).grant).grantee
+    if (nextId == 1) createRoot("admin", "t1", "a1", Set("sign", "transfer"), 3, 4, 2, true)
+    else if (nextId == 2) createChild("a1", "t1", 1, "a2", Set("sign"), 2, OMIT, OMIT, true)
+    else if (nextId == 3) createChild("a2", "t1", 2, "a1", Set("sign"), 1, 2, OMIT, false)
+    else any {
+      reserve(actor, "t1", g, ref, amount, op, false),
+      finish(rActor, "t1", ref, outcome),
+      revoke(actor, "t1", g),
+      tick,
+    }
   }
   action step = {
     nondet t = TENANTS.oneOf()
