@@ -4,6 +4,7 @@
 
 ### Added
 - Delegation grant responses now carry `grantorType` (`agent`, `api-key`, `user`, or `system`) next to `grantorId` in generated API types. An agent may revoke a grant directly as its issuer only when `grantorType` is `agent`; an agent whose id merely equals `api-key` or a user id no longer inherits revoke rights over that principal's grants.
+- Caller-chosen agent ids on `POST /agents/protected`, `POST /platform/tenants/:id/agents` and its batch route now return `400` with code `AGENT_ID_RESERVED` for the reserved principal names `api-key`, `system`, `platform` and `user` (any case) and for uuid-shaped ids, which are reserved for user ids. Server-generated ids are unaffected.
 - Document the two `409` refusals on the vault transaction lifecycle route in generated API types: `Confirmed transactions cannot be relabeled as failed` and `txHash does not match transaction`. Failure-class lifecycle events (`transaction.failed`, `transaction.provider_error`, `transaction.execution_reverted`) are now refused on an already confirmed transaction or with a conflicting `txHash`.
 - Expose `StewardApiError.code` from `verifyUserPhoneAccountLinkOtp` when phone link verification attempts are exhausted.
 - Expose `StewardApiError.code` for OTP and MFA verification errors and document challenge versus temporary attempt exhaustion in generated API types.

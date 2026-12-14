@@ -217,6 +217,30 @@ describe("Protected Signer API lifecycle", () => {
     expect(invalidJson.code).toBe("PROTECTED_CONFIG_INVALID");
   });
 
+  it("rejects reserved principal names and uuid-shaped ids on POST /agents/protected", async () => {
+    for (const id of ["api-key", "API-KEY", "system", "Platform", "user", crypto.randomUUID()]) {
+      const res = await app.request("/agents/protected", {
+        method: "POST",
+        headers: authedHeaders(officer1Token),
+        body: JSON.stringify({
+          id,
+          name: "Reserved Protected",
+          pinnedAdminByChain: { "8453": PINNED_ADMIN_BASE },
+          officerUserIds: [OFFICER_1_ID, OFFICER_2_ID],
+          requiredApprovals: 2,
+        }),
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { ok: boolean; code?: string };
+      expect(body).toMatchObject({ ok: false, code: "AGENT_ID_RESERVED" });
+      const persisted = await getDb()
+        .select({ id: agents.id })
+        .from(agents)
+        .where(eq(agents.id, id));
+      expect(persisted).toEqual([]);
+    }
+  });
+
   it("rolls back agent, keys, posture and policies when the completion audit fails (#966)", async () => {
     const db = getDb();
     const suffix = crypto.randomUUID();
