@@ -13,6 +13,14 @@ export type TradeRecoveryEnvelope = {
 export const EFFECT_LEASE_MS = 30_000;
 const RELEASED_CLAIM_TIME = new Date(0);
 
+// Use the same database clock as the prepared row, even across app instances.
+function leaseExpired() {
+  return lt(
+    tradeOrderRecoveries.claimedAt,
+    sql`now() - make_interval(secs => ${EFFECT_LEASE_MS / 1000})`,
+  );
+}
+
 export function tradeRecoveryHash(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -99,15 +107,14 @@ export async function checkpointTradeSubmissionStart(
   input: { id: string; claimToken: string; venueIdentity: string },
 ): Promise<boolean> {
   // T4 starts the venue lease, independent of time spent in prepared.
-  const now = new Date();
   const rows = await db
     .update(tradeOrderRecoveries)
     .set({
       state: "submitting",
-      claimedAt: now,
+      claimedAt: sql`now()`,
       venueIdentity: input.venueIdentity,
-      submitStartedAt: now,
-      updatedAt: now,
+      submitStartedAt: sql`now()`,
+      updatedAt: new Date(),
     })
     .where(
       and(
@@ -184,8 +191,6 @@ export async function checkpointReconciledTradeResult(
   },
 ): Promise<{ claimToken: string; row: TradeOrderRecoveryRow } | null> {
   const claimToken = randomUUID();
-  const now = new Date();
-  const staleBefore = new Date(now.getTime() - EFFECT_LEASE_MS);
   const updated = await tx
     .update(tradeOrderRecoveries)
     .set({
@@ -193,14 +198,14 @@ export async function checkpointReconciledTradeResult(
       venueResult: input.venueResult,
       responseEnvelope: input.envelope as Record<string, unknown>,
       claimToken,
-      claimedAt: now,
-      updatedAt: now,
+      claimedAt: sql`now()`,
+      updatedAt: new Date(),
     })
     .where(
       and(
         eq(tradeOrderRecoveries.id, input.id),
         sql`${tradeOrderRecoveries.state} IN ('submitting','ambiguous')`,
-        lt(tradeOrderRecoveries.claimedAt, staleBefore),
+        leaseExpired(),
       ),
     )
     .returning();
@@ -238,18 +243,15 @@ async function claimRecoveryEffects(
   currentToken?: string,
 ): Promise<string | null> {
   const claimToken = currentToken ?? randomUUID();
-  const staleBefore = new Date(Date.now() - EFFECT_LEASE_MS);
   const rows = await db
     .update(tradeOrderRecoveries)
-    .set({ claimToken, claimedAt: new Date(), updatedAt: new Date() })
+    .set({ claimToken, claimedAt: sql`now()`, updatedAt: new Date() })
     .where(
       and(
         eq(tradeOrderRecoveries.id, id),
         sql`${tradeOrderRecoveries.auditDeliveredAt} IS NULL`,
         sql`${tradeOrderRecoveries.state} IN ('submitted','completed')`,
-        currentToken
-          ? eq(tradeOrderRecoveries.claimToken, currentToken)
-          : lt(tradeOrderRecoveries.claimedAt, staleBefore),
+        currentToken ? eq(tradeOrderRecoveries.claimToken, currentToken) : leaseExpired(),
       ),
     )
     .returning({ id: tradeOrderRecoveries.id });

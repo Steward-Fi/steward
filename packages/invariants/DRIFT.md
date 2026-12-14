@@ -1521,3 +1521,11 @@ ordering and challenge deletion are unchanged. Neither
 `auth_factor_recovery` nor `auth_session_tenant_switch` models HTTP error
 bodies or attempt limits, so both transition relations are unaffected. Both
 pins move to `6b49abf9`, the base this diff was reviewed against.
+
+## Trade recovery lease clock at 62553e3b (#765 D7)
+
+`trade-recovery.ts` uses database time for T4, T13 and audit effect leases,
+including both expiry predicates. `trading_session_policy` distinguishes live
+from expired leases but does not model clock sources; `trading_settlement_planned`
+abstracts away leases entirely. No transition changes. Replay ages rows against
+the database clock; the real PostgreSQL route test covers application skew.

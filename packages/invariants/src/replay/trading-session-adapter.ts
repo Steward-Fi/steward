@@ -39,7 +39,7 @@ import {
   type TradeSessionRedisLike,
 } from "@stwd/trade-sessions";
 import { submitOrder } from "@stwd/venue-hyperliquid";
-import { and } from "drizzle-orm";
+import { and, sql } from "drizzle-orm";
 import {
   DurableIdempotencyStore,
   type IdempotencyRecord,
@@ -554,7 +554,7 @@ class TradingSessionSut {
     if (aged && prior === "submitting") {
       await db
         .update(tradeOrderRecoveries)
-        .set({ claimedAt: new Date(Date.now() - 2 * EFFECT_LEASE_MS) })
+        .set({ claimedAt: sql`now() - make_interval(secs => ${(2 * EFFECT_LEASE_MS) / 1000})` })
         .where(eq(tradeOrderRecoveries.id, handle.id));
     }
     const before = (await this.row()).status;
@@ -568,7 +568,7 @@ class TradingSessionSut {
       ? (
           await db
             .update(tradeOrderRecoveries)
-            .set({ claimToken: crypto.randomUUID(), claimedAt: new Date() })
+            .set({ claimToken: crypto.randomUUID(), claimedAt: sql`now()` })
             .where(eq(tradeOrderRecoveries.id, handle.id))
             .returning()
         )[0]
