@@ -24,6 +24,11 @@ const G = {
   conflicting: "00000000-0000-4000-8000-0000000000b4",
   mismatchedActor: "00000000-0000-4000-8000-0000000000b5",
   foreignAudit: "00000000-0000-4000-8000-0000000000b6",
+  mixedOtherActor: "00000000-0000-4000-8000-0000000000e1",
+  mixedNullActor: "00000000-0000-4000-8000-0000000000e2",
+  mixedUnknownType: "00000000-0000-4000-8000-0000000000e3",
+  mixedApiKeyAgent: "00000000-0000-4000-8000-0000000000e4",
+  duplicateAgreeing: "00000000-0000-4000-8000-0000000000e5",
 } as const;
 const USER = "00000000-0000-4000-8000-00000000c001";
 
@@ -41,7 +46,12 @@ async function grant(id: string, grantorId: string, parent: string | null = null
   );
 }
 
-async function auditCreate(tenant: string, grantId: string, actorType: string, actorId: string) {
+async function auditCreate(
+  tenant: string,
+  grantId: string,
+  actorType: string,
+  actorId: string | null,
+) {
   seq += 1;
   await client.query(
     `INSERT INTO audit_events
@@ -86,6 +96,26 @@ describe("delegation grantor type migration (0132)", () => {
     await grant(G.foreignAudit, "agent-root", G.apiKeyAudited);
     await auditCreate("tf", G.foreignAudit, "agent", "agent-root");
 
+    // Mixed groups: one event matches the grantor exactly, another in the
+    // same group does not. The group as a whole is not evidence, so none of
+    // these may be typed 'agent'.
+    await grant(G.mixedOtherActor, "agent-root", G.apiKeyAudited);
+    await auditCreate("tg", G.mixedOtherActor, "agent", "agent-root");
+    await auditCreate("tg", G.mixedOtherActor, "agent", "agent-other");
+    await grant(G.mixedNullActor, "agent-root", G.apiKeyAudited);
+    await auditCreate("tg", G.mixedNullActor, "agent", "agent-root");
+    await auditCreate("tg", G.mixedNullActor, "agent", null);
+    await grant(G.mixedUnknownType, "agent-root", G.apiKeyAudited);
+    await auditCreate("tg", G.mixedUnknownType, "agent", "agent-root");
+    await auditCreate("tg", G.mixedUnknownType, "platform", "agent-root");
+    await grant(G.mixedApiKeyAgent, "api-key", G.apiKeyAudited);
+    await auditCreate("tg", G.mixedApiKeyAgent, "agent", "api-key");
+    await auditCreate("tg", G.mixedApiKeyAgent, "agent", "agent-other");
+    // Duplicate but unanimous evidence is still evidence.
+    await grant(G.duplicateAgreeing, "agent-root", G.apiKeyAudited);
+    await auditCreate("tg", G.duplicateAgreeing, "agent", "agent-root");
+    await auditCreate("tg", G.duplicateAgreeing, "agent", "agent-root");
+
     for (const statement of statements) await client.exec(statement);
   });
 
@@ -108,6 +138,11 @@ describe("delegation grantor type migration (0132)", () => {
       [G.conflicting]: "user",
       [G.mismatchedActor]: "user",
       [G.foreignAudit]: "user",
+      [G.mixedOtherActor]: "user",
+      [G.mixedNullActor]: "user",
+      [G.mixedUnknownType]: "user",
+      [G.mixedApiKeyAgent]: "api-key",
+      [G.duplicateAgreeing]: "agent",
     });
   });
 
@@ -137,9 +172,9 @@ describe("delegation grantor type migration (0132)", () => {
       `SELECT grantor_type, count(*)::int AS n FROM delegation_grants GROUP BY 1 ORDER BY 1`,
     );
     expect(counts.rows).toEqual([
-      { grantor_type: "agent", n: 2 },
-      { grantor_type: "api-key", n: 2 },
-      { grantor_type: "user", n: 5 },
+      { grantor_type: "agent", n: 3 },
+      { grantor_type: "api-key", n: 3 },
+      { grantor_type: "user", n: 8 },
     ]);
   });
 });

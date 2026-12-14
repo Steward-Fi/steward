@@ -256,7 +256,9 @@ module delegation_chains_attenuation {
   // `minter == actor` is the route's direct-issuer shortcut. Since migration
   // 0132 it compares the typed pair (grantorType "agent", grantorId); "admin"
   // (the API key) is never an agent id, so the untyped string and the typed
-  // pair agree on this actor set (DRIFT.md O1, fixed).
+  // pair agree on this actor set (DRIFT.md O1, fixed). The 0132 backfill only
+  // types legacy rows and never yields "agent" without unanimous audit
+  // evidence, so it adds no revoke path the model lacks.
   pure def revokeAuth(gs: int -> Grant, actor: str, target: int): bool =
     actor == "admin" or gs.get(target).minter == actor or
       chainOf(gs, target).exclude(Set(target)).exists(a =>

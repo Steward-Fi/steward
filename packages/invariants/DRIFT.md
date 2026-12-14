@@ -1663,7 +1663,9 @@ enforces them (O2).
   `delegation.grant.create` audit group only when every event agrees on a
   known type and the grantor id; otherwise never `agent` (`api-key` stays
   `api-key`, anything else `user`), which leaves only the ancestor walk and
-  tenant principals able to revoke them. Defense in depth: caller-chosen
+  tenant principals able to revoke them. The backfill is one set-wise pass
+  (create events aggregated once per tenant and resource, one hash-joined
+  UPDATE) and judges each audit group as a whole before filtering. Defense in depth: caller-chosen
   agent ids (`/agents/protected`, platform single and batch create, account
   `wallets_configuration`, `scripts/provision-agent.ts`) reject `api-key`,
   `system`, `platform`, `user` (any case) and uuid-shaped ids with
