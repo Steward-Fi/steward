@@ -715,8 +715,31 @@ async function getTotpVerifyFailedAttempts(scope: string): Promise<number> {
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
 }
 
-async function recordTotpVerifyFailure(scope: string): Promise<number> {
-  return getMfaBackend().increment(totpVerifyAttemptKey(scope), TOTP_VERIFY_FAILED_ATTEMPT_TTL_MS);
+/**
+ * Reserves one TOTP or recovery-code verification attempt for `scope` before
+ * the code is checked, so the attempt budget is a hard cap under concurrency.
+ *
+ * `increment` is atomic on every backend, so each request receives a distinct
+ * attempt number and at most `TOTP_VERIFY_MAX_FAILED_ATTEMPTS` requests per
+ * window ever reach verification. A request whose attempt exceeds the budget
+ * is `exhausted` and must be refused without verifying its code. A failed
+ * verification is already counted by its reservation and is never recorded
+ * again; a successful one clears the scope.
+ *
+ * Callers first run the non-mutating `get` pre-check, so sequential requests
+ * after exhaustion neither grow the counter nor extend its TTL. Only requests
+ * that race past the pre-check can push the counter above the budget.
+ *
+ * Fail closed: if verification throws after a reservation, the reservation is
+ * kept and the error propagates unchanged. An infrastructure failure can cost
+ * the caller an attempt but can never grant an extra one.
+ */
+async function reserveTotpAttempt(scope: string): Promise<{ attempt: number; exhausted: boolean }> {
+  const attempt = await getMfaBackend().increment(
+    totpVerifyAttemptKey(scope),
+    TOTP_VERIFY_FAILED_ATTEMPT_TTL_MS,
+  );
+  return { attempt, exhausted: attempt > TOTP_VERIFY_MAX_FAILED_ATTEMPTS };
 }
 
 async function clearTotpVerifyFailures(scope: string): Promise<void> {
@@ -7759,17 +7782,20 @@ auth.post("/mfa/totp/complete", async (c) => {
     await getMfaBackend().delete(challengeKey);
     return mfaChallengeExhausted(c);
   };
-  const rejectCode = async () => {
-    const failures = await recordTotpVerifyFailure(attemptScope);
-    if (failures >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) return exhaustChallenge();
-    return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
-  };
   if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
     return exhaustChallenge();
   }
   if (!(await isActiveTenantMember(challenge.userId, challenge.tenantId))) {
     return c.json<ApiResponse>({ ok: false, error: "User is not a member of this tenant" }, 403);
   }
+  // Reserve the attempt before verifying either code type. The reservation
+  // already counts a failure, so a wrong code only decides the response.
+  const reservation = await reserveTotpAttempt(attemptScope);
+  if (reservation.exhausted) return exhaustChallenge();
+  const rejectCode = async () => {
+    if (reservation.attempt >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) return exhaustChallenge();
+    return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
+  };
 
   let method: "totp" | "recovery_code" = "totp";
   if (hasRecoveryCode) {
@@ -7865,7 +7891,10 @@ auth.post("/mfa/totp/step-up", async (c) => {
   }
 
   const attemptScope = `step-up:${session.payload.userId}`;
-  if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
+  if (
+    (await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS ||
+    (await reserveTotpAttempt(attemptScope)).exhausted
+  ) {
     return mfaExhausted(
       c,
       "mfa_code_attempts_exhausted",
@@ -7881,14 +7910,12 @@ auth.post("/mfa/totp/step-up", async (c) => {
       body?.recoveryCode ?? "",
     );
     if (!verified.valid) {
-      await recordTotpVerifyFailure(attemptScope);
       return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
     }
     method = "recovery_code";
   } else {
     const verified = await verifyStoredTotp(session.payload.userId, body?.code ?? "");
     if (!verified.valid || !verified.stored || typeof verified.acceptedStep !== "number") {
-      await recordTotpVerifyFailure(attemptScope);
       return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
     }
     await writeMfaJson(mfaKey("totp:enabled", session.payload.userId), {
@@ -7931,7 +7958,10 @@ auth.post("/mfa/recovery-codes/regenerate", async (c) => {
   }
 
   const attemptScope = `manage:${session.payload.userId}:recovery-regenerate`;
-  if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
+  if (
+    (await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS ||
+    (await reserveTotpAttempt(attemptScope)).exhausted
+  ) {
     return mfaExhausted(
       c,
       "mfa_code_attempts_exhausted",
@@ -7940,7 +7970,6 @@ auth.post("/mfa/recovery-codes/regenerate", async (c) => {
   }
   const verified = await verifyStoredTotp(session.payload.userId, body.code);
   if (!verified.valid || !verified.stored || typeof verified.acceptedStep !== "number") {
-    await recordTotpVerifyFailure(attemptScope);
     return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
   }
   await clearTotpVerifyFailures(attemptScope);
@@ -8649,7 +8678,10 @@ auth.post("/mfa/totp/unenroll", async (c) => {
   }
 
   const attemptScope = `manage:${session.payload.userId}:totp-unenroll`;
-  if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
+  if (
+    (await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS ||
+    (await reserveTotpAttempt(attemptScope)).exhausted
+  ) {
     return mfaExhausted(
       c,
       "mfa_code_attempts_exhausted",
@@ -8658,7 +8690,6 @@ auth.post("/mfa/totp/unenroll", async (c) => {
   }
   const verified = await verifyStoredTotp(session.payload.userId, body.code);
   if (!verified.valid) {
-    await recordTotpVerifyFailure(attemptScope);
     return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
   }
   await clearTotpVerifyFailures(attemptScope);

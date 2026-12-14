@@ -1767,4 +1767,22 @@ login, step-up, unenrollment and recovery-code regeneration now count
 concurrent failures atomically, preserving the sliding ten-minute TTL. Neither
 model represents failed-attempt counters or response codes. Successful factor
 proofs, session issuance and tenant binding are unchanged. The counter records
-failures, not reservations for in-flight requests.
+failures, not reservations for in-flight requests. (Superseded by the
+reservation section below: the counter now records reservations.)
+
+## TOTP reserve-before-verify at 51d3c45c
+
+Rechecked `auth_factor_recovery` and `auth_session_tenant_switch` against
+baseline `51d3c45c` (#1018, from `e963b2b0`); the reservation change itself
+lands on top of that baseline. TOTP login, step-up, unenrollment and
+recovery-code regeneration now atomically reserve an attempt before verifying a
+TOTP or recovery code, so at most five codes per scope are ever verified within
+one counter lifetime, which ends on a successful verification or on expiry of
+the sliding ten-minute TTL, including under concurrency. A reservation past the
+budget is refused with the path's existing exhaustion response and its code is
+not verified. A failed verification is counted by its reservation alone; a
+successful one clears the counter. A verification error after a reservation
+fails closed and keeps the reservation. For normal verification outcomes,
+sequential responses are unchanged. Neither model represents attempt counters,
+reservations or response codes. Successful factor proofs, session issuance and
+tenant binding are unchanged.
