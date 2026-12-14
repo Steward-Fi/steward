@@ -17,6 +17,7 @@
  *   `DelegationChainService` (in-memory PGLite)
  * - `oidc_pkce_auth_code.qnt` -> `/auth/oidc/authorize` and `/auth/oidc/token`
  *   routes (in-memory PGLite, memory challenge store)
+ * - `safe_multisig_orchestrator.qnt` -> `/safe` routes (in-memory PGLite, injected RPC)
  *
  * State and verdict parity is asserted after EVERY transition.
  *
@@ -56,6 +57,7 @@ import {
 } from "./onchain-protected-signer-adapter";
 import { POLICY_MUTANTS, type PolicyMutant, replayPolicyApproval } from "./policy-approval-adapter";
 import { replayProgress, sanitizeErrorMessage } from "./replay-diagnostics";
+import { replaySafe, SAFE_MUTANTS, type SafeMutant } from "./safe-multisig-adapter";
 import {
   replaySpendRecovery,
   SPEND_RECOVERY_MUTANTS,
@@ -75,7 +77,8 @@ export type ReplayMutant =
   | SignerMutant
   | SpendRecoveryMutant
   | DelegationMutant
-  | OidcMutant;
+  | OidcMutant
+  | SafeMutant;
 
 export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...POLICY_MUTANTS,
@@ -86,6 +89,7 @@ export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...SPEND_RECOVERY_MUTANTS,
   ...DELEGATION_MUTANTS,
   ...OIDC_MUTANTS,
+  ...SAFE_MUTANTS,
 ];
 
 export interface ReplaySummary {
@@ -97,7 +101,8 @@ export interface ReplaySummary {
     | "onchain_protected_signer"
     | "spend_recovery"
     | "delegation_chains_attenuation"
-    | "oidc_pkce_auth_code";
+    | "oidc_pkce_auth_code"
+    | "safe_multisig_orchestrator";
   readonly seed: string;
   readonly traces: number;
   readonly stepsReplayed: number;
@@ -301,6 +306,66 @@ const REQUIRED_OIDC_OUTCOMES = [
   "boundary:invalid_grant_at_120000ms",
 ];
 
+const REQUIRED_SAFE_OUTCOMES = [
+  "account:forbidden",
+  "account:found",
+  "account:noAccount",
+  "cancel:cancelled",
+  "cancel:closed",
+  "cancel:forbidden",
+  "cancel:mfa",
+  "cancel:noProposal",
+  "payload:afterAdvance",
+  "payload:mfa",
+  "payload:noProposal",
+  "payload:nonce_consumed",
+  "payload:notNext",
+  "payload:notReady",
+  "payload:owners_drift",
+  "payload:payload",
+  "payload:repeat",
+  "payload:rpc_unavailable",
+  "payload:threshold_drift",
+  "proposal:forbidden",
+  "proposal:found",
+  "proposal:noProposal",
+  "propose:created",
+  "propose:delegateDenied",
+  "propose:identical",
+  "propose:mfa",
+  "propose:noAccount",
+  "propose:nonce_consumed",
+  "propose:owners_drift",
+  "propose:rpc_unavailable",
+  "propose:threshold_drift",
+  "refresh:changed",
+  "refresh:mfa",
+  "refresh:noAccount",
+  "refresh:rpc_unavailable",
+  "refresh:unchanged",
+  "register:forbidden",
+  "register:mfa",
+  "register:registered",
+  "register:registeredAlready",
+  "register:roleConflict",
+  "register:rpc_unavailable",
+  "sign:badSignature",
+  "sign:closed",
+  "sign:custody",
+  "sign:demotion",
+  "sign:duplicate",
+  "sign:mfa",
+  "sign:noProposal",
+  "sign:nonOwner",
+  "sign:nonce_consumed",
+  "sign:owners_drift",
+  "sign:pending",
+  "sign:ready",
+  "sign:rpc_unavailable",
+  "sign:signer_independence",
+  "sign:threshold_drift",
+];
+
 interface TraceCorpus {
   readonly auth: readonly ItfTrace[];
   readonly signer: readonly ItfTrace[];
@@ -310,6 +375,7 @@ interface TraceCorpus {
   readonly spendRecovery: readonly ItfTrace[];
   readonly delegation: readonly ItfTrace[];
   readonly oidc: readonly ItfTrace[];
+  readonly safe: readonly ItfTrace[];
 }
 
 /**
@@ -496,6 +562,15 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         maxSteps: 12,
         step: "raceStep",
         invariant: "invCurrentCode",
+      }),
+    ],
+    safe: [
+      ...generateTestWitnessTraces("safe_multisig_orchestrator.qnt"),
+      ...generateMbtTraces({
+        spec: "safe_multisig_orchestrator.qnt",
+        seed,
+        traces: 32,
+        maxSteps: 16,
       }),
     ],
     oidc: [
@@ -704,6 +779,19 @@ export async function replayCorpus(
       protocol: "oidc_pkce_auth_code",
       seed,
       traces: corpus.oidc.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
+  if (mutant === "none" || (SAFE_MUTANTS as readonly string[]).includes(mutant)) {
+    const res = await replaySafe(corpus.safe, mutant as SafeMutant | "none");
+    if (mutant === "none")
+      assertCoverage("safe_multisig_orchestrator", res.outcomes, REQUIRED_SAFE_OUTCOMES);
+    summaries.push({
+      protocol: "safe_multisig_orchestrator",
+      seed,
+      traces: corpus.safe.length,
       stepsReplayed: res.steps,
       mutant,
       outcomes: res.outcomes,
