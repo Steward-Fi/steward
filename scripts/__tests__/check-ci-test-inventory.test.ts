@@ -4,13 +4,71 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   assertCompleteCoverage,
+  assertRealPgProofInventory,
   assertWalletE2EInventory,
   checkCiTestInventory,
   extractJob,
   extractUnitMatrix,
   jobExecutesPackageTests,
+  REAL_PG_PROOFS,
   repositoryTestTargets,
 } from "../check-ci-test-inventory";
+
+const PM_FILE = "packages/plugin-trading/src/__tests__/trade-polymarket-loser.real-pg.test.ts";
+const CAS_FILE = "packages/plugin-trading/src/__tests__/trade-reconcile-cas.real-pg.test.ts";
+const PM_STEP_HEADER = "      - name: Polymarket reconcile CAS and venue lease (real Postgres)";
+const CAS_STEP_HEADER = "      - name: Trade reconciliation CAS and venue lease (real Postgres)";
+const CAS_SKIP_GUARD =
+  "          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' \"$RUNNER_TEMP/trade-cas.log\"\n";
+const CAS_PASS_GUARD = "          grep -Eq '^[[:space:]]*7 pass$' \"$RUNNER_TEMP/trade-cas.log\"\n";
+
+function removeStep(workflow: string, header: string): string {
+  const start = workflow.indexOf(header);
+  expect(start).toBeGreaterThan(-1);
+  const end = workflow.indexOf("\n      - ", start + header.length);
+  return workflow.slice(0, start) + workflow.slice(end + 1);
+}
+
+function replaceOnce(workflow: string, from: string, to: string): string {
+  expect(workflow.split(from).length - 1).toBe(1);
+  return workflow.replace(from, () => to);
+}
+
+function stepText(workflow: string, header: string): string {
+  const start = workflow.indexOf(header);
+  const end = workflow.indexOf("\n      - ", start + header.length);
+  return workflow.slice(start, end + 1);
+}
+
+/** Copies the real workflows and touches every registered proof file. */
+function withRealPgFixture(run: (root: string, write: WorkflowWriter) => void): void {
+  const root = mkdtempSync(join(tmpdir(), "steward-real-pg-ci-inventory-"));
+  try {
+    mkdirSync(join(root, ".github/workflows"), { recursive: true });
+    for (const workflow of ["ci.yml", "pr.yml"]) {
+      writeFileSync(
+        join(root, ".github/workflows", workflow),
+        readFileSync(`.github/workflows/${workflow}`, "utf8"),
+      );
+    }
+    for (const file of [
+      ...REAL_PG_PROOFS.guarded,
+      ...Object.keys(REAL_PG_PROOFS.unguarded),
+      ...Object.keys(REAL_PG_PROOFS.outsideCi),
+    ]) {
+      mkdirSync(join(root, file, ".."), { recursive: true });
+      writeFileSync(join(root, file), "");
+    }
+    run(root, (workflow, mutate) => {
+      const path = join(root, ".github/workflows", workflow);
+      writeFileSync(path, mutate(readFileSync(path, "utf8")));
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+type WorkflowWriter = (workflow: "ci.yml" | "pr.yml", mutate: (source: string) => string) => void;
 
 describe("CI test inventory", () => {
   test("the repository workflows cover every test-bearing workspace package", () => {
@@ -117,6 +175,151 @@ describe("CI test inventory", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test("real-PG race proofs are pinned to guarded steps in both workflows", () => {
+    expect(() => assertRealPgProofInventory(process.cwd())).not.toThrow();
+    withRealPgFixture((root) => {
+      expect(() => assertRealPgProofInventory(root)).not.toThrow();
+    });
+  });
+
+  test("real-PG inventory fails when a proof step is removed from one workflow", () => {
+    for (const workflow of ["ci.yml", "pr.yml"] as const) {
+      withRealPgFixture((root, write) => {
+        write(workflow, (source) => removeStep(source, PM_STEP_HEADER));
+        expect(() => assertRealPgProofInventory(root)).toThrow(
+          `.github/workflows/${workflow} job integration must run ${PM_FILE} in exactly one step (found 0)`,
+        );
+      });
+    }
+  });
+
+  test("real-PG inventory fails when the no-skip or pass guard is removed", () => {
+    for (const guard of [CAS_SKIP_GUARD, CAS_PASS_GUARD]) {
+      withRealPgFixture((root, write) => {
+        write("ci.yml", (source) => replaceOnce(source, guard, ""));
+        expect(() => assertRealPgProofInventory(root)).toThrow(
+          `.github/workflows/ci.yml step for ${CAS_FILE} lacks its pass-count and no-skip guard`,
+        );
+      });
+    }
+  });
+
+  test("real-PG inventory rejects guards that fail open or bind to another log", () => {
+    const runner = `bun test ./${CAS_FILE} 2>&1 | tee "$RUNNER_TEMP/trade-cas.log"`;
+    for (const [from, to] of [
+      [runner, `${runner} || true`],
+      [runner, `bun test ./${CAS_FILE} 2>&1 | tee "$RUNNER_TEMP/other.log"`],
+      [
+        "set -eo pipefail\n          NO_COLOR=1 NODE_ENV=test bun test ./" + CAS_FILE,
+        "set -e\n          NO_COLOR=1 NODE_ENV=test bun test ./" + CAS_FILE,
+      ],
+      [
+        `${runner}\n          grep -Eq '^[[:space:]]*7 pass$'`,
+        `${runner}\n          grep -Eq '^[[:space:]]*0 pass$'`,
+      ],
+    ]) {
+      withRealPgFixture((root, write) => {
+        write("ci.yml", (source) => replaceOnce(source, from, to));
+        expect(() => assertRealPgProofInventory(root)).toThrow(
+          "lacks its pass-count and no-skip guard",
+        );
+      });
+    }
+    withRealPgFixture((root, write) => {
+      write("pr.yml", (source) =>
+        replaceOnce(
+          source,
+          `${CAS_STEP_HEADER}\n        env: *race_postgres_env\n`,
+          `${CAS_STEP_HEADER}\n        continue-on-error: true\n        env: *race_postgres_env\n`,
+        ),
+      );
+      expect(() => assertRealPgProofInventory(root)).toThrow("is conditional or may fail open");
+    });
+  });
+
+  test("real-PG inventory fails when the race env anchor is removed or resolves elsewhere", () => {
+    withRealPgFixture((root, write) => {
+      write("pr.yml", (source) =>
+        replaceOnce(
+          source,
+          `${CAS_STEP_HEADER}\n        env: *race_postgres_env\n`,
+          `${CAS_STEP_HEADER}\n        env:\n          DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"\n`,
+        ),
+      );
+      expect(() => assertRealPgProofInventory(root)).toThrow(
+        `.github/workflows/pr.yml step for ${CAS_FILE} does not use the race_postgres_env anchor`,
+      );
+    });
+    withRealPgFixture((root, write) => {
+      write("ci.yml", (source) =>
+        replaceOnce(
+          source,
+          `env: &race_postgres_env\n          DATABASE_URL: "postgres://`,
+          `env: &race_postgres_env\n          DATABASE_URL: "file://`,
+        ),
+      );
+      expect(() => assertRealPgProofInventory(root)).toThrow(
+        "does not resolve a Postgres DATABASE_URL",
+      );
+    });
+  });
+
+  test("real-PG inventory rejects unregistered race steps and marker files", () => {
+    withRealPgFixture((root, write) => {
+      write("ci.yml", (source) =>
+        replaceOnce(
+          source,
+          PM_STEP_HEADER,
+          [
+            "      - name: New lock proof (real Postgres)",
+            "        env: *race_postgres_env",
+            "        run: bun test ./packages/api/src/__tests__/new-lock.integration.test.ts",
+            "",
+            PM_STEP_HEADER,
+          ].join("\n"),
+        ),
+      );
+      expect(() => assertRealPgProofInventory(root)).toThrow(
+        ".github/workflows/ci.yml has an unregistered race_postgres_env step: packages/api/src/__tests__/new-lock.integration.test.ts",
+      );
+    });
+    withRealPgFixture((root) => {
+      const file = "packages/api/src/__tests__/new-row-lock.real-pg.test.ts";
+      writeFileSync(join(root, file), "");
+      expect(() => assertRealPgProofInventory(root)).toThrow(
+        `real-PG test ${file} is not registered in REAL_PG_PROOFS`,
+      );
+    });
+    withRealPgFixture((root) => {
+      rmSync(join(root, PM_FILE));
+      expect(() => assertRealPgProofInventory(root)).toThrow(
+        `real-PG proof registry lists a missing file: ${PM_FILE}`,
+      );
+    });
+  });
+
+  test("real-PG inventory fails when the two workflows' proof steps drift apart", () => {
+    withRealPgFixture((root, write) => {
+      write("ci.yml", (source) =>
+        replaceOnce(
+          source,
+          stepText(source, PM_STEP_HEADER),
+          stepText(source, PM_STEP_HEADER).replaceAll("7 pass", "6 pass"),
+        ),
+      );
+      expect(() => assertRealPgProofInventory(root)).toThrow(
+        `.github/workflows/ci.yml real-PG step for ${PM_FILE} diverges from .github/workflows/pr.yml`,
+      );
+    });
+    withRealPgFixture((root, write) => {
+      write("pr.yml", (source) => {
+        const step = stepText(source, PM_STEP_HEADER);
+        return replaceOnce(source, step, step + step);
+      });
+      expect(() => assertRealPgProofInventory(root)).toThrow("(found 2)");
+    });
   });
 
   test("trade-session CI preserves the package's PGLite timeout", () => {
