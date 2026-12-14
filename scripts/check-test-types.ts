@@ -20,7 +20,15 @@
  *   non-zero without a parseable diagnostic, or
  * - with `--base <ref>`, the committed baseline raises any file's budget or
  *   adds a new file with a positive budget compared with the baseline at
- *   `<ref>` (allowed only when `<ref>` has no baseline yet).
+ *   `<ref>` (allowed only when `<ref>` has no baseline yet), or
+ * - with `--base <ref>`, a package's effective `tsconfig.json` checking
+ *   options are weaker than the same file at `<ref>`. The whole `extends`
+ *   chain (root tsconfig included) is resolved through `git show <ref>:...`,
+ *   so weakening the base config in the same change cannot hide an error.
+ *   Packages with no `tsconfig.json` at `<ref>` are new and exempt.
+ *
+ * Test files are `.test`/`.spec` with a `.ts`, `.tsx`, `.mts` or `.cts`
+ * extension anywhere under a package's `src`.
  *
  * Counts that go down pass with a reminder to lower the baseline. Run with
  * `--update` to rewrite the baseline from the current results; it refuses to
@@ -42,7 +50,7 @@ import ts from "typescript";
 export const BASELINE_PATH = "scripts/test-typecheck-baseline.json";
 export const TEST_TSCONFIG = "tsconfig.test.json";
 const PACKAGE_ROOTS = ["packages", "packages/examples"] as const;
-const TEST_FILE_PATTERN = /\.(test|spec)\.tsx?$/;
+const TEST_FILE_PATTERN = /\.(test|spec)\.(ts|tsx|mts|cts)$/;
 
 /** package dir (repo-relative, posix) -> file (repo-relative, posix) -> error count */
 export type Counts = Record<string, Record<string, number>>;
@@ -126,13 +134,15 @@ const OPT_IN_CHECKS = [
 // base already does.
 const LOOSENING = ["skipLibCheck", "skipDefaultLibCheck"] as const;
 
-function parseConfig(path: string): {
+function parseConfig(
+  path: string,
+  host: ts.ParseConfigHost = ts.sys,
+): {
   options: ts.CompilerOptions;
   fileNames: string[];
   errors: string[];
 } {
-  const host = ts.sys;
-  const read = ts.readConfigFile(path, host.readFile);
+  const read = ts.readConfigFile(path, (file) => host.readFile(file));
   const format = (d: ts.Diagnostic) => ts.flattenDiagnosticMessageText(d.messageText, "\n");
   if (read.error) return { options: {}, fileNames: [], errors: [format(read.error)] };
   const parsed = ts.parseJsonConfigFileContent(
@@ -150,9 +160,104 @@ function parseConfig(path: string): {
   };
 }
 
+const git = (root: string, ...args: string[]) =>
+  spawnSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+
+/**
+ * A config-parsing host that reads files as they exist at git revision `rev`,
+ * so `extends` chains (the package tsconfig, the root tsconfig, ...) resolve
+ * through that revision rather than the working tree. Paths outside the
+ * repository do not exist at a revision and resolve as missing.
+ */
+export function gitRevisionHost(root: string, rev: string): ts.ParseConfigHost {
+  const repoPath = (file: string) => {
+    const rel = toPosix(relative(root, resolve(file)));
+    return rel.startsWith("../") || rel === ".." ? undefined : rel;
+  };
+  const cache = new Map<string, string | undefined>();
+  const readFile = (file: string) => {
+    const rel = repoPath(file);
+    if (rel === undefined) return undefined;
+    if (!cache.has(rel)) {
+      const shown = git(root, "show", `${rev}:${rel}`);
+      cache.set(rel, shown.status === 0 ? shown.stdout : undefined);
+    }
+    return cache.get(rel);
+  };
+  return {
+    useCaseSensitiveFileNames: true,
+    readDirectory: () => [],
+    fileExists: (file) => readFile(file) !== undefined,
+    readFile,
+  };
+}
+
 const flag = (options: ts.CompilerOptions, name: string) => options[name] === true;
 const strictFlag = (options: ts.CompilerOptions, name: string) =>
   typeof options[name] === "boolean" ? options[name] === true : options.strict === true;
+
+/**
+ * Checking options that `next` relaxes relative to `prev`: strict-family
+ * flags (explicit or implied by `strict`), opt-in checks, `noCheck`, and the
+ * lib-check skips.
+ */
+export function weakenedOptions(prev: ts.CompilerOptions, next: ts.CompilerOptions): string[] {
+  const weaker: string[] = [];
+  for (const name of STRICT_FAMILY) {
+    if (strictFlag(prev, name) && !strictFlag(next, name)) weaker.push(name);
+  }
+  for (const name of OPT_IN_CHECKS) {
+    if (flag(prev, name) && !flag(next, name)) weaker.push(name);
+  }
+  for (const name of LOOSENING) {
+    if (flag(next, name) && !flag(prev, name)) weaker.push(name);
+  }
+  if (flag(next, "noCheck") && !flag(prev, "noCheck")) weaker.push("noCheck");
+  return weaker;
+}
+
+/**
+ * `types` selects ambient packages, so an explicit list can silently drop
+ * globals the package compiles against. A test config must either inherit
+ * the base list or extend it with exactly "bun".
+ */
+function typesProblems(baseTypes: string[] | undefined, testTypes: unknown): string[] {
+  if (testTypes === undefined) return [];
+  const expected =
+    baseTypes === undefined || baseTypes.includes("bun") || baseTypes.includes("bun-types")
+      ? undefined
+      : [...baseTypes, "bun"];
+  if (expected !== undefined && JSON.stringify(testTypes) === JSON.stringify(expected)) return [];
+  return [
+    expected === undefined
+      ? "types must be inherited from the package tsconfig.json (omit it)"
+      : `types must be omitted or exactly ${JSON.stringify(expected)}`,
+  ];
+}
+
+/**
+ * Compares each package's effective tsconfig.json options in the working
+ * tree with the same file at `rev` (extends chain resolved at `rev`).
+ * Packages without a tsconfig.json at `rev` are new and exempt.
+ */
+export function baseConfigRegressions(root: string, rev: string, packages: string[]): string[] {
+  const host = gitRevisionHost(root, rev);
+  const problems: string[] = [];
+  for (const pkg of packages) {
+    const path = join(root, pkg, "tsconfig.json");
+    if (!existsSync(path) || !host.fileExists(path)) continue;
+    const before = parseConfig(path, host);
+    const now = parseConfig(path);
+    if (before.errors.length > 0) {
+      problems.push(`${pkg}/tsconfig.json cannot be parsed at ${rev}: ${before.errors.join("; ")}`);
+      continue;
+    }
+    for (const name of weakenedOptions(before.options, now.options)) {
+      problems.push(`${pkg}/tsconfig.json weakens ${name} versus ${rev}`);
+    }
+  }
+  return problems;
+}
 
 /**
  * Validates one package's tsconfig.test.json. Returns a list of problems;
@@ -197,21 +302,10 @@ export function validateTestConfig(root: string, packageDir: string): string[] {
 
   if (test.options.noEmit !== true) problems.push("noEmit must be true");
   if (test.options.noCheck !== undefined) problems.push("noCheck is not allowed");
-  for (const name of STRICT_FAMILY) {
-    if (strictFlag(base.options, name) && !strictFlag(test.options, name)) {
-      problems.push(`${name} is weaker than the package tsconfig.json`);
-    }
+  for (const name of weakenedOptions(base.options, test.options)) {
+    problems.push(`${name} is weaker than the package tsconfig.json`);
   }
-  for (const name of OPT_IN_CHECKS) {
-    if (flag(base.options, name) && !flag(test.options, name)) {
-      problems.push(`${name} is weaker than the package tsconfig.json`);
-    }
-  }
-  for (const name of LOOSENING) {
-    if (flag(test.options, name) && !flag(base.options, name)) {
-      problems.push(`${name} is weaker than the package tsconfig.json`);
-    }
-  }
+  problems.push(...typesProblems(base.options.types, compilerOptions.types));
 
   const included = new Set(test.fileNames.map((file) => resolve(file)));
   for (const file of findTestFiles(join(dir, "src"))) {
@@ -355,13 +449,11 @@ export function readBaselineAtRef(root: string, ref: string): Counts | null {
   if (!/^[\w./~^-]+$/.test(ref) || ref.startsWith("-")) {
     throw new Error(`--base ${JSON.stringify(ref)} is not a plain git revision`);
   }
-  const git = (...args: string[]) =>
-    spawnSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-  if (git("rev-parse", "--verify", "--quiet", `${ref}^{commit}`).status !== 0) {
+  if (git(root, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`).status !== 0) {
     throw new Error(`--base ${ref} does not resolve to a commit`);
   }
-  if (git("cat-file", "-e", `${ref}:${BASELINE_PATH}`).status !== 0) return null;
-  const shown = git("show", `${ref}:${BASELINE_PATH}`);
+  if (git(root, "cat-file", "-e", `${ref}:${BASELINE_PATH}`).status !== 0) return null;
+  const shown = git(root, "show", `${ref}:${BASELINE_PATH}`);
   if (shown.status !== 0) throw new Error(`git show ${ref}:${BASELINE_PATH} failed`);
   return parseBaseline(shown.stdout, `${ref}:${BASELINE_PATH}`);
 }
@@ -448,6 +540,9 @@ export async function run(options: RunOptions): Promise<number> {
   const committed = readBaseline(baselinePath);
   if (options.base) {
     const base = readBaselineAtRef(root, options.base);
+    const regressions = baseConfigRegressions(root, options.base, withConfig);
+    for (const line of regressions) log(`FAIL ${line}`);
+    if (regressions.length > 0) failed = true;
     if (base === null) {
       log(
         `${options.base} has no ${BASELINE_PATH}; accepting the committed baseline as the bootstrap`,
@@ -487,10 +582,12 @@ export function parseArgs(argv: string[]): { update: boolean; base?: string } {
       base = argv[i + 1];
       i += 1;
       if (!base) throw new Error("--base requires a git revision");
-    } else if (arg?.startsWith("--base=")) base = arg.slice("--base=".length);
-    else throw new Error(`unknown argument ${JSON.stringify(arg)}`);
+    } else if (arg?.startsWith("--base=")) {
+      base = arg.slice("--base=".length);
+      if (!base) throw new Error("--base requires a git revision");
+    } else throw new Error(`unknown argument ${JSON.stringify(arg)}`);
   }
-  if (update && base) throw new Error("--update and --base cannot be combined");
+  if (update && base !== undefined) throw new Error("--update and --base cannot be combined");
   return { update, base };
 }
 

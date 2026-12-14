@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -444,5 +444,227 @@ describe("path normalization", () => {
         "packages/alpha",
       ),
     ).toEqual({ "packages/alpha/src/__tests__/a.test.ts": 1 });
+  });
+});
+
+function gitIn(root: string, ...args: string[]) {
+  const result = spawnSync("git", args, { cwd: root, encoding: "utf8" });
+  if (result.status !== 0) throw new Error(result.stderr);
+  return result.stdout.trim();
+}
+
+function commitAll(root: string, message: string) {
+  if (!existsSync(join(root, ".git"))) gitIn(root, "init", "-q");
+  gitIn(root, "add", "-A");
+  gitIn(
+    root,
+    "-c",
+    "user.name=t",
+    "-c",
+    "user.email=t@example.invalid",
+    "commit",
+    "-qm",
+    message,
+    "--no-gpg-sign",
+  );
+  return gitIn(root, "rev-parse", "HEAD");
+}
+
+describe("types validation", () => {
+  const NODE_TYPES = resolve(import.meta.dir, "../../node_modules/@types");
+  function nodeFixture(testTypes: unknown) {
+    const root = fixture({ "packages/alpha": {}, "packages/beta": {} });
+    write(
+      root,
+      "packages/alpha/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+          types: ["node"],
+          typeRoots: [NODE_TYPES],
+        },
+        include: ["src"],
+        exclude: ["src/__tests__"],
+      }),
+    );
+    const compilerOptions: Record<string, unknown> = { noEmit: true, rootDir: "../.." };
+    if (testTypes !== undefined) compilerOptions.types = testTypes;
+    write(
+      root,
+      "packages/alpha/tsconfig.test.json",
+      JSON.stringify({ ...CANONICAL_TEST_TSCONFIG, compilerOptions }),
+    );
+    write(
+      root,
+      "packages/alpha/src/__tests__/a.test.ts",
+      "export const t: number = setTimeout(() => {}, 10);\n",
+    );
+    return root;
+  }
+
+  it("inherited node types surface the real setTimeout error", async () => {
+    const root = nodeFixture(undefined);
+    expect(validateTestConfig(root, "packages/alpha")).toEqual([]);
+    const { code, out } = await exec(root, defaultTscRunner(root, REPO_TSC));
+    expect(code).toBe(1);
+    expect(out).toContain("packages/alpha/src/__tests__/a.test.ts 0 -> 1");
+  });
+
+  it("rejects types: [] that would drop node globals and hide that error", async () => {
+    const root = nodeFixture([]);
+    expect(validateTestConfig(root, "packages/alpha")).toContain(
+      'types must be omitted or exactly ["node","bun"]',
+    );
+    const { code, out } = await exec(root, defaultTscRunner(root, REPO_TSC));
+    expect(code).toBe(1);
+    expect(out).toContain("FAIL packages/alpha/tsconfig.test.json: types must be omitted");
+  });
+
+  it.each([
+    [["bun"]],
+    [["bun", "node"]],
+    [["node", "bun", "dom"]],
+  ])("rejects types %j against a node base", (types) => {
+    expect(validateTestConfig(nodeFixture(types), "packages/alpha")).toContain(
+      'types must be omitted or exactly ["node","bun"]',
+    );
+  });
+
+  it("accepts the base list plus bun", () => {
+    expect(validateTestConfig(nodeFixture(["node", "bun"]), "packages/alpha")).toEqual([]);
+  });
+
+  it("requires inheritance when the base sets no types", () => {
+    const root = fixture();
+    write(
+      root,
+      "packages/alpha/tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true, noEmit: true }, include: ["src"] }),
+    );
+    write(
+      root,
+      "packages/alpha/tsconfig.test.json",
+      JSON.stringify({
+        ...CANONICAL_TEST_TSCONFIG,
+        compilerOptions: { noEmit: true, rootDir: "../..", types: ["bun"] },
+      }),
+    );
+    expect(validateTestConfig(root, "packages/alpha")).toContain(
+      "types must be inherited from the package tsconfig.json (omit it)",
+    );
+  });
+});
+
+describe("--base compiler option floor", () => {
+  const ROOT_TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noEmit: true } });
+  const PKG_TSCONFIG = JSON.stringify({
+    extends: "../../tsconfig.json",
+    compilerOptions: { types: [] },
+    include: ["src"],
+    exclude: ["src/__tests__"],
+  });
+  function repoWithRoot() {
+    const root = fixture({ "packages/alpha": {}, "packages/beta": {} });
+    write(root, "tsconfig.json", ROOT_TSCONFIG);
+    for (const pkg of ["alpha", "beta"]) write(root, `packages/${pkg}/tsconfig.json`, PKG_TSCONFIG);
+    write(root, "packages/alpha/src/__tests__/a.test.ts", "export const f = (x) => x;\n");
+    return { root, base: commitAll(root, "base") };
+  }
+  const setPkgOptions = (root: string, extra: Record<string, unknown>) =>
+    write(
+      root,
+      "packages/alpha/tsconfig.json",
+      JSON.stringify({ ...JSON.parse(PKG_TSCONFIG), compilerOptions: { types: [], ...extra } }),
+    );
+
+  it("fails on the implicit-any error with unchanged configs", async () => {
+    const { root, base } = repoWithRoot();
+    const { code, out } = await exec(root, defaultTscRunner(root, REPO_TSC), false, base);
+    expect(code).toBe(1);
+    expect(out).toContain("packages/alpha/src/__tests__/a.test.ts 0 -> 1");
+  });
+
+  it.each([
+    ["strict:false in the package base", { strict: false }, "noImplicitAny"],
+    ["noImplicitAny:false in the package base", { noImplicitAny: false }, "noImplicitAny"],
+    ["noCheck in the package base", { noCheck: true }, "noCheck"],
+  ])("rejects %s even though the error disappears", async (_label, extra, option) => {
+    const { root, base } = repoWithRoot();
+    setPkgOptions(root, extra);
+    const { code, out } = await exec(root, defaultTscRunner(root, REPO_TSC), false, base);
+    expect(code).toBe(1);
+    expect(out).toContain(`FAIL packages/alpha/tsconfig.json weakens ${option} versus ${base}`);
+  });
+
+  it("rejects a root tsconfig weakening inherited through extends", async () => {
+    const { root, base } = repoWithRoot();
+    write(root, "tsconfig.json", JSON.stringify({ compilerOptions: { noEmit: true } }));
+    const { code, out } = await exec(root, defaultTscRunner(root, REPO_TSC), false, base);
+    expect(code).toBe(1);
+    expect(out).toContain(`FAIL packages/alpha/tsconfig.json weakens noImplicitAny versus ${base}`);
+    expect(out).toContain(
+      `FAIL packages/beta/tsconfig.json weakens strictNullChecks versus ${base}`,
+    );
+  });
+
+  it("allows tightening and exempts packages that are new since the base", async () => {
+    const { root, base } = repoWithRoot();
+    setPkgOptions(root, { noUncheckedIndexedAccess: true });
+    write(root, "packages/alpha/src/__tests__/a.test.ts", "export const f = (x: number) => x;\n");
+    write(root, "packages/gamma/package.json", "{}");
+    write(
+      root,
+      "packages/gamma/tsconfig.json",
+      JSON.stringify({ compilerOptions: { noEmit: true } }),
+    );
+    write(root, "packages/gamma/tsconfig.test.json", JSON.stringify(CANONICAL_TEST_TSCONFIG));
+    write(root, "packages/gamma/src/__tests__/g.test.ts", "export const g = 1;\n");
+    const { code, out } = await exec(root, defaultTscRunner(root, REPO_TSC), false, base);
+    expect(out).not.toContain("weakens");
+    expect(code).toBe(0);
+  });
+});
+
+describe("test file extensions", () => {
+  it.each([
+    "x.test.mts",
+    "x.spec.cts",
+    "x.test.tsx",
+    "x.spec.ts",
+  ])("discovers %s and fails a package without a test config", async (name) => {
+    const root = fixture();
+    write(root, "packages/gamma/package.json", "{}");
+    write(root, `packages/gamma/src/${name}`, "");
+    const { code, out } = await exec(root, scripted({}));
+    expect(code).toBe(1);
+    expect(out).toContain("FAIL packages/gamma: has test files but no tsconfig.test.json");
+  });
+
+  it("requires .mts/.cts test files to be covered by the test config", () => {
+    const root = fixture();
+    write(root, "packages/alpha/src/__tests__/b.test.mts", "");
+    write(root, "packages/alpha/src/__tests__/c.spec.cts", "");
+    expect(validateTestConfig(root, "packages/alpha")).toEqual([]);
+    write(
+      root,
+      "packages/alpha/tsconfig.test.json",
+      JSON.stringify({ ...CANONICAL_TEST_TSCONFIG, exclude: ["dist", "src/**/*.mts"] }),
+    );
+    expect(validateTestConfig(root, "packages/alpha")).toContain(
+      "does not include packages/alpha/src/__tests__/b.test.mts",
+    );
+  });
+});
+
+describe("empty --base values", () => {
+  it.each([
+    [["--base="]],
+    [["--update", "--base="]],
+    [["--base"]],
+    [["--base", ""]],
+  ])("rejects %j", (argv) => {
+    expect(() => parseArgs(argv)).toThrow("--base requires a git revision");
   });
 });
