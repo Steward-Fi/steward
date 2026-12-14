@@ -16,12 +16,19 @@ import {
 import { and, asc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
+import { isolatedRlsDatabase } from "../../../api/src/__tests__/isolated-rls-database";
+import { runSecretStatement } from "../../../api/src/__tests__/pg-output-redaction";
 import { verifyAuditChain } from "../../../api/src/services/audit";
 
 const PLATFORM_KEY = "stw_platform_real_pg_transfer";
 const PLATFORM_KEY_HASH = createHash("sha256").update(PLATFORM_KEY).digest("hex");
+const source = process.env.DATABASE_URL;
 const HAS_REAL_PG =
-  Boolean(process.env.DATABASE_URL) && process.env.STEWARD_PGLITE_MEMORY !== "true";
+  Boolean(source) &&
+  process.env.STEWARD_PGLITE_MEMORY !== "true" &&
+  process.env.STEWARD_DB_MODE !== "pglite";
+let isolated: ReturnType<typeof isolatedRlsDatabase> | undefined;
+let createdRole = false;
 const submitCalls: unknown[] = [];
 let submitError: Error | undefined;
 let submitGate: Promise<void> | undefined;
@@ -178,19 +185,32 @@ async function actions(tenantId: string, agentId: string) {
 
 describe.skipIf(!HAS_REAL_PG)("collateral transfer durable replay on real PostgreSQL", () => {
   beforeAll(async () => {
-    adminHandle = createDb(process.env.DATABASE_URL as string);
-    const roleRows = await adminHandle.client`
-      SELECT rolsuper FROM pg_roles WHERE rolname = current_user
+    if (!source || !/^postgres(?:ql)?:\/\//.test(source))
+      throw new Error("Expected a PostgreSQL DATABASE_URL");
+    isolated = isolatedRlsDatabase(source, "operator_transfer");
+    await isolated.activate();
+    // Seed and audit helpers use the process-wide getDb() pool.
+    await closeDb();
+    process.env.DATABASE_URL = isolated.isolatedUrl.href;
+    adminHandle = createDb(isolated.isolatedUrl.href);
+    const databaseRows = await adminHandle.client`
+      SELECT current_database() AS name, rolsuper, relrowsecurity, relforcerowsecurity
+      FROM pg_roles, pg_class WHERE rolname = current_user AND pg_class.oid = 'public.audit_events'::regclass
     `;
-    if (!roleRows[0]?.rolsuper) {
-      throw new Error("real-PG restricted platform proof requires a bootstrap superuser");
-    }
-    const databaseRows = await adminHandle.client`SELECT current_database() AS name`;
+    expect(databaseRows[0]).toMatchObject({
+      rolsuper: true,
+      relrowsecurity: true,
+      relforcerowsecurity: true,
+    });
     const databaseName = String(databaseRows[0]?.name).replaceAll('"', '""');
-    await adminHandle.client.unsafe(
-      `CREATE ROLE ${restrictedRole} LOGIN PASSWORD '${restrictedPassword}' ` +
-        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS",
+    const admin = adminHandle.client;
+    await runSecretStatement("create restricted transfer role", () =>
+      admin.unsafe(
+        `CREATE ROLE ${restrictedRole} LOGIN PASSWORD '${restrictedPassword}' ` +
+          "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS",
+      ),
     );
+    createdRole = true;
     await adminHandle.client.unsafe(
       `GRANT CONNECT ON DATABASE "${databaseName}" TO ${restrictedRole}`,
     );
@@ -217,7 +237,7 @@ describe.skipIf(!HAS_REAL_PG)("collateral transfer durable replay on real Postgr
     await adminHandle.client.unsafe(
       `GRANT USAGE, SELECT ON SEQUENCE audit_events_id_seq TO ${restrictedRole}`,
     );
-    const restrictedUrl = new URL(process.env.DATABASE_URL as string);
+    const restrictedUrl = new URL(isolated.isolatedUrl);
     restrictedUrl.username = restrictedRole;
     restrictedUrl.password = restrictedPassword;
     restrictedHandles = [createDb(restrictedUrl.toString()), createDb(restrictedUrl.toString())];
@@ -236,17 +256,22 @@ describe.skipIf(!HAS_REAL_PG)("collateral transfer durable replay on real Postgr
         }),
       );
     }
-  });
+  }, 120_000);
 
   afterAll(async () => {
-    await Promise.all(restrictedHandles.map(({ client }) => client.end()));
-    if (adminHandle) {
-      await adminHandle.client.unsafe(`DROP OWNED BY ${restrictedRole}`);
-      await adminHandle.client.unsafe(`DROP ROLE IF EXISTS ${restrictedRole}`);
-      await adminHandle.client.end();
+    try {
+      await Promise.all(restrictedHandles.map(({ client }) => client.end()));
+      await closeDb();
+      if (adminHandle && createdRole) {
+        await adminHandle.client.unsafe(`DROP OWNED BY ${restrictedRole}`);
+        await adminHandle.client.unsafe(`DROP ROLE ${restrictedRole}`);
+      }
+    } finally {
+      if (source) process.env.DATABASE_URL = source;
+      await adminHandle?.client.end();
+      await isolated?.dispose();
     }
-    await closeDb();
-  });
+  }, 30_000);
 
   test("cold workers replay terminal success and ambiguous failure from chained audit evidence", async () => {
     submitCalls.length = 0;

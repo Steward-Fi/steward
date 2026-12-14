@@ -225,9 +225,8 @@ describeWithPostgres("PersistentQueue authority on real PostgreSQL", () => {
     });
 
     releaseStale.resolve();
-    expect(await staleRun).toMatchObject([
-      { success: false, attempts: 1, error: "late stale failure" },
-    ]);
+    // Only the worker that durably settled the claim reports an outcome.
+    expect(await staleRun).toEqual([]);
     expect(await winningQueue.getDelivery(deliveryId)).toMatchObject({
       status: "delivered",
       attempts: 2,
