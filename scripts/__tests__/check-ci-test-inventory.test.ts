@@ -244,6 +244,16 @@ describe("CI test inventory", () => {
     }
   });
 
+  test("auth store Postgres proofs stay in the guarded bucket", () => {
+    expect(REAL_PG_PROOFS.guarded).toEqual(
+      expect.arrayContaining([
+        "packages/auth/src/__tests__/email-publish.real-pg.test.ts",
+        "packages/auth/src/__tests__/store-backends-compare-delete.real-pg.test.ts",
+        "packages/auth/src/__tests__/store-backends-increment.real-pg.test.ts",
+      ]),
+    );
+  });
+
   test("real-PG race proofs are pinned to guarded steps in both workflows", () => {
     expect(() => assertRealPgProofInventory(process.cwd())).not.toThrow();
     withRealPgFixture((root) => {

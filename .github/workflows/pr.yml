@@ -672,18 +672,6 @@ jobs:
         env:
           DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"
 
-      - name: Auth store race proofs (real Postgres)
-        run: >-
-          bun test
-          ./packages/auth/src/__tests__/email-postgres-publish.integration.test.ts
-          ./packages/auth/src/__tests__/store-backends-postgres-compare-delete.integration.test.ts
-          ./packages/auth/src/__tests__/store-backends-increment.test.ts
-        env:
-          DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"
-
-      - name: Email challenge publication deadline proof (real Redis)
-        run: bun test ./packages/auth/src/__tests__/email-redis-publish.integration.test.ts
-
       - name: Vault custody transition race proof (real Postgres)
         env: &race_postgres_env
           DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"
@@ -700,6 +688,38 @@ jobs:
           NO_COLOR=1 bun test ./packages/vault/src/__tests__/transaction-id-race.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/vault-txid-race.log"
           grep -Eq '^[[:space:]]*1 pass$' "$RUNNER_TEMP/vault-txid-race.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/vault-txid-race.log"
+
+      - name: Email challenge publication race proof (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/auth/src/__tests__/email-publish.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/auth-email-pg.log"
+          grep -Eq '^[[:space:]]*7 pass$' "$RUNNER_TEMP/auth-email-pg.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/auth-email-pg.log"
+
+      - name: Auth store compare-delete proof (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/auth/src/__tests__/store-backends-compare-delete.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/auth-compare-delete.log"
+          grep -Eq '^[[:space:]]*1 pass$' "$RUNNER_TEMP/auth-compare-delete.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/auth-compare-delete.log"
+
+      - name: Auth store atomic increment proof (memory, real Postgres and Redis)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/auth/src/__tests__/store-backends-increment.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/auth-increment.log"
+          grep -Eq '^[[:space:]]*3 pass$' "$RUNNER_TEMP/auth-increment.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/auth-increment.log"
+
+      # Redis-only: use the job REDIS_URL and the same guards without the REAL_PG_PROOFS database anchor.
+      - name: Email challenge publication deadline proof (real Redis)
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/auth/src/__tests__/email-redis-publish.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/auth-email-redis.log"
+          grep -Eq '^[[:space:]]*2 pass$' "$RUNNER_TEMP/auth-email-redis.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/auth-email-redis.log"
 
       - name: Delegation chain race proof (real Postgres)
         env: *race_postgres_env
