@@ -62,6 +62,10 @@ export interface RealPgProofRegistry {
   outsideCi: Readonly<Record<string, string>>;
 }
 
+const ROTATION_FILE = "packages/vault/src/__tests__/rotate-master-password.real-pg.test.ts";
+const ROTATION_ENV =
+  'STEWARD_ROTATION_REAL_PG_URL="${DATABASE_URL:+${DATABASE_URL%/*}/steward_rotation}" ';
+
 export const REAL_PG_PROOFS: RealPgProofRegistry = {
   guarded: [
     "packages/api/src/__tests__/delegation-chains-race.real-pg.test.ts",
@@ -69,23 +73,21 @@ export const REAL_PG_PROOFS: RealPgProofRegistry = {
     "packages/api/src/__tests__/protected-agent-lock-order.real-pg.test.ts",
     "packages/api/src/__tests__/protected-agent-quorum-claim.real-pg.test.ts",
     "packages/api/src/__tests__/webhook-audit-atomicity-postgres.integration.test.ts",
+    "packages/plugin-trading/src/__tests__/operator-deposit-wallet-race.real-pg.test.ts",
     "packages/plugin-trading/src/__tests__/trade-polymarket-loser.real-pg.test.ts",
     "packages/plugin-trading/src/__tests__/trade-reconcile-cas.real-pg.test.ts",
     "packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts",
+    ROTATION_FILE,
     "packages/vault/src/__tests__/transaction-id-race.real-pg.test.ts",
   ],
   // Empty today. Kept so a new proof can land with a dedicated step before its
   // pass count is pinned, without weakening the guarded bucket.
   unguarded: {},
   outsideCi: {
-    "packages/plugin-trading/src/__tests__/operator-deposit-wallet-race.real-pg.test.ts":
-      "only runs in the unit matrix, where it skips without DATABASE_URL",
     "packages/plugin-trading/src/__tests__/operator-transfer-real-pg.test.ts":
-      "only runs in the unit matrix, where it skips without DATABASE_URL",
-    "packages/vault/src/__tests__/rotate-master-password.real-pg.test.ts":
-      "requires STEWARD_ROTATION_REAL_PG_URL, which no workflow provides",
+      "fails on migrated Postgres: audit_events RLS is inactive, so the foreign tenant sees audit rows",
     "packages/webhooks/src/__tests__/persistent-queue-real-pg.test.ts":
-      "only runs in the unit matrix, where it skips without DATABASE_URL",
+      "fails on real Postgres: stale claims return no result, but the test expects a failed delivery",
   },
 };
 
@@ -486,12 +488,13 @@ const POSTGRES_URL = /^postgres(?:ql)?:\/\//;
 const GUARDED_STEP_KEYS = new Set(["name", "env", "run"]);
 const UNGUARDED_STEP_KEYS = new Set(["name", "env", "run"]);
 const FORBIDDEN_JOB_KEYS = ["if", "continue-on-error", "strategy"] as const;
-const GUARDED_TEMPLATE = [
-  "set -eo pipefail",
-  'NO_COLOR=1 [NODE_ENV=test ]bun test ./<file> 2>&1 | tee "$RUNNER_TEMP/<log>.log"',
-  "grep -Eq '^[[:space:]]*<N|[1-9][0-9]*> pass$' \"$RUNNER_TEMP/<log>.log\"",
-  "! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' \"$RUNNER_TEMP/<log>.log\"",
-].join("\n");
+const guardedTemplate = (file: string) =>
+  [
+    "set -eo pipefail",
+    `NO_COLOR=1 ${file === ROTATION_FILE ? ROTATION_ENV : "[NODE_ENV=test ]"}bun test ./<file> 2>&1 | tee "$RUNNER_TEMP/<log>.log"`,
+    "grep -Eq '^[[:space:]]*<N|[1-9][0-9]*> pass$' \"$RUNNER_TEMP/<log>.log\"",
+    "! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' \"$RUNNER_TEMP/<log>.log\"",
+  ].join("\n");
 
 /**
  * A line refers to the race env anchor or alias only outside a comment. YAML
@@ -602,9 +605,11 @@ function guardedRunRejection(step: PairedStep, file: string): string | undefined
   const commands = (step.run ?? "").replace(/\n$/, "").split("\n");
   if (commands.length !== 4) return `expected 4 commands, found ${commands.length}`;
   if (commands[0] !== "set -eo pipefail") return commands[0];
+  // Only rotation may set a suite-specific URL, and only to its isolated database.
+  const env = file === ROTATION_FILE ? escapeRegExp(ROTATION_ENV) : "(?:NODE_ENV=test )?";
   const runner = commands[1].match(
     new RegExp(
-      `^NO_COLOR=1 (?:NODE_ENV=test )?bun test \\./${escapeRegExp(file)} 2>&1 \\| tee "(\\$RUNNER_TEMP/[\\w.-]+\\.log)"$`,
+      `^NO_COLOR=1 ${env}bun test \\./${escapeRegExp(file)} 2>&1 \\| tee "(\\$RUNNER_TEMP/[\\w.-]+\\.log)"$`,
     ),
   );
   if (!runner) return commands[1];
@@ -772,7 +777,7 @@ export function assertRealPgProofInventory(
         const rejected = guardedRunRejection(owner, file);
         if (rejected !== undefined) {
           throw new Error(
-            `${workflowPath} step for ${file} lacks its pass-count and no-skip guard; rejected: ${rejected}\nexpected the decoded run to be exactly:\n${GUARDED_TEMPLATE}`,
+            `${workflowPath} step for ${file} lacks its pass-count and no-skip guard; rejected: ${rejected}\nexpected the decoded run to be exactly:\n${guardedTemplate(file)}`,
           );
         }
       } else {

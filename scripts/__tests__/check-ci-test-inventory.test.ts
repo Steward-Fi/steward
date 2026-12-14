@@ -61,7 +61,7 @@ function stepText(workflow: string, header: string): string {
   return workflow.slice(start, end + 1);
 }
 
-// Every real proof is guarded today, so the unguarded bucket is exercised with
+// Every dedicated proof is guarded today, so the unguarded bucket is exercised with
 // a synthetic registry that demotes one proof to a plain `bun test` step.
 const SYNTHETIC_UNGUARDED: RealPgProofRegistry = {
   ...REAL_PG_PROOFS,
@@ -501,6 +501,40 @@ describe("CI test inventory", () => {
     }
   });
 
+  test("one unguarded command can own two registered proofs", () => {
+    withRealPgFixture((root, write) => {
+      bothWorkflows(write, (source) =>
+        replaceOnce(
+          asUnguarded(removeStep(source, PM_STEP_HEADER)),
+          UNGUARDED_RUN,
+          `${UNGUARDED_RUN} ./${PM_FILE}`,
+        ),
+      );
+      expect(() =>
+        assertRealPgProofInventory(root, {
+          ...SYNTHETIC_UNGUARDED,
+          guarded: SYNTHETIC_UNGUARDED.guarded.filter((file) => file !== PM_FILE),
+          unguarded: { ...SYNTHETIC_UNGUARDED.unguarded, [PM_FILE]: "second fixture" },
+        }),
+      ).not.toThrow();
+    });
+  });
+
+  test("only the rotation proof can select the isolated rotation database", () => {
+    const prefix =
+      'STEWARD_ROTATION_REAL_PG_URL="${DATABASE_URL:+${DATABASE_URL%/*}/steward_rotation}" ';
+    for (const replacement of ["", 'STEWARD_ROTATION_REAL_PG_URL="$DATABASE_URL" ']) {
+      expectBothRejected(
+        (source) => replaceOnce(source, prefix, replacement),
+        `step for ${ROTATION_FILE} lacks its pass-count and no-skip guard`,
+      );
+    }
+    expectBothRejected(
+      (source) => replaceOnce(source, CAS_RUNNER, CAS_RUNNER.replace("NODE_ENV=test ", prefix)),
+      `step for ${CAS_FILE} lacks its pass-count and no-skip guard`,
+    );
+  });
+
   test("real-PG unguarded steps must run only registered files against Postgres", () => {
     expectUnguardedRejected(
       (source) => replaceOnce(source, UNGUARDED_RUN, `${UNGUARDED_RUN} ./${UNREGISTERED_FILE}`),
@@ -574,7 +608,31 @@ describe("CI test inventory", () => {
   });
 
   test("real-PG outsideCi proofs fail once a workflow runs them directly against Postgres", () => {
-    expectBothRejected(
+    const registry: RealPgProofRegistry = {
+      ...REAL_PG_PROOFS,
+      guarded: REAL_PG_PROOFS.guarded.filter(
+        (file) => file !== DEPOSIT_FILE && file !== ROTATION_FILE,
+      ),
+      outsideCi: {
+        ...REAL_PG_PROOFS.outsideCi,
+        [DEPOSIT_FILE]: "fixture",
+        [ROTATION_FILE]: "fixture",
+      },
+    };
+    function expectOutsideRejected(mutate: (source: string) => string, message: string) {
+      expectBothRejected(
+        (source) =>
+          mutate(
+            removeStep(
+              removeStep(source, "      - name: Operator deposit wallet race (real Postgres)"),
+              "      - name: Master password rotation (real Postgres)",
+            ),
+          ),
+        message,
+        registry,
+      );
+    }
+    expectOutsideRejected(
       (source) =>
         replaceOnce(
           source,
@@ -589,7 +647,7 @@ describe("CI test inventory", () => {
         ),
       `.github/workflows/pr.yml job integration step "Operator deposit wallet race (real Postgres)" directly runs outsideCi proof ${DEPOSIT_FILE}; reclassify it`,
     );
-    expectBothRejected(
+    expectOutsideRejected(
       (source) =>
         replaceOnce(
           source,
@@ -605,7 +663,7 @@ describe("CI test inventory", () => {
         ),
       `.github/workflows/pr.yml job integration step "Master password rotation (real Postgres)" directly runs outsideCi proof ${ROTATION_FILE}; reclassify it`,
     );
-    expectBothRejected(
+    expectOutsideRejected(
       (source) =>
         replaceOnce(
           source,
