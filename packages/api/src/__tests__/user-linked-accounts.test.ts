@@ -1578,6 +1578,42 @@ describe("user linked account routes", () => {
     }
   });
 
+  it("codes exhausted phone link verification attempts as a temporary budget", async () => {
+    process.env.SMS_PROVIDER = "mock";
+    process.env.STEWARD_TEST_INBOX = "true";
+    MockSmsInbox.clear();
+    try {
+      const phone = "+14155550124";
+      const token = await tokenFor(userId);
+      const post = (path: string, body: object) =>
+        userRoutes.request(path, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      expect((await post("/me/accounts/phone/sms/send", { phone })).status).toBe(200);
+      const code = MockSmsInbox.last(phone)?.code;
+      const wrongCode = code === "000000" ? "111111" : "000000";
+      for (let i = 0; i < 5; i++) {
+        expect(
+          (await post("/me/accounts/phone/sms/verify", { phone, code: wrongCode })).status,
+        ).toBe(401);
+      }
+      // The budget is exhausted, so even the correct code is refused with the coded body.
+      const exhausted = await post("/me/accounts/phone/sms/verify", { phone, code });
+      expect(exhausted.status).toBe(429);
+      expect(await exhausted.json()).toEqual({
+        ok: false,
+        code: "mfa_code_attempts_exhausted",
+        error: "Too many invalid codes. Request a new code and try again later.",
+      });
+    } finally {
+      MockSmsInbox.clear();
+      delete process.env.SMS_PROVIDER;
+      delete process.env.STEWARD_TEST_INBOX;
+    }
+  });
+
   it("routes phone account-link sends through the requested Twilio Verify channel", async () => {
     const originalFetch = globalThis.fetch;
     delete process.env.SMS_PROVIDER;

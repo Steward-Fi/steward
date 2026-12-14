@@ -1522,6 +1522,26 @@ ordering and challenge deletion are unchanged. Neither
 bodies or attempt limits, so both transition relations are unaffected. Both
 pins move to `6b49abf9`, the base this diff was reviewed against.
 
+## Phone link exhaustion code on ac56bf1b (response shape only)
+
+Re-verified 2026-12-13. `packages/api/src/routes/user.ts` adds the existing
+`mfa_code_attempts_exhausted` code to the 429 returned by
+`/user/me/accounts/phone/{sms,whatsapp}/verify` when `claimSmsVerifyAttempt` refuses the
+per-phone link-purpose budget, matching `/auth/sms/verify`. Status, message,
+attempt budget, purpose scoping and claim-first ordering are unchanged, and
+`auth.ts` is not touched. Neither `auth_factor_recovery` nor
+`auth_session_tenant_switch` models phone linking, HTTP error bodies or attempt
+limits, so both transition relations are unaffected. Typecheck, tests and the
+configured `check:quint` runs pass for both. Both pins move from `6b49abf9` to
+`ac56bf1b`, the base this diff was reviewed against.
+After rebasing onto `62553e3b` (#1002, which had already moved the
+`auth_session_tenant_switch` pin to `ac56bf1b`), that pin moves to `62553e3b`;
+`auth_factor_recovery` stays at `ac56bf1b`.
+After merging `bda3ad14` (#1005 anchored identity JWT `iat`/`exp` to one
+second in `packages/auth/src/jwt.ts`; #1006/#1007 do not touch covered files),
+`auth_session_tenant_switch` moves to `bda3ad14`. The model's `tick` is an abstract
+window step and does not model token clock reads, so no transition changes.
+
 ## Trade recovery lease clock at 62553e3b (#765 D7)
 
 `trade-recovery.ts` uses database time for T4, T13 and audit effect leases,
