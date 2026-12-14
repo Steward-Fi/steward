@@ -24,7 +24,7 @@ import {
   signInWithNativeSolanaWallet,
   startNativeOAuthRedirect,
   verifyNativeOtp,
-} from "../index";
+} from "../index.js";
 
 function memoryAsyncStorage(initial: Record<string, string> = {}): AsyncKeyValueStorage & {
   entries: Map<string, string>;
@@ -62,50 +62,35 @@ let requestLog: CapturedRequest[] = [];
 const originalFetch = global.fetch;
 
 function installAuthFetch(responseBody: object, status = 200): void {
-  global.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url =
-      typeof input === "string"
-        ? input
-        : input instanceof URL
-          ? input.toString()
-          : (input as Request).url;
-    lastRequest = {
-      url,
-      method: (init?.method ?? "GET").toUpperCase(),
-      headers: Object.fromEntries(new Headers(init?.headers).entries()),
-      body: init?.body ? JSON.parse(init.body as string) : undefined,
-    };
-    requestLog.push(lastRequest);
-    return new Response(JSON.stringify(responseBody), {
-      status,
-      headers: { "Content-Type": "application/json" },
-    });
-  };
+  installAuthFetchSequence([{ body: responseBody, status }]);
 }
 
 function installAuthFetchSequence(responses: Array<{ body: object; status?: number }>): void {
   let index = 0;
-  global.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url =
-      typeof input === "string"
-        ? input
-        : input instanceof URL
-          ? input.toString()
-          : (input as Request).url;
-    lastRequest = {
-      url,
-      method: (init?.method ?? "GET").toUpperCase(),
-      headers: Object.fromEntries(new Headers(init?.headers).entries()),
-      body: init?.body ? JSON.parse(init.body as string) : undefined,
-    };
-    requestLog.push(lastRequest);
-    const response = responses[Math.min(index, responses.length - 1)];
-    index += 1;
-    return new Response(JSON.stringify(response?.body ?? {}), {
-      status: response?.status ?? 200,
-      headers: { "Content-Type": "application/json" },
-    });
-  };
+  global.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers: Record<string, string> = {};
+      new Headers(init?.headers).forEach((value, key) => {
+        headers[key] = value;
+      });
+      lastRequest = {
+        url,
+        method: (init?.method ?? "GET").toUpperCase(),
+        headers,
+        body: init?.body ? JSON.parse(init.body as string) : undefined,
+      };
+      requestLog.push(lastRequest);
+      const response = responses[Math.min(index, responses.length - 1)];
+      index += 1;
+      return new Response(JSON.stringify(response?.body ?? {}), {
+        status: response?.status ?? 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+    { preconnect() {} },
+  );
 }
 
 describe("@stwd/react-native storage", () => {
@@ -351,7 +336,9 @@ describe("@stwd/react-native storage", () => {
     const authorizeUrl = await startNativeOAuthRedirect(auth, "google", {
       redirectUri: "steward://oauth/google",
       tenantId: "tenant-1",
-      openUrl: (url) => openedUrls.push(url),
+      openUrl: (url) => {
+        openedUrls.push(url);
+      },
     });
     const authorize = new URL(authorizeUrl);
     const state = authorize.searchParams.get("state");
