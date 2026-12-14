@@ -1841,7 +1841,7 @@ Scope notes (not drift in the relation, but limits of what is proven):
   in the model, so a registry edit inside the 120s window is not covered.
 - Not modeled, with existing test coverage per item (`oidc-pkce-provider.test.ts`
   unless named otherwise):
-  - `response_mode=redirect` (302 with code and state): `:249`.
+  - `response_mode=redirect` (302 with code): `:249`.
   - Key rotation (active and previous keys published, pre-rotation tokens
     verify): `:386`, comma-separated previous PEMs `:452`. Private material
     in previous keys fails closed with 503 at `/.well-known/jwks.json`
