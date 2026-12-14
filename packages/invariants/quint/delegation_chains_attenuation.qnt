@@ -24,7 +24,12 @@ module delegation_chains_attenuation {
   pure val IDS = Set(1, 2, 3, 4)
   pure val TENANTS = Set("t1", "t2")
   pure val AGENTS = Set("a1", "a2")
-  pure val ACTORS = Set("admin", "a1", "a2")
+  // Only t1 has a legacy agent named like the API key. It only attempts revoke.
+  pure val COLLIDING_AGENT = "api-key"
+  type Principal = { kind: str, id: str }
+  pure val apiKey: Principal = { kind: "api-key", id: "api-key" }
+  pure def principal(actor: str): Principal =
+    if (actor == "admin") apiKey else { kind: "agent", id: actor }
   pure val OPS = Set("sign", "transfer")
   pure val SCOPES = Set(Set("sign"), Set("transfer"), Set("sign", "transfer"))
   pure val MAX_DEPTH = 8
@@ -36,7 +41,7 @@ module delegation_chains_attenuation {
 
   type Grant = {
     live: bool, tenant: str, parent: int, root: int, depth: int, maxDepth: int,
-    canDelegate: bool, ops: Set[str], grantee: str, minter: str,
+    canDelegate: bool, ops: Set[str], grantee: str, minter: Principal,
     budget: int, expiry: int, revoked: bool, reserved: int, spent: int
   }
   type Resv = {
@@ -53,7 +58,7 @@ module delegation_chains_attenuation {
 
   pure val noGrant: Grant = {
     live: false, tenant: "", parent: 0, root: 0, depth: 0, maxDepth: 0,
-    canDelegate: false, ops: Set(), grantee: "", minter: "",
+    canDelegate: false, ops: Set(), grantee: "", minter: { kind: "", id: "" },
     budget: NONE, expiry: NONE, revoked: false, reserved: 0, spent: 0
   }
   pure val noResv: Resv = {
@@ -160,7 +165,7 @@ module delegation_chains_attenuation {
     if (code != "ok") reject(e)
     else record(e, grants.set(nextId, noGrant.with("live", true).with("tenant", t)
       .with("root", nextId).with("maxDepth", maxDepth).with("canDelegate", canDelegate)
-      .with("ops", ops).with("grantee", grantee).with("minter", actor)
+      .with("ops", ops).with("grantee", grantee).with("minter", principal(actor))
       .with("budget", budget).with("expiry", expiry)), resvs, nextId + 1)
   }
 
@@ -197,7 +202,7 @@ module delegation_chains_attenuation {
       .with("parent", parent).with("root", p.root).with("depth", p.depth + 1)
       .with("maxDepth", if (maxDepth == OMIT) p.maxDepth else maxDepth)
       .with("canDelegate", canDelegate).with("ops", ops).with("grantee", grantee)
-      .with("minter", actor).with("budget", budget)
+      .with("minter", principal(actor)).with("budget", budget)
       .with("expiry", if (expiry == OMIT) p.expiry else expiry)), resvs, nextId + 1)
   }
 
@@ -253,14 +258,10 @@ module delegation_chains_attenuation {
   }
 
   // ---------------------------------------------------------------- revoke
-  // `minter == actor` is the route's direct-issuer shortcut. Since migration
-  // 0132 it compares the typed pair (grantorType "agent", grantorId); "admin"
-  // (the API key) is never an agent id, so the untyped string and the typed
-  // pair agree on this actor set (DRIFT.md O1, fixed). The 0132 backfill only
-  // types legacy rows and never yields "agent" without unanimous audit
-  // evidence, so it adds no revoke path the model lacks.
+  // Direct issuer checks the typed pair (0132). Legacy grant backfill is
+  // outside this model; the colliding agent exercises a newly minted root.
   pure def revokeAuth(gs: int -> Grant, actor: str, target: int): bool =
-    actor == "admin" or gs.get(target).minter == actor or
+    actor == "admin" or gs.get(target).minter == { kind: "agent", id: actor } or
       chainOf(gs, target).exclude(Set(target)).exists(a =>
         gs.get(a).grantee == actor and not(gs.get(a).revoked))
 
@@ -358,6 +359,10 @@ module delegation_chains_attenuation {
       all { refsFor(t).contains(ref), reserve(actor, t, g, ref, amount, op, planned) },
       finish(actor, t, ref, outcome),
       revoke(actor, t, g),
+      all {
+        t == "t1", grants.get(g).live, grants.get(g).tenant == t, grants.get(g).parent == 0,
+        revoke(COLLIDING_AGENT, t, g)
+      },
       tick,
     }
   }
@@ -440,8 +445,8 @@ module delegation_chains_attenuation {
       (c.parent == 0) == (c.depth == 0), (c.parent == 0) == (c.root == x), c.parent != x,
       c.parent == 0 or grants.get(c.parent).depth + 1 == c.depth,
       chainOf(grants, x).size() == c.depth + 1, chainOf(grants, x).contains(c.root),
-      c.parent == 0 or c.minter == "admin" or c.minter == grants.get(c.parent).grantee,
-      c.parent != 0 or c.minter == "admin",
+      c.parent == 0 or c.minter == apiKey or c.minter == principal(grants.get(c.parent).grantee),
+      c.parent != 0 or c.minter == apiKey,
     }
   })
   pure def revokedAbove(gs: int -> Grant, x: int): bool = chainOf(gs, x).exists(a => gs.get(a).revoked)
@@ -539,7 +544,7 @@ module delegation_chains_attenuation {
 
   run chainUseReachableTest = init.then(rootT1).expect(inv and event.code == "ok")
     .then(childA2).expect(inv and event.code == "ok" and grants.get(2).depth == 1 and grants.get(2).expiry == 4)
-    .then(grandA1).expect(inv and grants.get(3).depth == 2 and grants.get(3).minter == "a2")
+    .then(grandA1).expect(inv and grants.get(3).depth == 2 and grants.get(3).minter == principal("a2"))
     .then(reserve("a1", "t1", 3, 1, 1, "sign", true)).expect(inv and event.code == "ok"
       and grants.get(1).reserved == 1 and grants.get(2).reserved == 1 and resvs.get(1).expiry == 4)
     .then(reserve("a1", "t1", 3, 1, 1, "sign", true)).expect(inv and event.code == "replayed")
@@ -553,6 +558,12 @@ module delegation_chains_attenuation {
     .then(reserve("a2", "t1", 2, 1, 2, "sign", true)).expect(inv and event.code == "ok")
     .then(reserve("a1", "t1", 3, 2, 2, "transfer", true))
     .expect(inv and event.code == "budget_exceeded" and grants.get(1).reserved == 2)
+
+  run collidingAgentRevokeRejectTest = init.then(rootT1)
+    .expect(inv and grants.get(1).minter == apiKey and grants.get(1).minter.id == COLLIDING_AGENT)
+    .then(revoke(COLLIDING_AGENT, "t1", 1))
+    .expect(inv and invCurrentCode and event.code == "not_found" and grants == pre.grants
+      and grants.get(1).live and not(grants.get(1).revoked))
 
   run revokeCascadeReachableTest = init.then(rootT1).then(childA2).then(grandA1)
     .then(reserve("a1", "t1", 3, 1, 1, "sign", true))
@@ -686,6 +697,6 @@ module delegation_chains_attenuation {
   run forcedUnauthorizedLinkRejectTest = init.then(rootT1)
     .then(record(ev("createChild", "ok").with("grant", 2).with("ref", 1).with("tenant", "t1").with("actor", "a2")
       .with("ops", Set("sign")), grants.set(2, grants.get(1).with("parent", 1).with("depth", 1).with("ops", Set("sign"))
-      .with("minter", "a2")), resvs, 3))
+      .with("minter", principal("a2"))), resvs, 3))
     .expect(not(chainBound) and not(inv) and not(invCurrentCode))
 }

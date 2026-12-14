@@ -5,7 +5,7 @@
  * chain validation from `@stwd/shared`).
  *
  * Every model request (`event`) is issued over HTTP with the model actor's
- * principal (`admin` = tenant API key, `a1`/`a2` = agent tokens) and the model
+ * principal (`admin` = tenant API key, `a1`/`a2`/`api-key` = agent tokens) and the model
  * tenant. After every step the adapter asserts:
  *  - the response code equals `event.code`;
  *  - every modeled grant row (status, counters, depth, maxDepth, expiry,
@@ -40,11 +40,19 @@
  *  - `delegation_untyped_grantor`: a created grant persists grantor type
  *    "user" whatever the principal (the pre-0132 untyped grantor; killed only
  *    by grantorType parity).
+ *  - `delegation_untyped_revoke`: direct issuer checks only the grantor id.
  */
 
 import { setSystemTime } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { closeDb, delegationBudgetReservations, delegationGrants, getDb, tenants } from "@stwd/db";
+import {
+  agents,
+  closeDb,
+  delegationBudgetReservations,
+  delegationGrants,
+  getDb,
+  tenants,
+} from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { and, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
@@ -68,7 +76,8 @@ export type DelegationMutant =
   | "delegation_expired_parent_accepted"
   | "delegation_extra_grant_row"
   | "delegation_reservation_chain_mismatch"
-  | "delegation_untyped_grantor";
+  | "delegation_untyped_grantor"
+  | "delegation_untyped_revoke";
 
 export const DELEGATION_MUTANTS: readonly DelegationMutant[] = [
   "delegation_child_broadens_scope",
@@ -77,6 +86,7 @@ export const DELEGATION_MUTANTS: readonly DelegationMutant[] = [
   "delegation_extra_grant_row",
   "delegation_reservation_chain_mismatch",
   "delegation_untyped_grantor",
+  "delegation_untyped_revoke",
 ];
 
 /** `run *Test` witnesses replayed verbatim (no forced effects, no PLANNED steps). */
@@ -84,6 +94,7 @@ export const DELEGATION_REPLAYED_WITNESSES: readonly string[] = [
   "chainUseReachableTest",
   "siblingBudgetReachableTest",
   "revokeCascadeReachableTest",
+  "collidingAgentRevokeRejectTest",
   "expiryReachableTest",
   "serialRaceReachableTest",
   "d2StaleCascadeReachableTest",
@@ -227,6 +238,18 @@ class DelegationSut {
         .insert(tenants)
         .values({ id, name: id, apiKeyHash: `hash-${id}` });
     }
+    // Simulate a legacy agent: provisioning routes now reject this reserved
+    // id. Agent ids are globally unique, so bind it to this trace's fresh t1.
+    const tenantId = this.tenant("t1");
+    await getDb()
+      .insert(agents)
+      .values({
+        id: "api-key",
+        tenantId,
+        name: "Legacy agent",
+        walletAddress: `0x${"1".repeat(40)}`,
+      })
+      .onConflictDoUpdate({ target: agents.id, set: { tenantId } });
   }
 
   tenant(t: string): string {
@@ -451,7 +474,7 @@ class DelegationSut {
       if (!row) return fail(`grant ${String(g)} row`, "present", "missing");
       const parent = asInt(m.parent, "parent");
       const budget = asInt(m.budget, "budget");
-      const minter = asStr(m.minter, "minter");
+      const minter = asRecord(m.minter, "minter");
       const checks: [string, unknown, unknown][] = [
         ["status", asBool(m.revoked, "revoked") ? "revoked" : "active", row.status],
         ["reserved", String(asInt(m.reserved, "reserved")), row.budgetReservedAtomic],
@@ -465,10 +488,8 @@ class DelegationSut {
         ["parent", parent === 0 ? null : this.ids.get(parent), row.parentGrantId],
         ["root", this.ids.get(asInt(m.root, "root")), row.rootGrantId],
         ["grantee", asStr(m.grantee, "grantee"), row.granteeId],
-        ["grantor", minter === "admin" ? "api-key" : minter, row.grantorId],
-        // Typed grantor (migration 0132): the API key mints as "api-key",
-        // every other modeled minter is an agent token.
-        ["grantorType", minter === "admin" ? "api-key" : "agent", row.grantorType],
+        ["grantor", asStr(minter.id, "minter.id"), row.grantorId],
+        ["grantorType", asStr(minter.kind, "minter.kind"), row.grantorType],
         ["tenant", this.tenant(asStr(m.tenant, "tenant")), row.tenantId],
       ];
       for (const [field, model, impl] of checks) {
@@ -577,6 +598,15 @@ function installMutant(api: Api, mutant: DelegationMutant): () => void {
       return orig.revoke.call(this, actor, id, reason, (target, tree) => {
         hook?.(target, tree);
         unlinkTree(target, tree);
+      });
+    };
+  }
+  if (mutant === "delegation_untyped_revoke") {
+    svc.revokeDelegationGrant = function (actor, id, reason, hook) {
+      return orig.revoke.call(this, actor, id, reason, (target, tree) => {
+        // Make the type conjunct true only for the route's authorization
+        // hook. Its id comparison and ancestor walk still run unchanged.
+        hook?.({ ...target, grantorType: "agent" }, tree);
       });
     };
   }
