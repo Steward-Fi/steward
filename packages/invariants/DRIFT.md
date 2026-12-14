@@ -1537,6 +1537,10 @@ configured `check:quint` runs pass for both. Both pins move from `6b49abf9` to
 After rebasing onto `62553e3b` (#1002, which had already moved the
 `auth_session_tenant_switch` pin to `ac56bf1b`), that pin moves to `62553e3b`;
 `auth_factor_recovery` stays at `ac56bf1b`.
+After merging `bda3ad14` (#1005 anchored identity JWT `iat`/`exp` to one
+second in `packages/auth/src/jwt.ts`; #1006/#1007 do not touch covered files),
+`auth_session_tenant_switch` moves to `bda3ad14`. The model's `tick` is an abstract
+window step and does not model token clock reads, so no transition changes.
 
 ## Trade recovery lease clock at 62553e3b (#765 D7)
 
