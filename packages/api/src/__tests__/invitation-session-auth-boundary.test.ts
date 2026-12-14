@@ -7,6 +7,22 @@ process.env.STEWARD_JWT_SECRET = TEST_JWT_SECRET;
 process.env.DATABASE_URL = "pglite://embedded";
 process.env.STEWARD_DB_MODE = "pglite";
 
+function signatureBytes(token: string): Buffer {
+  return Buffer.from(token.split(".")[2] ?? "", "base64url");
+}
+
+// Flip a bit in a middle byte of the decoded signature and re-encode it
+// canonically. Editing the final base64url character is not a reliable tamper:
+// its low bits are padding that decoders ignore, so some edits leave the
+// signature bytes unchanged and the token still verifies.
+function tamperJwtSignature(token: string): string {
+  const [header, payload] = token.split(".");
+  const signature = signatureBytes(token);
+  expect(signature.length).toBeGreaterThan(0);
+  signature[signature.length >> 1] ^= 0x01;
+  return `${header}.${payload}.${signature.toString("base64url")}`;
+}
+
 let signAccessToken: typeof import("@stwd/auth")["signAccessToken"];
 let verifyToken: typeof import("@stwd/auth")["verifyToken"];
 let userRoutes: typeof import("../routes/user")["userRoutes"];
@@ -39,8 +55,8 @@ describe("invitation session authentication boundary", () => {
     });
     expect(payload.jti).toEqual(expect.any(String));
 
-    const finalCharacter = token.at(-1);
-    const tampered = `${token.slice(0, -1)}${finalCharacter === "a" ? "b" : "a"}`;
+    const tampered = tamperJwtSignature(token);
+    expect(signatureBytes(tampered)).not.toEqual(signatureBytes(token));
     await expect(verifyToken(tampered)).rejects.toThrow();
 
     // Use the mounted production route group, including userSessionAuth. The
