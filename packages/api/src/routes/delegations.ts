@@ -7,7 +7,8 @@
  *  - An agent token may act only on grants whose granteeId is its own agent id:
  *    sub-delegate (child grants, still attenuated), reserve budget, and settle
  *    or release its own reservations. It may revoke grants it issued
- *    (grantorId) or that sit below a grant it holds. Everything else returns
+ *    (grantorType "agent" and grantorId equal to its id) or that sit below a
+ *    grant it holds. Everything else returns
  *    the same 404 as a missing id, so agents cannot probe foreign grants.
  *  - Other sessions (member/guest) are rejected.
  */
@@ -223,7 +224,10 @@ delegationRoutes.post("/:id/revoke", async (c) => {
       typeof body.reason === "string" ? body.reason : null,
       (target, tree) => {
         if (who.kind !== "agent") return;
-        if (target.grantorId === who.agentId) return;
+        // Direct issuer: the id is compared only together with its principal
+        // type, so an agent whose id equals "api-key" or a user id does not
+        // inherit grants issued by that principal.
+        if (target.grantorType === "agent" && target.grantorId === who.agentId) return;
         // Allowed when the agent holds a strict ancestor of the target.
         let cursor = target.parentGrantId;
         let hops = 0;

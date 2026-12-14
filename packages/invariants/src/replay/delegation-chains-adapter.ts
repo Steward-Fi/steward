@@ -9,7 +9,7 @@
  * tenant. After every step the adapter asserts:
  *  - the response code equals `event.code`;
  *  - every modeled grant row (status, counters, depth, maxDepth, expiry,
- *    budget, operations, parent, grantee, grantor) and reservation row
+ *    budget, operations, parent, grantee, grantor and its type) and reservation row
  *    (status, amount, grant, expiry) equals the model.
  *
  * Time is frozen with `setSystemTime` at `BASE + clock` hours.
@@ -37,6 +37,9 @@
  *  - `delegation_reservation_chain_mismatch`: a new reservation persists the
  *    leaf again inside `ancestorGrantIds` (killed only by chain parity; the
  *    counters are untouched at that step).
+ *  - `delegation_untyped_grantor`: a created grant persists grantor type
+ *    "user" whatever the principal (the pre-0132 untyped grantor; killed only
+ *    by grantorType parity).
  */
 
 import { setSystemTime } from "bun:test";
@@ -64,7 +67,8 @@ export type DelegationMutant =
   | "delegation_revoke_not_cascaded"
   | "delegation_expired_parent_accepted"
   | "delegation_extra_grant_row"
-  | "delegation_reservation_chain_mismatch";
+  | "delegation_reservation_chain_mismatch"
+  | "delegation_untyped_grantor";
 
 export const DELEGATION_MUTANTS: readonly DelegationMutant[] = [
   "delegation_child_broadens_scope",
@@ -72,6 +76,7 @@ export const DELEGATION_MUTANTS: readonly DelegationMutant[] = [
   "delegation_expired_parent_accepted",
   "delegation_extra_grant_row",
   "delegation_reservation_chain_mismatch",
+  "delegation_untyped_grantor",
 ];
 
 /** `run *Test` witnesses replayed verbatim (no forced effects, no PLANNED steps). */
@@ -461,6 +466,9 @@ class DelegationSut {
         ["root", this.ids.get(asInt(m.root, "root")), row.rootGrantId],
         ["grantee", asStr(m.grantee, "grantee"), row.granteeId],
         ["grantor", minter === "admin" ? "api-key" : minter, row.grantorId],
+        // Typed grantor (migration 0132): the API key mints as "api-key",
+        // every other modeled minter is an agent token.
+        ["grantorType", minter === "admin" ? "api-key" : "agent", row.grantorType],
         ["tenant", this.tenant(asStr(m.tenant, "tenant")), row.tenantId],
       ];
       for (const [field, model, impl] of checks) {
@@ -594,6 +602,16 @@ function installMutant(api: Api, mutant: DelegationMutant): () => void {
           .where(eq(delegationBudgetReservations.id, res.reservation.id));
       }
       return res;
+    };
+  }
+  if (mutant === "delegation_untyped_grantor") {
+    svc.createDelegationGrant = async function (actor, input, hook) {
+      const created = (await orig.create.call(this, actor, input, hook)) as { id: string };
+      await getDb()
+        .update(delegationGrants)
+        .set({ grantorType: "user" })
+        .where(eq(delegationGrants.id, created.id));
+      return created as Awaited<ReturnType<typeof orig.create>>;
     };
   }
   if (mutant === "delegation_expired_parent_accepted") {

@@ -84,6 +84,7 @@ import {
 } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 import { deleteAgentAuthority } from "../services/agent-deletion";
+import { AGENT_ID_RESERVED_CODE, reservedAgentIdReason } from "../services/assignable-agent-id";
 import {
   withDeletionAuditedTransaction,
   withTenantAuditedTransaction,
@@ -2709,6 +2710,14 @@ platform.post("/tenants/:id/agents", async (c) => {
     );
   }
 
+  const reservedIdReason = reservedAgentIdReason(body.id);
+  if (reservedIdReason) {
+    return c.json<ApiResponse & { code: typeof AGENT_ID_RESERVED_CODE }>(
+      { ok: false, code: AGENT_ID_RESERVED_CODE, error: reservedIdReason },
+      400,
+    );
+  }
+
   if (!isNonEmptyString(body.name)) {
     return c.json<ApiResponse>(
       { ok: false, error: "name is required and must be a non-empty string" },
@@ -2814,6 +2823,13 @@ platform.post("/tenants/:id/agents/batch", async (c) => {
           ok: false,
           error: `Invalid agent id "${String(spec.id)}" — must be 1-128 alphanumeric chars (plus _ - . :)`,
         },
+        400,
+      );
+    }
+    const reservedIdReason = reservedAgentIdReason(spec.id);
+    if (reservedIdReason) {
+      return c.json<ApiResponse & { code: typeof AGENT_ID_RESERVED_CODE }>(
+        { ok: false, code: AGENT_ID_RESERVED_CODE, error: reservedIdReason },
         400,
       );
     }

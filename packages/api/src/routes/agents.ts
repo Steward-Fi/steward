@@ -32,6 +32,7 @@ import {
 } from "../middleware/protected-agent";
 import { isRedisAvailable } from "../middleware/redis";
 import { deleteAgentAuthority } from "../services/agent-deletion";
+import { AGENT_ID_RESERVED_CODE, reservedAgentIdReason } from "../services/assignable-agent-id";
 import { type AuditEventInput, writeAuditEvent } from "../services/audit";
 import {
   type AgentIdentity,
@@ -1109,6 +1110,13 @@ agentRoutes.post("/protected", async (c) => {
         ok: false,
         error: "Invalid agent id — must be 1-128 alphanumeric characters (plus _ - . :)",
       },
+      400,
+    );
+  }
+  const reservedIdReason = typeof body.id === "string" ? reservedAgentIdReason(body.id) : null;
+  if (reservedIdReason) {
+    return c.json<ApiResponse & { code: typeof AGENT_ID_RESERVED_CODE }>(
+      { ok: false, code: AGENT_ID_RESERVED_CODE, error: reservedIdReason },
       400,
     );
   }

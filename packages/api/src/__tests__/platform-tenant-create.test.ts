@@ -92,6 +92,38 @@ describe("platform tenant creation", () => {
     expect(body.data.apiKeyHash).toBeUndefined();
   });
 
+  it("rejects reserved principal and uuid-shaped agent ids on single and batch create", async () => {
+    const tenantId = `${TENANT_ID}-reserved-agent`;
+    await getDb().insert(tenants).values({ id: tenantId, name: tenantId, apiKeyHash: tenantId });
+    const post = (path: string, body: unknown) =>
+      mountedPlatformApp.request(`/platform/tenants/${tenantId}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Steward-Platform-Key": PLATFORM_KEY },
+        body: JSON.stringify(body),
+      });
+    const reserved = ["api-key", "Api-Key", "system", "PLATFORM", "user", crypto.randomUUID()];
+    for (const id of reserved) {
+      const single = await post("/agents", { id, name: "Reserved" });
+      expect(single.status).toBe(400);
+      await expect(single.json()).resolves.toMatchObject({ ok: false, code: "AGENT_ID_RESERVED" });
+      // One reserved id rejects the whole batch before any item is created.
+      const batch = await post("/agents/batch", {
+        agents: [
+          { id: `${tenantId}-ok`, name: "Fine" },
+          { id, name: "Reserved" },
+        ],
+      });
+      expect(batch.status).toBe(400);
+      await expect(batch.json()).resolves.toMatchObject({ ok: false, code: "AGENT_ID_RESERVED" });
+    }
+    const persisted = await getDb()
+      .select({ id: agents.id })
+      .from(agents)
+      .where(eq(agents.tenantId, tenantId));
+    expect(persisted).toEqual([]);
+    await getDb().delete(tenants).where(eq(tenants.id, tenantId));
+  });
+
   it("rejects reserved identity tenant ids", async () => {
     const response = await platformRoutes.request("/tenants", {
       method: "POST",

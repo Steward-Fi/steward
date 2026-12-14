@@ -30,6 +30,7 @@ import {
   retireStagedAccountWallets,
   type StagedAccountWallet,
 } from "../services/account-wallet-lifecycle";
+import { reservedAgentIdReason } from "../services/assignable-agent-id";
 import { withTenantAuditedTransaction } from "../services/audit";
 import {
   type ApiResponse,
@@ -624,6 +625,14 @@ async function configuredWalletMemberships(
         : newAccountWalletAgentId();
     if (!ACCOUNT_ID_PATTERN.test(walletAgentId)) {
       return "wallet_id must be 1-64 alphanumeric characters (plus _ - . :)";
+    }
+    // A caller-chosen id becomes a new agent id below; apply the same
+    // reserved principal and uuid rule as the other chosen-id create routes.
+    // Existing wallets are attached through wallet_ids / user_wallet_ids and
+    // are not checked here.
+    const reservedIdReason = reservedAgentIdReason(walletAgentId);
+    if (reservedIdReason) {
+      return `wallets_configuration[${index}].wallet_id: ${reservedIdReason}`;
     }
     const name =
       typeof config.name === "string" && config.name.trim()

@@ -22,6 +22,7 @@ import { randomUUID } from "node:crypto";
 import {
   type AppendRequiredAudit,
   type DelegationBudgetReservationRow,
+  type DelegationGrantorType,
   type DelegationGrantRow,
   delegationBudgetReservations,
   delegationGrants,
@@ -47,10 +48,14 @@ import { and, asc, desc, eq, inArray, type SQL } from "drizzle-orm";
 type Db = ReturnType<typeof getDb>;
 type Tx = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-/** Who is performing a delegation mutation. `id` is a principal string. */
+/**
+ * Who is performing a delegation mutation. `actorId` is a principal string
+ * that is only meaningful together with `actorType`: the API key acts as the
+ * literal "api-key", which is also a syntactically valid agent id.
+ */
 export interface DelegationActor {
   tenantId: string;
-  actorType: "user" | "agent" | "api-key" | "system";
+  actorType: DelegationGrantorType;
   actorId: string;
   requestId?: string | null;
 }
@@ -122,6 +127,7 @@ function serializeGrant(row: DelegationGrantRow) {
     parentGrantId: row.parentGrantId,
     rootGrantId: row.rootGrantId,
     grantorId: row.grantorId,
+    grantorType: row.grantorType,
     granteeId: row.granteeId,
     beneficiaryId: row.beneficiaryId,
     resourceScope: row.resourceScope,
@@ -345,6 +351,7 @@ export class DelegationChainService {
           parentGrantId,
           rootGrantId,
           grantorId: actor.actorId,
+          grantorType: actor.actorType,
           granteeId,
           beneficiaryId,
           resourceScope,

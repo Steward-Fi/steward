@@ -393,6 +393,78 @@ describe("delegation chains", () => {
       expect(sub.status).toBe(201);
     });
 
+    test("an agent whose id collides with a non-agent grantor cannot revoke its grants", async () => {
+      // Grants issued by the API key carry grantorId "api-key". An agent that
+      // somehow holds that id (created before the reserved-id rule, or seeded
+      // directly) must not inherit the direct-issuer revoke shortcut.
+      const apiKeyRoot = await root();
+      expect(apiKeyRoot.grantorId).toBe("api-key");
+      expect(apiKeyRoot.grantorType).toBe("api-key");
+      const apiKeyChild = await childOf(apiKeyRoot.id);
+      const imposter = appFor({ authType: "agent-token", agentScope: "api-key" });
+      for (const id of [apiKeyRoot.id, apiKeyChild.id]) {
+        const res = await imposter.request(`/v2/delegations/${id}/revoke`, json({}));
+        expect(res.status).toBe(404);
+        expect((await grantRow(id))?.status).toBe("active");
+      }
+
+      // Same collision with a user id: the grantor is typed "user".
+      const userId = crypto.randomUUID();
+      const owner: DelegationActor = { tenantId: TENANT, actorType: "user", actorId: userId };
+      const userRoot = await service.createDelegationGrant(owner, {
+        granteeId: "agent-root",
+        resourceScope: scope,
+        expiresAt: future(),
+      });
+      expect(userRoot.grantorType).toBe("user");
+      const userImposter = appFor({ authType: "agent-token", agentScope: userId });
+      const res = await userImposter.request(`/v2/delegations/${userRoot.id}/revoke`, json({}));
+      expect(res.status).toBe(404);
+      expect((await grantRow(userRoot.id))?.status).toBe("active");
+    });
+
+    test("an agent revokes a child it issued, including a legacy untyped one", async () => {
+      const r = await root();
+      const holder = appFor({ authType: "agent-token", agentScope: "agent-root" });
+      const issue = async () => {
+        const res = await holder.request(
+          "/v2/delegations",
+          json({
+            parentGrantId: r.id,
+            granteeId: "agent-sub",
+            resourceScope: { operations: ["sign"], resources: ["wallet:a"] },
+            budgetLimitAtomic: "5",
+            expiresAt: sooner(),
+          }),
+        );
+        expect(res.status).toBe(201);
+        return ((await res.json()) as { data: { id: string; grantorType: string } }).data;
+      };
+      const issued = await issue();
+      expect(issued.grantorType).toBe("agent");
+      const revoked = await holder.request(`/v2/delegations/${issued.id}/revoke`, json({}));
+      expect(revoked.status).toBe(200);
+      expect((await grantRow(issued.id))?.status).toBe("revoked");
+
+      // A row the 0132 backfill could not prove agent-issued is typed "user".
+      // The issuer still revokes it through the ancestor walk (it holds the
+      // parent); the direct-issuer shortcut alone no longer applies.
+      const legacy = await issue();
+      await getDb()
+        .update(delegationGrants)
+        .set({ grantorType: "user" })
+        .where(and(eq(delegationGrants.tenantId, TENANT), eq(delegationGrants.id, legacy.id)));
+      const legacyRevoked = await holder.request(`/v2/delegations/${legacy.id}/revoke`, json({}));
+      expect(legacyRevoked.status).toBe(200);
+
+      // The grantee of the child, which never held an ancestor, cannot.
+      const third = await issue();
+      const grantee = appFor({ authType: "agent-token", agentScope: "agent-sub" });
+      const denied = await grantee.request(`/v2/delegations/${third.id}/revoke`, json({}));
+      expect(denied.status).toBe(404);
+      expect((await grantRow(third.id))?.status).toBe("active");
+    });
+
     test("member sessions are rejected", async () => {
       const app = appFor({
         authType: "session-jwt",
