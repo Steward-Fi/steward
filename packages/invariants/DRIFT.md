@@ -1564,10 +1564,10 @@ the two CURRENT gaps below are recorded as findings, not fixed.
 | Attenuation lattice | `assertAttenuatedScope` (`packages/shared/src/delegation.ts:202-264`): parent `canDelegate`, depth `parent.depth + 1` bounded by parent `maxDepth` and `MAX_DELEGATION_DEPTH = 8` (`delegation.ts:22`), child `maxDepth` in `[depth, parent.maxDepth]`, operations and resources subset, hosts and chains optional subset (absent parent = unrestricted, `delegation.ts:192-196`), expiry `<=` parent (unbounded child of a bounded parent rejected), budget `<=` parent (unbounded under bounded rejected). |
 | Chain validation | `assertValidDelegationChain` (`delegation.ts:271-314`): length bound, cycle set, same tenant, same root, depth equals position, `revoked` before `expired`, expiry `<= now` is expired (`delegation.ts:296-305`), parent links and root. `walkDelegationChain` (`delegation.ts:321-344`) is the bounded cycle-safe walk. |
 | Budget | `assertChainBudgetHeadroom` (`delegation.ts:407-422`): `spent + reserved + amount <= limit` on every bounded ancestor. `resolveEffectiveFromChain` (`delegation.ts:365-401`): approval OR, quorum MAX, earliest expiry, minimum headroom. |
-| Create | `createDelegationGrant` (`packages/api/src/services/delegation-chains.ts:270-385`): root path validates `maxDepth`; child path locks the parent chain (`delegation-chains.ts:321`, `lockChain` at `delegation-chains.ts:221-232` over `lockGrants` ascending id `FOR UPDATE`, `delegation-chains.ts:204-218`), revalidates it, runs the route hook, inherits an omitted expiry (`delegation-chains.ts:328`), attenuates, inserts with `grantorId = actor.actorId` (`delegation-chains.ts:347`). |
-| Use | `reserveDelegationBudget` (`delegation-chains.ts:435-505`): lock chain (`:451`), idempotent replay or `conflict` on `(tenant, executionRef)` (`:464-471`) BEFORE chain revalidation, then revalidate, headroom (`:480`), increment every chain counter (`adjustChainBudget`, `:237-262`), store `ancestorGrantIds` and an expiry equal to the earliest chain expiry. `finishReservation` (`:508-601`): lock grants then the reservation row, idempotent on the same outcome, `settled` refused once the reservation expiry passed (`:554`); no chain revalidation. |
-| Revoke | `revokeDelegationGrant` (`delegation-chains.ts:616-724`): unlocked root-tree id read (`:631-640`), lock that set (`:642`), descendant BFS over the locked rows, revoke active ones (`:666`), release every `reserved` reservation on a revoked grant (`:683-713`). |
-| Routes | `principal` (`packages/api/src/routes/delegations.ts:45-73`): API key acts as `actorId "api-key"` (`:61`), owner/admin sessions as their user id, agent tokens as the agent id. Agents cannot mint roots (`:107`); create, reserve, settle and release require the agent to hold the parent or leaf (`:124,158,176,261`); revoke allows the agent grantor (`grantorType` `agent`, since 0132) or an active holder of a strict ancestor (`:216-241`). Mounted behind `tenantAuth` (`packages/api/src/app.ts:288-289,373`). |
+| Create | `createDelegationGrant` (`packages/api/src/services/delegation-chains.ts:276-384`): root path validates `maxDepth`; child path locks the parent chain (`delegation-chains.ts:327`, `lockChain` at `delegation-chains.ts:227-237` over `lockGrants` ascending id `FOR UPDATE`, `delegation-chains.ts:210-224`), revalidates it, runs the route hook, inherits an omitted expiry (`delegation-chains.ts:334`), attenuates, inserts with `grantorId = actor.actorId` and `grantorType = actor.actorType` (`delegation-chains.ts:353-354`). |
+| Use | `reserveDelegationBudget` (`delegation-chains.ts:442-513`): lock chain (`:458`), idempotent replay or `conflict` on `(tenant, executionRef)` (`:471-479`) BEFORE chain revalidation, then revalidate, headroom (`:487`), increment every chain counter (`adjustChainBudget`, `:243-268`), store `ancestorGrantIds` and an expiry equal to the earliest chain expiry. `finishReservation` (`:515-600`): lock grants then the reservation row, idempotent on the same outcome, `settled` refused once the reservation expiry passed (`:561`); no chain revalidation. |
+| Revoke | `revokeDelegationGrant` (`delegation-chains.ts:623-737`): unlocked root-tree id read (`:638-648`), lock that set (`:649`), descendant BFS over the locked rows, revoke active ones (`:673-677`), release every `reserved` reservation on a revoked grant (`:690-726`). |
+| Routes | `principal` (`packages/api/src/routes/delegations.ts:46-73`): API key acts as `actorId "api-key"` (`:62`), owner/admin sessions as their user id, agent tokens as the agent id. Agents cannot mint roots (`:108`); create, settle, release and reserve require the agent to hold the parent or leaf (`:125,159,177,265`); revoke allows the agent grantor (`grantorType` `agent`, since 0132) or an active holder of a strict ancestor (`:217-241`). Mounted behind `tenantAuth` (`packages/api/src/app.ts:288-289,373`). |
 | Schema | `packages/db/drizzle/0129_delegation_chains.sql`: depth and root checks (`:35-44`), same-tenant composite parent FK (`:51-54`), unique `(tenant_id, execution_ref)` (`:74-75`), tenant RLS policies and RLS enabled (`:80-91`). |
 | Concurrency | `withTenantAuditedTransactionOnDb` takes the per-tenant audit advisory lock first unless `deferChainLock` (`packages/db/src/audit-chain.ts:553,583`). Production calls the default (lock first). The race test runs both modes (`delegation-chains-race.real-pg.test.ts:54-79`). |
 
@@ -1617,7 +1617,7 @@ enforces them (O2).
 
 - **P2 D1: a reservation is not bound to an operation.**
   `reserveDelegationBudget` takes amount, `executionRef` and expiry only
-  (`delegation-chains.ts:435-445`); `resourceScope` is never consulted at
+  (`delegation-chains.ts:442-452`); `resourceScope` is never consulted at
   use. A holder of a `sign`-only grant reserves budget the caller can spend
   on any operation; scope is enforced only at child creation. Exemption
   `d1ReserveScopeUnchecked` exempts exactly an in-budget reservation on a
@@ -1625,12 +1625,12 @@ enforces them (O2).
   witness `d1ScopeReachableTest` (fails `inv`, passes `invCurrentCode`, and
   the PLANNED reserve returns `scope_widened`).
 - **P2 D2: row-locks-only revoke misses a child created in its window.**
-  The tree read at `delegation-chains.ts:631-640` is unlocked and never
-  repeated after `lockGrants` (`:642`). A child committed between the two
-  (its creator locks only its own ancestor chain, `:321`) is outside the
+  The tree read at `delegation-chains.ts:638-648` is unlocked and never
+  repeated after `lockGrants` (`:649`). A child committed between the two
+  (its creator locks only its own ancestor chain, `:327`) is outside the
   locked set: it stays `active` under a revoked ancestor, a hold it took
   stays `reserved`, and that hold can still be settled because
-  `finishReservation` does not revalidate the chain (`:508-601`). New
+  `finishReservation` does not revalidate the chain (`:515-600`). New
   reservations on it still fail (`ancestor_revoked`), since reserve
   revalidates. Latent: production takes the tenant advisory lock first
   (`audit-chain.ts:583`), which serializes the whole revoke. The real-PG
@@ -1651,7 +1651,7 @@ enforces them (O2).
   `plannedRaceReachableTest` shows the rediscovery fix closes it.
 - **P3 O1 (FIXED): grantor identity is not namespaced.** The tenant API
   key's grantor is the literal `"api-key"`, user grantors are user ids and
-  agent grantors are agent ids, and agent ids accept any
+  agent grantors are agent ids. Agent ids previously accepted any
   `[a-zA-Z0-9_\-.:]{1,128}`, so an agent whose id equalled `"api-key"` or a
   minting user's id passed the revoke hook's `grantorId === agentId` check.
   Fixed: migration `0132_delegation_grantor_type` adds
@@ -1665,21 +1665,26 @@ enforces them (O2).
   `api-key`, anything else `user`), which leaves only the ancestor walk and
   tenant principals able to revoke them. The backfill is one set-wise pass
   (create events aggregated once per tenant and resource, one hash-joined
-  UPDATE) and judges each audit group as a whole before filtering. Defense in depth: caller-chosen
-  agent ids (`/agents/protected`, platform single and batch create, account
-  `wallets_configuration`, `scripts/provision-agent.ts`) reject `api-key`,
-  `system`, `platform`, `user` (any case) and uuid-shaped ids with
-  `AGENT_ID_RESERVED`. Model: `revokeAuth`'s `minter == actor` already
-  means the typed pair on this actor set (`admin` is never an agent id), so
-  no transition changed; replay now also checks `grantorType` per row.
-  Re-verified at `a8cbbc68`.
+  UPDATE) and judges each audit group as a whole before filtering.
+  Defense in depth: caller-chosen agent ids reject `api-key`, `system`,
+  `platform`, `user` (any case) and uuid-shaped ids. `/agents/protected`
+  and platform single and batch create return `AGENT_ID_RESERVED`; account
+  `wallets_configuration` returns a string error and `scripts/provision-agent.ts`
+  throws a CLI error.
+  Model: `revokeAuth` compares the typed minter with `(agent, actor id)`
+  for direct issuers. `collidingAgentRevokeRejectTest` shows that a legacy
+  agent named `api-key` cannot revoke an API-key-issued root. The root stays
+  active. Replay seeds the agent directly, checks both grantor fields
+  and kills `delegation_untyped_revoke` on that refusal. User collisions
+  remain covered by HTTP tests; legacy grant backfill is not modeled.
+  Covered source pin: `a8cbbc68`.
 - **O2 (observation): approval obligations are computed, not enforced.**
   `resolveEffectiveFromChain` unions `approvalRequired` and takes the max
   quorum, but only `GET /:id` reports it; reserve and settle do not consult
   it. Follow-up for whichever consumer turns a reservation into an action.
 - **O3 (observation): replay precedes revalidation.** An idempotent reserve
   replay returns the stored reservation before the chain is revalidated
-  (`delegation-chains.ts:464-471`). After a revoke the stored row reads
+  (`delegation-chains.ts:471-479`). After a revoke the stored row reads
   `released`, so nothing is spendable; modeled as `replayed`.
 
 Every other unrelated violation still fails `invCurrentCode`: forced
@@ -1696,11 +1701,11 @@ in-memory PGLite with real migrations and audited transactions. Time is
 frozen at `BASE + clock` hours. After every step it compares the response
 code with the model's `event.code` and every grant and reservation row
 (status, counters, depth, maxDepth, expiry, budget, operations, parent,
-root, grantee, grantor, tenant) with the model. The full persisted grant and
+root, grantee, grantor id and type, tenant) with the model. The full persisted grant and
 reservation row sets of both trace tenants must equal the model's live ids,
 so an extra or missing row fails parity, and each reservation's persisted
 chain (`grantId` plus `ancestorGrantIds`) must contain the leaf exactly once,
-no duplicates, and equal the modeled chain. Corpus: 9 deterministic
+no duplicates, and equal the modeled chain. Corpus: 10 deterministic
 witnesses (forced and PLANNED-only ones excluded by name), 120
 `stepCurrentCode`, 60 `raceStep` and 80 `useStep` traces at seed 0x5157.
 Coverage requires 38 selected outcomes (not every outcome the corpus
@@ -1722,14 +1727,15 @@ walk, the cascade and the release are production code. The interleaving itself i
 Postgres only by the existing race test, which does not cover D2.
 
 Mutants wrap the singleton service the routes call (hooks and clock), never
-the shared helpers. All six are killed:
+the shared helpers. All seven are killed:
 `delegation_child_broadens_scope` (wideningRejectTest, `scope_widened` vs
 `ok`), `delegation_revoke_not_cascaded` (grant 2 `revoked` vs `active`),
 `delegation_expired_parent_accepted` (`ancestor_expired` vs a later check),
-`delegation_extra_grant_row` (grant row set has an unreported row) and
-`delegation_reservation_chain_mismatch` (leaf persisted twice in the chain)
-and `delegation_untyped_grantor` (grant `grantorType` `user` vs `api-key`
-or `agent`, added with the O1 fix).
+`delegation_extra_grant_row` (grant row set has an unreported row),
+`delegation_reservation_chain_mismatch` (leaf persisted twice in the chain),
+`delegation_untyped_grantor` (grant `grantorType` `user` vs `api-key`
+or `agent`, added with the O1 fix) and `delegation_untyped_revoke`
+(`collidingAgentRevokeRejectTest`, state 2, `not_found` vs `ok`).
 
 ### What a fix must do
 
