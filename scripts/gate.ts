@@ -188,6 +188,8 @@ const REPLAYED_SOURCES = [
   "packages/trade-sessions/src/**/*.ts",
   "packages/api/src/services/delegation-chains.ts",
   "packages/api/src/routes/delegations.ts",
+  "packages/api/src/routes/oidc-provider.ts",
+  "packages/api/src/routes/auth.ts",
   "packages/db/drizzle/0129_delegation_chains.sql",
   "packages/db/drizzle/0132_delegation_grantor_type.sql",
   "bun.lock",

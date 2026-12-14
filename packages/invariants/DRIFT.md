@@ -1786,3 +1786,130 @@ fails closed and keeps the reservation. For normal verification outcomes,
 sequential responses are unchanged. Neither model represents attempt counters,
 reservations or response codes. Successful factor proofs, session issuance and
 tenant binding are unchanged.
+
+## OIDC provider authorization code + PKCE (#954)
+
+`oidc_pkce_auth_code.qnt` models the downstream OIDC provider in
+`packages/api/src/routes/oidc-provider.ts`: `/authorize` mints a 120s
+single-use code bound to user, tenant, client, exact redirect URI, S256
+challenge and optional nonce, and `/token` redeems it. The relation follows
+the handler check order. `src/replay/oidc-pkce-adapter.ts` drives the real
+Hono routes on in-memory PGLite with the memory challenge store and real
+ES256 identity signing, and checks code liveness, stored bindings and token
+claims after every step.
+
+Verified properties, each checked against the code before it was asserted:
+
+- Single use per code (each authorization code redeems at most once,
+  `invSingleUse`, `oidc_pkce_auth_code.qnt:203-206`; this is not a per-client
+  limit): `/token` consumes the code before any other check
+  (`oidc-provider.ts:442`). Every backend consume is atomic: Postgres
+  `DELETE ... RETURNING` with `expires_at > now()`
+  (`store-backends.ts:558`), Redis `GETDEL` (`store-backends.ts:359`,
+  which throws rather than falls back to a read-then-delete) and the memory
+  backend's synchronous get and delete (`store-backends.ts:199`). A failed
+  attempt (wrong verifier, wrong redirect, non-member) also burns the code.
+  No read-then-write race was found.
+- Verifier: only a well-formed verifier whose S256 digest equals the stored
+  challenge yields a token. `plain` and a missing method are rejected at
+  `/authorize`.
+- Binding: client (exact id, still registered), redirect URI (exact string),
+  tenant, user and nonce of the token come from the stored code.
+- Membership: `/token` re-checks `isActiveTenantMember` (`oidc-provider.ts:472`).
+- Expiry: a code whose age (time since it was issued at `/authorize`) is at
+  or past its TTL is not redeemable. The model counts
+  time in ticks (`TTL_TICKS = 2`, `oidc_pkce_auth_code.qnt:29,228`) and the
+  replay maps one tick to 61s, so model traces check code age 0s and 61s
+  (live) against 122s or later (expired): discrete before and after expiry
+  at that resolution, not the exact cutoff. The exact cutoff is pinned by a
+  separate boundary probe in the adapter (`boundaryProbe`), run once per
+  replay outside the model traces: a code redeemed through the real `/token`
+  at 119.999s yields a token, and a fresh code redeemed at exactly 120.000s is
+  rejected, so the store's `>=` comparison is checked at the boundary. Both
+  probe outcomes are required replay coverage. The probe runs on the memory
+  backend only; Postgres compares `expires_at > now()` and Redis uses `PX`
+  expiry, which are not probed.
+
+Scope notes (not drift in the relation, but limits of what is proven):
+
+- Authorize membership: `verifySessionToken` already returns null for a user
+  with no membership row or a deactivated account (`routes/auth.ts:1429`,
+  `routes/auth.ts:1444`), so a non-member gets `login_required` (401). The
+  explicit `isActiveTenantMember` 403 at `oidc-provider.ts:298` is defense in
+  depth that removing a membership row cannot reach; the model maps
+  non-membership at `/authorize` to `login_required`, as the route test does.
+- Client tenant binding is enforced only at `/authorize`
+  (`oidc-provider.ts:317`). `/token` re-checks that the client is still
+  registered, not that its `tenant_id` still matches. The registry is static
+  in the model, so a registry edit inside the code's lifetime is not covered.
+  Rated P3 hardening: the registry is an operator-only environment variable
+  (`STEWARD_OIDC_CLIENTS`, read by `getOidcClient`; there are no runtime
+  writers), the window is a single-use code's 120s lifetime measured from
+  issuance, and `/token` still re-checks the user's tenant membership
+  (`oidc-provider.ts:472`). A `/token` re-check of the client's `tenant_id`
+  is a separate production follow-up, not part of this model.
+- Not modeled, with existing test coverage per item (`oidc-pkce-provider.test.ts`
+  unless named otherwise):
+  - `response_mode=redirect` (302 with code): `:249`.
+  - Key rotation (active and previous keys published, pre-rotation tokens
+    verify): `:386`, comma-separated previous PEMs `:452`. Private material
+    in previous keys fails closed with 503 at `/.well-known/jwks.json`
+    (`:438`); that is the discovery route, not `/token`.
+  - `response_type` other than `code`: `:316` (`response_type=token`, 400).
+  - `state` echo: `:196` (checks the value is returned). The `state` length
+    limit is not covered by a test.
+  - Unsupported `grant_type` and missing token parameters: `:381`.
+  - Audit writes on authorize and token: `:473` checks a successful,
+    tenant-verified write only. That both handlers wrap the audit in
+    `withVerifiedAuthTenant` is a source check in
+    `auth-login-audit-rls-boundary.test.ts:96`. An audit write failure (500)
+    is not covered by a test.
+  - Scope normalization and `invalid_scope`: not covered by a test.
+  - `nonce` length and empty-nonce rejection: not covered by a test (`:196`
+    covers nonce propagation into the `id_token` only).
+  - Duplicate form parameters: not covered by a test.
+  - Token endpoint rate limiting (429): not covered by a test.
+  - Authorization store unavailability (503 on store or consume failure): not
+    covered by a test.
+  - Code collision on store (500): not covered by a test.
+  - Identity signing not configured or misconfigured at `/token` (503): not
+    covered by a test.
+- Replay uses the memory backend; Postgres and Redis atomicity is argued
+  from the statements above, not replayed.
+
+Witnesses: 12 `run` tests, 3 positive (`happyPathReachableTest`,
+`boundClientReachableTest`, `beforeExpiryReachableTest`) and 9 rejection runs
+(`authorizeRejectTest` groups the nine `/authorize` rejections). All 12 are
+replayed against the routes, followed by 60 random schedules.
+
+Mutants (all killed by the replay). Each is listed with its related model
+properties. A kill is a parity divergence between the routes and the model
+trace (verdict, code liveness or stored binding); the replay does not report
+which Quint predicate would fail, so this is not a per-invariant attribution.
+
+- `oidc_skip_verifier_check`: related model properties `invVerifier`.
+- `oidc_code_reuse`: `invSingleUse` and the consume-first clause of
+  `invRejectsInert` (the second clause; its first clause, that a rejected
+  `/authorize` mints nothing, is not what this mutant perturbs).
+- `oidc_ignore_token_redirect`: `invBinding` (redirect).
+- `oidc_ignore_token_client`: `invBinding` (client).
+- `oidc_skip_token_membership`: `invMembership`.
+- `oidc_ignore_expiry`: `invExpiry`.
+- `oidc_expiry_off_by_one` (TTL + 1ms): `invExpiry` at the exact cutoff;
+  killed only by the boundary probe, since model ticks cannot resolve it.
+- `oidc_authorize_any_redirect`: `invCodes` (exact registered redirect).
+- `oidc_client_tenant_unbound`: `invCodes` and `invBinding` (client tenant).
+
+Gaps in the mutant inventory (no dedicated mutant; nonblocking for this
+slice):
+
+- User binding: covered by stored-binding parity (`userId` compared after
+  every step, `oidc-pkce-adapter.ts:461-471`) and token `sub` parity, and by
+  the api test asserting the verified subject
+  (`oidc-pkce-provider.test.ts:228-238`).
+- Nonce binding: covered by the same stored-binding parity and `id_token`
+  nonce parity, and by `oidc-pkce-provider.test.ts:228-238`.
+- `plain` or missing `code_challenge_method`: covered by the
+  `authorizeRejectTest` witness parity and `oidc-pkce-provider.test.ts:316-323`.
+- Challenge format (`CODE_CHALLENGE_PATTERN`): covered by the same witness
+  and `oidc-pkce-provider.test.ts:316-323`.

@@ -15,6 +15,8 @@
  *   routes and `executeLocalEvmBroadcast` (in-memory PGLite, fake Upstash)
  * - `delegation_chains_attenuation.qnt` -> `/v2/delegations` routes and
  *   `DelegationChainService` (in-memory PGLite)
+ * - `oidc_pkce_auth_code.qnt` -> `/auth/oidc/authorize` and `/auth/oidc/token`
+ *   routes (in-memory PGLite, memory challenge store)
  *
  * State and verdict parity is asserted after EVERY transition.
  *
@@ -44,6 +46,7 @@ import {
   type ItfTrace,
   ReplayDivergence,
 } from "./itf";
+import { OIDC_MUTANTS, type OidcMutant, replayOidcPkce } from "./oidc-pkce-adapter";
 import {
   replaySigner,
   SIGNER_COORDINATOR_MUTANTS,
@@ -71,7 +74,8 @@ export type ReplayMutant =
   | AuthMutant
   | SignerMutant
   | SpendRecoveryMutant
-  | DelegationMutant;
+  | DelegationMutant
+  | OidcMutant;
 
 export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...POLICY_MUTANTS,
@@ -81,6 +85,7 @@ export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...SIGNER_MUTANTS,
   ...SPEND_RECOVERY_MUTANTS,
   ...DELEGATION_MUTANTS,
+  ...OIDC_MUTANTS,
 ];
 
 export interface ReplaySummary {
@@ -91,7 +96,8 @@ export interface ReplaySummary {
     | "auth_session_tenant_switch"
     | "onchain_protected_signer"
     | "spend_recovery"
-    | "delegation_chains_attenuation";
+    | "delegation_chains_attenuation"
+    | "oidc_pkce_auth_code";
   readonly seed: string;
   readonly traces: number;
   readonly stepsReplayed: number;
@@ -269,6 +275,30 @@ const REQUIRED_DELEGATION_OUTCOMES = [
   "orphan_settled",
 ];
 
+const REQUIRED_OIDC_OUTCOMES = [
+  "authorize:issued",
+  "authorize:login_required",
+  "authorize:invalid_client",
+  "authorize:redirect_mismatch",
+  "authorize:client_tenant_denied",
+  "authorize:method_rejected",
+  "authorize:challenge_invalid",
+  "token:token",
+  "token:token_with_nonce",
+  "token:invalid_grant",
+  "token:client_mismatch",
+  "token:redirect_mismatch",
+  "token:verifier_invalid",
+  "token:pkce_failed",
+  "token:access_denied",
+  "revoke:ok",
+  "restore:ok",
+  "tick:ok",
+  // Exact 120s TTL boundary, probed once outside the model traces.
+  "boundary:token_at_119999ms",
+  "boundary:invalid_grant_at_120000ms",
+];
+
 interface TraceCorpus {
   readonly auth: readonly ItfTrace[];
   readonly signer: readonly ItfTrace[];
@@ -277,6 +307,7 @@ interface TraceCorpus {
   readonly credentialProxy: readonly ItfTrace[];
   readonly spendRecovery: readonly ItfTrace[];
   readonly delegation: readonly ItfTrace[];
+  readonly oidc: readonly ItfTrace[];
 }
 
 /**
@@ -465,6 +496,11 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         invariant: "invCurrentCode",
       }),
     ],
+    oidc: [
+      // Every reachability and rejection witness, then random schedules.
+      ...generateTestWitnessTraces("oidc_pkce_auth_code.qnt"),
+      ...generateMbtTraces({ spec: "oidc_pkce_auth_code.qnt", seed, traces: 60, maxSteps: 16 }),
+    ],
     credentialProxy: [
       // Full step: exercises tick/grant-expiry, readSecret, and mixed rejections.
       ...generateMbtTraces({
@@ -507,6 +543,10 @@ function isSpendRecoveryMutant(m: ReplayMutant): m is SpendRecoveryMutant {
 
 function isDelegationMutant(m: ReplayMutant): m is DelegationMutant {
   return m === "none" || (DELEGATION_MUTANTS as readonly string[]).includes(m);
+}
+
+function isOidcMutant(m: ReplayMutant): m is OidcMutant | "none" {
+  return m === "none" || (OIDC_MUTANTS as readonly string[]).includes(m);
 }
 
 function assertCoverage(protocol: string, outcomes: Record<string, number>, required: string[]) {
@@ -649,6 +689,19 @@ export async function replayCorpus(
       protocol: "delegation_chains_attenuation",
       seed,
       traces: corpus.delegation.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
+  if (isOidcMutant(mutant)) {
+    const res = await replayOidcPkce(corpus.oidc, mutant);
+    if (mutant === "none")
+      assertCoverage("oidc_pkce_auth_code", res.outcomes, REQUIRED_OIDC_OUTCOMES);
+    summaries.push({
+      protocol: "oidc_pkce_auth_code",
+      seed,
+      traces: corpus.oidc.length,
       stepsReplayed: res.steps,
       mutant,
       outcomes: res.outcomes,
