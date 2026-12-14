@@ -1291,8 +1291,8 @@ issuer in the API. The following boundaries matter when interpreting F1:
   7303-7353,7372-7385,7488-7500`). A session can also request an identity
   assertion when configured (`auth.ts:7520-7552`) or authorize an OIDC
   relying party (`packages/api/src/routes/oidc-provider.ts:256-279,288-355,
-  413-488,527-530`, email maps to OTP). The latter requires client, redirect
-  and PKCE checks. These are uses of existing authority, not new factor
+  413-502,541-544`, email maps to OTP). The latter requires client, redirect,
+  client tenant binding and PKCE checks. These are uses of existing authority, not new factor
   evidence. Device polling, multiple devices and downstream token audiences
   are outside the single-session-per-actor abstraction.
 - **Guest promotion and repeat upgrade:** guest creation issues a separate
@@ -1801,7 +1801,7 @@ claims after every step.
 Verified properties, each checked against the code before it was asserted:
 
 - Single use per code (each authorization code redeems at most once,
-  `invSingleUse`, `oidc_pkce_auth_code.qnt:203-206`; this is not a per-client
+  `invSingleUse`, `oidc_pkce_auth_code.qnt:230-232`; this is not a per-client
   limit): `/token` consumes the code before any other check
   (`oidc-provider.ts:442`). Every backend consume is atomic: Postgres
   `DELETE ... RETURNING` with `expires_at > now()`
@@ -1815,10 +1815,21 @@ Verified properties, each checked against the code before it was asserted:
   `/authorize`.
 - Binding: client (exact id, still registered), redirect URI (exact string),
   tenant, user and nonce of the token come from the stored code.
-- Membership: `/token` re-checks `isActiveTenantMember` (`oidc-provider.ts:472`).
+- Client tenant re-check: `/token` re-reads the client registration once and
+  refuses (`400 invalid_grant`, after the code is burned) when the client's
+  current `tenant_id` is set and differs from the tenant the code was issued
+  for (`oidc-provider.ts:463-473`). It runs after the client match and before
+  the redirect check, as in `tokenVerdict`
+  (`oidc_pkce_auth_code.qnt`, `client_tenant_mismatch`). The model's client
+  tenant binding is mutable (`rebind`, an operator edit of
+  `STEWARD_OIDC_CLIENTS`), so `invBinding` checks the binding at redemption,
+  not only at issuance. `tokenClientTenantRebindRejectTest` replays a
+  rebind between authorize and token: refused, code burned, and still refused
+  after the original binding is restored.
+- Membership: `/token` re-checks `isActiveTenantMember` (`oidc-provider.ts:485`).
 - Expiry: a code whose age (time since it was issued at `/authorize`) is at
   or past its TTL is not redeemable. The model counts
-  time in ticks (`TTL_TICKS = 2`, `oidc_pkce_auth_code.qnt:29,228`) and the
+  time in ticks (`TTL_TICKS = 2`, `oidc_pkce_auth_code.qnt:33,257`) and the
   replay maps one tick to 61s, so model traces check code age 0s and 61s
   (live) against 122s or later (expired): discrete before and after expiry
   at that resolution, not the exact cutoff. The exact cutoff is pinned by a
@@ -1838,16 +1849,15 @@ Scope notes (not drift in the relation, but limits of what is proven):
   explicit `isActiveTenantMember` 403 at `oidc-provider.ts:298` is defense in
   depth that removing a membership row cannot reach; the model maps
   non-membership at `/authorize` to `login_required`, as the route test does.
-- Client tenant binding is enforced only at `/authorize`
-  (`oidc-provider.ts:317`). `/token` re-checks that the client is still
-  registered, not that its `tenant_id` still matches. The registry is static
-  in the model, so a registry edit inside the code's lifetime is not covered.
-  Rated P3 hardening: the registry is an operator-only environment variable
-  (`STEWARD_OIDC_CLIENTS`, read by `getOidcClient`; there are no runtime
-  writers), the window is a single-use code's 120s lifetime measured from
-  issuance, and `/token` still re-checks the user's tenant membership
-  (`oidc-provider.ts:472`). A `/token` re-check of the client's `tenant_id`
-  is a separate production follow-up, not part of this model.
+- Client tenant binding is enforced at `/authorize` (`oidc-provider.ts:317`)
+  and re-checked at `/token` (`oidc-provider.ts:467`), so the operator
+  re-binding window (a client moved to another tenant while a code issued
+  under the old binding is still live) is closed. Only a registered client's
+  `tenant_id` is mutable in the model: adding or removing clients and editing
+  redirect URIs between authorize and token are not modeled (`/token` still
+  requires the client to be registered and the redirect to equal the stored
+  one). Route regression: `oidc-pkce-provider.test.ts` "client tenant binding
+  re-check at token redemption".
 - Not modeled, with existing test coverage per item (`oidc-pkce-provider.test.ts`
   unless named otherwise):
   - `response_mode=redirect` (302 with code): `:249`.
@@ -1877,9 +1887,10 @@ Scope notes (not drift in the relation, but limits of what is proven):
 - Replay uses the memory backend; Postgres and Redis atomicity is argued
   from the statements above, not replayed.
 
-Witnesses: 12 `run` tests, 3 positive (`happyPathReachableTest`,
-`boundClientReachableTest`, `beforeExpiryReachableTest`) and 9 rejection runs
-(`authorizeRejectTest` groups the nine `/authorize` rejections). All 12 are
+Witnesses: 14 `run` tests, 4 positive (`happyPathReachableTest`,
+`boundClientReachableTest`, `beforeExpiryReachableTest`,
+`unboundClientRebindReachableTest`) and 10 rejection runs
+(`authorizeRejectTest` groups the nine `/authorize` rejections). All 14 are
 replayed against the routes, followed by 60 random schedules.
 
 Mutants (all killed by the replay). Each is listed with its related model
@@ -1899,12 +1910,18 @@ which Quint predicate would fail, so this is not a per-invariant attribution.
   killed only by the boundary probe, since model ticks cannot resolve it.
 - `oidc_authorize_any_redirect`: `invCodes` (exact registered redirect).
 - `oidc_client_tenant_unbound`: `invCodes` and `invBinding` (client tenant).
+  It drops every binding at both `/authorize` and `/token`, so it is killed
+  at `/authorize` and is not evidence for the redemption re-check.
+- `oidc_skip_token_tenant_recheck`: `invBinding` (binding at redemption).
+  The presented client is unbound for the duration of one `/token` request
+  only; `/authorize` sees the real binding. Killed by
+  `tokenClientTenantRebindRejectTest`.
 
 Gaps in the mutant inventory (no dedicated mutant; nonblocking for this
 slice):
 
 - User binding: covered by stored-binding parity (`userId` compared after
-  every step, `oidc-pkce-adapter.ts:461-471`) and token `sub` parity, and by
+  every step, `oidc-pkce-adapter.ts:519-529`) and token `sub` parity, and by
   the api test asserting the verified subject
   (`oidc-pkce-provider.test.ts:228-238`).
 - Nonce binding: covered by the same stored-binding parity and `id_token`

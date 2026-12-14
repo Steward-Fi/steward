@@ -1,5 +1,5 @@
 // covered_files: packages/api/src/routes/oidc-provider.ts, packages/api/src/routes/auth.ts, packages/auth/src/challenge-store.ts, packages/auth/src/store-backends.ts
-// last_checked_sha: 3921e978
+// last_checked_sha: 87ba11a6
 //
 // Downstream OIDC provider profile: authorization code + S256 PKCE
 // (`/auth/oidc/authorize` and `/auth/oidc/token`). The relation mirrors the
@@ -7,9 +7,13 @@
 //
 // Fixtures. Users u1 (tenant t1) and u2 (tenant t2); "anon" has no session.
 // Membership of u1/u2 can be revoked and restored. Clients: "rp" (redirect
-// "cb", any tenant), "rp2" (redirect "cb2", bound to tenant t2) and "ghost"
-// (not registered). Redirect "evil" is never registered. The client registry
-// is static here: a registry edit between authorize and token is not modeled.
+// "cb", initially any tenant), "rp2" (redirect "cb2", initially bound to
+// tenant t2) and "ghost" (not registered). Redirect "evil" is never
+// registered. The set of registered clients and their redirects is static.
+// The tenant binding of a registered client is mutable (`rebind`), standing
+// for an operator edit of `STEWARD_OIDC_CLIENTS`, which `getOidcClient`
+// re-reads on every lookup. `/token` re-checks the client's current binding
+// against the tenant the code was issued for.
 //
 // PKCE. Verifiers are 1 and 2; 0 stands for a malformed verifier (fails
 // CODE_VERIFIER_PATTERN). The S256 challenge of verifier v is abstracted as v
@@ -41,29 +45,32 @@ module oidc_pkce_auth_code {
   pure def homeTenant(u: str): str = if (u == "u1") "t1" else "t2"
   pure def registered(c: str): bool = c == "rp" or c == "rp2"
   pure def redirectOf(c: str): str = if (c == "rp") "cb" else if (c == "rp2") "cb2" else ""
-  // "" means the client is not bound to a tenant.
-  pure def clientTenant(c: str): str = if (c == "rp2") "t2" else ""
+  pure val BINDINGS = Set("", "t1", "t2")
+  // Initial registry binding; "" means the client is not bound to a tenant.
+  pure def initialTenant(c: str): str = if (c == "rp2") "t2" else ""
 
   type Code = {
     user: str, tenant: str, client: str, redirect: str, challenge: int,
-    nonce: str, issuedAt: int, consumed: bool
+    nonce: str, issuedAt: int, consumed: bool, boundAt: str
   }
   type Token = {
     code: int, user: str, tenant: str, client: str, redirect: str,
-    verifier: int, nonce: str, at: int
+    verifier: int, nonce: str, at: int, boundAt: str
   }
   type Event = {
-    kind: str, actor: str, client: str, redirect: str, method: str, challenge: int,
-    nonce: str, code: int, verifier: int, outcome: str
+    kind: str, actor: str, client: str, tenant: str, redirect: str, method: str,
+    challenge: int, nonce: str, code: int, verifier: int, outcome: str
   }
   pure val noEvent = {
-    kind: "init", actor: "", client: "", redirect: "", method: "", challenge: 0,
+    kind: "init", actor: "", client: "", tenant: "", redirect: "", method: "", challenge: 0,
     nonce: "", code: 0, verifier: 0, outcome: "init"
   }
 
   var codes: int -> Code
   var tokens: List[Token]
   var member: str -> bool
+  // Current registry tenant binding per client ("" = unbound).
+  var binding: str -> str
   var clock: int
   var event: Event
 
@@ -74,18 +81,20 @@ module oidc_pkce_auth_code {
     codes' = Map(),
     tokens' = List(),
     member' = USERS.mapBy(_ => true),
+    binding' = CLIENTS.mapBy(c => initialTenant(c)),
     clock' = 0,
     event' = noEvent,
   }
 
   // `/authorize`, in handler order.
   pure def authorizeVerdict(
-    m: str -> bool, actor: str, client: str, redirect: str, method: str, challenge: int
+    m: str -> bool, b: str -> str, actor: str, client: str, redirect: str, method: str,
+    challenge: int
   ): str =
     if (actor == "anon" or not(m.get(actor))) "login_required"
     else if (not(registered(client))) "invalid_client"
     else if (redirect != redirectOf(client)) "redirect_mismatch"
-    else if (clientTenant(client) != "" and clientTenant(client) != homeTenant(actor)) "client_tenant_denied"
+    else if (b.get(client) != "" and b.get(client) != homeTenant(actor)) "client_tenant_denied"
     else if (method != "S256") "method_rejected"
     else if (challenge == 0) "challenge_invalid"
     else "issued"
@@ -93,32 +102,38 @@ module oidc_pkce_auth_code {
   action authorize(
     actor: str, client: str, redirect: str, method: str, challenge: int, nonce: str
   ): bool = {
-    val verdict = authorizeVerdict(member, actor, client, redirect, method, challenge)
+    val verdict = authorizeVerdict(member, binding, actor, client, redirect, method, challenge)
     val id = codes.keys().size() + 1
     all {
       codes.keys().size() < MAX_CODES,
       codes' = if (verdict == "issued") codes.put(id, {
         user: actor, tenant: homeTenant(actor), client: client, redirect: redirect,
-        challenge: challenge, nonce: nonce, issuedAt: clock, consumed: false
+        challenge: challenge, nonce: nonce, issuedAt: clock, consumed: false,
+        boundAt: binding.get(client)
       }) else codes,
       tokens' = tokens,
       member' = member,
+      binding' = binding,
       clock' = clock,
-      event' = { kind: "authorize", actor: actor, client: client, redirect: redirect,
+      event' = { kind: "authorize", actor: actor, client: client, tenant: "", redirect: redirect,
         method: method, challenge: challenge, nonce: nonce,
         code: if (verdict == "issued") id else 0, verifier: 0, outcome: verdict },
     }
   }
 
   // `/token`, in handler order. `code` may name a code that was never issued.
+  // The client's current registry binding is re-checked right after the
+  // client match and before the redirect check.
   pure def tokenVerdict(
-    cs: int -> Code, m: str -> bool, now: int, code: int, client: str, redirect: str, verifier: int
+    cs: int -> Code, m: str -> bool, b: str -> str, now: int, code: int, client: str,
+    redirect: str, verifier: int
   ): str =
     if (not(cs.keys().contains(code))) "invalid_grant"
     else {
       val c = cs.get(code)
       if (not(live(c, now))) "invalid_grant"
       else if (client != c.client or not(registered(client))) "client_mismatch"
+      else if (b.get(client) != "" and b.get(client) != c.tenant) "client_tenant_mismatch"
       else if (redirect != c.redirect) "redirect_mismatch"
       else if (verifier == 0) "verifier_invalid"
       else if (verifier != c.challenge) "pkce_failed"
@@ -127,7 +142,7 @@ module oidc_pkce_auth_code {
     }
 
   action token(code: int, client: str, redirect: str, verifier: int): bool = {
-    val verdict = tokenVerdict(codes, member, clock, code, client, redirect, verifier)
+    val verdict = tokenVerdict(codes, member, binding, clock, code, client, redirect, verifier)
     val known = codes.keys().contains(code)
     all {
       // Consume first: any attempt on an issued code burns it.
@@ -135,24 +150,34 @@ module oidc_pkce_auth_code {
       tokens' = if (verdict == "token") {
         val c = codes.get(code)
         tokens.append({ code: code, user: c.user, tenant: c.tenant, client: client,
-          redirect: redirect, verifier: verifier, nonce: c.nonce, at: clock })
+          redirect: redirect, verifier: verifier, nonce: c.nonce, at: clock,
+          boundAt: binding.get(client) })
       } else tokens,
       member' = member,
+      binding' = binding,
       clock' = clock,
-      event' = { kind: "token", actor: "", client: client, redirect: redirect, method: "",
+      event' = { kind: "token", actor: "", client: client, tenant: "", redirect: redirect, method: "",
         challenge: 0, nonce: "", code: code, verifier: verifier, outcome: verdict },
     }
   }
 
   action setMember(u: str, on: bool): bool = all {
-    codes' = codes, tokens' = tokens, clock' = clock,
+    codes' = codes, tokens' = tokens, clock' = clock, binding' = binding,
     member' = member.set(u, on),
     event' = { ...noEvent, kind: if (on) "restore" else "revoke", actor: u, outcome: "ok" },
   }
 
+  // Operator edit of a registered client's tenant binding.
+  action rebind(client: str, tenant: str): bool = all {
+    registered(client),
+    codes' = codes, tokens' = tokens, member' = member, clock' = clock,
+    binding' = binding.set(client, tenant),
+    event' = { ...noEvent, kind: "rebind", client: client, tenant: tenant, outcome: "ok" },
+  }
+
   action tick = all {
     clock < MAX_CLOCK,
-    codes' = codes, tokens' = tokens, member' = member,
+    codes' = codes, tokens' = tokens, member' = member, binding' = binding,
     clock' = clock + 1,
     event' = { ...noEvent, kind: "tick", outcome: "ok" },
   }
@@ -188,7 +213,9 @@ module oidc_pkce_auth_code {
   action step = {
     nondet u = USERS.oneOf()
     nondet on = Set(true, false).oneOf()
-    any { authorizeAny, tokenAny, tokenAny, setMember(u, on), tick }
+    nondet rc = Set("rp", "rp2").oneOf()
+    nondet rt = BINDINGS.oneOf()
+    any { authorizeAny, tokenAny, tokenAny, setMember(u, on), tick, rebind(rc, rt) }
   }
 
   // ---- Safety ----
@@ -203,14 +230,16 @@ module oidc_pkce_auth_code {
   val invSingleUse = tokenIdx.forall(i => tokenIdx.forall(j =>
     i != j implies tokens[i].code != tokens[j].code))
     and tokenIdx.forall(i => codes.get(tokens[i].code).consumed)
-  // Client, redirect, tenant, user and nonce are bound by the code.
+  // Client, redirect, tenant, user and nonce are bound by the code, and the
+  // client's registry binding at redemption (not only at issuance) admits the
+  // code's tenant.
   val invBinding = tokenIdx.forall(i => {
     val t = tokens[i]
     val c = codes.get(t.code)
     t.client == c.client and t.redirect == c.redirect and t.tenant == c.tenant
       and t.user == c.user and t.nonce == c.nonce and registered(t.client)
       and t.redirect == redirectOf(t.client) and t.tenant == homeTenant(t.user)
-      and (clientTenant(t.client) == "" or clientTenant(t.client) == t.tenant)
+      and (t.boundAt == "" or t.boundAt == t.tenant)
   })
   // Every stored code was minted only for a well-formed S256 request of a
   // registered client and its exact redirect.
@@ -218,7 +247,7 @@ module oidc_pkce_auth_code {
     val c = codes.get(k)
     registered(c.client) and c.redirect == redirectOf(c.client) and c.challenge != 0
       and c.tenant == homeTenant(c.user) and USERS.contains(c.user)
-      and (clientTenant(c.client) == "" or clientTenant(c.client) == c.tenant)
+      and (c.boundAt == "" or c.boundAt == c.tenant)
       and c.issuedAt <= clock
   })
   // A token is issued only while its user is an active tenant member.
@@ -265,6 +294,21 @@ module oidc_pkce_auth_code {
     .then(authorize("u1", "rp", "cb", "S256", 1, ""))
     .then(token(1, "rp", "evil", 1))
     .expect(event.outcome == "redirect_mismatch" and tokens.length() == 0 and inv)
+  run tokenClientTenantRebindRejectTest = init
+    .then(authorize("u2", "rp2", "cb2", "S256", 2, ""))
+    .then(rebind("rp2", "t1"))
+    .then(token(1, "rp2", "cb2", 2))
+    .expect(event.outcome == "client_tenant_mismatch" and tokens.length() == 0
+      and codes.get(1).consumed and inv)
+    // The refusal burned the code: restoring the binding does not revive it.
+    .then(rebind("rp2", "t2"))
+    .then(token(1, "rp2", "cb2", 2))
+    .expect(event.outcome == "invalid_grant" and tokens.length() == 0 and inv)
+  run unboundClientRebindReachableTest = init
+    .then(authorize("u1", "rp", "cb", "S256", 1, ""))
+    .then(rebind("rp", "t1"))
+    .then(token(1, "rp", "cb", 1))
+    .expect(event.outcome == "token" and tokens[0].boundAt == "t1" and inv)
   run tokenClientRejectTest = init
     .then(authorize("u1", "rp", "cb", "S256", 1, ""))
     .then(token(1, "rp2", "cb", 1))
