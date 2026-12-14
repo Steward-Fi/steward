@@ -48,7 +48,9 @@ describe("trade session revocation fence", () => {
   });
 
   it("bounds Hyperliquid network calls while a submission fence is held", () => {
-    expect(hyperliquidSource).toContain("HYPERLIQUID_FETCH_TIMEOUT_MS");
+    expect(hyperliquidSource).toContain(
+      "parseHyperliquidFetchTimeoutMs(\n  process.env.HYPERLIQUID_FETCH_TIMEOUT_MS,",
+    );
     expect(hyperliquidSource).toContain("AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS)");
     expect(hyperliquidSource).toContain("withTimeoutSignal({");
   });

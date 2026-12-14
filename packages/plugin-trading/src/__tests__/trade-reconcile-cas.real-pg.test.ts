@@ -21,7 +21,7 @@ import {
   tradeSessions,
 } from "@stwd/db";
 import { HyperliquidAdapter } from "@stwd/venue-hyperliquid";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { DurableIdempotencyStore, type IdempotencyRecord } from "../routes/idempotency";
 import * as recovery from "../routes/trade-recovery";
@@ -33,8 +33,14 @@ const suite =
 const tenantId = `cas-${crypto.randomUUID()}`;
 const agentId = `agent-${crypto.randomUUID()}`;
 const wallet = "0x0000000000000000000000000000000000000001";
-const leaseMs = 30_000;
 const app = new Hono<{ Variables: AppVariables }>();
+
+async function ageLease(id: string) {
+  await getDb()
+    .update(tradeOrderRecoveries)
+    .set({ claimedAt: sql`now() - interval '31 seconds'` })
+    .where(eq(tradeOrderRecoveries.id, id));
+}
 
 suite("Hyperliquid reconcile CAS on real PostgreSQL", () => {
   beforeAll(async () => {
@@ -167,8 +173,8 @@ suite("Hyperliquid reconcile CAS on real PostgreSQL", () => {
 
   test("expired lease: two queued accepted lookups checkpoint once and both replay the stored 200", async () => {
     await inFlight("throw", async ({ post, row }) => {
-      const { id, claimedAt } = await row();
-      setSystemTime(claimedAt.getTime() + leaseMs + 1);
+      const { id } = await row();
+      await ageLease(id);
       const cas = spyOn(recovery, "checkpointReconciledTradeResult");
       const client = createPostgresClient(url!);
       let requests: Promise<Response>[] = [];
@@ -226,27 +232,51 @@ suite("Hyperliquid reconcile CAS on real PostgreSQL", () => {
     });
   }, 20000);
 
-  test("fresh T4 lease and no envelope: legal 409 Retry-After leaves the row untouched", async () => {
-    // T3 uses the DB default; put T4 on a controlled, later app clock.
-    setSystemTime(Date.now() + leaseMs + 1000);
+  test("clock skew: a fast replay cannot steal a fresh T4 lease, a slow replay can claim an aged lease", async () => {
+    const wall = Date.now();
+    setSystemTime(wall - 60_000);
     await inFlight("accept", async ({ post, row }) => {
       const before = await row();
       expect(before.responseEnvelope).toBeNull();
+      setSystemTime(wall + 60_000);
       const replay = await post();
       expect(replay.status).toBe(409);
       expect(replay.headers.get("Retry-After")).toBe("1");
       expect(await row()).toEqual(before);
       expect(before.claimedAt).toEqual(before.submitStartedAt);
+      await ageLease(before.id);
+      setSystemTime(wall - 60_000);
+      expect((await post()).status).toBe(200);
+      expect((await row()).claimToken).not.toBe(before.claimToken);
     });
   });
 
-  test("D wins just before refreshed expiry even though the insert lease elapsed", async () => {
-    setSystemTime(Date.now() + 5000);
+  test("D wins at the refreshed expiry boundary even though the insert lease elapsed", async () => {
+    const start = recovery.checkpointTradeSubmissionStart;
+    spyOn(recovery, "checkpointTradeSubmissionStart").mockImplementation(async (db, input) => {
+      await ageLease(input.id);
+      return start(db, input);
+    });
     await inFlight("accept", async ({ post, row, finish }) => {
       const before = await row();
-      setSystemTime(before.submitStartedAt!.getTime() + leaseMs - 1);
+      expect(before.claimedAt).toEqual(before.submitStartedAt);
       expect((await post()).status).toBe(409);
       expect(await row()).toEqual(before);
+      // Transaction-stable now() lets us check the strict boundary without
+      // racing the real time spent on a route replay.
+      await getDb().transaction(async (tx) => {
+        await tx
+          .update(tradeOrderRecoveries)
+          .set({ claimedAt: sql`now() - interval '30 seconds'` })
+          .where(eq(tradeOrderRecoveries.id, before.id));
+        expect(
+          await recovery.checkpointReconciledTradeResult(tx, {
+            id: before.id,
+            venueResult: { orderId: "boundary" },
+            envelope: { status: 200, body: { ok: true } },
+          }),
+        ).toBeNull();
+      });
       const direct = await finish();
       expect(direct.status).toBe(200);
       const stored = await row();
@@ -281,7 +311,7 @@ suite("Hyperliquid reconcile CAS on real PostgreSQL", () => {
 
     test(`late D (${outcome}) returns R's committed envelope without completing idempotency`, async () => {
       await inFlight(outcome, async ({ post, row, finish, checkStore }) => {
-        setSystemTime((await row()).claimedAt.getTime() + leaseMs + 1);
+        await ageLease((await row()).id);
         const replay = await post();
         expect(replay.status).toBe(200);
         const stored = await row();

@@ -120,7 +120,7 @@ and its venue stack. unset on the lean service (it never mounts trading).
 | `STEWARD_PLUGINS=trading` | required (full) | enables the trading plugin (routes + migrations) | `packages/api/src/plugin-config.ts` |
 | `HL_BUILDER_ADDRESS` | [functional] | Hyperliquid builder-code address (fee receiver) for HL order routing | `packages/venue-hyperliquid/src` |
 | `HL_BUILDER_FEE_TENTHS_BP` | [functional] | HL builder fee (tenths of a basis point) | `packages/venue-hyperliquid/src` |
-| `HYPERLIQUID_FETCH_TIMEOUT_MS` | optional | HL venue HTTP timeout | `packages/venue-hyperliquid/src` |
+| `HYPERLIQUID_FETCH_TIMEOUT_MS` | optional | HL venue HTTP timeout in ms (default 10000; integer 1000 to 20000, kept below the 30 s trade recovery lease; other values fail at boot) | `packages/venue-hyperliquid/src` |
 | `POLYMARKET_BUILDER_ENABLED` | [functional] | enable Polymarket builder-fee routing | `packages/venue-polymarket/src` |
 | `POLYMARKET_BUILDER_FEE_BPS` | [functional] | Polymarket builder fee (bps) | `packages/venue-polymarket/src` |
 | `POLYMARKET_BUILDER_RECEIVER` | [functional] | Polymarket builder-fee receiver | `packages/venue-polymarket/src` |

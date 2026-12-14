@@ -1,5 +1,7 @@
 // covered_files: packages/trade-sessions/src/index.ts, packages/policy-engine/src/evaluators.ts, packages/policy-engine/src/trade-order.ts, packages/plugin-trading/src/routes/trade.ts, packages/plugin-trading/src/routes/trade-recovery.ts, packages/venue-hyperliquid/src/index.ts
-// last_checked_sha: e22a53dcd8
+// last_checked_sha: cd57d0447c
+// drift_reviewed: #765 D7. Lease writes and expiry checks use database time. The clock source is not modeled.
+// drift_reviewed: HYPERLIQUID_FETCH_TIMEOUT_MS is now validated at load to an integer from 1000 to 20000 ms, so the HL venue call stays at least 10 s inside the 30 s recovery lease. Timeouts and leases are not modelled; no transition changed.
 // drift_reviewed: #765 Polymarket loser parity r1. T6 checkpoints before its winner-only cancel diagnostic; lookup evidence needs the matching order hash and a LIVE or MATCHED status. Polymarket stays unmodelled; covered by unit and real-PG tests.
 // drift_reviewed: #765 Polymarket loser parity. The Polymarket route now uses the slice C loser read for T6/T9/T13b and bounds its order POST below the lease. Polymarket is not modelled or replayed; real-PG tests cover it.
 // drift_reviewed: #765 slice C. D5/D7: atomic reconcile and live lease refusal, T6/T9 and T13b loser reads, replay and mutants. T7 late rejection remains FINDING T2.

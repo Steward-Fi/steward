@@ -1537,3 +1537,11 @@ configured `check:quint` runs pass for both. Both pins move from `6b49abf9` to
 After rebasing onto `62553e3b` (#1002, which had already moved the
 `auth_session_tenant_switch` pin to `ac56bf1b`), that pin moves to `62553e3b`;
 `auth_factor_recovery` stays at `ac56bf1b`.
+
+## Trade recovery lease clock at 62553e3b (#765 D7)
+
+`trade-recovery.ts` uses database time for T4, T13 and audit effect leases,
+including both expiry predicates. `trading_session_policy` distinguishes live
+from expired leases but does not model clock sources; `trading_settlement_planned`
+abstracts away leases entirely. No transition changes. Replay ages rows against
+the database clock; the real PostgreSQL route test covers application skew.
