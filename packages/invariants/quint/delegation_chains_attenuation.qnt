@@ -133,10 +133,13 @@ module delegation_chains_attenuation {
       g.with("reserved", g.reserved + dRes).with("spent", g.spent + dSpent)
     } else gs.get(x))
 
+  // `missed` holds only OUTSTANDING orphans: a grant leaves it as soon as it
+  // is revoked (by any later cascade), so exemptions never cover repaired state.
+  pure def outstanding(m: Set[int], gs: int -> Grant): Set[int] = m.filter(x => not(gs.get(x).revoked))
   action record(e: Event, gs: int -> Grant, rs: int -> Resv, nid: int): bool = all {
     pre' = { grants: grants, resvs: resvs, clock: clock },
     grants' = gs, resvs' = rs, event' = e, nextId' = nid, clock' = clock,
-    pending' = pending, snapshot' = snapshot, missed' = missed
+    pending' = pending, snapshot' = snapshot, missed' = outstanding(missed, gs)
   }
   action reject(e: Event): bool = record(e, grants, resvs, nextId)
 
@@ -302,7 +305,7 @@ module delegation_chains_attenuation {
       grants' = after.grants, resvs' = after.resvs,
       event' = ev("revokeCommit", "ok").with("grant", pending).with("tenant", grants.get(pending).tenant)
         .with("actor", "admin"),
-      pending' = 0, snapshot' = Set(), missed' = missed.union(skipped),
+      pending' = 0, snapshot' = Set(), missed' = outstanding(missed, after.grants).union(skipped),
       clock' = clock, nextId' = nextId
     }
   }
@@ -492,13 +495,20 @@ module delegation_chains_attenuation {
   // D2: under row-locks-only, a child committed between revoke discovery and
   // locking is missed: it stays active under a revoked ancestor, any hold it
   // took in the window survives, and that hold can still be settled.
-  val d2Orphans = liveIds(grants).filter(x => revokedAbove(grants, x) and not(grants.get(x).revoked))
+  // Exemptions are judged on the current state: an orphan is an active grant
+  // under a revoked ancestor, and it must be an outstanding miss. A hold is
+  // exempt only while its own grant is such an orphan. Settlement is exempt
+  // only when the settled grant was an outstanding orphan in the pre-state.
+  pure def orphansOf(gs: int -> Grant): Set[int] =
+    liveIds(gs).filter(x => revokedAbove(gs, x) and not(gs.get(x).revoked))
+  val d2Orphans = orphansOf(grants)
   val d2StaleCascade = and {
     d2Orphans.subseteq(missed),
-    liveReservedUnderRevoked(grants, resvs).forall(k => missed.contains(resvs.get(k).grant)),
+    liveReservedUnderRevoked(grants, resvs).forall(k => d2Orphans.contains(resvs.get(k).grant)),
   }
   val d2SettleOrphan = and {
-    event.kind == "settled", event.code == "ok", missed.contains(event.grant),
+    event.kind == "settled", event.code == "ok",
+    orphansOf(pre.grants).contains(event.grant),
     not(chainLive(pre.grants, event.grant, event.tenant, pre.clock)),
   }
   val invSerialCurrent = noAmplification and chainBound and revocationCascades and
@@ -584,6 +594,36 @@ module delegation_chains_attenuation {
     .then(reserve("a1", "t1", 3, 2, 1, "sign", false)).expect(invCurrentCode and event.code == "ancestor_revoked")
     .then(finish("a1", "t1", 1, "settled")).expect(not(inv) and not(useRequiresLiveChain) and invCurrentCode
       and d2SettleOrphan and grants.get(1).spent == 1)
+
+  // A later full cascade repairs a missed child: the ghost entry retires, the
+  // strict invariants hold again without any exemption, and a forced orphan
+  // hold or forced orphan settle on the repaired grant is no longer exempt.
+  action d2Missed = init.then(rootT1).then(childA2).then(revokeBegin("t1", 1))
+    .then(createChild("a2", "t1", 2, "a1", Set("sign"), 1, OMIT, OMIT, false))
+    .then(reserve("a1", "t1", 3, 1, 1, "sign", false)).then(revokeCommit(false))
+  run d2RepairReachableTest = d2Missed
+    .expect(not(inv) and invCurrentCode and missed == Set(3))
+    .then(revoke("admin", "t1", 3)).expect(inv and invCurrentCode and missed == Set()
+      and grants.get(3).revoked and resvs.get(1).status == "released" and d2Orphans == Set())
+    .then(revoke("admin", "t1", 1)).expect(inv and missed == Set())
+  run d2RepairedHoldRejectTest = d2Missed
+    .then(revoke("admin", "t1", 3)).expect(inv and missed == Set())
+    .then(record(ev("reserve", "ok").with("grant", 3).with("ref", 2).with("tenant", "t1").with("op", "sign"),
+      adjust(grants, Set(1, 2, 3), 1, 0), resvs.set(2, { live: true, tenant: "t1", grant: 3, chain: Set(1, 2, 3),
+      amount: 1, status: "reserved", expiry: 4 }), nextId))
+    .expect(not(revocationCascades) and not(d2StaleCascade) and not(inv) and not(invCurrentCode))
+  run d2RepairedSettleRejectTest = d2Missed
+    .then(revoke("admin", "t1", 3)).expect(inv and missed == Set())
+    .then(record(ev("settled", "ok").with("grant", 3).with("ref", 1).with("tenant", "t1"),
+      adjust(grants, Set(1, 2, 3), 0, 1), resvs.set(1, resvs.get(1).with("status", "settled")), nextId))
+    .expect(not(useRequiresLiveChain) and not(d2SettleOrphan) and not(inv) and not(invCurrentCode))
+  // A healthy sibling's hold under a revoked chain is never covered by another
+  // grant's miss: the exemption is per grant, not per tree.
+  run d2SiblingHoldRejectTest = d2Missed
+    .then(record(ev("reserve", "ok").with("grant", 2).with("ref", 2).with("tenant", "t1").with("op", "sign"),
+      adjust(grants, Set(1, 2), 1, 0), resvs.set(2, { live: true, tenant: "t1", grant: 2, chain: Set(1, 2),
+      amount: 1, status: "reserved", expiry: 4 }), nextId))
+    .expect(missed == Set(3) and not(d2StaleCascade) and not(inv) and not(invCurrentCode))
 
   // ---------------------------------------------------------------- adversarial
   run wideningRejectTest = init.then(rootT1).then(childA2)
