@@ -186,6 +186,9 @@ const REPLAYED_SOURCES = [
   "packages/policy-engine/src/**/*.ts",
   "packages/shared/src/**/*.ts",
   "packages/trade-sessions/src/**/*.ts",
+  "packages/api/src/services/delegation-chains.ts",
+  "packages/api/src/routes/delegations.ts",
+  "packages/db/drizzle/0129_delegation_chains.sql",
   "bun.lock",
 ];
 
@@ -234,7 +237,9 @@ export function defaultGateSpecs(root: string): readonly GateStepSpec[] {
       env: { REPLAY_MUTANT: "0" },
       requiredTool: "quint",
       toolSearchDirs: bins,
-      timeoutMs: 180_000,
+      // The base corpus alone took about 176s of 180s on the mutant run;
+      // each replayed protocol adds generation and replay time.
+      timeoutMs: 300_000,
     },
     {
       name: "itf-mutant",
@@ -247,7 +252,9 @@ export function defaultGateSpecs(root: string): readonly GateStepSpec[] {
       expectExitCode: 1,
       requiredTool: "quint",
       toolSearchDirs: bins,
-      timeoutMs: 180_000,
+      // The base corpus alone took about 176s of 180s on the mutant run;
+      // each replayed protocol adds generation and replay time.
+      timeoutMs: 300_000,
     },
     {
       name: "trace-checker",
