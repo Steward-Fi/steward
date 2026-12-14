@@ -3,7 +3,7 @@ import {
   runtimeEnvironmentIdentity,
   runtimeEnvironmentValue,
   withRuntimeEnvironment,
-} from "../runtime-env";
+} from "../runtime-env.js";
 
 function deferred() {
   let resolve!: () => void;

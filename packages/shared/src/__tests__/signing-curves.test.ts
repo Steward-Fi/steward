@@ -8,7 +8,7 @@ import {
   STARK_UNSUPPORTED_REASON,
   SUPPORTED_SIGNING_CURVES,
   signingCurveSupport,
-} from "../index";
+} from "../index.js";
 
 describe("signing-curve capability registry", () => {
   it("supports secp256k1 and ed25519 but not stark", () => {

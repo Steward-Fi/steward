@@ -897,12 +897,16 @@ describe("upstream credential leases", () => {
     const auditEvents: unknown[] = [];
     const issued = await issueUpstreamCredentialLease({
       ...issueArgs(issuer, "idempotency-delivery-ack"),
-      auditedTransaction: auditedTransaction(async (event) => auditEvents.push(event)),
+      auditedTransaction: auditedTransaction(async (event) => {
+        auditEvents.push(event);
+      }),
     });
     if (!issued.ok) throw new Error("expected issuance");
     const sibling = await issueUpstreamCredentialLease({
       ...issueArgs(issuer, "idempotency-delivery-sibling"),
-      auditedTransaction: auditedTransaction(async (event) => auditEvents.push(event)),
+      auditedTransaction: auditedTransaction(async (event) => {
+        auditEvents.push(event);
+      }),
     });
     if (!sibling.ok) throw new Error("expected sibling issuance");
     expect(await acknowledge(sibling)).toEqual({ ok: true });
@@ -924,7 +928,9 @@ describe("upstream credential leases", () => {
       tenantId: TENANT,
       issuer,
       exerciseToken,
-      auditedTransaction: auditedTransaction(async (event) => auditEvents.push(event)),
+      auditedTransaction: auditedTransaction(async (event) => {
+        auditEvents.push(event);
+      }),
       now: NOW,
     });
     expect(recovered).toEqual({ unknown: 0, revoked: 1, attention: 0 });
@@ -1195,7 +1201,9 @@ describe("upstream credential leases", () => {
       concurrency: 1,
     });
     expect(first).toMatchObject({ expired: 1, revoked: 1, remaining: true });
-    const firstRows = await harness.db.select().from(upstreamCredentialLeases);
+    const firstRows: (typeof upstreamCredentialLeases.$inferSelect)[] = await harness.db
+      .select()
+      .from(upstreamCredentialLeases);
     expect(firstRows.find((row) => row.id === expiring.leaseId)?.status).toBe("expired");
     expect(firstRows.find((row) => row.id === authority.leaseId)?.status).toBe("revoked");
     expect(firstRows.find((row) => row.id === interrupted.leaseId)?.status).toBe(
@@ -1599,7 +1607,9 @@ describe("upstream credential leases", () => {
         tenantId: TENANT,
         issuer,
         exerciseToken,
-        auditedTransaction: auditedTransaction(async (event) => durableAudits.push(event)),
+        auditedTransaction: auditedTransaction(async (event) => {
+          durableAudits.push(event);
+        }),
         now: NOW,
       });
     expect((await recover()).unknown).toBe(1);
@@ -1632,7 +1642,9 @@ describe("upstream credential leases", () => {
         tenantId: TENANT,
         issuer,
         exerciseToken,
-        auditedTransaction: auditedTransaction(async (event) => durableAudits.push(event)),
+        auditedTransaction: auditedTransaction(async (event) => {
+          durableAudits.push(event);
+        }),
         now: NOW,
       });
     expect((await recover()).unknown).toBe(1);
@@ -1670,7 +1682,9 @@ describe("upstream credential leases", () => {
       tenantId: TENANT,
       issuer,
       exerciseToken,
-      auditedTransaction: auditedTransaction(async (event) => durableAudits.push(event)),
+      auditedTransaction: auditedTransaction(async (event) => {
+        durableAudits.push(event);
+      }),
       now: NOW,
     });
     expect(recovered.revoked).toBe(1);
@@ -1682,7 +1696,9 @@ describe("upstream credential leases", () => {
           tenantId: TENANT,
           issuer,
           exerciseToken,
-          auditedTransaction: auditedTransaction(async (event) => durableAudits.push(event)),
+          auditedTransaction: auditedTransaction(async (event) => {
+            durableAudits.push(event);
+          }),
           now: NOW,
         })
       ).revoked,
@@ -1902,7 +1918,9 @@ describe("upstream credential leases", () => {
         tenantId: TENANT,
         issuer,
         exerciseToken,
-        auditedTransaction: auditedTransaction(async (event) => durableAudits.push(event)),
+        auditedTransaction: auditedTransaction(async (event) => {
+          durableAudits.push(event);
+        }),
         now: NOW,
       });
     expect((await recover()).revoked).toBe(1);

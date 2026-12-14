@@ -236,7 +236,7 @@ describe("capability CRUD happy path (authorized)", () => {
     // delete
     const del = await app.request(`/capabilities/${capId}`, { method: "DELETE" });
     expect(del.status).toBe(200);
-    expect(await app.request(`/capabilities/${capId}`).then((r) => r.status)).toBe(404);
+    expect((await app.request(`/capabilities/${capId}`)).status).toBe(404);
 
     const persistedAudit = await harness!.db
       .select({ action: auditEvents.action })

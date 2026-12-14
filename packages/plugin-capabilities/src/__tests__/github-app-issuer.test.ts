@@ -13,6 +13,21 @@ const request = {
   resource: { repositories: ["steward"], permissions: { contents: "read" as const } },
 };
 
+function mockFetch(
+  handler: (...args: Parameters<typeof fetch>) => Promise<Response>,
+): typeof fetch {
+  return Object.assign(handler, { preconnect() {} });
+}
+
+async function issueRejection(issuer: GitHubAppInstallationTokenIssuer): Promise<Error> {
+  const outcome: unknown = await issuer.issue(request).then(
+    () => null,
+    (caught: unknown) => caught,
+  );
+  if (!(outcome instanceof Error)) throw new Error("expected issue() to reject with an Error");
+  return outcome;
+}
+
 describe("GitHub App upstream issuer transport", () => {
   test("rejects invalid or effectively unbounded request deadlines", () => {
     for (const timeout of [0, 9, 1.5, 60_001, Number.POSITIVE_INFINITY]) {
@@ -35,7 +50,7 @@ describe("GitHub App upstream issuer transport", () => {
         }),
       ),
     ]) {
-      const issuer = new GitHubAppInstallationTokenIssuer((async () => response) as typeof fetch);
+      const issuer = new GitHubAppInstallationTokenIssuer(mockFetch(async () => response));
       await expect(issuer.issue(request)).rejects.toThrow("exceeded maximum size");
     }
   });
@@ -83,7 +98,7 @@ describe("GitHub App upstream issuer transport", () => {
       25,
     );
 
-    const error = await issuer.issue(request).catch((caught) => caught as Error);
+    const error = await issueRejection(issuer);
     expect(error.message).toBe("GitHub request timed out");
     expect(error.message).not.toContain("secret provider cancellation diagnostic");
   });
@@ -117,23 +132,25 @@ describe("GitHub App upstream issuer transport", () => {
   test("bounds stalled response bodies and contains hostile cancel rejection", async () => {
     let cancelCalled = false;
     const issuer = new GitHubAppInstallationTokenIssuer(
-      (async () =>
-        new Response(
-          new ReadableStream<Uint8Array>({
-            start(controller) {
-              controller.enqueue(new TextEncoder().encode('{"token":"secret-canary",'));
-            },
-            cancel() {
-              cancelCalled = true;
-              return Promise.reject(new Error("secret cancel diagnostic"));
-            },
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        )) as typeof fetch,
+      mockFetch(
+        async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('{"token":"secret-canary",'));
+              },
+              cancel() {
+                cancelCalled = true;
+                return Promise.reject(new Error("secret cancel diagnostic"));
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
       25,
     );
 
-    const error = await issuer.issue(request).catch((caught) => caught as Error);
+    const error = await issueRejection(issuer);
     expect(error.message).toBe("GitHub request timed out");
     expect(error.message).not.toContain("secret-canary");
     expect(error.message).not.toContain("secret cancel diagnostic");
@@ -161,12 +178,12 @@ describe("GitHub App upstream issuer transport", () => {
   test("accepts only success or invalid-token proof when revoking", async () => {
     for (const status of [204, 401]) {
       const issuer = new GitHubAppInstallationTokenIssuer(
-        (async () => new Response(null, { status })) as typeof fetch,
+        mockFetch(async () => new Response(null, { status })),
       );
       await expect(issuer.revoke("installation-token")).resolves.toBeUndefined();
     }
     const issuer = new GitHubAppInstallationTokenIssuer(
-      (async () => new Response(null, { status: 404 })) as typeof fetch,
+      mockFetch(async () => new Response(null, { status: 404 })),
     );
     await expect(issuer.revoke("installation-token")).rejects.toThrow("revocation failed (404)");
   });

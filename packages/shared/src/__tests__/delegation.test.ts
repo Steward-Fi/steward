@@ -11,7 +11,7 @@ import {
   parseAtomicAmount,
   resolveEffectiveFromChain,
   walkDelegationChain,
-} from "../delegation";
+} from "../delegation.js";
 
 const FUTURE = new Date(Date.now() + 3_600_000);
 const LATER = new Date(Date.now() + 7_200_000);

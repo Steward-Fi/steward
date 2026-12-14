@@ -12,7 +12,7 @@ import {
   VENUE_METADATA,
   WRAPPED_SOL_ON_SOLANA,
   WRAPPED_SOL_ON_SOLANA_DEVNET,
-} from "../index";
+} from "../index.js";
 
 const originalFetch = globalThis.fetch;
 
