@@ -1,15 +1,5 @@
 /** #765 D5/D7 on the Polymarket route: real PostgreSQL, real idempotency store. */
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  describe,
-  expect,
-  mock,
-  setSystemTime,
-  spyOn,
-  test,
-} from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   agents,
   auditEvents,
@@ -25,7 +15,7 @@ import {
   POLYMARKET_POST_ORDER_TIMEOUT_MS,
   PolymarketExecutionAdapter,
 } from "@stwd/venue-polymarket";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { DurableIdempotencyStore, type IdempotencyRecord } from "../routes/idempotency";
 import * as recovery from "../routes/trade-recovery";
@@ -70,7 +60,6 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
   });
   afterEach(() => {
     mock.restore();
-    setSystemTime();
   });
   afterAll(async () => {
     delete process.env.STEWARD_PM_TEST_CREDS;
@@ -223,23 +212,23 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
 
   test("lost reconcile returns the stored 200, never the stale pre-lookup response", async () => {
     await inFlight("throw", async ({ post, row, lookup }) => {
-      const { id, claimedAt } = await row();
+      const { id } = await row();
       // The direct request's ambiguous checkpoint is the stale snapshot.
       await getDb()
         .update(tradeOrderRecoveries)
         .set({
+          claimedAt: sql`now() - interval '31 seconds'`,
           state: "ambiguous",
           responseEnvelope: { status: 502, body: { ok: false, error: "stale" } },
         })
         .where(eq(tradeOrderRecoveries.id, id));
-      setSystemTime(claimedAt.getTime() + leaseMs + 1);
       // A competing reconciler commits a terminal 200 after this request read
       // the row but before its CAS runs.
       const winner = { status: 200, body: { ok: true, data: { orderId: "winner" } } };
       lookup.mockImplementation(async () => {
         await getDb()
           .update(tradeOrderRecoveries)
-          .set({ state: "submitted", responseEnvelope: winner, claimedAt: new Date() })
+          .set({ state: "submitted", responseEnvelope: winner, claimedAt: sql`now()` })
           .where(eq(tradeOrderRecoveries.id, id));
         return { id: IDENTITY, status: "MATCHED", size_matched: "20", price: "0.5" };
       });
@@ -304,7 +293,10 @@ suite("Polymarket reconcile CAS and venue lease on real PostgreSQL", () => {
   for (const outcome of ["throw", "accept"] as const) {
     test(`late D (${outcome}) returns the reconciled 200 without completing idempotency`, async () => {
       await inFlight(outcome, async ({ post, row, finish, checkStore, sessionAudit }) => {
-        setSystemTime((await row()).claimedAt.getTime() + leaseMs + 1);
+        await getDb()
+          .update(tradeOrderRecoveries)
+          .set({ claimedAt: sql`now() - interval '31 seconds'` })
+          .where(eq(tradeOrderRecoveries.id, (await row()).id));
         const replay = await post();
         expect(replay.status).toBe(200);
         const stored = await row();
