@@ -1786,3 +1786,57 @@ fails closed and keeps the reservation. For normal verification outcomes,
 sequential responses are unchanged. Neither model represents attempt counters,
 reservations or response codes. Successful factor proofs, session issuance and
 tenant binding are unchanged.
+
+## OIDC provider authorization code + PKCE (#954)
+
+`oidc_pkce_auth_code.qnt` models the downstream OIDC provider in
+`packages/api/src/routes/oidc-provider.ts`: `/authorize` mints a 120s
+single-use code bound to user, tenant, client, exact redirect URI, S256
+challenge and optional nonce, and `/token` redeems it. The relation follows
+the handler check order. `src/replay/oidc-pkce-adapter.ts` drives the real
+Hono routes on in-memory PGLite with the memory challenge store and real
+ES256 identity signing, and checks code liveness, stored bindings and token
+claims after every step.
+
+Verified properties, each checked against the code before it was asserted:
+
+- Single use: `/token` consumes the code before any other check
+  (`oidc-provider.ts:442`). Every backend consume is atomic: Postgres
+  `DELETE ... RETURNING` with `expires_at > now()`
+  (`store-backends.ts:558`), Redis `GETDEL` (`store-backends.ts:359`,
+  which throws rather than falls back to a read-then-delete) and the memory
+  backend's synchronous get and delete (`store-backends.ts:199`). A failed
+  attempt (wrong verifier, wrong redirect, non-member) also burns the code.
+  No read-then-write race was found.
+- Verifier: only a well-formed verifier whose S256 digest equals the stored
+  challenge yields a token. `plain` and a missing method are rejected at
+  `/authorize`.
+- Binding: client (exact id, still registered), redirect URI (exact string),
+  tenant, user and nonce of the token come from the stored code.
+- Membership: `/token` re-checks `isActiveTenantMember` (`oidc-provider.ts:472`).
+- Expiry: a code at or past its TTL is not redeemable.
+
+Scope notes (not drift in the relation, but limits of what is proven):
+
+- Authorize membership: `verifySessionToken` already returns null for a user
+  with no membership row or a deactivated account (`routes/auth.ts:1429`,
+  `routes/auth.ts:1444`), so a non-member gets `login_required` (401). The
+  explicit `isActiveTenantMember` 403 at `oidc-provider.ts:298` is defense in
+  depth that removing a membership row cannot reach; the model maps
+  non-membership at `/authorize` to `login_required`, as the route test does.
+- Client tenant binding is enforced only at `/authorize`
+  (`oidc-provider.ts:317`). `/token` re-checks that the client is still
+  registered, not that its `tenant_id` still matches. The registry is static
+  in the model, so a registry edit inside the 120s window is not covered.
+- Not modeled: rate limiting, scope normalization, state and nonce length
+  limits, `response_type`, `response_mode`, duplicate form parameters, audit
+  write failure (500), store unavailability (503), signing misconfiguration
+  (503) and key rotation. Those paths are covered by
+  `packages/api/src/__tests__/oidc-pkce-provider.test.ts`.
+- Replay uses the memory backend; Postgres and Redis atomicity is argued
+  from the statements above, not replayed.
+
+Mutants (all killed by the replay): `oidc_skip_verifier_check`,
+`oidc_code_reuse`, `oidc_ignore_token_redirect`, `oidc_ignore_token_client`,
+`oidc_skip_token_membership`, `oidc_ignore_expiry`,
+`oidc_authorize_any_redirect` and `oidc_client_tenant_unbound`.
