@@ -5,7 +5,7 @@
  * property, silently dropping the plugin from JSON diagnostics.
  */
 import { describe, expect, it } from "bun:test";
-import { WebhookEventRegistry } from "../webhook-event-registry";
+import { WebhookEventRegistry } from "../webhook-event-registry.js";
 
 describe("WebhookEventRegistry.describeContributions (SEC-192)", () => {
   it('a plugin named "__proto__" survives as an own property', () => {

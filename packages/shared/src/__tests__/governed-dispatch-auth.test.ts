@@ -4,7 +4,7 @@ import {
   signGovernedDispatchRequest,
   validateGovernedDispatchUrl,
   verifyGovernedDispatchRequest,
-} from "../governed-dispatch-auth";
+} from "../governed-dispatch-auth.js";
 
 const SECRET = "x".repeat(32);
 

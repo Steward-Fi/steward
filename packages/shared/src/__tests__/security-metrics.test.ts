@@ -8,7 +8,7 @@ import {
   observeSecurityAuditEvent,
   renderSecurityMetrics,
   securityMetricsEnabled,
-} from "../security-metrics";
+} from "../security-metrics.js";
 
 describe("bounded security metrics", () => {
   beforeEach(() => __resetSecurityMetricsForTests());

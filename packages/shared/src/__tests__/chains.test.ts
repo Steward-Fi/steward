@@ -11,7 +11,7 @@ import {
   getExplorerTxLink,
   SUPPORTED_CHAINS,
   toCaip2,
-} from "../index";
+} from "../index.js";
 
 // ─── CHAINS registry ─────────────────────────────────────────────────────────
 

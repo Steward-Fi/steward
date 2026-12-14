@@ -3,6 +3,7 @@ import {
   SECURITY_SURFACE_OPERATIONS,
   SECURITY_SURFACE_ROUTES,
   SECURITY_SURFACE_VAULT_METHODS,
+  type SecuritySurfaceOperation,
 } from "../security-surface.js";
 
 const read = async (path: string) => Bun.file(new URL(path, import.meta.url)).text();
@@ -20,6 +21,10 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function vaultMethodsOf(operation: SecuritySurfaceOperation): readonly string[] {
+  return operation.vaultMethods;
+}
+
 function lineNumber(source: string, index: number): number {
   return source.slice(0, index).split("\n").length;
 }
@@ -32,7 +37,8 @@ describe("security surface inventory", () => {
       .filter((method) => SIGN_CAPABLE_OR_EXPORT.test(method))
       .sort();
 
-    expect(SECURITY_SURFACE_VAULT_METHODS).toEqual(actual);
+    const classifiedMethods: readonly string[] = SECURITY_SURFACE_VAULT_METHODS;
+    expect(classifiedMethods).toEqual(actual);
   });
 
   test("classifies every route call to a sensitive Vault method", async () => {
@@ -49,7 +55,7 @@ describe("security surface inventory", () => {
         const method = match[1];
         const classified = SECURITY_SURFACE_OPERATIONS.some(
           (operation) =>
-            operation.vaultMethods.includes(method) &&
+            vaultMethodsOf(operation).includes(method) &&
             operation.routes.some((route) => route.file === file),
         );
         if (!classified) {

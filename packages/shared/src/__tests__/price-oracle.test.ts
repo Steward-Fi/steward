@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { createPriceOracle } from "../price-oracle";
+import { createPriceOracle } from "../price-oracle.js";
 
 const originalFetch = globalThis.fetch;
+
+function mockFetch(
+  handler: (...args: Parameters<typeof fetch>) => Promise<Response>,
+): typeof fetch {
+  return Object.assign(handler, { preconnect() {} });
+}
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
@@ -9,24 +15,26 @@ afterEach(() => {
 
 describe("price oracle", () => {
   it("uses only DexScreener pairs from the requested chain", async () => {
-    globalThis.fetch = (async () =>
-      new Response(
-        JSON.stringify({
-          pairs: [
-            {
-              chainId: "ethereum",
-              priceUsd: "999",
-              liquidity: { usd: 10_000_000 },
-            },
-            {
-              chainId: "base",
-              priceUsd: "1.23",
-              liquidity: { usd: 1_000 },
-            },
-          ],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      )) as typeof fetch;
+    globalThis.fetch = mockFetch(
+      async () =>
+        new Response(
+          JSON.stringify({
+            pairs: [
+              {
+                chainId: "ethereum",
+                priceUsd: "999",
+                liquidity: { usd: 10_000_000 },
+              },
+              {
+                chainId: "base",
+                priceUsd: "1.23",
+                liquidity: { usd: 1_000 },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
 
     const oracle = createPriceOracle({ cacheTtlMs: 1 });
 
@@ -36,13 +44,15 @@ describe("price oracle", () => {
   });
 
   it("returns null when no pair matches the requested chain", async () => {
-    globalThis.fetch = (async () =>
-      new Response(
-        JSON.stringify({
-          pairs: [{ chainId: "ethereum", priceUsd: "999", liquidity: { usd: 10_000_000 } }],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      )) as typeof fetch;
+    globalThis.fetch = mockFetch(
+      async () =>
+        new Response(
+          JSON.stringify({
+            pairs: [{ chainId: "ethereum", priceUsd: "999", liquidity: { usd: 10_000_000 } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
 
     const oracle = createPriceOracle({ cacheTtlMs: 1 });
 
@@ -53,13 +63,13 @@ describe("price oracle", () => {
 
   it("rejects malformed token addresses without fetching (SEC-118)", async () => {
     let fetchCalls = 0;
-    globalThis.fetch = (async () => {
+    globalThis.fetch = mockFetch(async () => {
       fetchCalls++;
       return new Response(JSON.stringify({ pairs: [] }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
-    }) as typeof fetch;
+    });
 
     const oracle = createPriceOracle({ cacheTtlMs: 60_000 });
 
@@ -74,13 +84,15 @@ describe("price oracle", () => {
   });
 
   it("usdToWei is exact beyond 2^53 and rounds to nearest (SEC-189)", async () => {
-    globalThis.fetch = (async () =>
-      new Response(
-        JSON.stringify({
-          pairs: [{ chainId: "base", priceUsd: "50", liquidity: { usd: 100 } }],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      )) as typeof fetch;
+    globalThis.fetch = mockFetch(
+      async () =>
+        new Response(
+          JSON.stringify({
+            pairs: [{ chainId: "base", priceUsd: "50", liquidity: { usd: 100 } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
 
     const oracle = createPriceOracle({ cacheTtlMs: 0 });
 
@@ -89,26 +101,30 @@ describe("price oracle", () => {
     // 1 USD at $3 = 1e18/3 wei. The old double math (`tokenAmount * 10 ** 18`)
     // collapses to 333333333333333312 (double rounding); exact rational math
     // rounds to nearest: 333333333333333333.
-    globalThis.fetch = (async () =>
-      new Response(
-        JSON.stringify({
-          pairs: [{ chainId: "base", priceUsd: "3", liquidity: { usd: 100 } }],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      )) as typeof fetch;
+    globalThis.fetch = mockFetch(
+      async () =>
+        new Response(
+          JSON.stringify({
+            pairs: [{ chainId: "base", priceUsd: "3", liquidity: { usd: 100 } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
     await expect(createPriceOracle({ cacheTtlMs: 0 }).usdToWei(1, 8453)).resolves.toBe(
       "333333333333333333",
     );
   });
 
   it("handles large scientific-notation inputs without a Number-to-BigInt overflow", async () => {
-    globalThis.fetch = (async () =>
-      new Response(
-        JSON.stringify({
-          pairs: [{ chainId: "base", priceUsd: "1", liquidity: { usd: 100 } }],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      )) as typeof fetch;
+    globalThis.fetch = mockFetch(
+      async () =>
+        new Response(
+          JSON.stringify({
+            pairs: [{ chainId: "base", priceUsd: "1", liquidity: { usd: 100 } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
 
     const result = await createPriceOracle({ cacheTtlMs: 0 }).usdToWei(Number.MAX_VALUE, 8453);
     expect(result).not.toBeNull();
@@ -118,29 +134,33 @@ describe("price oracle", () => {
   });
 
   it("rejects a non-finite upstream price instead of throwing during BigInt conversion", async () => {
-    globalThis.fetch = (async () =>
-      new Response(
-        JSON.stringify({
-          pairs: [{ chainId: "base", priceUsd: "1e309", liquidity: { usd: 100 } }],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      )) as typeof fetch;
+    globalThis.fetch = mockFetch(
+      async () =>
+        new Response(
+          JSON.stringify({
+            pairs: [{ chainId: "base", priceUsd: "1e309", liquidity: { usd: 100 } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
 
     await expect(createPriceOracle({ cacheTtlMs: 0 }).usdToWei(1, 8453)).resolves.toBeNull();
   });
 
   it("rejects JavaScript-only numeric syntaxes in upstream decimal prices", async () => {
-    globalThis.fetch = (async () =>
-      new Response(
-        JSON.stringify({
-          pairs: [
-            { chainId: "base", priceUsd: "0x10", liquidity: { usd: 1_000_000 } },
-            { chainId: "base", priceUsd: "0b10", liquidity: { usd: 100_000 } },
-            { chainId: "base", priceUsd: "2.5", liquidity: { usd: 100 } },
-          ],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      )) as typeof fetch;
+    globalThis.fetch = mockFetch(
+      async () =>
+        new Response(
+          JSON.stringify({
+            pairs: [
+              { chainId: "base", priceUsd: "0x10", liquidity: { usd: 1_000_000 } },
+              { chainId: "base", priceUsd: "0b10", liquidity: { usd: 100_000 } },
+              { chainId: "base", priceUsd: "2.5", liquidity: { usd: 100 } },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
 
     // Number("0x10") is 16, but a USD oracle must only accept the documented
     // decimal grammar. The genuine decimal pair remains eligible.
@@ -155,23 +175,27 @@ describe("price oracle", () => {
         controller.close();
       },
     });
-    globalThis.fetch = (async () =>
-      new Response(oversized, {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      })) as typeof fetch;
+    globalThis.fetch = mockFetch(
+      async () =>
+        new Response(oversized, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
 
     await expect(createPriceOracle({ cacheTtlMs: 0 }).getNativeUsdPrice(8453)).resolves.toBeNull();
   });
 
   it("fails closed for unknown chains/tokens instead of assuming 18 decimals (SEC-190)", async () => {
-    globalThis.fetch = (async () =>
-      new Response(
-        JSON.stringify({
-          pairs: [{ chainId: "base", priceUsd: "50", liquidity: { usd: 100 } }],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      )) as typeof fetch;
+    globalThis.fetch = mockFetch(
+      async () =>
+        new Response(
+          JSON.stringify({
+            pairs: [{ chainId: "base", priceUsd: "50", liquidity: { usd: 100 } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
 
     const oracle = createPriceOracle({ cacheTtlMs: 0 });
 
@@ -192,9 +216,9 @@ describe("price oracle", () => {
     const warnings: unknown[][] = [];
     const originalWarn = console.warn;
     console.warn = (...args: unknown[]) => warnings.push(args);
-    globalThis.fetch = (async () => {
+    globalThis.fetch = mockFetch(async () => {
       throw new Error(canary);
-    }) as typeof fetch;
+    });
 
     try {
       await expect(

@@ -3,7 +3,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { canonicalJsonStringify, isEvmChainId } from "../execution-payload";
+import { canonicalJsonStringify, isEvmChainId } from "../execution-payload.js";
 
 describe("canonicalJsonStringify", () => {
   it("sorts keys and stringifies bigints", () => {

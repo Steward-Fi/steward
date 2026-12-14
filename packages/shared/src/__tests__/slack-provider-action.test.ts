@@ -5,7 +5,7 @@ import {
   jcsStringify,
   SLACK_GOLDEN_VECTORS,
   sha256HexPrefixed,
-} from "../index";
+} from "../index.js";
 
 describe("slack.provider-action.v1", () => {
   test("matches the shared golden corpus exactly", () => {

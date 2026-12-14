@@ -4,7 +4,7 @@ import {
   matchSecretRoutePath,
   secretRouteHostPatternsOverlap,
   secretRoutePathPatternsOverlap,
-} from "../secret-route-matching";
+} from "../secret-route-matching.js";
 
 describe("shared secret-route matching", () => {
   test("host intersection agrees with runtime matching over exact and nested wildcard witnesses", () => {

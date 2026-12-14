@@ -3,7 +3,7 @@ import {
   computeGoogleActionDigest,
   GOOGLE_GOLDEN_VECTORS,
   googleCanonicalActionBytes,
-} from "../google-provider-action";
+} from "../google-provider-action.js";
 
 describe("google.provider-action.v1 golden corpus", () => {
   for (const v of GOOGLE_GOLDEN_VECTORS)
