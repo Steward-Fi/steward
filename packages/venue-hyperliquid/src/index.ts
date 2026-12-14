@@ -53,7 +53,43 @@ const approveBuilderFeePrimaryType = "HyperliquidTransaction:ApproveBuilderFee";
 // or a much larger percentage would let a compromised builder configuration
 // charge materially more than Steward itself will stamp on an order.
 const MAX_APPROVED_BUILDER_FEE_PERCENT = 0.1;
-const DEFAULT_FETCH_TIMEOUT_MS = Number(process.env.HYPERLIQUID_FETCH_TIMEOUT_MS ?? 10_000);
+// Hyperliquid HTTP timeout bounds. The trade route refreshes a 30 s recovery
+// lease (EFFECT_LEASE_MS in plugin-trading) immediately before the /exchange
+// call, and another worker may take the row over once the lease expires. The
+// venue call must therefore finish well inside the lease. The ceiling leaves a
+// 10 s margin for the post-call checkpoint write, event-loop stalls and
+// host/database clock skew. This package cannot import plugin-trading (that
+// dependency runs the other way), so plugin-trading asserts
+// HYPERLIQUID_FETCH_TIMEOUT_MAX_MS + margin <= EFFECT_LEASE_MS in a test.
+export const HYPERLIQUID_FETCH_TIMEOUT_DEFAULT_MS = 10_000;
+export const HYPERLIQUID_FETCH_TIMEOUT_MIN_MS = 1_000;
+export const HYPERLIQUID_FETCH_TIMEOUT_MAX_MS = 20_000;
+
+/**
+ * Parse HYPERLIQUID_FETCH_TIMEOUT_MS. Unset or blank uses the default. Any
+ * other value must be a plain decimal integer within the bounds above;
+ * anything else throws, so a bad deployment fails at boot instead of running
+ * with a disabled or lease-breaking timeout.
+ */
+export function parseHyperliquidFetchTimeoutMs(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return HYPERLIQUID_FETCH_TIMEOUT_DEFAULT_MS;
+  const trimmed = raw.trim();
+  const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < HYPERLIQUID_FETCH_TIMEOUT_MIN_MS ||
+    parsed > HYPERLIQUID_FETCH_TIMEOUT_MAX_MS
+  ) {
+    throw new Error(
+      `HYPERLIQUID_FETCH_TIMEOUT_MS must be an integer from ${HYPERLIQUID_FETCH_TIMEOUT_MIN_MS} to ${HYPERLIQUID_FETCH_TIMEOUT_MAX_MS}`,
+    );
+  }
+  return parsed;
+}
+
+const DEFAULT_FETCH_TIMEOUT_MS = parseHyperliquidFetchTimeoutMs(
+  process.env.HYPERLIQUID_FETCH_TIMEOUT_MS,
+);
 
 const BUILDER_PERP_ASSET_ID_OFFSET = 100_000;
 const BUILDER_PERP_DEX_STRIDE = 10_000;
@@ -351,7 +387,7 @@ function nextNonce(): number {
 }
 
 function withTimeoutSignal(init: RequestInit): RequestInit {
-  if (init.signal || DEFAULT_FETCH_TIMEOUT_MS <= 0) return init;
+  if (init.signal) return init;
   return { ...init, signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS) };
 }
 
