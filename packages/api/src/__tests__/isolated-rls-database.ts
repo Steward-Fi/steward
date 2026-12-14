@@ -2,7 +2,16 @@ import { createPostgresClient } from "@stwd/db";
 import { fixtureSecrets, redactedTail, runSecretStatement } from "./pg-output-redaction";
 
 /** Replay the deployment chain on a disposable database, never the shared CI schema. */
-export function isolatedRlsDatabase(source: string, prefix: "delete_guard" | "operator_transfer") {
+export function isolatedRlsDatabase(
+  source: string,
+  prefix: string,
+  { additionalSecrets = [] }: { additionalSecrets?: readonly string[] } = {},
+) {
+  // Interpolated as an unquoted identifier. Leave room for the 17-byte suffix
+  // within PostgreSQL's 63-byte identifier limit.
+  if (!/^[a-z][a-z0-9_]{0,45}$/.test(prefix)) {
+    throw new Error("Invalid isolated database prefix");
+  }
   // Integration's service login is the migration administrator. Never run the
   // operations under test as that identity or change the shared service schema.
   const suffix = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
@@ -34,7 +43,10 @@ export function isolatedRlsDatabase(source: string, prefix: "delete_guard" | "op
   // Every connection string and generated password this fixture knows about.
   function knownSecrets(): string[] {
     const roleUrls = [roles.app, roles.platform, roles.migration].map(login);
-    return fixtureSecrets([source, isolatedUrl, ...roleUrls], Object.values(passwords));
+    return fixtureSecrets(
+      [source, isolatedUrl, ...roleUrls],
+      [...Object.values(passwords), ...additionalSecrets],
+    );
   }
 
   async function command(label: string, args: string[], env: Record<string, string>) {
@@ -130,8 +142,9 @@ export function isolatedRlsDatabase(source: string, prefix: "delete_guard" | "op
     // Activation requires both current_user and session_user to be the migrator.
     await operator("rls-activate", login(roles.migration));
   }
-  async function dispose() {
+  async function dispose(closeClients?: () => Promise<unknown>) {
     try {
+      await closeClients?.();
       if (createdDatabase) {
         await control.unsafe(`drop database ${database} with (force)`);
         for (const role of Object.values(roles))
@@ -141,5 +154,5 @@ export function isolatedRlsDatabase(source: string, prefix: "delete_guard" | "op
       await control.end();
     }
   }
-  return { isolatedUrl, login, roles, options, activate, dispose };
+  return { database, suffix, isolatedUrl, login, roles, options, activate, dispose };
 }
