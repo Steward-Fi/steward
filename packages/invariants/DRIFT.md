@@ -1616,10 +1616,18 @@ enforces them (O2).
   (`audit-chain.ts:583`), which serializes the whole revoke. The real-PG
   race test claims row-locks-only is sufficient but races only reserve vs
   revoke (`delegation-chains-race.real-pg.test.ts` case d), not create vs
-  revoke. Exemptions `d2StaleCascade` (orphans and their holds are exactly
-  the ghost `missed` set) and `d2SettleOrphan` (a settle on a missed grant).
-  Load-bearing witness `d2StaleCascadeReachableTest`; `invSerialCurrent`
-  holds on `serialStep` and fails on that witness, and
+  revoke. Exemptions are judged on the current state. `d2StaleCascade`:
+  every active grant under a revoked ancestor is an outstanding miss, and
+  every live hold under a revoked chain belongs to such a grant.
+  `d2SettleOrphan`: the settled grant was such an orphan in the pre-state.
+  The ghost `missed` set holds only outstanding misses: any later write that
+  revokes a missed grant retires it, on both the ordinary and split cascade
+  paths. Load-bearing witness `d2StaleCascadeReachableTest`;
+  `d2RepairReachableTest` shows a later cascade repairs the orphan and strict
+  `inv` holds again with an empty ghost set; `d2RepairedHoldRejectTest`,
+  `d2RepairedSettleRejectTest` and `d2SiblingHoldRejectTest` show the
+  exemptions do not cover a repaired grant or a healthy sibling.
+  `invSerialCurrent` holds on `serialStep` and fails on the D2 witness, and
   `plannedRaceReachableTest` shows the rediscovery fix closes it.
 - **P3 O1: grantor identity is not namespaced.** The tenant API key's
   grantor is the literal `"api-key"` (`delegations.ts:61`), user grantors
@@ -1653,25 +1661,38 @@ in-memory PGLite with real migrations and audited transactions. Time is
 frozen at `BASE + clock` hours. After every step it compares the response
 code with the model's `event.code` and every grant and reservation row
 (status, counters, depth, maxDepth, expiry, budget, operations, parent,
-root, grantee, grantor) with the model. Corpus: 8 deterministic witnesses
-(forced and PLANNED-only ones excluded by name), 120 `stepCurrentCode`, 60
-`raceStep` and 80 `useStep` traces at seed 0x5157, 268 traces and 4572
-steps. Coverage requires every create, reserve, settle, release, revoke and
-race outcome, plus derived `reserve_out_of_scope` (D1),
-`stale_cascade_missed` and `orphan_settled` (D2).
+root, grantee, grantor, tenant) with the model. The full persisted grant and
+reservation row sets of both trace tenants must equal the model's live ids,
+so an extra or missing row fails parity, and each reservation's persisted
+chain (`grantId` plus `ancestorGrantIds`) must contain the leaf exactly once,
+no duplicates, and equal the modeled chain. Corpus: 9 deterministic
+witnesses (forced and PLANNED-only ones excluded by name), 120
+`stepCurrentCode`, 60 `raceStep` and 80 `useStep` traces at seed 0x5157.
+Coverage requires 38 selected outcomes (not every outcome the corpus
+produces) across create, reserve, settle, release, revoke and the race, plus
+derived `reserve_out_of_scope` (D1), `stale_cascade_missed` and
+`orphan_settled` (D2). `orphan_settled` counts only a settle whose grant was
+an outstanding miss in the pre-state and active under a revoked ancestor; a
+healthy grant settled after an unrelated miss does not count (unit tested in
+`delegation-replay.test.ts`).
 
 Row-locks-only boundary: PGLite has one connection, so `revokeBegin` runs
 the production tree query outside a transaction, and `revokeCommit` runs
 the real `revokeDelegationGrant` with only that query's result pinned to the
-begin-time snapshot. Locking, the descendant walk, the cascade and the
-release are production code. The interleaving itself is proven on real
+begin-time snapshot. Only a projection of exactly `delegationGrants.id`
+from `delegationGrants` is intercepted, and the commit asserts exactly one
+interception. This emulates which ids the read can see under immutable tree
+membership; it is not a database concurrency proof. Locking, the descendant
+walk, the cascade and the release are production code. The interleaving itself is proven on real
 Postgres only by the existing race test, which does not cover D2.
 
 Mutants wrap the singleton service the routes call (hooks and clock), never
-the shared helpers. All three are killed:
+the shared helpers. All five are killed:
 `delegation_child_broadens_scope` (wideningRejectTest, `scope_widened` vs
-`ok`), `delegation_revoke_not_cascaded` (grant 2 `revoked` vs `active`) and
-`delegation_expired_parent_accepted` (`ancestor_expired` vs a later check).
+`ok`), `delegation_revoke_not_cascaded` (grant 2 `revoked` vs `active`),
+`delegation_expired_parent_accepted` (`ancestor_expired` vs a later check),
+`delegation_extra_grant_row` (grant row set has an unreported row) and
+`delegation_reservation_chain_mismatch` (leaf persisted twice in the chain).
 
 ### What a fix must do
 
