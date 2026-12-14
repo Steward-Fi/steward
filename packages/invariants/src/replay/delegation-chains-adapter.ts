@@ -32,13 +32,18 @@
  *    so only the target is revoked.
  *  - `delegation_expired_parent_accepted`: chain validation for create and
  *    reserve runs on a stale clock (the origin), so expired ancestors pass.
+ *  - `delegation_extra_grant_row`: a successful child creation persists a
+ *    second, unreported child row (killed only by full row-set parity).
+ *  - `delegation_reservation_chain_mismatch`: a new reservation persists the
+ *    leaf again inside `ancestorGrantIds` (killed only by chain parity; the
+ *    counters are untouched at that step).
  */
 
 import { setSystemTime } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { closeDb, delegationBudgetReservations, delegationGrants, getDb, tenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import {
   asBool,
@@ -57,12 +62,16 @@ export type DelegationMutant =
   | "none"
   | "delegation_child_broadens_scope"
   | "delegation_revoke_not_cascaded"
-  | "delegation_expired_parent_accepted";
+  | "delegation_expired_parent_accepted"
+  | "delegation_extra_grant_row"
+  | "delegation_reservation_chain_mismatch";
 
 export const DELEGATION_MUTANTS: readonly DelegationMutant[] = [
   "delegation_child_broadens_scope",
   "delegation_revoke_not_cascaded",
   "delegation_expired_parent_accepted",
+  "delegation_extra_grant_row",
+  "delegation_reservation_chain_mismatch",
 ];
 
 /** `run *Test` witnesses replayed verbatim (no forced effects, no PLANNED steps). */
@@ -73,6 +82,7 @@ export const DELEGATION_REPLAYED_WITNESSES: readonly string[] = [
   "expiryReachableTest",
   "serialRaceReachableTest",
   "d2StaleCascadeReachableTest",
+  "d2RepairReachableTest",
   "wideningRejectTest",
   "crossTenantUseRejectTest",
 ];
@@ -138,8 +148,18 @@ function strSet(v: ItfValue | undefined, what: string): string[] {
   return [...asSet(v, what)].map((x) => asStr(x, what)).sort();
 }
 
-/** Pins the revoke's unlocked root-tree read (the only `select({ id })`) to a snapshot. */
-function pinTreeDiscovery(tx: unknown, snapshot: ReadonlySet<string>): unknown {
+/**
+ * Pins the revoke's unlocked root-tree read to a snapshot. Only a projection
+ * of exactly `{ id: delegationGrants.id }` from `delegationGrants` is
+ * intercepted, and `hits.count` lets the caller assert it happened once. This
+ * emulates which ids the read can see under immutable tree membership; it is
+ * not a database concurrency proof.
+ */
+function pinTreeDiscovery(
+  tx: unknown,
+  snapshot: ReadonlySet<string>,
+  hits: { count: number },
+): unknown {
   const target = tx as Record<string, unknown> & { select: (fields?: unknown) => unknown };
   return new Proxy(target, {
     get(obj, prop, receiver) {
@@ -148,12 +168,21 @@ function pinTreeDiscovery(tx: unknown, snapshot: ReadonlySet<string>): unknown {
           const builder = obj.select(fields) as {
             from: (t: unknown) => { where: (c: unknown) => Promise<{ id: string }[]> };
           };
-          if (!fields || Object.keys(fields).join() !== "id") return builder;
+          const idOnly =
+            fields !== undefined &&
+            Object.keys(fields).length === 1 &&
+            fields.id === delegationGrants.id;
+          if (!idOnly) return builder;
           return {
-            from: (table: unknown) => ({
-              where: async (cond: unknown) =>
-                (await builder.from(table).where(cond)).filter((r) => snapshot.has(r.id)),
-            }),
+            from: (table: unknown) => {
+              if (table !== delegationGrants) return builder.from(table);
+              return {
+                where: async (cond: unknown) => {
+                  hits.count += 1;
+                  return (await builder.from(table).where(cond)).filter((r) => snapshot.has(r.id));
+                },
+              };
+            },
           };
         };
       }
@@ -346,9 +375,10 @@ class DelegationSut {
     if (!snapshot) throw new Error("delegation replay: revokeCommit without revokeBegin");
     this.snapshot = null;
     const tenantId = this.tenant(asStr(e.tenant, "tenant"));
+    const hits = { count: 0 };
     const run = (tid: string, fn: (tx: unknown, append: unknown) => Promise<unknown>) =>
       this.api.audit.withTenantAuditedTransaction(tid, (tx, append) =>
-        fn(pinTreeDiscovery(tx, snapshot), append),
+        fn(pinTreeDiscovery(tx, snapshot, hits), append),
       );
     const service = new this.api.service.DelegationChainService(run);
     const hook = this.mutant === "delegation_revoke_not_cascaded" ? unlinkTree : undefined;
@@ -358,6 +388,9 @@ class DelegationSut {
       "replay",
       hook,
     );
+    if (hits.count !== 1) {
+      throw new Error(`delegation replay: tree discovery intercepted ${String(hits.count)} times`);
+    }
     return "ok";
   }
 
@@ -370,7 +403,37 @@ class DelegationSut {
     };
     const event = asRecord(state.vars.event, "event");
     if (asStr(event.code, "event.code") !== code) fail("event.code", event.code, code);
+    // Full persisted row sets of both trace tenants: an extra or missing row
+    // fails parity even when no response reported it.
+    const tenantIds = ["t1", "t2"].map((t) => this.tenant(t));
+    const grantRows = new Map(
+      (
+        await getDb()
+          .select()
+          .from(delegationGrants)
+          .where(inArray(delegationGrants.tenantId, tenantIds))
+      ).map((r) => [r.id, r]),
+    );
+    const resvRows = new Map(
+      (
+        await getDb()
+          .select()
+          .from(delegationBudgetReservations)
+          .where(inArray(delegationBudgetReservations.tenantId, tenantIds))
+      ).map((r) => [r.id, r]),
+    );
     const grants = state.vars.grants as Map<ItfValue, ItfValue>;
+    const resvs = state.vars.resvs as Map<ItfValue, ItfValue>;
+    const liveGrants = IDS.filter((g) => asBool(asRecord(grants.get(g), "grant").live, "live"));
+    const liveResvs = REFS.filter((k) => asBool(asRecord(resvs.get(k), "resv").live, "live"));
+    const modelGrantIds = liveGrants.map((g) => this.ids.get(g) ?? `missing-${String(g)}`).sort();
+    const modelResvIds = liveResvs.map((k) => this.resvIds.get(k) ?? `missing-${String(k)}`).sort();
+    if (modelGrantIds.join() !== [...grantRows.keys()].sort().join()) {
+      fail("grant row set", modelGrantIds, [...grantRows.keys()].sort());
+    }
+    if (modelResvIds.join() !== [...resvRows.keys()].sort().join()) {
+      fail("reservation row set", modelResvIds, [...resvRows.keys()].sort());
+    }
     for (const g of IDS) {
       const m = asRecord(grants.get(g), `grant ${String(g)}`);
       if (!asBool(m.live, "live")) {
@@ -379,11 +442,7 @@ class DelegationSut {
       }
       const id = this.ids.get(g);
       if (!id) return fail(`grant ${String(g)} live`, true, false);
-      const tenantId = this.tenant(asStr(m.tenant, "tenant"));
-      const [row] = await getDb()
-        .select()
-        .from(delegationGrants)
-        .where(and(eq(delegationGrants.tenantId, tenantId), eq(delegationGrants.id, id)));
+      const row = grantRows.get(id);
       if (!row) return fail(`grant ${String(g)} row`, "present", "missing");
       const parent = asInt(m.parent, "parent");
       const budget = asInt(m.budget, "budget");
@@ -402,12 +461,12 @@ class DelegationSut {
         ["root", this.ids.get(asInt(m.root, "root")), row.rootGrantId],
         ["grantee", asStr(m.grantee, "grantee"), row.granteeId],
         ["grantor", minter === "admin" ? "api-key" : minter, row.grantorId],
+        ["tenant", this.tenant(asStr(m.tenant, "tenant")), row.tenantId],
       ];
       for (const [field, model, impl] of checks) {
         if (model !== impl) fail(`grant ${String(g)} ${field}`, model, impl);
       }
     }
-    const resvs = state.vars.resvs as Map<ItfValue, ItfValue>;
     for (const k of REFS) {
       const m = asRecord(resvs.get(k), `resv ${String(k)}`);
       const id = this.resvIds.get(k);
@@ -416,11 +475,23 @@ class DelegationSut {
         continue;
       }
       if (!id) return fail(`resv ${String(k)} live`, true, false);
-      const [row] = await getDb()
-        .select()
-        .from(delegationBudgetReservations)
-        .where(eq(delegationBudgetReservations.id, id));
+      const row = resvRows.get(id);
       if (!row) return fail(`resv ${String(k)} row`, "present", "missing");
+      // Persisted chain: leaf exactly once, then ancestors, equal to the model.
+      const leafId = this.ids.get(asInt(m.grant, "grant"));
+      const persisted = [row.grantId, ...(row.ancestorGrantIds as string[])];
+      const modelChain = [...asSet(m.chain, "chain")]
+        .map((x) => this.ids.get(asInt(x, "chain")) ?? `missing-${String(x)}`)
+        .sort();
+      if (persisted.filter((x) => x === leafId).length !== 1) {
+        fail(`resv ${String(k)} leaf occurrences`, 1, persisted.filter((x) => x === leafId).length);
+      }
+      if (
+        new Set(persisted).size !== persisted.length ||
+        [...persisted].sort().join() !== modelChain.join()
+      ) {
+        fail(`resv ${String(k)} chain`, modelChain, [...persisted].sort());
+      }
       const checks: [string, unknown, unknown][] = [
         ["status", asStr(m.status, "status"), row.status],
         ["amount", String(asInt(m.amount, "amount")), row.amountAtomic],
@@ -433,6 +504,35 @@ class DelegationSut {
       }
     }
   }
+}
+
+/** Leaf-to-root walk over model grants (bounded, cycle-safe). */
+function modelChain(grants: Map<ItfValue, ItfValue>, g: number): number[] {
+  const out: number[] = [];
+  let cur = g;
+  while (cur > 0 && !out.includes(cur) && out.length <= IDS.length) {
+    const row = asRecord(grants.get(cur), "grant");
+    if (!asBool(row.live, "live")) break;
+    out.push(cur);
+    cur = asInt(row.parent, "parent");
+  }
+  return out;
+}
+
+/**
+ * D2 orphan settle: the settled grant was, in the pre-state, an outstanding
+ * missed grant that is itself active under a revoked ancestor. A healthy
+ * sibling settled after an unrelated miss does not count.
+ */
+export function isOrphanSettle(
+  preGrants: Map<ItfValue, ItfValue>,
+  preMissed: ReadonlySet<number>,
+  grant: number,
+): boolean {
+  if (!preMissed.has(grant)) return false;
+  const chain = modelChain(preGrants, grant);
+  const revoked = (x: number) => asBool(asRecord(preGrants.get(x), "grant").revoked, "revoked");
+  return chain.length > 0 && !revoked(grant) && chain.slice(1).some(revoked);
 }
 
 function unlinkTree(_target: Row, tree?: Map<string, Row>): void {
@@ -470,6 +570,30 @@ function installMutant(api: Api, mutant: DelegationMutant): () => void {
         hook?.(target, tree);
         unlinkTree(target, tree);
       });
+    };
+  }
+  if (mutant === "delegation_extra_grant_row") {
+    svc.createDelegationGrant = async function (actor, input, hook) {
+      const created = await orig.create.call(this, actor, input, hook);
+      if ((input as { parentGrantId?: unknown }).parentGrantId) {
+        await orig.create.call(this, actor, input, hook);
+      }
+      return created;
+    };
+  }
+  if (mutant === "delegation_reservation_chain_mismatch") {
+    svc.reserveDelegationBudget = async function (actor, id, input, hook) {
+      const res = (await orig.reserve.call(this, actor, id, input, hook)) as {
+        reservation: { id: string; ancestorGrantIds: string[] };
+        replayed: boolean;
+      };
+      if (!res.replayed) {
+        await getDb()
+          .update(delegationBudgetReservations)
+          .set({ ancestorGrantIds: [id, ...res.reservation.ancestorGrantIds] })
+          .where(eq(delegationBudgetReservations.id, res.reservation.id));
+      }
+      return res;
     };
   }
   if (mutant === "delegation_expired_parent_accepted") {
@@ -510,7 +634,7 @@ export async function replayDelegationChains(
   try {
     const sut = new DelegationSut(api, mutant);
     for (const trace of traces) {
-      let missedBefore = 0;
+      let missedBefore = new Set<number>();
       for (const state of trace.states) {
         noteReplayStep("delegation_chains_attenuation", trace, state);
         // The model records every request in `event` (its kind names the
@@ -560,20 +684,21 @@ export async function replayDelegationChains(
         bump(`${asStr(e.kind, "kind")}:${asStr(e.code, "code")}`);
         // Derived coverage: the stale cascade missed a grant (D2), a missed
         // hold settled under a revoked ancestor, an out-of-scope reserve (D1).
-        const missed = asSet(state.vars.missed, "missed").size;
-        if (missed > missedBefore) bump("stale_cascade_missed");
-        missedBefore = missed;
+        const missed = new Set(
+          [...asSet(state.vars.missed, "missed")].map((x) => asInt(x, "missed")),
+        );
+        if ([...missed].some((x) => !missedBefore.has(x))) bump("stale_cascade_missed");
         const pre = asRecord(state.vars.pre, "pre");
         const preGrants = pre.grants as Map<ItfValue, ItfValue>;
         if (
           action === "finish" &&
           code === "ok" &&
-          asStr(e.kind, "kind") === "settled" &&
-          missed > 0
+          kind === "settled" &&
+          isOrphanSettle(preGrants, missedBefore, asInt(e.grant, "grant"))
         ) {
-          const g = asRecord(preGrants.get(asInt(e.grant, "grant")), "grant");
-          if (asInt(g.parent, "parent") > 0) bump("orphan_settled");
+          bump("orphan_settled");
         }
+        missedBefore = missed;
         if (action === "reserve" && code === "ok") {
           const g = asRecord(preGrants.get(asInt(e.grant, "grant")), "grant");
           if (!strSet(g.ops, "ops").includes(asStr(e.op, "op"))) bump("reserve_out_of_scope");
