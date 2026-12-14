@@ -26,16 +26,15 @@ const CAS_PASS_GUARD = "          grep -Eq '^[[:space:]]*7 pass$' \"$RUNNER_TEMP
 const CAS_RUNNER = `NO_COLOR=1 NODE_ENV=test bun test ./${CAS_FILE} 2>&1 | tee "$RUNNER_TEMP/trade-cas.log"`;
 const CAS_RUNNER_LINE = `          ${CAS_RUNNER}`;
 const CAS_ENV = "        env: *race_postgres_env";
-const DELEGATION_FILE = "packages/api/src/__tests__/delegation-chains-race.real-pg.test.ts";
 const DELEGATION_STEP_HEADER = "      - name: Delegation chain race proof (real Postgres)";
-const DELEGATION_RUN = `        run: bun test ./${DELEGATION_FILE}`;
-const VAULT_RUN =
-  "        run: bun test ./packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts ./packages/vault/src/__tests__/transaction-id-race.real-pg.test.ts";
+const TXID_FILE = "packages/vault/src/__tests__/transaction-id-race.real-pg.test.ts";
+const TXID_STEP_HEADER = "      - name: Vault transaction id race proof (real Postgres)";
+const UNGUARDED_RUN = `        run: bun test ./${TXID_FILE}`;
+const UNGUARDED_STEP_LABEL = `job integration step "Vault transaction id race proof (real Postgres)"`;
 const LITERAL_PG_ENV =
   '        env:\n          DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"';
 const DEPOSIT_FILE =
   "packages/plugin-trading/src/__tests__/operator-deposit-wallet-race.real-pg.test.ts";
-const VAULT_CUSTODY_FILE = "packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts";
 const ROTATION_FILE = "packages/vault/src/__tests__/rotate-master-password.real-pg.test.ts";
 const UNREGISTERED_FILE = "packages/api/src/__tests__/new-lock.integration.test.ts";
 const INTEGRATION_HEADER = "  integration:\n    name: Integration Tests (Postgres)";
@@ -60,6 +59,23 @@ function stepText(workflow: string, header: string): string {
   const start = workflow.indexOf(header);
   const end = workflow.indexOf("\n      - ", start + header.length);
   return workflow.slice(start, end + 1);
+}
+
+// Every dedicated proof is guarded today, so the unguarded bucket is exercised with
+// a synthetic registry that demotes one proof to a plain `bun test` step.
+const SYNTHETIC_UNGUARDED: RealPgProofRegistry = {
+  ...REAL_PG_PROOFS,
+  guarded: REAL_PG_PROOFS.guarded.filter((file) => file !== TXID_FILE),
+  unguarded: { [TXID_FILE]: "synthetic unguarded fixture" },
+};
+
+/** Rewrites the transaction-id proof as an unguarded step with the given env. */
+function asUnguarded(workflow: string, env: string = CAS_ENV): string {
+  return replaceOnce(
+    workflow,
+    stepText(workflow, TXID_STEP_HEADER),
+    `${TXID_STEP_HEADER}\n${UNGUARDED_RUN}\n${env}\n\n`,
+  );
 }
 
 /** Copies the real workflows and touches every registered proof file. */
@@ -101,11 +117,24 @@ function bothWorkflows(write: WorkflowWriter, mutate: (source: string) => string
  * Applies one mutation to both workflows together so the parity check cannot
  * mask a missing semantic check, then requires the specific diagnostic.
  */
-function expectBothRejected(mutate: (source: string) => string, message: string | RegExp): void {
+function expectBothRejected(
+  mutate: (source: string) => string,
+  message: string | RegExp,
+  registry: RealPgProofRegistry = REAL_PG_PROOFS,
+): void {
   withRealPgFixture((root, write) => {
     bothWorkflows(write, mutate);
-    expect(() => assertRealPgProofInventory(root)).toThrow(message);
+    expect(() => assertRealPgProofInventory(root, registry)).toThrow(message);
   });
+}
+
+/** Same as expectBothRejected, on top of the synthetic unguarded step. */
+function expectUnguardedRejected(
+  mutate: (source: string) => string,
+  message: string | RegExp,
+  env: string = CAS_ENV,
+): void {
+  expectBothRejected((source) => mutate(asUnguarded(source, env)), message, SYNTHETIC_UNGUARDED);
 }
 
 describe("CI test inventory", () => {
@@ -376,6 +405,39 @@ describe("CI test inventory", () => {
     );
   });
 
+  test("the guarded step that defines the race env anchor is held to the same template", () => {
+    const vaultLog = '"$RUNNER_TEMP/vault-custody-race.log"';
+    const custodyFile = "packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts";
+    expectBothRejected(
+      (source) =>
+        replaceOnce(
+          source,
+          `          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' ${vaultLog}\n`,
+          "",
+        ),
+      `.github/workflows/pr.yml step for ${custodyFile} lacks its pass-count and no-skip guard; rejected: expected 4 commands, found 3`,
+    );
+    expectBothRejected(
+      (source) =>
+        replaceOnce(
+          source,
+          `          grep -Eq '^[[:space:]]*7 pass$' ${vaultLog}\n`,
+          `          grep -Eq '^[[:space:]]*0 pass$' ${vaultLog}\n`,
+        ),
+      `.github/workflows/pr.yml step for ${custodyFile} lacks its pass-count and no-skip guard`,
+    );
+    // The aliases still resolve when the definition moves, but the definer must stay guarded.
+    expectBothRejected(
+      (source) =>
+        replaceOnce(
+          source,
+          `${DELEGATION_STEP_HEADER}\n${CAS_ENV}\n`,
+          `${DELEGATION_STEP_HEADER}\n${CAS_ENV}\n        continue-on-error: true\n`,
+        ),
+      `.github/workflows/pr.yml job integration step "Delegation chain race proof (real Postgres)" has unsupported keys (continue-on-error)`,
+    );
+  });
+
   test("real-PG inventory finds every race env consumer, including commented and first-key aliases", () => {
     for (const envLine of [
       "        env: *race_postgres_env # shared",
@@ -411,9 +473,9 @@ describe("CI test inventory", () => {
         ),
       `.github/workflows/pr.yml has an unregistered race_postgres_env step: job integration step "#`,
     );
-    expectBothRejected(
-      (source) => replaceOnce(source, DELEGATION_RUN, `${DELEGATION_RUN} "./${UNREGISTERED_FILE}"`),
-      `.github/workflows/pr.yml has an unregistered race_postgres_env step: job integration step "Delegation chain race proof (real Postgres)"`,
+    expectUnguardedRejected(
+      (source) => replaceOnce(source, UNGUARDED_RUN, `${UNGUARDED_RUN} "./${UNREGISTERED_FILE}"`),
+      `.github/workflows/pr.yml has an unregistered race_postgres_env step: ${UNGUARDED_STEP_LABEL}`,
     );
     expectBothRejected(
       (source) =>
@@ -426,59 +488,104 @@ describe("CI test inventory", () => {
     );
   });
 
-  test("real-PG unguarded steps must run only registered files against Postgres", () => {
+  test("the synthetic unguarded fixture passes in both anchor and literal env forms", () => {
+    for (const env of [CAS_ENV, LITERAL_PG_ENV]) {
+      withRealPgFixture((root, write) => {
+        bothWorkflows(write, (source) => asUnguarded(source, env));
+        expect(() => assertRealPgProofInventory(root, SYNTHETIC_UNGUARDED)).not.toThrow();
+        // The same step fails once its proof is registered as guarded.
+        expect(() => assertRealPgProofInventory(root)).toThrow(
+          `.github/workflows/pr.yml step for ${TXID_FILE}`,
+        );
+      });
+    }
+  });
+
+  test("one unguarded command can own two registered proofs", () => {
+    withRealPgFixture((root, write) => {
+      bothWorkflows(write, (source) =>
+        replaceOnce(
+          asUnguarded(removeStep(source, PM_STEP_HEADER)),
+          UNGUARDED_RUN,
+          `${UNGUARDED_RUN} ./${PM_FILE}`,
+        ),
+      );
+      expect(() =>
+        assertRealPgProofInventory(root, {
+          ...SYNTHETIC_UNGUARDED,
+          guarded: SYNTHETIC_UNGUARDED.guarded.filter((file) => file !== PM_FILE),
+          unguarded: { ...SYNTHETIC_UNGUARDED.unguarded, [PM_FILE]: "second fixture" },
+        }),
+      ).not.toThrow();
+    });
+  });
+
+  test("only the rotation proof can select the isolated rotation database", () => {
+    const prefix =
+      'STEWARD_ROTATION_REAL_PG_URL="${DATABASE_URL:+${DATABASE_URL%/*}/steward_rotation}" ';
+    for (const replacement of ["", 'STEWARD_ROTATION_REAL_PG_URL="$DATABASE_URL" ']) {
+      expectBothRejected(
+        (source) => replaceOnce(source, prefix, replacement),
+        `step for ${ROTATION_FILE} lacks its pass-count and no-skip guard`,
+      );
+    }
     expectBothRejected(
-      (source) => replaceOnce(source, VAULT_RUN, `${VAULT_RUN} ./${UNREGISTERED_FILE}`),
-      `.github/workflows/pr.yml step for packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts must be exactly`,
+      (source) => replaceOnce(source, CAS_RUNNER, CAS_RUNNER.replace("NODE_ENV=test ", prefix)),
+      `step for ${CAS_FILE} lacks its pass-count and no-skip guard`,
     );
-    expectBothRejected(
-      (source) => replaceOnce(source, `${VAULT_RUN}\n${LITERAL_PG_ENV}`, VAULT_RUN),
-      `.github/workflows/pr.yml step for packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts does not resolve a Postgres DATABASE_URL`,
+  });
+
+  test("real-PG unguarded steps must run only registered files against Postgres", () => {
+    expectUnguardedRejected(
+      (source) => replaceOnce(source, UNGUARDED_RUN, `${UNGUARDED_RUN} ./${UNREGISTERED_FILE}`),
+      `.github/workflows/pr.yml step for ${TXID_FILE} must be exactly`,
+      LITERAL_PG_ENV,
+    );
+    expectUnguardedRejected(
+      (source) => replaceOnce(source, `${UNGUARDED_RUN}\n${LITERAL_PG_ENV}`, UNGUARDED_RUN),
+      `.github/workflows/pr.yml step for ${TXID_FILE} does not resolve a Postgres DATABASE_URL`,
+      LITERAL_PG_ENV,
+    );
+    expectUnguardedRejected(
+      (source) => replaceOnce(source, UNGUARDED_RUN, `${UNGUARDED_RUN}\n        if: always()`),
+      `.github/workflows/pr.yml ${UNGUARDED_STEP_LABEL} has unsupported keys (if)`,
+      LITERAL_PG_ENV,
     );
   });
 
   test("real-PG unguarded commands are one shell line split only on ASCII space and tab", () => {
-    const [vaultCustody, vaultTransaction] = VAULT_RUN.replace("        run: bun test ", "").split(
-      " ",
-    );
-    const vaultMessage = `.github/workflows/pr.yml step for ${VAULT_CUSTODY_FILE} must be exactly`;
-    expectBothRejected(
+    const message = `.github/workflows/pr.yml step for ${TXID_FILE} must be exactly`;
+    for (const run of [
+      `        run: |\n          bun test\n          ./${TXID_FILE}`,
+      `        run: bun test\u00a0./${TXID_FILE}`,
+      `        run: bun test ./${TXID_FILE}\u00a0`,
+    ]) {
+      expectUnguardedRejected(
+        (source) => replaceOnce(source, UNGUARDED_RUN, run),
+        message,
+        LITERAL_PG_ENV,
+      );
+    }
+    // With the anchor, a non-command run is caught first by reverse coverage.
+    expectUnguardedRejected(
       (source) =>
         replaceOnce(
           source,
-          VAULT_RUN,
-          `        run: |\n          bun test ${vaultCustody}\n          ${vaultTransaction}`,
+          UNGUARDED_RUN,
+          `        run: |\n          bun test\n          ./${TXID_FILE}`,
         ),
-      vaultMessage,
-    );
-    expectBothRejected(
-      (source) =>
-        replaceOnce(
-          source,
-          VAULT_RUN,
-          `        run: bun test ${vaultCustody}\u00a0${vaultTransaction}`,
-        ),
-      vaultMessage,
-    );
-    expectBothRejected(
-      (source) =>
-        replaceOnce(
-          source,
-          DELEGATION_RUN,
-          `        run: |\n          bun test\n          ./${DELEGATION_FILE}`,
-        ),
-      `.github/workflows/pr.yml has an unregistered race_postgres_env step: job integration step "Delegation chain race proof (real Postgres)"`,
+      `.github/workflows/pr.yml has an unregistered race_postgres_env step: ${UNGUARDED_STEP_LABEL}`,
     );
     // A literal block with exactly one line (one trailing newline) and tabs is still one command.
     withRealPgFixture((root, write) => {
       bothWorkflows(write, (source) =>
         replaceOnce(
-          source,
-          VAULT_RUN,
-          `        run: |\n          bun test\t${vaultCustody}  ${vaultTransaction}`,
+          asUnguarded(source),
+          UNGUARDED_RUN,
+          `        run: |\n          bun test\t ./${TXID_FILE}`,
         ),
       );
-      expect(() => assertRealPgProofInventory(root)).not.toThrow();
+      expect(() => assertRealPgProofInventory(root, SYNTHETIC_UNGUARDED)).not.toThrow();
     });
   });
 
@@ -501,7 +608,31 @@ describe("CI test inventory", () => {
   });
 
   test("real-PG outsideCi proofs fail once a workflow runs them directly against Postgres", () => {
-    expectBothRejected(
+    const registry: RealPgProofRegistry = {
+      ...REAL_PG_PROOFS,
+      guarded: REAL_PG_PROOFS.guarded.filter(
+        (file) => file !== DEPOSIT_FILE && file !== ROTATION_FILE,
+      ),
+      outsideCi: {
+        ...REAL_PG_PROOFS.outsideCi,
+        [DEPOSIT_FILE]: "fixture",
+        [ROTATION_FILE]: "fixture",
+      },
+    };
+    function expectOutsideRejected(mutate: (source: string) => string, message: string) {
+      expectBothRejected(
+        (source) =>
+          mutate(
+            removeStep(
+              removeStep(source, "      - name: Operator deposit wallet race (real Postgres)"),
+              "      - name: Master password rotation (real Postgres)",
+            ),
+          ),
+        message,
+        registry,
+      );
+    }
+    expectOutsideRejected(
       (source) =>
         replaceOnce(
           source,
@@ -516,7 +647,7 @@ describe("CI test inventory", () => {
         ),
       `.github/workflows/pr.yml job integration step "Operator deposit wallet race (real Postgres)" directly runs outsideCi proof ${DEPOSIT_FILE}; reclassify it`,
     );
-    expectBothRejected(
+    expectOutsideRejected(
       (source) =>
         replaceOnce(
           source,
@@ -532,7 +663,7 @@ describe("CI test inventory", () => {
         ),
       `.github/workflows/pr.yml job integration step "Master password rotation (real Postgres)" directly runs outsideCi proof ${ROTATION_FILE}; reclassify it`,
     );
-    expectBothRejected(
+    expectOutsideRejected(
       (source) =>
         replaceOnce(
           source,
@@ -577,9 +708,9 @@ describe("CI test inventory", () => {
         check({ ...base, unguarded: { ...base.unguarded, [base.guarded[0]]: "also listed" } }),
       ).toThrow(`real-PG proof registered more than once: ${base.guarded[0]}`);
       for (const reason of ["", "   "]) {
-        expect(
-          check({ ...base, unguarded: { ...base.unguarded, [DELEGATION_FILE]: reason } }),
-        ).toThrow(`real-PG unguarded entry ${DELEGATION_FILE} needs a nonblank reason`);
+        expect(check({ ...SYNTHETIC_UNGUARDED, unguarded: { [TXID_FILE]: reason } })).toThrow(
+          `real-PG unguarded entry ${TXID_FILE} needs a nonblank reason`,
+        );
         expect(
           check({ ...base, outsideCi: { ...base.outsideCi, [DEPOSIT_FILE]: reason } }),
         ).toThrow(`real-PG outsideCi entry ${DEPOSIT_FILE} needs a nonblank reason`);
