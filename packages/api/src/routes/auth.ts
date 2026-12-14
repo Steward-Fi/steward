@@ -614,6 +614,14 @@ function mfaExhausted(
   return c.json({ ok: false, code, error }, 429);
 }
 
+function mfaChallengeExhausted(c: Context) {
+  return mfaExhausted(
+    c,
+    "mfa_challenge_exhausted",
+    "Too many invalid codes. Start a new MFA challenge.",
+  );
+}
+
 function smsVerifyAttemptKey(phone: string, purpose: string): string {
   return `sms-verify-attempts:${hashSha256Hex(`${purpose}:${phone}`)}`;
 }
@@ -7753,13 +7761,17 @@ auth.post("/mfa/totp/complete", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Invalid or expired MFA challenge" }, 401);
   }
   const attemptScope = `login:${challenge.userId}:${body.challengeId}`;
-  if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
+  const exhaustChallenge = async () => {
     await getMfaBackend().delete(challengeKey);
-    return mfaExhausted(
-      c,
-      "mfa_challenge_exhausted",
-      "Too many invalid codes. Start a new MFA challenge.",
-    );
+    return mfaChallengeExhausted(c);
+  };
+  const rejectCode = async () => {
+    const failures = await recordTotpVerifyFailure(attemptScope);
+    if (failures >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) return exhaustChallenge();
+    return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
+  };
+  if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
+    return exhaustChallenge();
   }
   if (!(await isActiveTenantMember(challenge.userId, challenge.tenantId))) {
     return c.json<ApiResponse>({ ok: false, error: "User is not a member of this tenant" }, 403);
@@ -7767,8 +7779,8 @@ auth.post("/mfa/totp/complete", async (c) => {
 
   let method: "totp" | "recovery_code" = "totp";
   if (hasRecoveryCode) {
-    // Validate without mutating either one-time credential. Wrong codes leave
-    // the pending login retryable; a valid code is burned only after this
+    // Validate without mutating either one-time credential. Until exhaustion,
+    // wrong codes leave the login retryable; a valid code is burned only after this
     // request atomically wins the challenge claim.
     const recoveryCode = await findUnusedRecoveryCode(
       getRecoveryCodeStore(),
@@ -7776,8 +7788,7 @@ auth.post("/mfa/totp/complete", async (c) => {
       body.recoveryCode ?? "",
     );
     if (!recoveryCode) {
-      await recordTotpVerifyFailure(attemptScope);
-      return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
+      return rejectCode();
     }
     if ((await getMfaBackend().consume(challengeKey)) === null) {
       return c.json<ApiResponse>({ ok: false, error: "Invalid or expired MFA challenge" }, 401);
@@ -7789,9 +7800,7 @@ auth.post("/mfa/totp/complete", async (c) => {
   } else {
     const verified = await verifyStoredTotp(challenge.userId, body.code ?? "");
     if (!verified.valid || !verified.stored || typeof verified.acceptedStep !== "number") {
-      const failures = await recordTotpVerifyFailure(attemptScope);
-      if (failures >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) await getMfaBackend().delete(challengeKey);
-      return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
+      return rejectCode();
     }
     if ((await getMfaBackend().consume(challengeKey)) === null) {
       return c.json<ApiResponse>({ ok: false, error: "Invalid or expired MFA challenge" }, 401);
@@ -8229,11 +8238,9 @@ auth.post("/mfa/sms/complete", async (c) => {
   // Challenge-specific slots live for ten minutes, longer than the five-minute challenge.
   const attemptClaim = await claimSmsVerifyAttempt(smsMfa.phone, otpPurpose);
   if (!attemptClaim) {
-    return mfaExhausted(
-      c,
-      "mfa_challenge_exhausted",
-      "Too many invalid codes. Request a new code and try again later.",
-    );
+    // Keep the challenge for any already claimed verification still in flight.
+    // Once all five checks fail, their slots outlive the challenge and block retries.
+    return mfaChallengeExhausted(c);
   }
 
   let verified: Awaited<ReturnType<PhoneAuth["verifyOtp"]>>;

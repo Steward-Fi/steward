@@ -4243,6 +4243,7 @@ function authPaths(): Record<string, unknown> {
         summary: "Complete a TOTP MFA login challenge",
         description:
           "Consumes exactly one pending TOTP MFA challenge using either a six-digit TOTP code or a recovery code. " +
+          "Both share five attempts. Invalid codes return 401 until the fifth failure, which deletes the challenge and returns 429 with mfa_challenge_exhausted. Start a new login. " +
           mfaChallengeDescription,
         security: [],
         requestBody: jsonRequestBody(mfaChallengeBodySchema),
@@ -4348,7 +4349,9 @@ function authPaths(): Record<string, unknown> {
       post: {
         tags: ["Auth"],
         summary: "Complete an SMS MFA login challenge",
-        description: mfaChallengeDescription,
+        description:
+          "When all five SMS attempts are claimed, further requests return 429 with mfa_challenge_exhausted. Start a new login rather than requesting another code for this challenge. " +
+          mfaChallengeDescription,
         security: [],
         requestBody: jsonRequestBody({
           type: "object",
