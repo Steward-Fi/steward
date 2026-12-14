@@ -117,7 +117,8 @@ describe("ITF replay against real Steward code", () => {
       "oidc_pkce_auth_code",
     ]);
     for (const s of summaries) expect(s.stepsReplayed).toBeGreaterThan(100);
-  }, 60_000);
+    // Eight replayed protocols, each on a fresh in-memory PGLite.
+  }, 120_000);
 
   it("kills every injected protocol mutant", async () => {
     const results = await killMutants(corpus);
