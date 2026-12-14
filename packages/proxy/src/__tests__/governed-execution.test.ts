@@ -383,10 +383,13 @@ async function seedExecutionReady(opts: SeedNonceOpts = {}) {
     keyId: "v2-1",
   });
   const commitmentHash = computeProviderExecutionCommitmentHash(commitment);
-  let signature = base64Url(
-    createHmac("sha256", v2Key()).update(providerExecutionSignatureInput(commitment)).digest(),
-  );
-  if (opts.tamperSignature) signature = `${signature.slice(0, -3)}AAA`;
+  const signatureBytes = createHmac("sha256", v2Key())
+    .update(providerExecutionSignatureInput(commitment))
+    .digest();
+  // Flip a bit in a middle byte rather than overwriting trailing characters,
+  // which is a no-op whenever the signature already ends in those characters.
+  if (opts.tamperSignature) signatureBytes[signatureBytes.length >> 1] ^= 0x01;
+  const signature = base64Url(signatureBytes);
 
   await db.insert(intents).values({
     id: intentId,
