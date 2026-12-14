@@ -113,6 +113,7 @@ describe("ITF replay against real Steward code", () => {
       "auth_session_tenant_switch",
       "onchain_protected_signer",
       "spend_recovery",
+      "delegation_chains_attenuation",
     ]);
     for (const s of summaries) expect(s.stepsReplayed).toBeGreaterThan(100);
   }, 60_000);
