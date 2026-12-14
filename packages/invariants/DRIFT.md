@@ -1968,6 +1968,12 @@ the database deduplicates by tenant, account and hash, not by nonce
   one required external, disjoint operator/officer roles and distinct physical
   IDs. Policy checks configuration and approvals
   (`packages/policy-engine/src/signer-independence.ts:185-253,265-324`).
+  The external-signer clause of `invReady` is not independently exercised:
+  A alone cannot meet either threshold. Registration rejects configurations
+  with more managed owners than threshold minus the external minimum
+  (`safe.ts:550-565`, `signer-independence.ts:235-253`), and refresh never
+  lowers this fixture's threshold below two. `insufficient_external_signatures`
+  (`signer-independence.ts:303-310`) is unreachable here, with no dedicated mutant.
   B can submit A's device ID: the signature persists but readiness fails.
   Explicit IDs take precedence over configured defaults (`safe.ts:958-960`,
   `signer-independence.ts:277-285`); this is not device attestation.
@@ -2014,7 +2020,7 @@ random schedules. In particular `:190-206` asserts repeat fetch and denial
 on nonce advance, `:208-217` checks invalid and conflicting signatures,
 `:232-254` exercises rotation and threshold change, and `:256-263` exercises
 ready-to-pending demotion. The clean and mutant harness assertions are in
-`src/__tests__/invariants.test.ts:106-120,124-129`.
+`src/__tests__/invariants.test.ts:106-120,124-133`.
 
 Separate API assertions (`packages/api/src/__tests__/safe-routes.test.ts`):
 missing MFA and API key denial `:215-226`, conflicting roles `:228-253`,
@@ -2039,9 +2045,12 @@ Related model properties and observed parity differences:
   the signature is accepted rather than rejected (`invSigners`).
 - `safe_ignore_independence`: disable distinct physical IDs during approval;
   pending becomes ready (`invReady`).
-- `safe_skip_ready`: present a below-threshold pending row as ready. The
-  subsequent quorum guard still denies it, but with a different 409 reason
-  (`invPayload`). This is not a below-threshold broadcast.
+- `safe_skip_ready`: present a cancelled proposal with quorum as ready for
+  the payload request. The real quorum and nonce checks pass, so the router
+  returns executable calldata instead of 409 `notReady` (`invPayload`,
+  `invTerminal`; `safe_multisig_orchestrator.qnt:190-206`). The mutant test
+  requires this success-versus-denial divergence, not a changed error reason
+  (`src/__tests__/invariants.test.ts:130-133`).
 - `safe_stale_payload`, `safe_future_payload`: report the proposal nonce
   instead of a consumed or not-yet-next nonce. Payload succeeds instead of
   409 (`invPayload`). The stale probe follows successful fetches.
@@ -2049,4 +2058,7 @@ Related model properties and observed parity differences:
 No double-execution mutant is possible here. Other gaps: no dedicated
 mutants for the second quorum check, signature packing, hash recomputation,
 proposal-specific tenant predicate, role conflicts, refresh invalidation,
-registration version bounds or audit atomicity.
+registration version bounds, custody/source matching, signature recovery,
+preflight at proposal creation or before promotion to ready, delegatecall
+rejection, terminal cancelled/rejected guards on signing and cancellation,
+the rejected-status payload guard, or audit atomicity.

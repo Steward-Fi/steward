@@ -127,6 +127,10 @@ describe("ITF replay against real Steward code", () => {
     for (const r of results) {
       expect({ mutant: r.mutant, killed: r.killed }).toEqual({ mutant: r.mutant, killed: true });
       expect(r.detail).toContain("divergence");
+      if (r.mutant === "safe_skip_ready") {
+        // A different rejection reason is not a kill for this status guard.
+        expect(r.detail).toContain('payload: outcome "payload", model "notReady"');
+      }
     }
   }, 180_000);
 });

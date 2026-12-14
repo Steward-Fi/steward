@@ -213,8 +213,8 @@ async function withRowMutation(q: RequestStep, mode: Mode, run: () => Promise<Re
   if (
     q.kind === "payload" &&
     mode === "safe_skip_ready" &&
-    p.status === "pending" &&
-    p.signatures.length < a.threshold
+    p.status === "cancelled" &&
+    p.signatures.length >= a.threshold
   ) {
     await db.update(safeProposals).set({ status: "ready" });
     try {
