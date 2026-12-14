@@ -1740,3 +1740,15 @@ or `agent`, added with the O1 fix).
   locked set to a fixed point (or lock the root row first in every create
   and revoke), and add a create-vs-revoke case to the real-PG race test in
   both lock modes. Optionally revalidate the chain on settle.
+
+## MFA completion exhaustion at 146c404c
+
+The fifth invalid TOTP or recovery code now returns the restart 429. TOTP
+already deleted the challenge on that failure; recovery now deletes it there
+instead of at the next request. SMS retains its claim-first budget and now
+uses the same restart message. `auth_factor_recovery` models successful
+completion and expiry, not failed attempts, exhaustion or SMS. No session or
+recovery credential is issued or consumed by these failures. Neither these
+responses nor the prior phone-link response change affect tenant switching.
+No transition or replay changes. Recheck `auth_factor_recovery` (from
+`ac56bf1b`) and `auth_session_tenant_switch` (from `bda3ad14`) at `146c404c`.

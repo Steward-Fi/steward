@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { generateTotp, hashSha256Hex } from "@stwd/auth";
+import { generateTotp, hashSha256Hex, verifyTotp } from "@stwd/auth";
 import { closeDb } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -932,6 +932,7 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
 describe("MFA code exhaustion", () => {
   const retry = "mfa_code_attempts_exhausted";
   const restart = "mfa_challenge_exhausted";
+  const restartError = "Too many invalid codes. Start a new MFA challenge.";
   const smsError = "Too many invalid codes. Request a new code and try again later.";
   const smsVerifyError = "Too many invalid SMS verification attempts. Request a new code.";
 
@@ -962,6 +963,14 @@ describe("MFA code exhaustion", () => {
     };
   }
 
+  async function expectChallengeError(res: Response, status: 401 | 429, error: string) {
+    expect(res.status).toBe(status);
+    const body: unknown = await res.json();
+    expect(body).toEqual(
+      status === 429 ? { ok: false, code: restart, error } : { ok: false, error },
+    );
+  }
+
   async function exhaust(path: string, body: object, code: string, error: string, token?: string) {
     for (let i = 0; i < 5; i++) {
       expect((await post(path, body, token)).status).toBe(401);
@@ -971,7 +980,7 @@ describe("MFA code exhaustion", () => {
     expect(await res.json()).toEqual({ ok: false, code, error });
   }
 
-  it("requires a new TOTP challenge after failed recovery codes and leaves management retryable", async () => {
+  it("leaves TOTP management retryable after exhaustion", async () => {
     const phone = "+14155550903";
     const { token } = await login(phone);
     // No stored factor yet, so a six-digit value cannot accidentally verify.
@@ -984,21 +993,39 @@ describe("MFA code exhaustion", () => {
         token,
       );
     }
-    const enroll = await post("/mfa/totp/enroll", {}, token);
-    const { secret } = (await enroll.json()) as { secret: string };
-    expect(
-      (await post("/mfa/totp/verify", { code: await generateTotp(secret) }, token)).status,
-    ).toBe(200);
-    const { mfa } = await login(phone);
-    const body = { challengeId: mfa.challengeId, recoveryCode: "invalid" };
-    await exhaust(
-      "/mfa/totp/complete",
-      body,
-      restart,
-      "Too many invalid codes. Start a new MFA challenge.",
-    );
-    expect((await post("/mfa/totp/complete", body)).status).toBe(401);
   });
+
+  for (const [phone, sequence] of [
+    ["+14155550905", "TTTTT"],
+    ["+14155550906", "RRRRR"],
+    ["+14155550907", "RTRTT"],
+    ["+14155550908", "TRTRR"],
+  ] as const) {
+    it(`exhausts the shared TOTP and recovery budget on failure five (${sequence})`, async () => {
+      const { token } = await login(phone);
+      const enroll = await post("/mfa/totp/enroll", {}, token);
+      const { secret } = (await enroll.json()) as { secret: string };
+      expect(
+        (await post("/mfa/totp/verify", { code: await generateTotp(secret) }, token)).status,
+      ).toBe(200);
+      const { mfa } = await login(phone);
+      // Exclude the verification window plus one step in case the clock rolls over.
+      let code = "000000";
+      while ((await verifyTotp(secret, code, { windowSteps: 2 })).valid) {
+        code = String(Number(code) + 1).padStart(6, "0");
+      }
+      const complete = (kind: string) =>
+        post("/mfa/totp/complete", {
+          challengeId: mfa.challengeId,
+          ...(kind === "T" ? { code } : { recoveryCode: "invalid" }),
+        });
+      for (const kind of sequence.slice(0, 4)) {
+        await expectChallengeError(await complete(kind), 401, "Invalid code");
+      }
+      await expectChallengeError(await complete(sequence.slice(4)), 429, restartError);
+      await expectChallengeError(await complete("T"), 401, "Invalid or expired MFA challenge");
+    });
+  }
 
   it("distinguishes SMS login challenges from enrollment and shared management limits", async () => {
     const phone = "+14155550904";
@@ -1020,8 +1047,13 @@ describe("MFA code exhaustion", () => {
       "/mfa/sms/complete",
       { challengeId: mfa.challengeId, code: challengeCode === "000000" ? "000001" : "000000" },
       restart,
-      smsError,
+      restartError,
     );
+    const blocked = await post("/mfa/sms/complete", {
+      challengeId: mfa.challengeId,
+      code: challengeCode,
+    });
+    await expectChallengeError(blocked, 429, restartError);
     const fresh = await login(phone);
     await Bun.sleep(1100);
     const complete = await post("/mfa/sms/complete", {
