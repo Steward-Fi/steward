@@ -15,10 +15,11 @@
  * client registry in `STEWARD_OIDC_CLIENTS`. Time is frozen with
  * `setSystemTime` at `BASE + clock * 61s`, so a code is expired after two ticks
  * as the 120s TTL makes it in the model. Model traces therefore sample code
- * age at 0s, 61s and 122s or later: discrete before-and-after expiry at tick
- * resolution, not the exact cutoff. The exact boundary is pinned separately by
- * `boundaryProbe`, once per replay, outside the model traces: a code redeemed
- * through the real `/token` at 119.999s must yield a token, and another code at
+ * age (time since the code was issued at `/authorize`) at 0s, 61s and 122s or
+ * later: discrete before-and-after expiry at tick resolution, not the exact
+ * cutoff. The exact boundary is pinned separately by `boundaryProbe`, once per
+ * replay, outside the model traces: a code redeemed through the real `/token`
+ * at age 119.999s must yield a token, and a freshly issued code redeemed at age
  * exactly 120.000s must be rejected (TTL check is `>=`, not `>`).
  *
  * After every step the adapter asserts the response verdict equals the model
@@ -32,7 +33,8 @@
  * row the token handler reads). They test that replay observes the behavior:
  * - `oidc_skip_verifier_check`: consume returns the stored code rebound to the
  *   S256 challenge of whatever verifier is presented.
- * - `oidc_code_reuse`: consume reads without deleting (non-single-use).
+ * - `oidc_code_reuse`: consume reads without deleting (a code is no longer
+ *   single use).
  * - `oidc_ignore_token_redirect`: consume rebinds the stored redirect to the
  *   presented one.
  * - `oidc_ignore_token_client`: consume rebinds the stored client to the
@@ -250,9 +252,14 @@ class OidcSut {
     }
   }
 
-  /** Exact TTL boundary through the real handlers (not model-derived). */
+  /**
+   * Exact TTL boundary through the real handlers (not model-derived). Each
+   * sample issues a fresh code at `issueAt` and redeems it once at code age
+   * `ageMs` (time since that code's issuance).
+   */
   async boundaryProbe(): Promise<string[]> {
     await this.reset();
+    // Issuance instant shared by every sample; each sample mints its own code.
     const issueAt = this.at(0).getTime();
     const request = {
       actor: "u1",
@@ -263,6 +270,7 @@ class OidcSut {
       nonce: "",
     };
     const redeem = { client: "rp", redirect: "cb", verifier: 1 };
+    // [code age at redemption in ms, expected verdict]
     const probes: Array<[number, string]> = [
       [119_999, "token"],
       [120_000, "invalid_grant"],
@@ -278,6 +286,7 @@ class OidcSut {
           );
         }
         this.remember(99, issued.code);
+        // Redeem at the given code age, measured from this code's issuance.
         setSystemTime(new Date(issueAt + ageMs));
         const { outcome } = await this.token({ ...redeem, code: 99 }, new Map());
         if (outcome !== expected) {

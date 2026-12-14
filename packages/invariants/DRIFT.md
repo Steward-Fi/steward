@@ -1800,7 +1800,9 @@ claims after every step.
 
 Verified properties, each checked against the code before it was asserted:
 
-- Single use: `/token` consumes the code before any other check
+- Single use per code (each authorization code redeems at most once,
+  `invSingleUse`, `oidc_pkce_auth_code.qnt:203-206`; this is not a per-client
+  limit): `/token` consumes the code before any other check
   (`oidc-provider.ts:442`). Every backend consume is atomic: Postgres
   `DELETE ... RETURNING` with `expires_at > now()`
   (`store-backends.ts:558`), Redis `GETDEL` (`store-backends.ts:359`,
@@ -1814,7 +1816,8 @@ Verified properties, each checked against the code before it was asserted:
 - Binding: client (exact id, still registered), redirect URI (exact string),
   tenant, user and nonce of the token come from the stored code.
 - Membership: `/token` re-checks `isActiveTenantMember` (`oidc-provider.ts:472`).
-- Expiry: a code at or past its TTL is not redeemable. The model counts
+- Expiry: a code whose age (time since it was issued at `/authorize`) is at
+  or past its TTL is not redeemable. The model counts
   time in ticks (`TTL_TICKS = 2`, `oidc_pkce_auth_code.qnt:29,228`) and the
   replay maps one tick to 61s, so model traces check code age 0s and 61s
   (live) against 122s or later (expired): discrete before and after expiry
@@ -1838,7 +1841,13 @@ Scope notes (not drift in the relation, but limits of what is proven):
 - Client tenant binding is enforced only at `/authorize`
   (`oidc-provider.ts:317`). `/token` re-checks that the client is still
   registered, not that its `tenant_id` still matches. The registry is static
-  in the model, so a registry edit inside the 120s window is not covered.
+  in the model, so a registry edit inside the code's lifetime is not covered.
+  Rated P3 hardening: the registry is an operator-only environment variable
+  (`STEWARD_OIDC_CLIENTS`, read by `getOidcClient`; there are no runtime
+  writers), the window is a single-use code's 120s lifetime measured from
+  issuance, and `/token` still re-checks the user's tenant membership
+  (`oidc-provider.ts:472`). A `/token` re-check of the client's `tenant_id`
+  is a separate production follow-up, not part of this model.
 - Not modeled, with existing test coverage per item (`oidc-pkce-provider.test.ts`
   unless named otherwise):
   - `response_mode=redirect` (302 with code): `:249`.
@@ -1873,8 +1882,34 @@ Witnesses: 12 `run` tests, 3 positive (`happyPathReachableTest`,
 (`authorizeRejectTest` groups the nine `/authorize` rejections). All 12 are
 replayed against the routes, followed by 60 random schedules.
 
-Mutants (all killed by the replay): `oidc_skip_verifier_check`,
-`oidc_code_reuse`, `oidc_ignore_token_redirect`, `oidc_ignore_token_client`,
-`oidc_skip_token_membership`, `oidc_ignore_expiry`,
-`oidc_expiry_off_by_one` (TTL + 1ms; killed only by the exact boundary probe),
-`oidc_authorize_any_redirect` and `oidc_client_tenant_unbound`.
+Mutants (all killed by the replay). Each is listed with its related model
+properties. A kill is a parity divergence between the routes and the model
+trace (verdict, code liveness or stored binding); the replay does not report
+which Quint predicate would fail, so this is not a per-invariant attribution.
+
+- `oidc_skip_verifier_check`: related model properties `invVerifier`.
+- `oidc_code_reuse`: `invSingleUse` and the consume-first clause of
+  `invRejectsInert` (the second clause; its first clause, that a rejected
+  `/authorize` mints nothing, is not what this mutant perturbs).
+- `oidc_ignore_token_redirect`: `invBinding` (redirect).
+- `oidc_ignore_token_client`: `invBinding` (client).
+- `oidc_skip_token_membership`: `invMembership`.
+- `oidc_ignore_expiry`: `invExpiry`.
+- `oidc_expiry_off_by_one` (TTL + 1ms): `invExpiry` at the exact cutoff;
+  killed only by the boundary probe, since model ticks cannot resolve it.
+- `oidc_authorize_any_redirect`: `invCodes` (exact registered redirect).
+- `oidc_client_tenant_unbound`: `invCodes` and `invBinding` (client tenant).
+
+Gaps in the mutant inventory (no dedicated mutant; nonblocking for this
+slice):
+
+- User binding: covered by stored-binding parity (`userId` compared after
+  every step, `oidc-pkce-adapter.ts:461-471`) and token `sub` parity, and by
+  the api test asserting the verified subject
+  (`oidc-pkce-provider.test.ts:228-238`).
+- Nonce binding: covered by the same stored-binding parity and `id_token`
+  nonce parity, and by `oidc-pkce-provider.test.ts:228-238`.
+- `plain` or missing `code_challenge_method`: covered by the
+  `authorizeRejectTest` witness parity and `oidc-pkce-provider.test.ts:316-323`.
+- Challenge format (`CODE_CHALLENGE_PATTERN`): covered by the same witness
+  and `oidc-pkce-provider.test.ts:316-323`.
