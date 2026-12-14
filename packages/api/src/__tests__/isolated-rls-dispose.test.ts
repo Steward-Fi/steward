@@ -3,16 +3,19 @@ import { disposeIsolatedRlsDatabase, isolatedRlsNames } from "./isolated-rls-dat
 
 const { database, roles } = isolatedRlsNames("dispose_probe", "0123456789abcdef");
 
-function fakeControl({ failOn }: { failOn?: string } = {}) {
+function fakeControl({ failOn, endError }: { failOn?: string; endError?: Error } = {}) {
+  const dropError = new Error(`fake failure: ${failOn}`);
   const calls: string[] = [];
   return {
     calls,
+    dropError,
     async unsafe(query: string) {
       calls.push(query);
-      if (failOn && query.startsWith(failOn)) throw new Error(`fake failure: ${failOn}`);
+      if (failOn && query.startsWith(failOn)) throw dropError;
     },
     async end() {
       calls.push("end");
+      if (endError) throw endError;
     },
   };
 }
@@ -107,4 +110,51 @@ describe("isolated RLS fixture dispose", () => {
     ).rejects.toBe(closeError);
     expect(control.calls).toEqual(["end"]);
   });
+
+  test("rethrows a control end failure unchanged after successful cleanup", async () => {
+    const endError = new Error("control end rejected");
+    const control = fakeControl({ endError });
+    await expect(
+      disposeIsolatedRlsDatabase(control, {
+        database,
+        roles,
+        createdDatabase: true,
+        closeClients: async () => control.calls.push("close"),
+      }),
+    ).rejects.toBe(endError);
+    expect(control.calls).toEqual(["close", ...EXPECTED_TEARDOWN]);
+  });
+
+  for (const { name, close, drop, createdDatabase } of [
+    { name: "close and end", close: true, drop: false, createdDatabase: true },
+    { name: "drop and end", close: false, drop: true, createdDatabase: true },
+    { name: "close, drop and end", close: true, drop: true, createdDatabase: true },
+    { name: "close and end without creation", close: true, drop: false, createdDatabase: false },
+  ]) {
+    test(`reports ${name} failures in operation order`, async () => {
+      const closeError = new Error("client end rejected");
+      const endError = new Error("control end rejected");
+      const control = fakeControl({ failOn: drop ? "drop database" : undefined, endError });
+      const thrown: unknown = await disposeIsolatedRlsDatabase(control, {
+        database,
+        roles,
+        createdDatabase,
+        closeClients: async () => {
+          control.calls.push("close");
+          if (close) throw closeError;
+        },
+      }).catch((error: unknown) => error);
+      const teardown = drop ? [EXPECTED_TEARDOWN[0], "end"] : EXPECTED_TEARDOWN;
+      expect(control.calls).toEqual(createdDatabase ? ["close", ...teardown] : ["close", "end"]);
+      expect(thrown).toBeInstanceOf(AggregateError);
+      const errors = (thrown as AggregateError).errors;
+      const expected = [
+        ...(close ? [closeError] : []),
+        ...(drop ? [control.dropError] : []),
+        endError,
+      ];
+      expect(errors).toHaveLength(expected.length);
+      expected.forEach((error, index) => expect(errors[index]).toBe(error));
+    });
+  }
 });
