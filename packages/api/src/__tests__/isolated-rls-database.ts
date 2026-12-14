@@ -1,27 +1,41 @@
 import { createPostgresClient } from "@stwd/db";
 import { fixtureSecrets, redactedTail, runSecretStatement } from "./pg-output-redaction";
 
+/** Random per-run suffix shared by the isolated database and its roles. */
+export function isolatedRlsSuffix() {
+  return crypto.randomUUID().replaceAll("-", "").slice(0, 16);
+}
+
+/**
+ * Database and role names for one isolated run. Each name is interpolated as an
+ * unquoted identifier, so the prefix is restricted and sized to leave room for
+ * the 17-byte suffix within PostgreSQL's 63-byte identifier limit.
+ */
+export function isolatedRlsNames(prefix: string, suffix: string) {
+  if (!/^[a-z][a-z0-9_]{0,45}$/.test(prefix)) {
+    throw new Error("Invalid isolated database prefix");
+  }
+  return {
+    database: `${prefix}_${suffix}`,
+    roles: {
+      app: `app_${suffix}`,
+      platform: `platform_${suffix}`,
+      migration: `migration_${suffix}`,
+      bootstrap: `bootstrap_${suffix}`,
+    },
+  };
+}
+
 /** Replay the deployment chain on a disposable database, never the shared CI schema. */
 export function isolatedRlsDatabase(
   source: string,
   prefix: string,
   { additionalSecrets = [] }: { additionalSecrets?: readonly string[] } = {},
 ) {
-  // Interpolated as an unquoted identifier. Leave room for the 17-byte suffix
-  // within PostgreSQL's 63-byte identifier limit.
-  if (!/^[a-z][a-z0-9_]{0,45}$/.test(prefix)) {
-    throw new Error("Invalid isolated database prefix");
-  }
   // Integration's service login is the migration administrator. Never run the
   // operations under test as that identity or change the shared service schema.
-  const suffix = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
-  const database = `${prefix}_${suffix}`;
-  const roles = {
-    app: `app_${suffix}`,
-    platform: `platform_${suffix}`,
-    migration: `migration_${suffix}`,
-    bootstrap: `bootstrap_${suffix}`,
-  };
+  const suffix = isolatedRlsSuffix();
+  const { database, roles } = isolatedRlsNames(prefix, suffix);
   const passwords = Object.fromEntries(
     [roles.app, roles.platform, roles.migration].map((role) => [role, crypto.randomUUID()]),
   );
