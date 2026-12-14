@@ -40,6 +40,12 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      # Test files are excluded from package builds, so type-check them
+      # separately against a per-file error baseline that may only go down.
+      # Runs after Typecheck so workspace dist types are already built.
+      - name: Typecheck test files (ratchet)
+        run: bun scripts/check-test-types.ts
+
   web-build:
     # Guard for the @stwd/web Worker build. deploy-web-cloudflare.yml only
     # triggers on main pushes / PRs touching web/**, so a packages/* change
