@@ -1033,6 +1033,7 @@ describe("MFA code exhaustion", () => {
     const heldReads: Array<() => void> = [];
     const heldClears: Array<() => void> = [];
     let holdClears = false;
+    let clears = 0;
     let holdReads = true;
     let verifications = 0;
     const getSpy = spyOn(backend, "get").mockImplementation(async (k) => {
@@ -1043,8 +1044,11 @@ describe("MFA code exhaustion", () => {
       return snapshot;
     });
     const deleteSpy = spyOn(backend, "delete").mockImplementation(async (k) => {
-      if (k === key && holdClears) {
-        await new Promise<void>((resolve) => heldClears.push(resolve));
+      if (k === key) {
+        clears++;
+        if (holdClears) {
+          await new Promise<void>((resolve) => heldClears.push(resolve));
+        }
       }
       return del(k);
     });
@@ -1057,6 +1061,7 @@ describe("MFA code exhaustion", () => {
       holdClearsOnSuccess: () => {
         holdClears = true;
       },
+      clears: () => clears,
       verifications: () => verifications,
       count: () => get(key),
       restore: () => {
@@ -1213,7 +1218,8 @@ describe("MFA code exhaustion", () => {
         Date.now = () => time;
         const held = raceHarness(`step-up:${user.id}`, user.id);
         race = held;
-        held.holdClearsOnSuccess();
+        // A held clear from a later correct code would deadlock Promise.all(rest).
+        if (winner === "correct") held.holdClearsOnSuccess();
         const first = post(
           "/mfa/totp/step-up",
           { code: winner === "correct" ? correct : wrong },
@@ -1240,6 +1246,7 @@ describe("MFA code exhaustion", () => {
         for (const release of held.heldClears) release();
         const firstResponse = await first;
         // Only the holder of slot 5 ever reaches verification.
+        expect(held.clears()).toBe(winner === "correct" ? 1 : 0);
         expect(held.verifications()).toBe(1);
         if (winner === "correct") {
           expect(firstResponse.status).toBe(200);
