@@ -47,6 +47,54 @@ const DEDICATED_JOBS = {
   web: "unit-web",
 } as const;
 
+// Real-Postgres race and row-lock proofs only prove anything when a real
+// database is present, and most of them skip cleanly without one. Each proof is
+// therefore pinned to a dedicated integration step in both workflows. Files
+// named `*real-pg.test.ts` are discovered automatically and must be registered
+// in exactly one bucket below, and every step using the shared race env anchor
+// must run only registered proofs, so additions fail until they are classified.
+export interface RealPgProofRegistry {
+  /** Proofs whose step uses the race env anchor and a pass-count/no-skip guard. */
+  guarded: readonly string[];
+  /** Proofs with a dedicated step that does not yet assert pass/skip counts. */
+  unguarded: Readonly<Record<string, string>>;
+  /** Marker-named tests that no workflow runs against real Postgres yet. */
+  outsideCi: Readonly<Record<string, string>>;
+}
+
+export const REAL_PG_PROOFS: RealPgProofRegistry = {
+  guarded: [
+    "packages/api/src/__tests__/protected-agent-deletion-guard.real-pg.test.ts",
+    "packages/api/src/__tests__/protected-agent-lock-order.real-pg.test.ts",
+    "packages/api/src/__tests__/protected-agent-quorum-claim.real-pg.test.ts",
+    "packages/api/src/__tests__/webhook-audit-atomicity-postgres.integration.test.ts",
+    "packages/plugin-trading/src/__tests__/trade-polymarket-loser.real-pg.test.ts",
+    "packages/plugin-trading/src/__tests__/trade-reconcile-cas.real-pg.test.ts",
+  ],
+  unguarded: {
+    "packages/api/src/__tests__/delegation-chains-race.real-pg.test.ts":
+      "defines the race env anchor but has no pass/skip guard yet",
+    "packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts":
+      "shares a multi-file vault step without a pass/skip guard yet",
+    "packages/vault/src/__tests__/transaction-id-race.real-pg.test.ts":
+      "shares a multi-file vault step without a pass/skip guard yet",
+  },
+  outsideCi: {
+    "packages/plugin-trading/src/__tests__/operator-deposit-wallet-race.real-pg.test.ts":
+      "only runs in the unit matrix, where it skips without DATABASE_URL",
+    "packages/plugin-trading/src/__tests__/operator-transfer-real-pg.test.ts":
+      "only runs in the unit matrix, where it skips without DATABASE_URL",
+    "packages/vault/src/__tests__/rotate-master-password.real-pg.test.ts":
+      "requires STEWARD_ROTATION_REAL_PG_URL, which no workflow provides",
+    "packages/webhooks/src/__tests__/persistent-queue-real-pg.test.ts":
+      "only runs in the unit matrix, where it skips without DATABASE_URL",
+  },
+};
+
+const REAL_PG_PROOF_JOB = "integration";
+const REAL_PG_MARKER_GLOB = "packages/*/src/**/*real-pg.test.ts";
+const RACE_ENV_ANCHOR = "race_postgres_env";
+
 function hasMatchingFiles(
   rootDir: string,
   directory: string,
@@ -398,8 +446,189 @@ export function assertWalletE2EInventory(rootDir: string): void {
   }
 }
 
+interface RawStep {
+  text: string;
+  lines: string[];
+  raceEnv: boolean;
+  run?: string;
+  inlineRun?: boolean;
+  testFiles: string[];
+}
+
+function extractRawSteps(job: string): RawStep[] {
+  const lines = job.split(/\r?\n/);
+  const blocks: string[][] = [];
+  for (const line of lines) {
+    if (/^ {6}- /.test(line)) {
+      blocks.push([line]);
+    } else if (blocks.length > 0 && (/^ {8,}\S/.test(line) || /^\s*$/.test(line))) {
+      blocks[blocks.length - 1].push(line);
+    } else if (blocks.length > 0 && /^ {0,5}\S/.test(line)) {
+      // A shallower key ends the steps list.
+      break;
+    }
+  }
+  return blocks.map((block) => {
+    while (block.length > 0 && /^\s*$/.test(block[block.length - 1])) block.pop();
+    const [step] = extractRunSteps(block.join("\n"));
+    const run = step?.run;
+    const testFiles = [
+      ...new Set(
+        [...(run ?? "").matchAll(/(?:^|\s)\.\/(packages\/\S+?\.test\.tsx?)(?=\s|$)/g)].map(
+          (match) => match[1],
+        ),
+      ),
+    ];
+    const raceEnv = block.some((line) =>
+      new RegExp(`^ {8}env:\\s*[&*]${RACE_ENV_ANCHOR}\\s*$`).test(line),
+    );
+    return {
+      text: block.join("\n"),
+      lines: block,
+      raceEnv,
+      run,
+      inlineRun: step?.inlineRun,
+      testFiles,
+    };
+  });
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * A guarded step must be exactly: fail on pipe errors, tee one proof file's
+ * output to a log, require the pass count, and reject any nonzero skip count
+ * from that same log. Anything else (an `|| true`, a name filter, a second
+ * file, a different log) breaks the binding between the count and the proof.
+ */
+function stepHasPassAndNoSkipGuard(step: RawStep, file: string): boolean {
+  if (!step.run || step.inlineRun) return false;
+  const commands = step.run
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (commands.length !== 4 || commands[0] !== "set -eo pipefail") return false;
+  const runner = commands[1].match(
+    new RegExp(
+      `^(?:[A-Z_][A-Z0-9_]*=\\S+ )*bun test \\./${escapeRegExp(file)} 2>&1 \\| tee "(\\$RUNNER_TEMP/[\\w.-]+\\.log)"$`,
+    ),
+  );
+  if (!runner) return false;
+  const log = escapeRegExp(runner[1]);
+  const passGuard = new RegExp(
+    `^grep -Eq '\\^\\[\\[:space:\\]\\]\\*(?:[1-9][0-9]*|\\[1-9\\]\\[0-9\\]\\*) pass\\$' "${log}"$`,
+  );
+  const skipGuard = new RegExp(
+    `^! grep -Eq '\\^\\[\\[:space:\\]\\]\\*\\[1-9\\]\\[0-9\\]\\* skip\\$' "${log}"$`,
+  );
+  return passGuard.test(commands[2]) && skipGuard.test(commands[3]);
+}
+
+export function assertRealPgProofInventory(
+  rootDir: string,
+  registry: RealPgProofRegistry = REAL_PG_PROOFS,
+): void {
+  const guarded = new Set(registry.guarded);
+  const unguarded = new Set(Object.keys(registry.unguarded));
+  const outsideCi = new Set(Object.keys(registry.outsideCi));
+  const buckets = [...guarded, ...unguarded, ...outsideCi];
+  const duplicates = buckets.filter((file, index) => buckets.indexOf(file) !== index);
+  if (duplicates.length > 0) {
+    throw new Error(
+      `real-PG proof registered more than once: ${[...new Set(duplicates)].join(", ")}`,
+    );
+  }
+  for (const file of buckets) {
+    if (!existsSync(resolve(rootDir, file))) {
+      throw new Error(`real-PG proof registry lists a missing file: ${file}`);
+    }
+  }
+  const registered = new Set(buckets);
+  for (const file of new Bun.Glob(REAL_PG_MARKER_GLOB).scanSync({ cwd: rootDir })) {
+    if (!registered.has(file)) {
+      throw new Error(`real-PG test ${file} is not registered in REAL_PG_PROOFS`);
+    }
+  }
+
+  const stepsByWorkflow = new Map<string, Map<string, string>>();
+  for (const workflowPath of WORKFLOWS) {
+    const workflow = readFileSync(resolve(rootDir, workflowPath), "utf8");
+    const steps = extractRawSteps(extractJob(workflow, REAL_PG_PROOF_JOB));
+    const parsed = Bun.YAML.parse(workflow) as {
+      jobs?: Record<string, { steps?: { run?: unknown; env?: Record<string, unknown> }[] }>;
+    };
+    const parsedSteps = parsed.jobs?.[REAL_PG_PROOF_JOB]?.steps ?? [];
+    const stepTexts = new Map<string, string>();
+
+    for (const step of steps) {
+      if (!step.raceEnv) continue;
+      const unregistered = step.testFiles.filter(
+        (file) => !guarded.has(file) && !unguarded.has(file),
+      );
+      if (step.testFiles.length === 0 || unregistered.length > 0) {
+        throw new Error(
+          `${workflowPath} has an unregistered ${RACE_ENV_ANCHOR} step: ${
+            unregistered.join(", ") || step.lines[0].trim()
+          }`,
+        );
+      }
+    }
+
+    for (const file of [...guarded, ...unguarded]) {
+      const owners = steps.filter((step) => step.testFiles.includes(file));
+      if (owners.length !== 1) {
+        throw new Error(
+          `${workflowPath} job ${REAL_PG_PROOF_JOB} must run ${file} in exactly one step (found ${owners.length})`,
+        );
+      }
+      const [owner] = owners;
+      if (guarded.has(file)) {
+        if (!owner.raceEnv) {
+          throw new Error(
+            `${workflowPath} step for ${file} does not use the ${RACE_ENV_ANCHOR} anchor`,
+          );
+        }
+        if (owner.lines.some((line) => /^ {8}(?:continue-on-error|if):/.test(line))) {
+          throw new Error(`${workflowPath} step for ${file} is conditional or may fail open`);
+        }
+        if (!stepHasPassAndNoSkipGuard(owner, file)) {
+          throw new Error(
+            `${workflowPath} step for ${file} lacks its pass-count and no-skip guard`,
+          );
+        }
+        const resolved = parsedSteps.find(
+          (step) => typeof step.run === "string" && step.run.includes(`./${file} `),
+        );
+        const databaseUrl = resolved?.env?.DATABASE_URL;
+        if (typeof databaseUrl !== "string" || !/^postgres(?:ql)?:\/\//.test(databaseUrl)) {
+          throw new Error(
+            `${workflowPath} step for ${file} does not resolve a Postgres DATABASE_URL`,
+          );
+        }
+      } else if (!jobExecutesPackageTests(owner.text, file)) {
+        throw new Error(`${workflowPath} step for ${file} does not visibly execute it`);
+      }
+      stepTexts.set(file, owner.text);
+    }
+    stepsByWorkflow.set(workflowPath, stepTexts);
+  }
+
+  const [canonicalPath, ...otherPaths] = WORKFLOWS;
+  const canonical = stepsByWorkflow.get(canonicalPath);
+  for (const workflowPath of otherPaths) {
+    for (const [file, text] of stepsByWorkflow.get(workflowPath) ?? []) {
+      if (canonical?.get(file) !== text) {
+        throw new Error(`${workflowPath} real-PG step for ${file} diverges from ${canonicalPath}`);
+      }
+    }
+  }
+}
+
 export function checkCiTestInventory(rootDir = resolve(import.meta.dir, "..")): void {
   assertWalletE2EInventory(rootDir);
+  assertRealPgProofInventory(rootDir);
   const testTargets = repositoryTestTargets(rootDir);
   const dedicatedPaths = Object.keys(DEDICATED_JOBS);
   let canonicalMatrix: string[] | undefined;
@@ -436,7 +665,9 @@ export function checkCiTestInventory(rootDir = resolve(import.meta.dir, "..")): 
     canonicalMatrix = matrix;
   }
 
-  console.log(`CI test inventory covers all ${testTargets.length} test-bearing targets`);
+  console.log(
+    `CI test inventory covers all ${testTargets.length} test-bearing targets and ${REAL_PG_PROOFS.guarded.length + Object.keys(REAL_PG_PROOFS.unguarded).length} real-PG proofs`,
+  );
 }
 
 if (import.meta.main) checkCiTestInventory();
