@@ -6,6 +6,7 @@ All notable changes to `@stwd/react` are documented here.
 
 ### Internal
 - Type-check test files in CI through a test-only `tsconfig.test.json`. No runtime or published API change.
+- Type the remaining react component test fixtures, mocks and DOM globals so they pass the test-only typecheck. Test files only, no runtime or published API change.
 
 ### Added
 - Type the optional API error `code` in login, MFA challenge and MFA settings `onError` callbacks.
