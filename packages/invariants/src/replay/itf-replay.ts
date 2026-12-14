@@ -294,6 +294,9 @@ const REQUIRED_OIDC_OUTCOMES = [
   "revoke:ok",
   "restore:ok",
   "tick:ok",
+  // Exact 120s TTL boundary, probed once outside the model traces.
+  "boundary:token_at_119999ms",
+  "boundary:invalid_grant_at_120000ms",
 ];
 
 interface TraceCorpus {

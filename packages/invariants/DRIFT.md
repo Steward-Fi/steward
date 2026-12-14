@@ -1814,7 +1814,18 @@ Verified properties, each checked against the code before it was asserted:
 - Binding: client (exact id, still registered), redirect URI (exact string),
   tenant, user and nonce of the token come from the stored code.
 - Membership: `/token` re-checks `isActiveTenantMember` (`oidc-provider.ts:472`).
-- Expiry: a code at or past its TTL is not redeemable.
+- Expiry: a code at or past its TTL is not redeemable. The model counts
+  time in ticks (`TTL_TICKS = 2`, `oidc_pkce_auth_code.qnt:29,228`) and the
+  replay maps one tick to 61s, so model traces check code age 0s and 61s
+  (live) against 122s or later (expired): discrete before and after expiry
+  at that resolution, not the exact cutoff. The exact cutoff is pinned by a
+  separate boundary probe in the adapter (`boundaryProbe`), run once per
+  replay outside the model traces: a code redeemed through the real `/token`
+  at 119.999s yields a token, and a fresh code redeemed at exactly 120.000s is
+  rejected, so the store's `>=` comparison is checked at the boundary. Both
+  probe outcomes are required replay coverage. The probe runs on the memory
+  backend only; Postgres compares `expires_at > now()` and Redis uses `PX`
+  expiry, which are not probed.
 
 Scope notes (not drift in the relation, but limits of what is proven):
 
@@ -1828,15 +1839,42 @@ Scope notes (not drift in the relation, but limits of what is proven):
   (`oidc-provider.ts:317`). `/token` re-checks that the client is still
   registered, not that its `tenant_id` still matches. The registry is static
   in the model, so a registry edit inside the 120s window is not covered.
-- Not modeled: rate limiting, scope normalization, state and nonce length
-  limits, `response_type`, `response_mode`, duplicate form parameters, audit
-  write failure (500), store unavailability (503), signing misconfiguration
-  (503) and key rotation. Those paths are covered by
-  `packages/api/src/__tests__/oidc-pkce-provider.test.ts`.
+- Not modeled, with existing test coverage per item (`oidc-pkce-provider.test.ts`
+  unless named otherwise):
+  - `response_mode=redirect` (302 with code and state): `:249`.
+  - Key rotation (active and previous keys published, pre-rotation tokens
+    verify): `:386`, comma-separated previous PEMs `:452`. Private material
+    in previous keys fails closed with 503 at `/.well-known/jwks.json`
+    (`:438`); that is the discovery route, not `/token`.
+  - `response_type` other than `code`: `:316` (`response_type=token`, 400).
+  - `state` echo: `:196` (checks the value is returned). The `state` length
+    limit is not covered by a test.
+  - Unsupported `grant_type` and missing token parameters: `:381`.
+  - Audit writes on authorize and token: `:473` checks a successful,
+    tenant-verified write only. That both handlers wrap the audit in
+    `withVerifiedAuthTenant` is a source check in
+    `auth-login-audit-rls-boundary.test.ts:96`. An audit write failure (500)
+    is not covered by a test.
+  - Scope normalization and `invalid_scope`: not covered by a test.
+  - `nonce` length and empty-nonce rejection: not covered by a test (`:196`
+    covers nonce propagation into the `id_token` only).
+  - Duplicate form parameters: not covered by a test.
+  - Token endpoint rate limiting (429): not covered by a test.
+  - Authorization store unavailability (503 on store or consume failure): not
+    covered by a test.
+  - Code collision on store (500): not covered by a test.
+  - Identity signing not configured or misconfigured at `/token` (503): not
+    covered by a test.
 - Replay uses the memory backend; Postgres and Redis atomicity is argued
   from the statements above, not replayed.
+
+Witnesses: 12 `run` tests, 3 positive (`happyPathReachableTest`,
+`boundClientReachableTest`, `beforeExpiryReachableTest`) and 9 rejection runs
+(`authorizeRejectTest` groups the nine `/authorize` rejections). All 12 are
+replayed against the routes, followed by 60 random schedules.
 
 Mutants (all killed by the replay): `oidc_skip_verifier_check`,
 `oidc_code_reuse`, `oidc_ignore_token_redirect`, `oidc_ignore_token_client`,
 `oidc_skip_token_membership`, `oidc_ignore_expiry`,
+`oidc_expiry_off_by_one` (TTL + 1ms; killed only by the exact boundary probe),
 `oidc_authorize_any_redirect` and `oidc_client_tenant_unbound`.

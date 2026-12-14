@@ -14,7 +14,12 @@
  * membership revoke/restore as `user_tenants` row deletion/insertion, and a
  * client registry in `STEWARD_OIDC_CLIENTS`. Time is frozen with
  * `setSystemTime` at `BASE + clock * 61s`, so a code is expired after two ticks
- * exactly as the 120s TTL makes it in the model.
+ * as the 120s TTL makes it in the model. Model traces therefore sample code
+ * age at 0s, 61s and 122s or later: discrete before-and-after expiry at tick
+ * resolution, not the exact cutoff. The exact boundary is pinned separately by
+ * `boundaryProbe`, once per replay, outside the model traces: a code redeemed
+ * through the real `/token` at 119.999s must yield a token, and another code at
+ * exactly 120.000s must be rejected (TTL check is `>=`, not `>`).
  *
  * After every step the adapter asserts the response verdict equals the model
  * outcome, that every issued model code is redeemable in the store iff it is
@@ -35,6 +40,9 @@
  * - `oidc_skip_token_membership`: a revoked membership row is restored for the
  *   duration of the token request only.
  * - `oidc_ignore_expiry`: codes are stored with a tenfold TTL.
+ * - `oidc_expiry_off_by_one`: codes are stored with TTL + 1ms, so a code is
+ *   still redeemable at exactly 120s (`>` instead of `>=`). Only the exact
+ *   boundary probe can kill it; the 61s tick resolution cannot.
  * - `oidc_authorize_any_redirect`: the registry also accepts the attacker
  *   redirect for every client.
  * - `oidc_client_tenant_unbound`: the tenant binding of the bound client is
@@ -65,6 +73,7 @@ export const OIDC_MUTANTS = [
   "oidc_ignore_token_client",
   "oidc_skip_token_membership",
   "oidc_ignore_expiry",
+  "oidc_expiry_off_by_one",
   "oidc_authorize_any_redirect",
   "oidc_client_tenant_unbound",
 ] as const;
@@ -239,6 +248,50 @@ class OidcSut {
         }),
       );
     }
+  }
+
+  /** Exact TTL boundary through the real handlers (not model-derived). */
+  async boundaryProbe(): Promise<string[]> {
+    await this.reset();
+    const issueAt = this.at(0).getTime();
+    const request = {
+      actor: "u1",
+      client: "rp",
+      redirect: "cb",
+      method: "S256",
+      challenge: 1,
+      nonce: "",
+    };
+    const redeem = { client: "rp", redirect: "cb", verifier: 1 };
+    const probes: Array<[number, string]> = [
+      [119_999, "token"],
+      [120_000, "invalid_grant"],
+    ];
+    const seen: string[] = [];
+    try {
+      for (const [ageMs, expected] of probes) {
+        setSystemTime(new Date(issueAt));
+        const issued = await this.authorize(request);
+        if (issued.code === null) {
+          throw new ReplayDivergence(
+            `[oidc_pkce_auth_code] divergence at TTL boundary probe: authorize ${issued.outcome}`,
+          );
+        }
+        this.remember(99, issued.code);
+        setSystemTime(new Date(issueAt + ageMs));
+        const { outcome } = await this.token({ ...redeem, code: 99 }, new Map());
+        if (outcome !== expected) {
+          throw new ReplayDivergence(
+            `[oidc_pkce_auth_code] divergence at TTL boundary probe: code aged ${String(ageMs)}ms gave ${outcome}, expected ${expected}`,
+          );
+        }
+        seen.push(`boundary:${expected}_at_${String(ageMs)}ms`);
+      }
+    } finally {
+      this.rawCodes.clear();
+      setSystemTime(this.at(this.clock));
+    }
+    return seen;
   }
 
   tick(): void {
@@ -461,6 +514,9 @@ function installStoreMutant(sut: OidcSut, store: StoreLike, mutant: OidcMutant |
   } else if (mutant === "oidc_ignore_expiry") {
     store.setIfNotExists = async (key, value, ttlMs) =>
       orig.setIfNotExists.call(store, key, value, (ttlMs ?? 120_000) * 10);
+  } else if (mutant === "oidc_expiry_off_by_one") {
+    store.setIfNotExists = async (key, value, ttlMs) =>
+      orig.setIfNotExists.call(store, key, value, (ttlMs ?? 120_000) + 1);
   }
   return () => {
     store.consume = orig.consume;
@@ -518,6 +574,7 @@ export async function replayOidcPkce(
         .insert(tenants)
         .values({ id, name: id, apiKeyHash: `hash-${id}` });
     }
+    for (const key of await sut.boundaryProbe()) outcomes[key] = (outcomes[key] ?? 0) + 1;
     for (const trace of traces) {
       for (const state of trace.states) {
         noteReplayStep("oidc_pkce_auth_code", trace, state);
