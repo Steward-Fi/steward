@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Internal
+- Type-check test files in CI through a test-only `tsconfig.test.json`. No runtime or published API change.
+
 ### Added
 - Document the two `409` refusals on the vault transaction lifecycle route in generated API types: `Confirmed transactions cannot be relabeled as failed` and `txHash does not match transaction`. Failure-class lifecycle events (`transaction.failed`, `transaction.provider_error`, `transaction.execution_reverted`) are now refused on an already confirmed transaction or with a conflicting `txHash`.
 - Expose `StewardApiError.code` from `verifyUserPhoneAccountLinkOtp` when phone link verification attempts are exhausted.
