@@ -457,7 +457,7 @@ describe("capability-intent — registry integration (end-to-end via evaluatePol
       makeContext({ capability: cap() }),
     );
     expect(allowed.passed).toBe(true);
-    expect(allowed.type).toBe(CAPABILITY_INTENT_RULE_TYPE);
+    expect(allowed.type as string).toBe(CAPABILITY_INTENT_RULE_TYPE);
 
     const denied = await evaluatePolicy(
       coreRule(CAPABILITY_INTENT_RULE_TYPE, { capabilities: ["github.*"], effect: "deny" }),
@@ -852,7 +852,7 @@ describe("capability-intent — composeCapabilityIntentDecision (malformed rule 
     const d = composeCapabilityIntentDecision(
       [
         rule({ capabilities: ["github.*"], effect: "allow" }, "allow-rule"),
-        // @ts-expect-error intentionally malformed config for the fail-closed test
+        // Intentionally malformed config for the fail-closed test.
         {
           id: "typo",
           type: CAPABILITY_INTENT_RULE_TYPE,
@@ -914,7 +914,7 @@ describe("capability-intent — composeCapabilityIntentDecision (disabled rules 
   it("a DISABLED malformed rule does NOT fail the composition closed", () => {
     const d = composeCapabilityIntentDecision(
       [
-        // @ts-expect-error intentionally malformed but DISABLED => must be inert
+        // Intentionally malformed but DISABLED => must be inert.
         {
           id: "disabled-bad",
           type: CAPABILITY_INTENT_RULE_TYPE,

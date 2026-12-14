@@ -11,7 +11,7 @@ import {
   assertUpstashRestUrlTls,
   getRedis,
   setRedisClientResolverForRuntime,
-} from "../client";
+} from "../client.js";
 
 const originalNodeEnv = process.env.NODE_ENV;
 const originalOverride = process.env.STEWARD_ALLOW_INSECURE_REDIS;

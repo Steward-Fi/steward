@@ -12,7 +12,7 @@ import {
   registryPayloadDigest,
   verifyQuoteAgainstRegistry,
   verifyRegistrySignatures,
-} from "..";
+} from "../index.js";
 
 const now = () => new Date("2026-07-30T00:00:00.000Z");
 
@@ -61,11 +61,11 @@ describe("dstack verification (stubbed verifier)", () => {
   function stubbedProvider(verifierBody: unknown) {
     return createDstackTdxProvider({
       verifierUrl: "https://verifier.example.com",
-      fetchImpl: async () =>
+      fetchImpl: (async () =>
         new Response(JSON.stringify(verifierBody), {
           status: 200,
           headers: { "content-type": "application/json" },
-        }),
+        })) as unknown as typeof fetch,
       now,
     });
   }
@@ -618,7 +618,7 @@ describe("measurement registry", () => {
 
   test("allows the same decoded key in separate object scopes", () => {
     expect(
-      parseMeasurementRegistryJson(Buffer.from('{"payload":{"id":1},"other":{"id":2}}')),
+      parseMeasurementRegistryJson(Buffer.from('{"payload":{"id":1},"other":{"id":2}}')) as unknown,
     ).toEqual({ payload: { id: 1 }, other: { id: 2 } });
   });
 
