@@ -304,6 +304,7 @@
       "packages/sdk/src/__tests__/types.test.ts": 1,
       "packages/sdk/src/__tests__/webhook-verify.test.ts": 1
     },
+    "packages/seed": {},
     "packages/shared": {
       "packages/shared/src/__tests__/chains.test.ts": 3,
       "packages/shared/src/__tests__/delegation.test.ts": 7,
