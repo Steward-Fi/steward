@@ -677,6 +677,7 @@ jobs:
           bun test
           ./packages/auth/src/__tests__/email-postgres-publish.integration.test.ts
           ./packages/auth/src/__tests__/store-backends-postgres-compare-delete.integration.test.ts
+          ./packages/auth/src/__tests__/store-backends-increment.test.ts
         env:
           DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"
 

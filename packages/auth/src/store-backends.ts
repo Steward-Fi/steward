@@ -46,6 +46,8 @@ function assertUniquePublishKeys(entries: readonly StorePublishEntry[]): void {
 
 export interface StoreBackend {
   set(key: string, value: string, ttlMs: number): Promise<void>;
+  /** Atomically increment a decimal counter from zero if absent or expired, refreshing TTL on every increment. */
+  increment(key: string, ttlMs: number): Promise<number>;
   setIfNotExists(key: string, value: string, ttlMs: number): Promise<boolean>;
   get(key: string): Promise<string | null>;
   consume(key: string): Promise<string | null>;
@@ -86,6 +88,10 @@ export class NamespacedStoreBackend implements StoreBackend {
 
   async set(key: string, value: string, ttlMs: number): Promise<void> {
     await this.backend.set(this.key(key), value, ttlMs);
+  }
+
+  async increment(key: string, ttlMs: number): Promise<number> {
+    return this.backend.increment(this.key(key), ttlMs);
   }
 
   async setIfNotExists(key: string, value: string, ttlMs: number): Promise<boolean> {
@@ -157,6 +163,17 @@ export class MemoryBackend implements StoreBackend {
 
   async set(key: string, value: string, ttlMs: number): Promise<void> {
     this.store.set(key, { value, expiresAt: Date.now() + ttlMs });
+  }
+
+  async increment(key: string, ttlMs: number): Promise<number> {
+    // No await between reading the live entry and replacing it.
+    const now = Date.now();
+    const entry = this.store.get(key);
+    const current = entry && now < entry.expiresAt ? Number(entry.value) : 0;
+    const next = current + 1;
+    if (!Number.isSafeInteger(next)) throw new Error("Invalid store counter");
+    this.store.set(key, { value: String(next), expiresAt: now + ttlMs });
+    return next;
   }
 
   async setIfNotExists(key: string, value: string, ttlMs: number): Promise<boolean> {
@@ -321,6 +338,16 @@ export class RedisBackend implements StoreBackend {
     await this.client.set(this.prefix + key, value, "PX", ttlMs);
   }
 
+  async increment(key: string, ttlMs: number): Promise<number> {
+    const result = await this.client.eval(
+      "local n = redis.call('INCR', KEYS[1]); redis.call('PEXPIRE', KEYS[1], ARGV[1]); return n",
+      1,
+      this.prefix + key,
+      ttlMs,
+    );
+    return Number(result);
+  }
+
   async setIfNotExists(key: string, value: string, ttlMs: number): Promise<boolean> {
     return (await this.client.set(this.prefix + key, value, "PX", ttlMs, "NX")) === "OK";
   }
@@ -481,6 +508,21 @@ export class PostgresBackend implements StoreBackend {
         SET value      = EXCLUDED.value,
             expires_at = EXCLUDED.expires_at
     `;
+  }
+
+  async increment(key: string, ttlMs: number): Promise<number> {
+    await this.ensureTable();
+    const sql = this.getSqlClient();
+    const [row] = await sql<Array<{ value: string }>>`
+      INSERT INTO auth_kv_store (id, namespace, value, expires_at)
+      VALUES (${key}, ${this.namespace}, '1', clock_timestamp() + ${ttlMs} * interval '1 millisecond')
+      ON CONFLICT (id, namespace) DO UPDATE
+        SET value = CASE WHEN auth_kv_store.expires_at <= clock_timestamp() THEN '1'
+                         ELSE (auth_kv_store.value::bigint + 1)::text END,
+            expires_at = clock_timestamp() + ${ttlMs} * interval '1 millisecond'
+      RETURNING value
+    `;
+    return Number(row.value);
   }
 
   async setIfNotExists(key: string, value: string, ttlMs: number): Promise<boolean> {

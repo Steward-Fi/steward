@@ -716,13 +716,7 @@ async function getTotpVerifyFailedAttempts(scope: string): Promise<number> {
 }
 
 async function recordTotpVerifyFailure(scope: string): Promise<number> {
-  const next = (await getTotpVerifyFailedAttempts(scope)) + 1;
-  await getMfaBackend().set(
-    totpVerifyAttemptKey(scope),
-    String(next),
-    TOTP_VERIFY_FAILED_ATTEMPT_TTL_MS,
-  );
-  return next;
+  return getMfaBackend().increment(totpVerifyAttemptKey(scope), TOTP_VERIFY_FAILED_ATTEMPT_TTL_MS);
 }
 
 async function clearTotpVerifyFailures(scope: string): Promise<void> {

@@ -980,6 +980,40 @@ describe("MFA code exhaustion", () => {
     expect(await res.json()).toEqual({ ok: false, code, error });
   }
 
+  it("counts concurrent TOTP failures and exhausts step-up at exactly five", async () => {
+    // No stored factor, so the code cannot accidentally verify.
+    const { token, user } = await login("+14155550908");
+    const key = `totp-verify-attempts:${hashSha256Hex(`step-up:${user.id}`)}`;
+    const backend = _getAuthMfaBackendForTests();
+    const attempt = () => post("/mfa/totp/step-up", { code: "000000" }, token);
+    // Hold any non-atomic counter writes until all four have read their snapshots.
+    // Atomic backend operations do not go through this separate set call.
+    const set = backend.set.bind(backend);
+    let writes = 0;
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const spy = spyOn(backend, "set").mockImplementation(async (k, value, ttl) => {
+      if (k === key) {
+        if (++writes === 4) release();
+        await ready;
+      }
+      return set(k, value, ttl);
+    });
+    const responses = await Promise.all(Array.from({ length: 4 }, attempt)).finally(() =>
+      spy.mockRestore(),
+    );
+    expect(responses.map((res) => res.status)).toEqual([401, 401, 401, 401]);
+    expect(await backend.get(key)).toBe("4");
+    expect((await attempt()).status).toBe(401);
+    expect(await backend.get(key)).toBe("5");
+    const exhausted = await attempt();
+    expect(exhausted.status).toBe(429);
+    expect(await exhausted.json()).toMatchObject({ code: retry });
+    expect(await backend.get(key)).toBe("5");
+  });
+
   it("leaves TOTP management retryable after exhaustion", async () => {
     const phone = "+14155550903";
     const { token } = await login(phone);
