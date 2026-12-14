@@ -45,8 +45,13 @@ jobs:
       # Test files are excluded from package builds, so type-check them
       # separately against a per-file error baseline that may only go down.
       # Runs after Typecheck so workspace dist types are already built.
+      # --base also rejects a baseline that raises any budget relative to the
+      # immutable PR base commit (present via fetch-depth: 0), so --update
+      # cannot be used to absorb new errors.
       - name: Typecheck test files (ratchet)
-        run: bun scripts/check-test-types.ts
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bun scripts/check-test-types.ts --base "$BASE_SHA"
 
       # Supply-chain audit (SOC2 CC7.1 / CC8.1).
       # Backlog driven to zero — both CRITICAL and HIGH are now blocking.

@@ -43,8 +43,20 @@ jobs:
       # Test files are excluded from package builds, so type-check them
       # separately against a per-file error baseline that may only go down.
       # Runs after Typecheck so workspace dist types are already built.
+      # On push the budget is bounded by the previous branch tip. checkout is
+      # shallow here, so fetch that one commit; a new branch (all-zero before
+      # SHA) has no previous tip and only runs the count check.
       - name: Typecheck test files (ratchet)
-        run: bun scripts/check-test-types.ts
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$BEFORE_SHA" =~ ^0+$ || -z "$BEFORE_SHA" ]]; then
+            bun scripts/check-test-types.ts
+          else
+            git fetch --no-tags --depth=1 origin "$BEFORE_SHA"
+            bun scripts/check-test-types.ts --base "$BEFORE_SHA"
+          fi
 
   web-build:
     # Guard for the @stwd/web Worker build. deploy-web-cloudflare.yml only
