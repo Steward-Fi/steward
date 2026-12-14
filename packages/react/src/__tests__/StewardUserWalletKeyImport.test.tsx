@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
-import { generateKeyPairSync, hkdfSync } from "node:crypto";
+import { generateKeyPairSync, hkdfSync, type KeyObject } from "node:crypto";
 import type { EncryptedUserWalletKeyImportInitResult } from "@stwd/sdk";
 import * as React from "react";
 import { renderToString } from "react-dom/server";
@@ -40,7 +40,7 @@ function render(props: Record<string, unknown> = {}) {
 }
 
 function serverInit(): EncryptedUserWalletKeyImportInitResult & {
-  serverPrivateKey: CryptoKeyPair["privateKey"];
+  serverPrivateKey: KeyObject;
 } {
   const { publicKey, privateKey } = generateKeyPairSync("x25519");
   return {
@@ -57,7 +57,7 @@ function serverInit(): EncryptedUserWalletKeyImportInitResult & {
       walletIndex: 2,
       appClientId: "native-ios",
     },
-    serverPrivateKey: privateKey as never,
+    serverPrivateKey: privateKey,
   };
 }
 
@@ -91,14 +91,14 @@ describe("<StewardUserWalletKeyImport />", () => {
 
     const clientPublicKey = await crypto.subtle.importKey(
       "spki",
-      base64UrlDecode(envelope.ephemeralPublicKey),
+      new Uint8Array(base64UrlDecode(envelope.ephemeralPublicKey)),
       { name: "X25519" } as AlgorithmIdentifier,
       false,
       [],
     );
     const serverPrivateKey = await crypto.subtle.importKey(
       "pkcs8",
-      init.serverPrivateKey.export({ type: "pkcs8", format: "der" }) as Uint8Array,
+      new Uint8Array(init.serverPrivateKey.export({ type: "pkcs8", format: "der" })),
       { name: "X25519" } as AlgorithmIdentifier,
       false,
       ["deriveBits"],
@@ -141,7 +141,7 @@ describe("<StewardUserWalletKeyImport />", () => {
           walletAddress: "0xabc0000000000000000000000000000000000def",
           chain: "evm",
           walletIndex: 2,
-          imported: true,
+          imported: true as const,
         };
       }),
     };

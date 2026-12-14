@@ -40,7 +40,7 @@ afterAll(() => window.close());
 describe("StewardLogin second-factor result", () => {
   test("forwards the challenge and leaves the form usable", async () => {
     const container = window.document.createElement("div");
-    window.document.body.replaceChildren(container as unknown as Node);
+    window.document.body.replaceChildren(container);
     const root = createRoot(container as unknown as HTMLElement);
     const onSuccess = mock((_result: unknown) => {});
     const ctx = {

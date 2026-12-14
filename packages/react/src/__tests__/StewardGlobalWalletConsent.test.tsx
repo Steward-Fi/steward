@@ -20,13 +20,13 @@ function authContext() {
 }
 
 function wrap(node: React.ReactNode) {
-  return React.createElement(
-    StewardProvider,
-    {
-      client: new StewardClient({ baseUrl: "https://api.steward.example" }),
-      agentId: "agent-1",
-    },
-    React.createElement(StewardAuthContext.Provider, { value: authContext() }, node),
+  return (
+    <StewardProvider
+      client={new StewardClient({ baseUrl: "https://api.steward.example" })}
+      agentId="agent-1"
+    >
+      {React.createElement(StewardAuthContext.Provider, { value: authContext() }, node)}
+    </StewardProvider>
   );
 }
 
@@ -50,6 +50,7 @@ describe("<StewardGlobalWalletConsent />", () => {
             wallet: {
               agentId: "user-wallet-user-1",
               address: "0x1111111111111111111111111111111111111111",
+              walletIndex: 0,
             },
             consent: null,
           },

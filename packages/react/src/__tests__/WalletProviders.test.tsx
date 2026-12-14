@@ -172,7 +172,9 @@ describe("Wallet provider helpers", () => {
     // Provider builds fresh adapter instances per mount (factory pattern)
     // to avoid leaking adapter state between providers. We assert by name
     // rather than identity.
-    expect(walletNames(capturedSolanaWallets)).toEqual(walletNames(DEFAULT_SOLANA_WALLETS));
+    const captured = capturedSolanaWallets;
+    if (!captured) throw new Error("SolanaWalletProvider did not receive a wallet list");
+    expect(walletNames(captured)).toEqual(walletNames(DEFAULT_SOLANA_WALLETS));
   });
 
   test("SolanaWalletProvider builds fresh adapters per mount (no shared state)", () => {
