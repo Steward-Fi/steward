@@ -446,101 +446,218 @@ export function assertWalletE2EInventory(rootDir: string): void {
   }
 }
 
-interface RawStep {
-  text: string;
-  lines: string[];
-  raceEnv: boolean;
-  run?: string;
-  inlineRun?: boolean;
-  testFiles: string[];
+interface ParsedStep {
+  [key: string]: unknown;
+  run?: unknown;
+  env?: Record<string, unknown>;
 }
 
-function extractRawSteps(job: string): RawStep[] {
+interface ParsedJob {
+  [key: string]: unknown;
+  steps?: ParsedStep[];
+  defaults?: { run?: Record<string, unknown> };
+}
+
+interface ParsedWorkflow {
+  defaults?: { run?: Record<string, unknown> };
+  jobs?: Record<string, ParsedJob>;
+}
+
+interface PairedStep {
+  job: string;
+  index: number;
+  /** Raw step block, used for anchor detection, scalar style and parity. */
+  text: string;
+  lines: string[];
+  /** The decoded step mapping the runner receives. */
+  parsed: ParsedStep;
+  /** The decoded `run` string, or undefined for `uses:` steps. */
+  run?: string;
+  /** The step refers to the race env anchor or alias anywhere. */
+  raceEnvMention: boolean;
+  /** The step's `env` value is exactly the race env anchor or alias. */
+  raceEnv: boolean;
+}
+
+const RACE_ENV_MENTION = new RegExp(`[&*]${RACE_ENV_ANCHOR}(?![\\w-])`);
+const RACE_ENV_VALUE = new RegExp(
+  `^(?: {6}- | {8})(?:env|"env"|'env'):\\s*[&*]${RACE_ENV_ANCHOR}\\s*(?:#.*)?$`,
+);
+const LITERAL_RUN_KEY = /^(?: {6}- | {8})run: \|\s*$/;
+const POSTGRES_URL = /^postgres(?:ql)?:\/\//;
+const GUARDED_STEP_KEYS = new Set(["name", "env", "run"]);
+const UNGUARDED_STEP_KEYS = new Set(["name", "env", "run"]);
+const FORBIDDEN_JOB_KEYS = ["if", "continue-on-error", "strategy"] as const;
+const GUARDED_TEMPLATE = [
+  "set -eo pipefail",
+  'NO_COLOR=1 [NODE_ENV=test ]bun test ./<file> 2>&1 | tee "$RUNNER_TEMP/<log>.log"',
+  "grep -Eq '^[[:space:]]*<N|[1-9][0-9]*> pass$' \"$RUNNER_TEMP/<log>.log\"",
+  "! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' \"$RUNNER_TEMP/<log>.log\"",
+].join("\n");
+
+function rawStepBlocks(job: string): string[][] {
   const lines = job.split(/\r?\n/);
+  const stepsStart = lines.indexOf("    steps:");
+  if (stepsStart < 0) return [];
   const blocks: string[][] = [];
-  for (const line of lines) {
+  for (const line of lines.slice(stepsStart + 1)) {
     if (/^ {6}- /.test(line)) {
       blocks.push([line]);
-    } else if (blocks.length > 0 && (/^ {8,}\S/.test(line) || /^\s*$/.test(line))) {
-      blocks[blocks.length - 1].push(line);
-    } else if (blocks.length > 0 && /^ {0,5}\S/.test(line)) {
-      // A shallower key ends the steps list.
+    } else if (/^ {0,5}\S/.test(line)) {
       break;
+    } else if (blocks.length > 0) {
+      blocks[blocks.length - 1].push(line);
+    } else if (/\S/.test(line) && !/^\s*#/.test(line)) {
+      throw new Error(`unsupported steps layout: ${line.trim()}`);
     }
   }
-  return blocks.map((block) => {
-    while (block.length > 0 && /^\s*$/.test(block[block.length - 1])) block.pop();
-    const [step] = extractRunSteps(block.join("\n"));
-    const run = step?.run;
-    const testFiles = [
-      ...new Set(
-        [...(run ?? "").matchAll(/(?:^|\s)\.\/(packages\/\S+?\.test\.tsx?)(?=\s|$)/g)].map(
-          (match) => match[1],
-        ),
-      ),
-    ];
-    const raceEnv = block.some((line) =>
-      new RegExp(`^ {8}env:\\s*[&*]${RACE_ENV_ANCHOR}\\s*$`).test(line),
-    );
-    return {
-      text: block.join("\n"),
-      lines: block,
-      raceEnv,
-      run,
-      inlineRun: step?.inlineRun,
-      testFiles,
-    };
-  });
+  for (const block of blocks) {
+    while (block.length > 0 && /^\s*(?:#.*)?$/.test(block[block.length - 1])) block.pop();
+  }
+  return blocks;
+}
+
+/**
+ * Pairs every raw step block with the decoded step at the same index across
+ * all jobs. A count mismatch means the raw scanner and the YAML decoder see a
+ * different step list, so fail closed instead of guessing.
+ */
+function pairWorkflowSteps(workflowPath: string, source: string, parsed: ParsedWorkflow) {
+  const paired: PairedStep[] = [];
+  for (const [jobName, job] of Object.entries(parsed.jobs ?? {})) {
+    const decoded = Array.isArray(job?.steps) ? job.steps : [];
+    const raw = rawStepBlocks(extractJob(source, jobName));
+    if (raw.length !== decoded.length) {
+      throw new Error(
+        `${workflowPath} job ${jobName} has ${raw.length} raw steps but ${decoded.length} decoded steps`,
+      );
+    }
+    decoded.forEach((step, index) => {
+      const lines = raw[index];
+      paired.push({
+        job: jobName,
+        index,
+        text: lines.join("\n"),
+        lines,
+        parsed: step ?? {},
+        run: typeof step?.run === "string" ? step.run : undefined,
+        raceEnvMention: lines.some((line) => RACE_ENV_MENTION.test(line)),
+        raceEnv: lines.some((line) => RACE_ENV_VALUE.test(line)),
+      });
+    });
+  }
+  const mentions = source.split(/\r?\n/).filter((line) => RACE_ENV_MENTION.test(line)).length;
+  const stepMentions = paired.reduce(
+    (count, step) => count + step.lines.filter((line) => RACE_ENV_MENTION.test(line)).length,
+    0,
+  );
+  if (mentions !== stepMentions) {
+    throw new Error(`${workflowPath} uses ${RACE_ENV_ANCHOR} outside a job step`);
+  }
+  return paired;
 }
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function stepLabel(step: PairedStep): string {
+  const name = typeof step.parsed.name === "string" ? step.parsed.name : `#${step.index + 1}`;
+  return `job ${step.job} step "${name}"`;
+}
+
+function resolvesPostgresUrl(step: PairedStep): boolean {
+  const databaseUrl = step.parsed.env?.DATABASE_URL;
+  return typeof databaseUrl === "string" && POSTGRES_URL.test(databaseUrl);
+}
+
+function assertStepKeys(
+  workflowPath: string,
+  step: PairedStep,
+  allowed: ReadonlySet<string>,
+): void {
+  const unexpected = Object.keys(step.parsed).filter((key) => !allowed.has(key));
+  if (unexpected.length > 0) {
+    throw new Error(
+      `${workflowPath} ${stepLabel(step)} has unsupported keys (${unexpected.join(", ")}); a real-PG proof step may only set ${[...allowed].join(", ")}`,
+    );
+  }
+}
+
 /**
- * A guarded step must be exactly: fail on pipe errors, tee one proof file's
- * output to a log, require the pass count, and reject any nonzero skip count
- * from that same log. Anything else (an `|| true`, a name filter, a second
- * file, a different log) breaks the binding between the count and the proof.
+ * Validates the decoded `run` string of a guarded proof against the exact
+ * four-command template. Returns the first rejected line, or undefined.
  */
-function stepHasPassAndNoSkipGuard(step: RawStep, file: string): boolean {
-  if (!step.run || step.inlineRun) return false;
-  const commands = step.run
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  if (commands.length !== 4 || commands[0] !== "set -eo pipefail") return false;
+function guardedRunRejection(step: PairedStep, file: string): string | undefined {
+  if (!step.lines.some((line) => LITERAL_RUN_KEY.test(line))) {
+    return "run must be a literal block scalar (`run: |`)";
+  }
+  const commands = (step.run ?? "").replace(/\n$/, "").split("\n");
+  if (commands.length !== 4) return `expected 4 commands, found ${commands.length}`;
+  if (commands[0] !== "set -eo pipefail") return commands[0];
   const runner = commands[1].match(
     new RegExp(
-      `^(?:[A-Z_][A-Z0-9_]*=\\S+ )*bun test \\./${escapeRegExp(file)} 2>&1 \\| tee "(\\$RUNNER_TEMP/[\\w.-]+\\.log)"$`,
+      `^NO_COLOR=1 (?:NODE_ENV=test )?bun test \\./${escapeRegExp(file)} 2>&1 \\| tee "(\\$RUNNER_TEMP/[\\w.-]+\\.log)"$`,
     ),
   );
-  if (!runner) return false;
+  if (!runner) return commands[1];
   const log = escapeRegExp(runner[1]);
   const passGuard = new RegExp(
     `^grep -Eq '\\^\\[\\[:space:\\]\\]\\*(?:[1-9][0-9]*|\\[1-9\\]\\[0-9\\]\\*) pass\\$' "${log}"$`,
   );
+  if (!passGuard.test(commands[2])) return commands[2];
   const skipGuard = new RegExp(
     `^! grep -Eq '\\^\\[\\[:space:\\]\\]\\*\\[1-9\\]\\[0-9\\]\\* skip\\$' "${log}"$`,
   );
-  return passGuard.test(commands[2]) && skipGuard.test(commands[3]);
+  if (!skipGuard.test(commands[3])) return commands[3];
+  return undefined;
 }
 
-export function assertRealPgProofInventory(
+/** Returns the registered files an unguarded command runs, or undefined if it has any other token. */
+function unguardedCommandFiles(run: string | undefined, registered: ReadonlySet<string>) {
+  const tokens = (run ?? "").trim().split(/\s+/);
+  if (tokens.length < 3 || tokens[0] !== "bun" || tokens[1] !== "test") return undefined;
+  const files: string[] = [];
+  for (const token of tokens.slice(2)) {
+    const file = token.startsWith("./") ? token.slice(2) : undefined;
+    if (!file || !registered.has(file) || files.includes(file)) return undefined;
+    files.push(file);
+  }
+  return files;
+}
+
+function assertNoDuplicates(label: string, entries: readonly string[]): void {
+  const duplicates = entries.filter((entry, index) => entries.indexOf(entry) !== index);
+  if (duplicates.length > 0) {
+    throw new Error(`${label}: ${[...new Set(duplicates)].join(", ")}`);
+  }
+}
+
+export function assertRealPgProofRegistry(
   rootDir: string,
   registry: RealPgProofRegistry = REAL_PG_PROOFS,
 ): void {
-  const guarded = new Set(registry.guarded);
-  const unguarded = new Set(Object.keys(registry.unguarded));
-  const outsideCi = new Set(Object.keys(registry.outsideCi));
-  const buckets = [...guarded, ...unguarded, ...outsideCi];
-  const duplicates = buckets.filter((file, index) => buckets.indexOf(file) !== index);
-  if (duplicates.length > 0) {
-    throw new Error(
-      `real-PG proof registered more than once: ${[...new Set(duplicates)].join(", ")}`,
-    );
+  assertNoDuplicates("real-PG guarded proof registered more than once", registry.guarded);
+  for (const [bucket, reasons] of Object.entries({
+    unguarded: registry.unguarded,
+    outsideCi: registry.outsideCi,
+  })) {
+    for (const [file, reason] of Object.entries(reasons)) {
+      if (typeof reason !== "string" || reason.trim().length === 0) {
+        throw new Error(`real-PG ${bucket} entry ${file} needs a nonblank reason`);
+      }
+    }
   }
+  const buckets = [
+    ...registry.guarded,
+    ...Object.keys(registry.unguarded),
+    ...Object.keys(registry.outsideCi),
+  ];
+  assertNoDuplicates("real-PG proof registered more than once", buckets);
   for (const file of buckets) {
+    if (file.trim() !== file || file.length === 0) {
+      throw new Error(`real-PG proof registry has a malformed path: "${file}"`);
+    }
     if (!existsSync(resolve(rootDir, file))) {
       throw new Error(`real-PG proof registry lists a missing file: ${file}`);
     }
@@ -551,64 +668,106 @@ export function assertRealPgProofInventory(
       throw new Error(`real-PG test ${file} is not registered in REAL_PG_PROOFS`);
     }
   }
+}
+
+export function assertRealPgProofInventory(
+  rootDir: string,
+  registry: RealPgProofRegistry = REAL_PG_PROOFS,
+): void {
+  assertRealPgProofRegistry(rootDir, registry);
+  const guarded = new Set(registry.guarded);
+  const unguarded = new Set(Object.keys(registry.unguarded));
+  const outsideCi = Object.keys(registry.outsideCi);
 
   const stepsByWorkflow = new Map<string, Map<string, string>>();
   for (const workflowPath of WORKFLOWS) {
-    const workflow = readFileSync(resolve(rootDir, workflowPath), "utf8");
-    const steps = extractRawSteps(extractJob(workflow, REAL_PG_PROOF_JOB));
-    const parsed = Bun.YAML.parse(workflow) as {
-      jobs?: Record<string, { steps?: { run?: unknown; env?: Record<string, unknown> }[] }>;
-    };
-    const parsedSteps = parsed.jobs?.[REAL_PG_PROOF_JOB]?.steps ?? [];
-    const stepTexts = new Map<string, string>();
-
-    for (const step of steps) {
-      if (!step.raceEnv) continue;
-      const unregistered = step.testFiles.filter(
-        (file) => !guarded.has(file) && !unguarded.has(file),
-      );
-      if (step.testFiles.length === 0 || unregistered.length > 0) {
+    const source = readFileSync(resolve(rootDir, workflowPath), "utf8");
+    const parsed = Bun.YAML.parse(source) as ParsedWorkflow;
+    const job = parsed.jobs?.[REAL_PG_PROOF_JOB];
+    if (!job) throw new Error(`${workflowPath} is missing job ${REAL_PG_PROOF_JOB}`);
+    for (const key of FORBIDDEN_JOB_KEYS) {
+      if (key in job) {
         throw new Error(
-          `${workflowPath} has an unregistered ${RACE_ENV_ANCHOR} step: ${
-            unregistered.join(", ") || step.lines[0].trim()
-          }`,
+          `${workflowPath} job ${REAL_PG_PROOF_JOB} sets ${key}; real-PG proofs must run unconditionally once`,
+        );
+      }
+    }
+    for (const [scope, defaults] of [
+      ["workflow", parsed.defaults],
+      [`job ${REAL_PG_PROOF_JOB}`, job.defaults],
+    ] as const) {
+      if (defaults?.run && "shell" in defaults.run) {
+        throw new Error(`${workflowPath} ${scope} overrides defaults.run.shell`);
+      }
+    }
+
+    const steps = pairWorkflowSteps(workflowPath, source, parsed);
+    for (const step of steps) {
+      if (step.raceEnvMention && step.job !== REAL_PG_PROOF_JOB) {
+        throw new Error(
+          `${workflowPath} ${stepLabel(step)} uses ${RACE_ENV_ANCHOR} outside job ${REAL_PG_PROOF_JOB}`,
+        );
+      }
+    }
+    const jobSteps = steps.filter((step) => step.job === REAL_PG_PROOF_JOB);
+
+    // Reverse coverage: every anchor consumer must be a recognized proof step.
+    for (const step of jobSteps) {
+      if (!step.raceEnvMention) continue;
+      const isGuarded = [...guarded].some((file) => step.run?.includes(file));
+      const unguardedFiles = unguardedCommandFiles(step.run, unguarded);
+      if (!isGuarded && !unguardedFiles) {
+        throw new Error(
+          `${workflowPath} has an unregistered ${RACE_ENV_ANCHOR} step: ${stepLabel(step)} runs ${JSON.stringify(step.run ?? "")}`,
         );
       }
     }
 
+    for (const file of outsideCi) {
+      const direct = jobSteps.find(
+        (step) => step.run?.includes(file) && (step.raceEnvMention || resolvesPostgresUrl(step)),
+      );
+      if (direct) {
+        throw new Error(
+          `${workflowPath} ${stepLabel(direct)} runs outsideCi proof ${file} against Postgres; reclassify it`,
+        );
+      }
+    }
+
+    const stepTexts = new Map<string, string>();
     for (const file of [...guarded, ...unguarded]) {
-      const owners = steps.filter((step) => step.testFiles.includes(file));
+      const owners = jobSteps.filter((step) => step.run?.includes(file));
       if (owners.length !== 1) {
         throw new Error(
           `${workflowPath} job ${REAL_PG_PROOF_JOB} must run ${file} in exactly one step (found ${owners.length})`,
         );
       }
       const [owner] = owners;
+      if (!resolvesPostgresUrl(owner)) {
+        throw new Error(
+          `${workflowPath} step for ${file} does not resolve a Postgres DATABASE_URL`,
+        );
+      }
       if (guarded.has(file)) {
+        assertStepKeys(workflowPath, owner, GUARDED_STEP_KEYS);
         if (!owner.raceEnv) {
           throw new Error(
             `${workflowPath} step for ${file} does not use the ${RACE_ENV_ANCHOR} anchor`,
           );
         }
-        if (owner.lines.some((line) => /^ {8}(?:continue-on-error|if):/.test(line))) {
-          throw new Error(`${workflowPath} step for ${file} is conditional or may fail open`);
-        }
-        if (!stepHasPassAndNoSkipGuard(owner, file)) {
+        const rejected = guardedRunRejection(owner, file);
+        if (rejected !== undefined) {
           throw new Error(
-            `${workflowPath} step for ${file} lacks its pass-count and no-skip guard`,
+            `${workflowPath} step for ${file} lacks its pass-count and no-skip guard; rejected: ${rejected}\nexpected the decoded run to be exactly:\n${GUARDED_TEMPLATE}`,
           );
         }
-        const resolved = parsedSteps.find(
-          (step) => typeof step.run === "string" && step.run.includes(`./${file} `),
-        );
-        const databaseUrl = resolved?.env?.DATABASE_URL;
-        if (typeof databaseUrl !== "string" || !/^postgres(?:ql)?:\/\//.test(databaseUrl)) {
+      } else {
+        assertStepKeys(workflowPath, owner, UNGUARDED_STEP_KEYS);
+        if (!unguardedCommandFiles(owner.run, unguarded)?.includes(file)) {
           throw new Error(
-            `${workflowPath} step for ${file} does not resolve a Postgres DATABASE_URL`,
+            `${workflowPath} step for ${file} must be exactly \`bun test ./<registered file>...\`; found ${JSON.stringify(owner.run)}`,
           );
         }
-      } else if (!jobExecutesPackageTests(owner.text, file)) {
-        throw new Error(`${workflowPath} step for ${file} does not visibly execute it`);
       }
       stepTexts.set(file, owner.text);
     }
