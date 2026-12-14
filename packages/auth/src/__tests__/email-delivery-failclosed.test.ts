@@ -94,6 +94,10 @@ class CapturingBackend implements StoreBackend {
     return value;
   }
 
+  async increment(): Promise<number> {
+    throw new Error("Unexpected counter increment");
+  }
+
   async compareDelete(key: string, expected: string): Promise<boolean> {
     if ((await this.get(key)) !== expected) return false;
     this.values.delete(key);

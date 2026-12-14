@@ -1758,3 +1758,13 @@ recovery credential is issued or consumed by these failures. Neither these
 responses nor the prior phone-link response change affect tenant switching.
 No transition or replay changes. Recheck `auth_factor_recovery` (from
 `ac56bf1b`) and `auth_session_tenant_switch` (from `bda3ad14`) at `146c404c`.
+
+## Atomic TOTP failure accounting at e963b2b0
+
+Rechecked `auth_factor_recovery` and `auth_session_tenant_switch` at `e963b2b0`
+(from `146c404c`), on top of the MFA completion exhaustion change above. TOTP
+login, step-up, unenrollment and recovery-code regeneration now count
+concurrent failures atomically, preserving the sliding ten-minute TTL. Neither
+model represents failed-attempt counters or response codes. Successful factor
+proofs, session issuance and tenant binding are unchanged. The counter records
+failures, not reservations for in-flight requests.
