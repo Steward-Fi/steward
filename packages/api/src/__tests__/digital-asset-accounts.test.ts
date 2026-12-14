@@ -18,7 +18,7 @@ import {
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { Vault } from "@stwd/vault";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import type { AppVariables } from "../services/context";
 
@@ -1148,6 +1148,85 @@ describe("digital asset account resources", () => {
         ),
       );
     expect(audits.map((row) => row.action)).toEqual(["account.create"]);
+  });
+
+  it("rejects reserved and uuid-shaped configured wallet ids before creating any wallet", async () => {
+    const fresh = `acct_reserved_fresh_${Date.now()}`;
+    const target = `acct_reserved_target_${Date.now()}`;
+    await getDb()
+      .insert(digitalAssetAccounts)
+      .values({ id: target, tenantId: TENANT_ID, displayName: "Reserved target", metadata: {} });
+    const reservedIds = ["api-key", "SYSTEM", "platform", "user", crypto.randomUUID()];
+    const attempts: Array<{ path: string; method: string; body: Record<string, unknown> }> = [];
+    for (const [index, reserved] of reservedIds.entries()) {
+      // Mixed configuration: a valid new wallet next to the reserved one.
+      attempts.push({
+        path: "/accounts",
+        method: "POST",
+        body: {
+          id: `acct_reserved_create_${index}`,
+          wallets_configuration: [
+            { chain_type: "ethereum", wallet_id: fresh },
+            { chain_type: "ethereum", wallet_id: reserved },
+          ],
+        },
+      });
+      // camelCase aliases on the update path.
+      attempts.push({
+        path: `/accounts/${target}`,
+        method: "PATCH",
+        body: {
+          walletsConfiguration: [
+            { chainType: "ethereum", walletId: fresh },
+            { chainType: "ethereum", walletId: reserved },
+          ],
+        },
+      });
+    }
+    for (const attempt of attempts) {
+      const response = await app.request(attempt.path, {
+        method: attempt.method,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(attempt.body),
+      });
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { ok: boolean; error: string };
+      expect(body.ok).toBe(false);
+      expect(body.error).toMatch(/wallet_id: Agent id ".+" is (reserved|uuid-shaped)/);
+    }
+    const created = await getDb()
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(eq(agents.tenantId, TENANT_ID), inArray(agents.id, [fresh, ...reservedIds])));
+    expect(created).toEqual([]);
+    const lifecycles = await getDb()
+      .select({ id: digitalAssetAccountWalletLifecycles.id })
+      .from(digitalAssetAccountWalletLifecycles)
+      .where(
+        and(
+          eq(digitalAssetAccountWalletLifecycles.tenantId, TENANT_ID),
+          inArray(digitalAssetAccountWalletLifecycles.walletAgentId, [fresh, ...reservedIds]),
+        ),
+      );
+    expect(lifecycles).toEqual([]);
+  });
+
+  it("still attaches an existing wallet whose id would not be assignable today", async () => {
+    const legacyId = crypto.randomUUID();
+    await getDb().insert(agents).values({
+      id: legacyId,
+      tenantId: TENANT_ID,
+      name: "Legacy uuid wallet",
+      walletAddress: "0x8888888888888888888888888888888888888888",
+    });
+    const response = await app.request("/accounts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: `acct_legacy_uuid_${Date.now()}`, wallet_ids: [legacyId] }),
+    });
+    expect(response.status).toBe(201);
+    const body = (await response.json()) as { data: { wallet_ids: string[] } };
+    expect(body.data.wallet_ids).toEqual([legacyId]);
   });
 
   it("cleans up configured wallet agents when account creation fails", async () => {
