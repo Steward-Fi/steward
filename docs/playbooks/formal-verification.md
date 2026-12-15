@@ -74,7 +74,9 @@ Measured with Dafny 4.11.0 by appending each construct to the real proof.
 "Fails" in the last column means `dafny resolve` itself exits non-zero on the
 warning, which the step treats as a finding. Every row except the controls and
 the `...` refinement (which Dafny proves or rejects on its own) fails the gate,
-and every row that is silent in both Dafny columns is caught by two layers.
+and every row that is silent in both Dafny columns is caught by two layers,
+except a bodyless declaration with no postcondition, which only the resolved
+audit rejects (it asserts nothing by itself).
 
 `{:fuel}` and `@Fuel` stay banned although they only affect completeness: no
 proof here needs them. Classes remain allowed because Dafny warns about every
