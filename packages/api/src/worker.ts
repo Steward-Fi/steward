@@ -373,8 +373,11 @@ export async function runWorkerProviderActionRecoverySweep(
 export async function runWorkerTenantDeletionRevocationSweep(
   env: Env,
   options?: { sweep?: () => Promise<unknown> },
-): Promise<unknown> {
+): Promise<unknown | null> {
   hydrateProcessEnv(env);
+  if (runtimeEnvironmentValue("STEWARD_TENANT_DELETION_REVOCATION_SWEEPER") === "false") {
+    return null;
+  }
   const sweep =
     options?.sweep ??
     (await import("./services/tenant-deletion-revocation-scheduler"))

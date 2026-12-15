@@ -119,6 +119,12 @@ export function startTenantDeletionRevocationScheduler(options?: {
   intervalMs?: number;
   sweep?: typeof runTenantDeletionRevocationSweep;
 }): () => void {
+  if (process.env.STEWARD_TENANT_DELETION_REVOCATION_SWEEPER === "false") {
+    console.log(
+      "[tenant-deletion-revocation] Disabled by STEWARD_TENANT_DELETION_REVOCATION_SWEEPER=false",
+    );
+    return () => {};
+  }
   const sweep = options?.sweep ?? runTenantDeletionRevocationSweep;
   let active: Promise<unknown> | null = null;
   const tick = () => {
