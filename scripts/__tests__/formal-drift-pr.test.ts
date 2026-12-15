@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { checkPrRange, suggestRemap } from "../check-formal-vacuity";
+import { auditDafnySpec, checkPrRange, suggestRemap } from "../check-formal-vacuity";
 
 const GIT_ENV = {
   ...process.env,
@@ -231,4 +231,13 @@ describe("check-formal-vacuity --suggest-remap", () => {
     const r = seeded();
     expect(suggestRemap(r.root, "missing.qnt").exitCode).toBe(2);
   });
+});
+
+it("reports committed drift against a Dafny header in the full audit", () => {
+  const r = seeded();
+  const proof = `// covered_files: src/b.ts\n// last_checked_sha: ${r.base}\nlemma Plus(x:int) ensures x+1 > x {}`;
+  r.commit({ [DF]: proof }, "pin proof");
+  expect(auditDafnySpec(DF, proof, r.root)).toEqual([]);
+  r.commit({ "src/b.ts": "new behavior" }, "change b");
+  expect(auditDafnySpec(DF, proof, r.root).map((f) => f.rule)).toEqual(["spec-drift"]);
 });

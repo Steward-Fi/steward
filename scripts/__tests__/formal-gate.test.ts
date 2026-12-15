@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { auditQuintSpec, parseDriftHeader } from "../check-formal-vacuity";
+import { auditDafnySpec, auditQuintSpec, parseDriftHeader } from "../check-formal-vacuity";
 import { scanContent } from "../check-hygiene";
 import { defaultGateSpecs, evaluateVerdictsFailClosed, type GateStepSpec, runGate } from "../gate";
 
@@ -69,6 +69,7 @@ describe("gate.ts fail-closed semantics", () => {
         expect(r.steps.map((s) => [s.name, s.status, s.exitCode])).toEqual([
           ["hygiene", "pass", 0],
           ["formal-vacuity", "fail", 1],
+          ["dafny-verify", "pass", 0],
           ["quint-check", "pass", 0],
           ["itf-replay", "pass", 0],
           ["itf-mutant", "pass", 1],
@@ -84,6 +85,7 @@ describe("gate.ts fail-closed semantics", () => {
       expect(warm.steps.map((s) => s.status)).toEqual([
         "pass",
         "fail",
+        "cached",
         "cached",
         "cached",
         "cached",
@@ -297,5 +299,38 @@ describe("check-hygiene.ts", () => {
     return self.text().then((src) => {
       expect(scanContent("scripts/check-hygiene.ts", src)).toEqual([]);
     });
+  });
+});
+
+describe("Dafny formal gate", () => {
+  const file = "packages/invariants/dafny/delegation_attenuation.dfy";
+  const header = "// covered_files: a.ts\n// last_checked_sha: 1234567\n";
+  it("requires covered files, a valid pin and a real postcondition", () => {
+    expect(
+      auditDafnySpec(file, '/* ensures x */ // ensures y\n"ensures z"').map((f) => f.rule),
+    ).toEqual(["require-covered-files", "require-last-checked-sha", "require-ensures"]);
+    expect(
+      auditDafnySpec(file, header + "lemma Plus(x:int) ensures x+1 > x {} // assume false"),
+    ).toEqual([]);
+  });
+  for (const [code, rule] of [
+    ["{:verify false}", "no-verify-false"],
+    ["{:verify /* nested /* x */ */\n false }", "no-verify-false"],
+    ["{:axiom }", "no-unproved-axiom"],
+    ['var s := "//"; assume false;', "no-assume"],
+    ["ensures\n (true)", "no-trivial-ensures"],
+    ["decreases /* reason */ *", "no-decreases-star"],
+  ] as const) {
+    it(`rejects ${code}`, () => {
+      expect(auditDafnySpec(file, header + code)).toContainEqual(
+        expect.objectContaining({ rule, line: 3 }),
+      );
+    });
+  }
+  it("verifies the proof with a strict tool requirement", () => {
+    const spec = defaultGateSpecs(REPO).find((s) => s.name === "dafny-verify");
+    expect(spec?.requiredTool).toBe("dafny");
+    expect(spec?.command).toContain(file);
+    expect(spec?.dependsOn).toContain("formal-vacuity");
   });
 });

@@ -2,14 +2,14 @@
  * `bun scripts/check-formal-vacuity.ts`
  *
  * Static anti-vacuity and spec-drift audit for formal specifications under
- * `packages/invariants/` (Quint `.qnt`, and Dafny `.dfy` if present).
+ * `packages/invariants/` (Quint `.qnt`, and Dafny `.dfy`).
  *
  * A spec fails when it could pass trivially or has silently drifted:
  * - missing `// covered_files:` header, or a covered path that does not exist
  * - missing / invalid `// last_checked_sha:` (must resolve to a git commit)
  * - drift: a covered file changed after `last_checked_sha` in a commit that did
  *   not also touch the spec
- * - proof bypasses (`assume`, `{:verify false}`, `{:axiom}`) or tautologies
+ * - proof bypasses (`assume`, `{:verify false}`, `{:axiom}`, `decreases *`) or tautologies
  *   (`val inv = true`, `.expect(true)`, `ensures true`)
  * - no `val inv` state invariant
  * - no reachability witness (`run *ReachableTest`) or no adversarial witness
@@ -261,6 +261,38 @@ export function auditQuintSpec(
   return findings;
 }
 
+// Dafny permits nested block comments. Mask strings too, so tokens in a
+// literal neither count as a contract nor hide a subsequent proof bypass.
+function dafnyCode(content: string): string {
+  let depth = 0;
+  const chars = content.split("");
+  for (let i = 0; i < content.length; i++) {
+    const start = i;
+    if (content.startsWith("/*", i)) {
+      depth++;
+      i++;
+    } else if (depth > 0) {
+      if (content.startsWith("*/", i)) {
+        depth--;
+        i++;
+      }
+    } else if (content.startsWith("//", i)) {
+      while (i + 1 < content.length && content[i + 1] !== "\n") i++;
+    } else if (content.startsWith(`'"'`, i)) {
+      i += 2;
+    } else if (content[i] === '"') {
+      const verbatim = content[i - 1] === "@";
+      while (++i < content.length) {
+        if (!verbatim && content[i] === "\\") i++;
+        else if (verbatim && content.startsWith('""', i)) i++;
+        else if (content[i] === '"') break;
+      }
+    } else continue;
+    for (let j = start; j <= i; j++) if (chars[j] !== "\n") chars[j] = " ";
+  }
+  return chars.join("");
+}
+
 /** Audits one Dafny spec. */
 export function auditDafnySpec(
   relativePath: string,
@@ -269,22 +301,24 @@ export function auditDafnySpec(
 ): VacuityFinding[] {
   const file = normalizePath(relativePath);
   const findings: VacuityFinding[] = [...auditSpecDriftHeader(file, content, root)];
-  let hasEnsures = false;
-  content
-    .split(/\r?\n/)
-    .map(stripLineComment)
-    .forEach((code, i) => {
-      const push = (rule: string, detail: string) =>
-        findings.push({ file, line: i + 1, rule, detail });
-      if (/\{:verify\s+false\}/i.test(code))
-        push("no-verify-false", "`{:verify false}` bypasses verification");
-      if (/\{:axiom\}/i.test(code))
-        push("no-unproved-axiom", "`{:axiom}` introduces unproved assumptions");
-      if (/\bassume\b/.test(code)) push("no-assume", "`assume` is a proof bypass");
-      if (/\bensures\s+true\b/.test(code))
-        push("no-trivial-ensures", "`ensures true` proves nothing");
-      else if (/\bensures\s+\S+/.test(code)) hasEnsures = true;
-    });
+  // Preserve line numbers and token boundaries across comments and newlines.
+  const code = dafnyCode(content);
+  const reject = (pattern: RegExp, rule: string, detail: string) => {
+    for (const match of code.matchAll(pattern)) {
+      findings.push({ file, line: code.slice(0, match.index).split("\n").length, rule, detail });
+    }
+  };
+  reject(
+    /\{\s*:\s*verify\b\s*(?:\(\s*)*false\b/gi,
+    "no-verify-false",
+    "`{:verify false}` bypasses verification",
+  );
+  reject(/\{\s*:\s*axiom\b/gi, "no-unproved-axiom", "`{:axiom}` introduces unproved assumptions");
+  reject(/\bassume\b/g, "no-assume", "`assume` is a proof bypass");
+  reject(/\bdecreases\s*\*/g, "no-decreases-star", "`decreases *` disables termination checking");
+  const trivial = /\bensures\b\s*(?:\(\s*)*true\b/g;
+  reject(trivial, "no-trivial-ensures", "`ensures true` proves nothing");
+  const hasEnsures = /\bensures\s*\S/.test(code.replace(trivial, ""));
   if (!hasEnsures) {
     findings.push({
       file,
