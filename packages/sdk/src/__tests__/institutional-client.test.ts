@@ -199,6 +199,13 @@ describe("Institutional StewardClient", () => {
             },
           });
         }
+        if (pathname === `/safe/proposals/${proposalId}/readiness` && req.method === "POST") {
+          expect(req.bodyText).toBeNull();
+          return jsonResponse({
+            ok: true,
+            data: { ...proposal, status: "ready", readiness: { ready: true } },
+          });
+        }
         if (pathname === `/safe/proposals/${proposalId}/cancel` && req.method === "POST") {
           return jsonResponse({ ok: true, data: { ...proposal, status: "cancelled" } });
         }
@@ -244,6 +251,9 @@ describe("Institutional StewardClient", () => {
       });
       expect(execPayload.data).toBe("0x6a761202");
       expect(calls[4]?.headers.get("Idempotency-Key")).toBe("safe-exec-1");
+
+      const checked = await client.safe.recheckReadiness(proposalId);
+      expect(checked.readiness.ready).toBe(true);
 
       const cancelled = await client.safe.cancelProposal(proposalId);
       expect(cancelled.status).toBe("cancelled");
