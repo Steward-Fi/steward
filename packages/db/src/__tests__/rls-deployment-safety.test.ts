@@ -21,7 +21,7 @@ function maintenancePolicy(relation_name: string) {
     command: "*",
     permissive: true,
     roles: "steward_migrator",
-    using_expression: " ( TRUE ) " as string | null,
+    using_expression: "true" as string | null,
     check_expression: "true" as string | null,
   };
 }
@@ -440,6 +440,10 @@ describe("RLS deployment safety gate", () => {
     "wrong command": { command: "r" },
     USING: { using_expression: "false" },
     CHECK: { check_expression: "false" },
+    "nested calls in USING": { using_expression: "tr(ue())" },
+    "nested calls in CHECK": { check_expression: "tr(ue())" },
+    "compound USING": { using_expression: "(true AND f())" },
+    "compound CHECK": { check_expression: "(true AND f())" },
     "omitted USING": { using_expression: null },
     "omitted CHECK": { check_expression: null },
   })) {

@@ -269,7 +269,7 @@ export async function assertPlatformDatabaseAuthority(
   }
 }
 
-/** Policy phase of deployment readiness, also exercised in isolation after activation. */
+/** Exported as a test seam only. Use assertRlsDeploymentSafety for readiness. */
 export async function assertRlsPolicySafety(
   db: SqlDatabase,
   options: { expectedMigrationRole: string; requireActivated?: boolean },
@@ -313,8 +313,6 @@ export async function assertRlsPolicySafety(
   const maintenance: string = "steward_migration_maintenance";
   const missing = new Set<string>(expectedPolicies.map((policy) => policy.relation_name));
   const expectedCount = missing.size;
-  const isTrue = (expression: string | null) =>
-    expression?.replace(/[\s()]/g, "").toLowerCase() === "true";
   const ordinaryPolicies = [];
   for (const { owner, owner_only, ...policy } of policies) {
     if (policy.policy_name !== maintenance) {
@@ -328,8 +326,9 @@ export async function assertRlsPolicySafety(
       owner_only !== true ||
       owner !== options.expectedMigrationRole ||
       policy.roles !== owner ||
-      !isTrue(policy.using_expression) ||
-      !isTrue(policy.check_expression)
+      // pg_get_expr already deparses parenthesized boolean constants as "true".
+      policy.using_expression !== "true" ||
+      policy.check_expression !== "true"
     ) {
       throw new Error("RLS_DEPLOYMENT_MAINTENANCE_POLICY_DRIFT");
     }
@@ -631,6 +630,8 @@ export async function assertRlsDeploymentSafety(
     throw new Error("RLS_DEPLOYMENT_NOT_ENABLED_AND_FORCED");
   }
 
+  // A fully activated catalog intentionally overrides `requireActivated: false`.
+  // Even a pre-activation caller must then see the complete maintenance set.
   await assertRlsPolicySafety(
     db,
     { expectedMigrationRole: options.expectedMigrationRole, requireActivated: activated },

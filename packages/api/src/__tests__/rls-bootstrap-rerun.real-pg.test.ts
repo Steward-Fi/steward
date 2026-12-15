@@ -135,8 +135,9 @@ describe("rls-bootstrap re-run ownership pass", () => {
       expectedMigrationRole: roles.migration,
       expectedBootstrapRole: roles.bootstrap,
     };
-    // Check positive cases through the policy phase, independently of the
-    // function and ledger manifests. Both failures must reach the public gate.
+    // TODO: After the tenant_set_user_deactivation digest and ledger fixes from
+    // nyx/steward-migrate-collision-ledger-order (90631a64) land, use the full
+    // deployment gate for positive checks too and remove the policy-phase import.
     const policyReadiness = () => assertRlsPolicySafety(db, expectations, new Set(["core"]));
     const drift = "RLS_DEPLOYMENT_MAINTENANCE_POLICY_DRIFT";
     try {
@@ -150,6 +151,16 @@ describe("rls-bootstrap re-run ownership pass", () => {
       await inspector`CREATE POLICY steward_migration_maintenance ON public.agents
         FOR ALL TO ${inspector(roles.migration)} USING (true) WITH CHECK (true)`;
       await policyReadiness();
+
+      // Removing all parentheses from this false expression would spell "true".
+      await inspector`CREATE FUNCTION public.ue() RETURNS boolean LANGUAGE sql AS 'SELECT false'`;
+      await inspector`CREATE FUNCTION public.tr(boolean) RETURNS boolean LANGUAGE sql AS 'SELECT $1'`;
+      await inspector`ALTER POLICY steward_migration_maintenance ON public.agents USING (tr(ue()))`;
+      await expect(assertRlsDeploymentSafety(db, expectations)).rejects.toThrow(drift);
+      // Activation drops and recreates maintenance policies before verifying them.
+      await isolated.operator("rls-activate", isolated.login(roles.migration));
+      await policyReadiness();
+      await inspector`DROP FUNCTION public.tr(boolean), public.ue()`;
     } finally {
       await app.end();
     }
