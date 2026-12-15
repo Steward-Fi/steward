@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { createPostgresClient } from "@stwd/db";
+import { assertRlsDeploymentSafety, createPostgresClient } from "@stwd/db";
+import { drizzle } from "drizzle-orm/postgres-js";
+import { assertRlsPolicySafety } from "../../../db/src/rls-deployment-safety";
 import { isolatedRlsDatabase } from "./isolated-rls-database";
 
 // rls-bootstrap.sql must not deadlock with autovacuum (CI flake F2). Its ACL
@@ -119,11 +121,38 @@ describe("rls-bootstrap re-run ownership pass", () => {
     });
   });
 
-  test("the activation chain leaves every in-scope table, sequence, and type migration-owned", async () => {
+  test("activation establishes migration ownership and app readiness detects maintenance policy drift", async () => {
     // The first bootstrap ran against admin-owned objects in the same
     // transaction that created the migration role, so this also proves the
     // first-run path still re-owns everything.
     expectFullyOwned(await ownership());
+
+    const app = createPostgresClient(isolated.login(roles.app), options);
+    const db = drizzle(app);
+    const expectations = {
+      expectedRole: roles.app,
+      expectedPlatformRole: roles.platform,
+      expectedMigrationRole: roles.migration,
+      expectedBootstrapRole: roles.bootstrap,
+    };
+    // Check positive cases through the policy phase, independently of the
+    // function and ledger manifests. Both failures must reach the public gate.
+    const policyReadiness = () => assertRlsPolicySafety(db, expectations, new Set(["core"]));
+    const drift = "RLS_DEPLOYMENT_MAINTENANCE_POLICY_DRIFT";
+    try {
+      await policyReadiness();
+      await inspector`ALTER POLICY steward_migration_maintenance ON public.agents TO PUBLIC USING (true)`;
+      await expect(assertRlsDeploymentSafety(db, expectations)).rejects.toThrow(drift);
+      await inspector`ALTER POLICY steward_migration_maintenance ON public.agents TO ${inspector(roles.migration)}`;
+      await policyReadiness();
+      await inspector`DROP POLICY steward_migration_maintenance ON public.agents`;
+      await expect(assertRlsDeploymentSafety(db, expectations)).rejects.toThrow(drift);
+      await inspector`CREATE POLICY steward_migration_maintenance ON public.agents
+        FOR ALL TO ${inspector(roles.migration)} USING (true) WITH CHECK (true)`;
+      await policyReadiness();
+    } finally {
+      await app.end();
+    }
   });
 
   test("a re-run takes no AccessExclusiveLock on already-owned tables", async () => {
