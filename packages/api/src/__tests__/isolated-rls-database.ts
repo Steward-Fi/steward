@@ -146,6 +146,26 @@ export function isolatedRlsDatabase(
     }
   }
 
+  // Run one checked-in operator script with the fixture role names.
+  const operator = (file: string, connectionString: string) => {
+    const url = new URL(connectionString);
+    const password = decodeURIComponent(url.password);
+    url.password = "";
+    return command(
+      file,
+      [
+        "psql",
+        "--no-psqlrc",
+        "--dbname",
+        url.href,
+        ...Object.entries(roles).flatMap(([kind, role]) => ["-v", `steward_${kind}_role=${role}`]),
+        "-f",
+        `scripts/postgres/${file}.sql`,
+      ],
+      { PGPASSWORD: password },
+    );
+  };
+
   let createdDatabase = false;
   async function activate() {
     await control.unsafe(`create database ${database}`);
@@ -167,27 +187,6 @@ export function isolatedRlsDatabase(
           : ["bun", "packages/db/src/migrate.ts"],
         { DATABASE_URL: url },
       );
-    const operator = (file: string, connectionString: string) => {
-      const url = new URL(connectionString);
-      const password = decodeURIComponent(url.password);
-      url.password = "";
-      return command(
-        file,
-        [
-          "psql",
-          "--no-psqlrc",
-          "--dbname",
-          url.href,
-          ...Object.entries(roles).flatMap(([kind, role]) => [
-            "-v",
-            `steward_${kind}_role=${role}`,
-          ]),
-          "-f",
-          `scripts/postgres/${file}.sql`,
-        ],
-        { PGPASSWORD: password },
-      );
-    };
     await migrate(
       "admin migration through 0112",
       isolatedUrl.href,
@@ -227,5 +226,5 @@ export function isolatedRlsDatabase(
       closeClients,
     });
   }
-  return { database, suffix, isolatedUrl, login, roles, options, activate, dispose };
+  return { database, suffix, isolatedUrl, login, roles, options, activate, operator, dispose };
 }
