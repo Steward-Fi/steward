@@ -1,6 +1,6 @@
 {
   "name": "@stwd/sdk",
-  "version": "0.10.3",
+  "version": "0.12.0",
   "description": "TypeScript client for Steward governed wallet and provider capability APIs",
   "type": "module",
   "main": "dist/index.js",
