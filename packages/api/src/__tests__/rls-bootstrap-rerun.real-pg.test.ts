@@ -1,0 +1,183 @@
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { createPostgresClient } from "@stwd/db";
+import { isolatedRlsDatabase } from "./isolated-rls-database";
+
+// Re-running rls-bootstrap.sql on an already-bootstrapped database must not
+// take AccessExclusiveLock on relations the migration role already owns.
+// `ALTER ... OWNER TO` takes that lock even when the owner is unchanged, so a
+// no-op ownership pass blocks live readers for up to the script's 10s
+// lock_timeout and can deadlock with autovacuum's pg_class update on
+// drizzle.__drizzle_migrations (CI flake F2). Drifted objects must still be
+// re-owned. The proof replays the full deployment chain on a disposable
+// database, never the shared CI schema.
+setDefaultTimeout(240_000);
+
+const source = process.env.DATABASE_URL;
+if (!source || source.startsWith("file:") || process.env.STEWARD_PGLITE_MEMORY) {
+  throw new Error("RLS bootstrap re-run proof requires a real PostgreSQL DATABASE_URL");
+}
+
+const isolated = isolatedRlsDatabase(source, "bootstrap_rerun");
+const { isolatedUrl, roles, options } = isolated;
+const inspector = createPostgresClient(isolatedUrl.href, options);
+const reader = createPostgresClient(isolatedUrl.href, { ...options, statementTimeoutMs: 60_000 });
+
+interface OwnershipSummary {
+  tables: number;
+  tables_owned: number;
+  sequences: number;
+  sequences_owned: number;
+  types: number;
+  types_owned: number;
+}
+
+async function ownership(): Promise<OwnershipSummary> {
+  const [row] = await inspector<OwnershipSummary[]>`
+    SELECT
+      count(*) FILTER (WHERE c.relkind IN ('r', 'p'))::int AS tables,
+      count(*) FILTER (
+        WHERE c.relkind IN ('r', 'p') AND pg_get_userbyid(c.relowner) = ${roles.migration}
+      )::int AS tables_owned,
+      count(*) FILTER (WHERE c.relkind = 'S')::int AS sequences,
+      count(*) FILTER (
+        WHERE c.relkind = 'S' AND pg_get_userbyid(c.relowner) = ${roles.migration}
+      )::int AS sequences_owned,
+      (SELECT count(*)::int FROM pg_type t JOIN pg_namespace tn ON tn.oid = t.typnamespace
+        WHERE tn.nspname = 'public' AND t.typtype IN ('e', 'd')) AS types,
+      (SELECT count(*)::int FROM pg_type t JOIN pg_namespace tn ON tn.oid = t.typnamespace
+        WHERE tn.nspname = 'public' AND t.typtype IN ('e', 'd')
+          AND pg_get_userbyid(t.typowner) = ${roles.migration}) AS types_owned
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname IN ('public', 'drizzle') AND c.relkind IN ('r', 'p', 'S')
+  `;
+  return row as OwnershipSummary;
+}
+
+function expectFullyOwned(summary: OwnershipSummary) {
+  expect(summary.tables).toBeGreaterThan(0);
+  expect(summary.sequences).toBeGreaterThan(0);
+  expect(summary.types).toBeGreaterThan(0);
+  expect(summary).toEqual({
+    ...summary,
+    tables_owned: summary.tables,
+    sequences_owned: summary.sequences,
+    types_owned: summary.types,
+  });
+}
+
+/**
+ * Re-run rls-bootstrap.sql while another session holds AccessShareLock on
+ * every migration-role-owned table in its scope. A no-op `ALTER TABLE ...
+ * OWNER TO` would queue behind that reader until the script's lock_timeout
+ * fails it. Returns the relations the reader held.
+ */
+async function rerunBootstrapBehindReader(): Promise<string[]> {
+  return reader.begin(async (tx) => {
+    const held = await tx<{ relation: string }[]>`
+      SELECT format('%I.%I', n.nspname, c.relname) AS relation
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname IN ('public', 'drizzle') AND c.relkind IN ('r', 'p')
+        AND pg_get_userbyid(c.relowner) = ${roles.migration}
+      ORDER BY 1
+    `;
+    const relations = held.map((row) => row.relation);
+    expect(relations.length).toBeGreaterThan(0);
+    await tx.unsafe(`LOCK TABLE ${relations.join(", ")} IN ACCESS SHARE MODE`);
+    const started = Date.now();
+    await isolated.operator("rls-bootstrap", isolatedUrl.href);
+    // The script's own lock_timeout is 10s; a re-run that never queued on the
+    // reader finishes well inside it.
+    expect(Date.now() - started).toBeLessThan(10_000);
+    // The reader still holds every lock it took, so nothing displaced it.
+    const [lockRow] = await tx<{ locked: number }[]>`
+      SELECT count(*)::int AS locked FROM pg_locks
+      WHERE pid = pg_backend_pid() AND locktype = 'relation'
+        AND mode = 'AccessShareLock' AND granted
+        AND relation = ANY(${relations}::regclass[])
+    `;
+    expect(lockRow?.locked).toBe(relations.length);
+    return relations;
+  });
+}
+
+describe("rls-bootstrap re-run ownership pass", () => {
+  beforeAll(async () => {
+    await isolated.activate();
+  });
+
+  afterAll(async () => {
+    await isolated.dispose(async () => {
+      await Promise.allSettled([inspector.end(), reader.end()]);
+    });
+  });
+
+  test("the activation chain leaves every in-scope table, sequence, and type migration-owned", async () => {
+    // The first bootstrap ran against admin-owned objects in the same
+    // transaction that created the migration role, so this also proves the
+    // first-run path still re-owns everything.
+    expectFullyOwned(await ownership());
+  });
+
+  test("a re-run on an already-bootstrapped database takes no lock on already-owned tables", async () => {
+    const before = await ownership();
+    const relations = await rerunBootstrapBehindReader();
+    expect(relations).toContain("drizzle.__drizzle_migrations");
+    expect(relations.length).toBe(before.tables);
+    expect(await ownership()).toEqual(before);
+  });
+
+  test("a re-run still re-owns drifted tables, sequences, and types", async () => {
+    // Pick a public table that owns a serial sequence (ALTER TABLE ... OWNER
+    // recurses to it, as an out-of-band ownership change would) and an enum.
+    const [drift] = await inspector<
+      { tbl: string | null; seq: string | null; typ: string | null }[]
+    >`
+      SELECT
+        (SELECT format('%I.%I', tn.nspname, t.relname) FROM pg_class s
+          JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = s.oid
+            AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'a'
+          JOIN pg_class t ON t.oid = d.refobjid
+          JOIN pg_namespace tn ON tn.oid = t.relnamespace
+          WHERE s.relkind = 'S' AND tn.nspname = 'public' AND t.relkind = 'r'
+          ORDER BY t.relname, s.relname LIMIT 1) AS tbl,
+        (SELECT format('%I.%I', sn.nspname, s.relname) FROM pg_class s
+          JOIN pg_namespace sn ON sn.oid = s.relnamespace
+          JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = s.oid
+            AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'a'
+          JOIN pg_class t ON t.oid = d.refobjid
+          JOIN pg_namespace tn ON tn.oid = t.relnamespace
+          WHERE s.relkind = 'S' AND tn.nspname = 'public' AND t.relkind = 'r'
+          ORDER BY t.relname, s.relname LIMIT 1) AS seq,
+        (SELECT format('%I.%I', n.nspname, t.typname) FROM pg_type t
+          JOIN pg_namespace n ON n.oid = t.typnamespace
+          WHERE n.nspname = 'public' AND t.typtype = 'e' ORDER BY t.typname LIMIT 1) AS typ
+    `;
+    const { tbl, seq, typ } = drift ?? {};
+    if (!tbl || !seq || !typ) throw new Error("expected a serial-owning table and an enum");
+    // Drift to the connected administrator, which is what out-of-band
+    // operator DDL leaves behind.
+    await inspector.unsafe(`ALTER TABLE ${tbl} OWNER TO CURRENT_USER`);
+    await inspector.unsafe(`ALTER TYPE ${typ} OWNER TO CURRENT_USER`);
+    const drifted = await ownership();
+    expect(drifted.tables_owned).toBe(drifted.tables - 1);
+    expect(drifted.sequences_owned).toBe(drifted.sequences - 1);
+    expect(drifted.types_owned).toBe(drifted.types - 1);
+
+    // The reader holds only the still-owned tables, so the re-run takes its
+    // exclusive lock on the drifted table alone.
+    const relations = await rerunBootstrapBehindReader();
+    expect(relations).not.toContain(tbl);
+    expect(relations.length).toBe(drifted.tables - 1);
+
+    const [resolved] = await inspector<{ tbl: string; seq: string; typ: string }[]>`
+      SELECT
+        (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = ${tbl}::regclass) AS tbl,
+        (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = ${seq}::regclass) AS seq,
+        (SELECT pg_get_userbyid(typowner) FROM pg_type WHERE oid = ${typ}::regtype) AS typ
+    `;
+    expect(resolved).toEqual({ tbl: roles.migration, seq: roles.migration, typ: roles.migration });
+    expectFullyOwned(await ownership());
+  });
+});

@@ -769,6 +769,14 @@ jobs:
           grep -Eq '^[[:space:]]*43 pass$' "$RUNNER_TEMP/quorum-claim.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/quorum-claim.log"
 
+      - name: RLS bootstrap re-run skips already-owned objects (restricted Postgres roles)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/api/src/__tests__/rls-bootstrap-rerun.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/rls-bootstrap-rerun.log"
+          grep -Eq '^[[:space:]]*3 pass$' "$RUNNER_TEMP/rls-bootstrap-rerun.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/rls-bootstrap-rerun.log"
+
       - name: Webhook audit atomicity (real Postgres)
         env: *race_postgres_env
         run: |
