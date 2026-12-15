@@ -176,6 +176,34 @@ describe("core migration ledger integrity", () => {
     ).not.toThrow();
   });
 
+  test("only the shipped collision successor may be recorded late", () => {
+    const entries = [...journal.entries];
+    const successor = entries.findIndex(
+      (entry) => entry.tag === "0118_generic_intent_execution_delete_fence",
+    );
+    expect(successor).toBeGreaterThan(0);
+    expect(entries.length).toBeGreaterThan(successor + 2);
+    const [repair] = entries.splice(successor, 1);
+    const validate = () =>
+      assertCoreMigrationLedgerIntegrity(rows(entries), journal, migratedDatabase, {
+        requireComplete: true,
+      });
+
+    // A repair at the tip must stay valid after later upgrades too.
+    entries.push(repair);
+    expect(validate).not.toThrow();
+    entries.pop();
+    entries.splice(successor + 1, 0, repair);
+    expect(validate).not.toThrow();
+
+    // A late 0118 must not hide disorder across the repair or precede 0114.
+    [entries[successor], entries[successor + 2]] = [entries[successor + 2], entries[successor]];
+    expect(validate).toThrow(/not in checked-in Steward order/);
+    entries.splice(0, entries.length, ...journal.entries);
+    [entries[successor - 1], entries[successor]] = [entries[successor], entries[successor - 1]];
+    expect(validate).toThrow(/not in checked-in Steward order/);
+  });
+
   test("rejects wrong, shared, and ambiguous legacy database shapes", () => {
     expect(() =>
       assertCoreMigrationLedgerIntegrity(rows(journal.entries), journal, {

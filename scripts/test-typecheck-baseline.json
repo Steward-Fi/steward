@@ -192,7 +192,7 @@
       "packages/db/src/__tests__/rls-inventory.test.ts": 3,
       "packages/db/src/__tests__/steward-core-repair.test.ts": 19,
       "packages/db/src/__tests__/steward-schema-migrations.test.ts": 4,
-      "packages/db/src/__tests__/tenant-rls-operator-postgres.test.ts": 14
+      "packages/db/src/__tests__/tenant-rls-operator-postgres.test.ts": 2
     },
     "packages/eliza-plugin": {},
     "packages/erc8004": {},

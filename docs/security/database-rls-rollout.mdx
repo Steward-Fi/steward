@@ -266,6 +266,10 @@ psql "$STEWARD_OPERATOR_DATABASE_URL" \
   -v steward_bootstrap_role=steward_bootstrap_owner \
   -v steward_platform_role=steward_platform \
   -f scripts/postgres/rls-bootstrap.sql
+
+# Install the operator-owned wrappers pinned by the activation manifest.
+psql "$STEWARD_OPERATOR_DATABASE_URL" \
+  -f scripts/postgres/rls-upgrade-personal-lifecycle.sql
 ```
 
 `STEWARD_OPERATOR_DATABASE_URL` is that provider-superuser-equivalent operator
@@ -318,21 +322,12 @@ relations (`capabilities`, `capability_grants`, `capability_invocations`, and
 `capability_rate_limit_buckets`). The group is dropped from the expected set
 when none of its relations exist and required as a whole when any one does.
 
-The manifest and the inventory gate currently disagree about that group. The
-generated manifest pins eight capabilities policy definitions: one
-`steward_tenant_isolation` and one `steward_migration_maintenance` per
-relation, the latter recorded with the role name of the generator's local
-database (`postgres`). The count check in
-`scripts/postgres/rls-policy-inventory.sql` accepts the group only at zero
-relations and zero policies or at four and four, stated there as "core 80/82
-and optional capabilities 0/0 or 4/4". With the plugin installed it therefore
-sees four relations and eight policies and raises that exception, so
-`rls-activate.sql` fails closed. The live policy comparisons in that script and
-in `packages/db/src/rls-deployment-safety.ts` also skip installed policies
-named `steward_migration_maintenance`, so the four maintenance definitions have
-no live counterpart to match. Core-only databases are unaffected. Treat
-activation with the capabilities plugin installed as blocked until the
-manifest and the gate are reconciled.
+The manifest pins four `steward_tenant_isolation` policies for capabilities.
+Plugin migration `0006` also installs a `steward_migration_maintenance` policy
+on each relation. These deployment-specific policies are excluded from both
+the generated definitions and the live static inventory comparison. Activation
+recreates and verifies them separately against the named migration role, not
+the local role used to generate the manifest.
 
 After all residual code paths and exact deployment-role tests pass, activate in
 one maintenance transaction:
@@ -360,8 +355,7 @@ disable one policy while routine traffic continues. Preserve the catalog
 snapshot, migration id, actor, time, and incident reason in the audit record.
 
 Note that `scripts/postgres/rls-rollback.sql` includes the same policy-inventory
-gate as activation before changing any flags (so the capabilities manifest
-mismatch noted above blocks the stock rollback script as well), and then
+gate as activation before changing any flags, and then
 disables RLS on every RLS-enabled or forced table in `public` (including
 `retained_user_provider_evidence` from migration `0123` and the seven tables
 already enabled before activation), so it is broader than an exact inverse of

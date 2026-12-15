@@ -59,6 +59,9 @@ try {
     JOIN pg_class c ON c.oid = p.polrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'public' AND p.polname LIKE 'steward_%'
+    -- Activation binds maintenance to the deployment's migration role. Match
+    -- both live inventory queries, not the generator's local role name.
+      AND p.polname <> 'steward_migration_maintenance'
     ORDER BY c.relname, p.polname
   `);
 

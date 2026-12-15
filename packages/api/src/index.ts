@@ -207,6 +207,7 @@ app.get(
             expectedPlatformRole,
             expectedBootstrapRole,
             expectedMigrationRole,
+            migrationReadinessMode: migrationReadinessConfig.mode,
           });
           checks.rlsDeployment = { ok: true };
         }
@@ -369,6 +370,7 @@ if (productionPostgresRuntime) {
       expectedPlatformRole,
       expectedBootstrapRole,
       expectedMigrationRole,
+      migrationReadinessMode: migrationReadinessConfig.mode,
     }),
   );
 }

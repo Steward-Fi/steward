@@ -26,6 +26,7 @@ const APP_EXECUTABLE_FUNCTIONS = [
   "steward_bootstrap.ensure_system_tenant()",
   "steward_bootstrap.session_subject(uuid,text)",
   "steward_bootstrap.tenant_api_key_subject(text)",
+  "steward_bootstrap.tenant_set_user_deactivation(text,uuid,uuid,boolean)",
   "steward_bootstrap.user_token_revocation_subject(uuid)",
 ] as const;
 
@@ -281,6 +282,7 @@ export async function assertRlsDeploymentSafety(
     expectedBootstrapRole: string;
     expectedMigrationRole: string;
     requireActivated?: boolean;
+    migrationReadinessMode?: "drizzle" | "steward-owned";
   },
 ): Promise<void> {
   const roleName = /^[A-Za-z_][A-Za-z0-9_$-]{0,62}$/;
@@ -846,15 +848,34 @@ export async function assertRlsDeploymentSafety(
       ORDER BY acl
     `),
   );
-  const sequenceRows = rowsOf<{ identity: string }>(
+  const catalogRows = rowsOf<{ schema_name: string; identity: string }>(
     await db.execute(sql`
-      SELECT namespace.nspname || '.' || relation.relname AS identity
+      SELECT namespace.nspname AS schema_name,
+        namespace.nspname || '.' || relation.relname AS identity
       FROM pg_class relation JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
-      WHERE namespace.nspname = 'public' AND relation.relkind = 'S'
+      WHERE (namespace.nspname = 'public' AND relation.relkind = 'S')
+         OR (namespace.nspname = 'drizzle' AND relation.relkind IN ('r', 'p')
+             AND starts_with(relation.relname, '__drizzle_migrations_plugin_'))
       ORDER BY identity
     `),
   );
+  const sequenceRows = catalogRows.filter((row) => row.schema_name === "public");
+  // Bootstrap grants the same read-only bundle regardless of readiness mode.
+  // Steward-owned deployments may omit it entirely, but never hold a subset.
+  const ledgerUsage = "schema:drizzle:USAGE:false";
+  const ledgerAcls =
+    options.migrationReadinessMode === "steward-owned" &&
+    !appNamedAcls.some((row) => row.acl === ledgerUsage)
+      ? []
+      : [
+          ledgerUsage,
+          "relation:drizzle.__drizzle_migrations:SELECT:false",
+          ...catalogRows
+            .filter((row) => row.schema_name === "drizzle")
+            .map((row) => `relation:${row.identity}:SELECT:false`),
+        ];
   const expectedAppNamedAcls = [
+    ...ledgerAcls,
     "schema:public:USAGE:false",
     "schema:steward_bootstrap:USAGE:false",
     "schema:steward_rls:USAGE:false",

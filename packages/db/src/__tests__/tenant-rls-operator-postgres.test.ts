@@ -2,6 +2,8 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import postgres from "postgres";
+import { createDb } from "../client";
+import { assertRlsDeploymentSafety } from "../rls-deployment-safety";
 
 const describeWithPostgres = process.env.DATABASE_URL ? describe : describe.skip;
 setDefaultTimeout(360_000);
@@ -15,6 +17,7 @@ const platformRole = `steward_platform_${suffix}`;
 const appRolePassword = randomUUID().replaceAll("-", "");
 const migrationRolePassword = randomUUID().replaceAll("-", "");
 const platformRolePassword = randomUUID().replaceAll("-", "");
+const defaultTenantKey = `rls-startup-default-${suffix}`;
 
 function databaseUrl(database: string): string {
   const url = new URL(process.env.DATABASE_URL as string);
@@ -61,29 +64,24 @@ async function runCommand(command: string[], env: Record<string, string | undefi
   return stdout;
 }
 
-async function runOperatorScript(name: string, includeRoles = false) {
-  const command = [
+async function runOperatorScript(name: string) {
+  const asMigrator = name === "rls-activate.sql" || name === "rls-rollback.sql";
+  return runCommand([
     "psql",
     "--no-psqlrc",
     "--dbname",
-    name === "rls-activate.sql" ? migrationDatabaseUrl() : databaseUrl(databaseName),
-  ];
-  if (includeRoles) {
-    command.push(
-      "-v",
-      `steward_app_role=${appRole}`,
-      "-v",
-      `steward_migration_role=${migrationRole}`,
-      "-v",
-      `steward_bootstrap_role=${definerRole}`,
-      "-v",
-      `steward_platform_role=${platformRole}`,
-    );
-  } else if (name === "rls-activate.sql") {
-    command.push("-v", `steward_migration_role=${migrationRole}`);
-  }
-  command.push("-f", `scripts/postgres/${name}`);
-  return runCommand(command);
+    asMigrator ? migrationDatabaseUrl() : databaseUrl(databaseName),
+    "-v",
+    `steward_app_role=${appRole}`,
+    "-v",
+    `steward_migration_role=${migrationRole}`,
+    "-v",
+    `steward_bootstrap_role=${definerRole}`,
+    "-v",
+    `steward_platform_role=${platformRole}`,
+    "-f",
+    `scripts/postgres/${name}`,
+  ]);
 }
 
 async function reserveLoopbackPort(): Promise<number> {
@@ -108,15 +106,18 @@ async function proveRestrictedApiStartupReadiness(platformKey: string, expectedS
       STEWARD_BIND_HOST: "127.0.0.1",
       NODE_ENV: "production",
       SKIP_MIGRATIONS: "true",
+      STEWARD_MIGRATION_READINESS_MODE: "drizzle",
       DATABASE_DRIVER: "postgres-js",
       DATABASE_URL: appDatabaseUrl(),
       STEWARD_APP_DATABASE_ROLE: appRole,
+      STEWARD_BOOTSTRAP_DATABASE_ROLE: definerRole,
+      STEWARD_MIGRATION_DATABASE_ROLE: migrationRole,
       STEWARD_PLATFORM_DATABASE_URL: platformDatabaseUrl(),
       STEWARD_PLATFORM_DATABASE_ROLE: platformRole,
       STEWARD_PLUGINS: "capabilities",
       STEWARD_ENABLE_TRADING: "false",
-      STEWARD_REDIS_REQUIRED: "false",
-      REDIS_URL: "",
+      // Production money-path limits require the integration job's Redis service.
+      STEWARD_REDIS_REQUIRED: "true",
       STEWARD_REDIS_URL: "",
       KV_REST_API_URL: "",
       KV_REST_API_TOKEN: "",
@@ -126,7 +127,7 @@ async function proveRestrictedApiStartupReadiness(platformKey: string, expectedS
       STEWARD_JWT_SECRET: `rls-startup-jwt-${suffix}-0123456789abcdef`,
       STEWARD_KDF_SALT: "ab".repeat(32),
       STEWARD_AUDIT_HMAC_KEY: "cd".repeat(32),
-      STEWARD_DEFAULT_TENANT_KEY: `rls-startup-default-${suffix}`,
+      STEWARD_DEFAULT_TENANT_KEY: defaultTenantKey,
       STEWARD_MASTER_PASSWORD: `rls-startup-master-${suffix}`,
       STEWARD_PLATFORM_KEYS: platformKey,
       STEWARD_PLATFORM_KEY_SCOPES: JSON.stringify({ [platformKey]: ["platform:*"] }),
@@ -140,10 +141,11 @@ async function proveRestrictedApiStartupReadiness(platformKey: string, expectedS
   });
   const stdoutPromise = new Response(child.stdout).text();
   const stderrPromise = new Response(child.stderr).text();
-  let proof: {
+  type ReadinessProof = {
     status?: string;
     checks?: Record<string, { ok?: boolean; source?: string }>;
-  } | null = null;
+  };
+  let proof: ReadinessProof | null = null;
 
   try {
     const deadline = Date.now() + 30_000;
@@ -154,7 +156,7 @@ async function proveRestrictedApiStartupReadiness(platformKey: string, expectedS
           signal: AbortSignal.timeout(1_000),
         });
         if (response.status === expectedStatus) {
-          proof = (await response.json()) as typeof proof;
+          proof = (await response.json()) as ReadinessProof;
           break;
         }
       } catch {
@@ -337,7 +339,7 @@ describeWithPostgres("SEC-169 operator lifecycle on the real Steward schema", ()
           STEWARD_MASTER_PASSWORD: `restricted-migrator-master-${suffix}`,
         },
       );
-      expect(collisionUpgrade).toContain(collisionSuccessor);
+      expect(collisionUpgrade).toMatch(/^\[migrate\] Core migrations applied: 1$/m);
       const [collisionRecovered] = await db<
         Array<{
           ledger_rows: number;
@@ -379,12 +381,15 @@ describeWithPostgres("SEC-169 operator lifecycle on the real Steward schema", ()
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = 'public'
       `;
-      // Core contributes 71 policy-bearing relations/73 policies; the enabled
-      // capabilities plugin contributes its four independently journaled
-      // tenant-scoped relations and policies in the same restricted release.
-      expect(installed).toEqual({ relations: 75, policies: 77 });
+      // Core contributes 80 policy-bearing relations/82 policies; the enabled
+      // capabilities plugin adds four relations with one tenant isolation
+      // and one role-bound maintenance policy each (migration 0006).
+      expect(installed).toEqual({ relations: 84, policies: 90 });
 
-      await runOperatorScript("rls-bootstrap.sql", true);
+      await runOperatorScript("rls-bootstrap.sql");
+      await runOperatorScript("rls-upgrade-personal-lifecycle.sql");
+      // Bootstrap grants database CREATE for provisioning. Return to the restricted release role.
+      await db.unsafe(`REVOKE CREATE ON DATABASE ${databaseName} FROM ${migrationRole}`);
       await admin.unsafe(`ALTER ROLE ${appRole} PASSWORD '${appRolePassword}'`);
       await admin.unsafe(`ALTER ROLE ${platformRole} PASSWORD '${platformRolePassword}'`);
       const roleRows = await db<
@@ -550,7 +555,7 @@ describeWithPostgres("SEC-169 operator lifecycle on the real Steward schema", ()
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = 'public' AND p.polname LIKE 'steward_%'
       `;
-      expect(activated).toEqual({ enabled: 75, forced: 75, maintenance: 75 });
+      expect(activated).toEqual({ enabled: 84, forced: 84, maintenance: 84 });
       const [maintenanceBoundary] = await db<{ wrong_role_count: number }[]>`
         SELECT count(*)::int AS wrong_role_count
         FROM pg_policy policy
@@ -576,6 +581,20 @@ describeWithPostgres("SEC-169 operator lifecycle on the real Steward schema", ()
         }
       } finally {
         await restrictedMigrator.end();
+      }
+
+      // The same bootstrap and activation scripts run in both readiness modes.
+      const app = createDb(appDatabaseUrl());
+      try {
+        await assertRlsDeploymentSafety(app.db, {
+          expectedRole: appRole,
+          expectedPlatformRole: platformRole,
+          expectedMigrationRole: migrationRole,
+          expectedBootstrapRole: definerRole,
+          migrationReadinessMode: "steward-owned",
+        });
+      } finally {
+        await app.client.end();
       }
 
       const startupPlatformKey = `rls-startup-platform-key-${suffix}`;
@@ -713,18 +732,20 @@ describeWithPostgres("SEC-169 operator lifecycle on the real Steward schema", ()
 
       const personalOwnerId = randomUUID();
       const personalTenant = `personal-${personalOwnerId}`;
-      await db`
-        INSERT INTO public.tenants(id, name, api_key_hash)
-        VALUES (${personalTenant}, 'Personal lifecycle owner', ${`personal-key-${suffix}`})
-      `;
-      await db`
-        INSERT INTO public.users(id, email)
-        VALUES (${personalOwnerId}::uuid, ${`personal-owner-${suffix}@example.test`})
-      `;
-      await db`
-        INSERT INTO public.user_tenants(user_id, tenant_id, role)
-        VALUES (${personalOwnerId}::uuid, ${personalTenant}, 'owner')
-      `;
+      await db.begin(async (tx) => {
+        await tx`
+          INSERT INTO public.tenants(id, name, api_key_hash)
+          VALUES (${personalTenant}, 'Personal lifecycle owner', ${`personal-key-${suffix}`})
+        `;
+        await tx`
+          INSERT INTO public.users(id, email)
+          VALUES (${personalOwnerId}::uuid, ${`personal-owner-${suffix}@example.test`})
+        `;
+        await tx`
+          INSERT INTO public.user_tenants(user_id, tenant_id, role)
+          VALUES (${personalOwnerId}::uuid, ${personalTenant}, 'owner')
+        `;
+      });
       const personalDeactivation = await db.begin(async (tx) => {
         await tx.unsafe(`SET LOCAL ROLE ${platformRole}`);
         await tx`SELECT set_config('steward.tenant_id', 'platform', true)`;
@@ -740,43 +761,39 @@ describeWithPostgres("SEC-169 operator lifecycle on the real Steward schema", ()
       expect(personalDeactivation[0]?.user_id).toBe(personalOwnerId);
       expect(personalDeactivation[0]?.deactivated_at).toBeInstanceOf(Date);
 
-      for (const extraRole of ["member", "owner"] as const) {
+      // Since 0123 a malformed personal tenant cannot commit. Exercise both
+      // wrappers before the deferred owner check, then complete the tenant.
+      await db.begin(async (seed) => {
         const malformedOwnerId = randomUUID();
         const malformedExtraId = randomUUID();
         const malformedTenant = `personal-${malformedOwnerId}`;
-        await db`
+        await seed`
           INSERT INTO public.tenants(id, name, api_key_hash)
           VALUES (
             ${malformedTenant},
-            ${`Malformed personal ${extraRole}`},
-            ${`malformed-personal-${extraRole}-${suffix}`}
+            'Malformed personal tenant',
+            ${`malformed-personal-${suffix}`}
           )
         `;
-        await db`
+        await seed`
           INSERT INTO public.users(id, email)
           VALUES
-            (${malformedOwnerId}::uuid, ${`malformed-${extraRole}-owner-${suffix}@example.test`}),
-            (${malformedExtraId}::uuid, ${`malformed-${extraRole}-extra-${suffix}@example.test`})
+            (${malformedOwnerId}::uuid, ${`malformed-owner-${suffix}@example.test`}),
+            (${malformedExtraId}::uuid, ${`malformed-extra-${suffix}@example.test`})
         `;
-        await db`
-          INSERT INTO public.user_tenants(user_id, tenant_id, role)
-          VALUES
-            (${malformedOwnerId}::uuid, ${malformedTenant}, 'owner'),
-            (${malformedExtraId}::uuid, ${malformedTenant}, ${extraRole})
-        `;
-        await db`
+        await seed`
           INSERT INTO public.refresh_tokens(id, user_id, tenant_id, token_hash, expires_at)
           VALUES (
-            ${`malformed-personal-${extraRole}-${suffix}`},
+            ${`malformed-personal-${suffix}`},
             ${malformedOwnerId},
             ${malformedTenant},
-            ${`malformed-personal-${extraRole}-refresh-${suffix}`},
+            ${`malformed-personal-refresh-${suffix}`},
             now() + interval '1 hour'
           )
         `;
 
         await expect(
-          db.begin(async (tx) => {
+          seed.savepoint(async (tx) => {
             await tx.unsafe(`SET LOCAL ROLE ${platformRole}`);
             await tx`SELECT set_config('steward.tenant_id', 'platform', true)`;
             await tx`
@@ -790,7 +807,7 @@ describeWithPostgres("SEC-169 operator lifecycle on the real Steward schema", ()
         ).rejects.toThrow("Personal tenant membership invariant violated");
 
         await expect(
-          db.begin(async (tx) => {
+          seed.savepoint(async (tx) => {
             await tx.unsafe(`SET LOCAL ROLE ${platformRole}`);
             await tx`SELECT set_config('steward.tenant_id', 'platform', true)`;
             await tx`
@@ -800,19 +817,33 @@ describeWithPostgres("SEC-169 operator lifecycle on the real Steward schema", ()
           }),
         ).rejects.toThrow("Personal tenant membership invariant violated");
 
-        const [unchangedUser] = await db<{ deactivated_at: Date | null }[]>`
+        const [unchangedUser] = await seed<{ deactivated_at: Date | null }[]>`
           SELECT deactivated_at
           FROM public.users
           WHERE id = ${malformedOwnerId}::uuid
         `;
         expect(unchangedUser?.deactivated_at).toBeNull();
-        const [refreshEvidence] = await db<{ count: number }[]>`
+        const [refreshEvidence] = await seed<{ count: number }[]>`
           SELECT count(*)::int AS count
           FROM public.refresh_tokens
           WHERE user_id = ${malformedOwnerId}
         `;
         expect(refreshEvidence?.count).toBe(1);
-      }
+        await seed`
+          INSERT INTO public.user_tenants(user_id, tenant_id, role)
+          VALUES (${malformedOwnerId}::uuid, ${malformedTenant}, 'owner')
+        `;
+        for (const extraRole of ["member", "owner"] as const) {
+          await expect(
+            seed.savepoint(async (tx) => {
+              await tx`
+                INSERT INTO public.user_tenants(user_id, tenant_id, role)
+                VALUES (${malformedExtraId}::uuid, ${malformedTenant}, ${extraRole})
+              `;
+            }),
+          ).rejects.toThrow("Reserved tenant membership is immutable");
+        }
+      });
 
       const platformKey = `rls-platform-key-${suffix}`;
       const appRoleEvidence = await runCommand(
@@ -827,7 +858,7 @@ describeWithPostgres("SEC-169 operator lifecycle on the real Steward schema", ()
           JWT_SECRET: `rls-jwt-secret-${suffix}-0123456789abcdef`,
           STEWARD_JWT_SECRET: `rls-jwt-secret-${suffix}-0123456789abcdef`,
           STEWARD_AUDIT_HMAC_KEY: "ab".repeat(32),
-          STEWARD_DEFAULT_TENANT_KEY: `default-key-${suffix}`,
+          STEWARD_DEFAULT_TENANT_KEY: defaultTenantKey,
           STEWARD_MASTER_PASSWORD: `rls-master-password-${suffix}`,
           STEWARD_PLATFORM_KEYS: platformKey,
           STEWARD_PLATFORM_KEY_SCOPES: JSON.stringify({ [platformKey]: ["platform:*"] }),

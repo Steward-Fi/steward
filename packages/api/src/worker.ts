@@ -580,6 +580,7 @@ async function initializeWorker(env: Env): Promise<void> {
     expectedPlatformRole,
     expectedBootstrapRole,
     expectedMigrationRole,
+    migrationReadinessMode: "drizzle",
   });
   await assertWorkerMigrationReadiness();
   const redisOk = await initRedis(env);
