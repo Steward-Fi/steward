@@ -402,7 +402,7 @@ describe("Dafny formal gate", () => {
     ["newline, tab and nul characters", String.raw`const q := ['\n', '\t', '\r', '\0']`],
     ["short unicode escape", String.raw`const q := '\U{22}'`],
     ["long unicode escape", String.raw`const q := '\U{000022}'`],
-    ["astral character", "const q := '\u{1F600}'"],
+    ["character beyond the basic plane", "const q := '\u{1F600}'"],
     ["slash character before a quote in a comment", "const q := '/' /* ' */"],
     ["primed identifier", "const x' := 1 const y := x'"],
     ["doubly primed identifier", "const x'' := 1 const y := x''"],
