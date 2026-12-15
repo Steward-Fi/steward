@@ -93,6 +93,14 @@ const cases: Case[] = [
     "scope_widened",
   ],
   ["nondelegating parent", {}, "delegation_forbidden", { canDelegate: false }],
+  ["max depth below child depth", { maxDepth: 0 }, "depth_widened"],
+  ["child exceeds system ceiling", { maxDepth: 9 }, "depth_widened", { maxDepth: 9 }],
+  [
+    "restrict unrestricted chains",
+    {},
+    "ok",
+    { resourceScope: { operations: ["sign", "send"], resources: ["wallet"], hosts: ["api"] } },
+  ],
   ["raise max depth", { maxDepth: 4 }, "depth_widened"],
   ["system depth ceiling", { maxDepth: 9 }, "depth_exceeded", { depth: 8, maxDepth: 9 }],
   [

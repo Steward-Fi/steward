@@ -106,6 +106,9 @@ module DelegationAttenuation {
     assert IsAttenuated(p, 0, hosted);
     assert !IsAttenuated(p, 0, c.(scope := c.scope.(chains := Unlimited)));
     assert !IsAttenuated(p.(canDelegate := false), 0, c);
+    assert !IsAttenuated(p, 0, c.(maxDepth := 0));
+    assert !IsAttenuated(p.(maxDepth := 9), 0, c.(maxDepth := 9));
+    assert IsAttenuated(p.(scope := p.scope.(chains := Unlimited)), 0, c);
     assert !IsAttenuated(p, 0, c.(maxDepth := 4));
     assert !IsAttenuated(p.(maxDepth := 9), 8, c.(maxDepth := 9));
     var leaf := c.(canDelegate := false);

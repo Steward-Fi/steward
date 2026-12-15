@@ -11,7 +11,12 @@ its witnesses against the real helper. This is not a proof of input parsing,
 ancestor liveness, or budget reservation.
 
 Install Dafny 4.11.0 on `PATH` (see the pinned Linux archive and checksum in
-`.github/workflows/formal-invariants.yml`). Run `bun run scripts/gate.ts --target dafny-verify --strict-tools --no-cache` to check drift and verify all proofs.
+`.github/workflows/formal-invariants.yml`). To check drift and verify all proofs:
+
+```sh
+bun run scripts/gate.ts --target dafny-verify --strict-tools --no-cache
+```
+
 Use the same drift headers as Quint, substantive postconditions, and concrete
 acceptance and rejection witnesses. Do not disable verification or termination
 checking, introduce axioms, or assume proof obligations.
