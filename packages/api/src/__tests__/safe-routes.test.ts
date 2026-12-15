@@ -572,6 +572,44 @@ describe("Safe proposal readiness re-check", () => {
     });
   }
 
+  for (const preflight of ["healthy", "offline"] as const) {
+    test(`a concurrent signature promotes once while the re-check RPC is ${preflight}`, async () => {
+      const { id, post, sign } = await setup();
+      await sign(stewardOwner);
+      mockState.rpcOffline = true;
+      await sign(hardwareOwner);
+      mockState.rpcOffline = false;
+      let appended: unknown;
+      safeRoutesModule.setSafeReadClientFactoryForTests(() => ({
+        ...makeMockReadClient(),
+        async getChainId() {
+          // Let the appender complete its own healthy preflight before this one returns.
+          safeRoutesModule.setSafeReadClientFactoryForTests(() => makeMockReadClient());
+          appended = await sign(recoveryOwner);
+          if (preflight === "offline") throw new Error("rpc unavailable");
+          return CHAIN_ID;
+        },
+      }));
+      const recheck = await post("readiness");
+      expect(recheck.status).toBe(200);
+      const ready = { data: { id, status: "ready", readiness: { ready: true } } };
+      expect(appended).toMatchObject(ready);
+      const result = await recheck.json();
+      if (preflight === "healthy") {
+        expect(result).toMatchObject(ready);
+      } else {
+        expect(result).toMatchObject({
+          data: { id, status: "pending", readiness: { ready: false, reason: "rpc_unavailable" } },
+        });
+      }
+      const [row] = await getDb().select().from(safeProposals).where(eq(safeProposals.id, id));
+      expect(row.status).toBe("ready");
+      expect(row.signatures).toHaveLength(3);
+      const events = await getDb().select().from(auditEvents).where(eq(auditEvents.resourceId, id));
+      expect(events.filter((e) => e.action === "safe_proposal.ready")).toHaveLength(1);
+    });
+  }
+
   test("requires an authorized tenant session, quorum and an open proposal", async () => {
     const { path, post, sign } = await setup();
     for (const authMode of ["member", "api-key", "stale"] as const) {
