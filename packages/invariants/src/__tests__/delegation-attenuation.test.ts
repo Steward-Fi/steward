@@ -5,7 +5,8 @@ import {
   DelegationError,
   type DelegationGrantShape,
   normalizeDelegationScope,
-} from "@stwd/shared";
+  // Source, not the built package: a stale build must not hide a divergence.
+} from "../../../shared/src/delegation";
 
 // Same parsed inputs and verdicts as Witnesses in dafny/delegation_attenuation.dfy.
 const parent: DelegationGrantShape = {
