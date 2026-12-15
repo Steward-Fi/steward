@@ -26,19 +26,25 @@ SELECT set_config('steward.bootstrap.definer_role', :'steward_bootstrap_role', t
 SELECT set_config('steward.bootstrap.platform_role', :'steward_platform_role', true);
 
 -- Take every exclusive table lock the ownership pass below will need before
--- this transaction writes any catalog row. The ACL statements further down
--- rewrite pg_class tuples (for example the drizzle ledger GRANT); if a drifted
--- table's AccessExclusiveLock were requested only afterwards, an autovacuum
--- worker holding ShareUpdateExclusiveLock on it could block that request while
--- itself waiting on our pg_class tuple for its stats update: a deadlock.
--- Locking up front, in stable name order, means we wait on autovacuum (which
--- the deadlock detector cancels) and never the other way round. Only drifted
--- tables are locked, so a re-run on an already-bootstrapped database takes no
--- AccessExclusiveLock on application tables. Sequences cannot be LOCKed and
--- are never autovacuumed, so they are not part of this cycle.
+-- this transaction writes to the target relations' catalog entries (the
+-- manifest above only creates temporary tables). The ACL statements further
+-- down rewrite pg_class tuples (for example the drizzle ledger GRANT); if a
+-- drifted table's AccessExclusiveLock were requested only afterwards, an
+-- autovacuum worker holding ShareUpdateExclusiveLock on it could block that
+-- request while itself waiting on our pg_class tuple for its stats update: a
+-- deadlock. Locking up front, in stable name order, means we wait on
+-- autovacuum (which the deadlock detector cancels) and never the other way
+-- round. The lock set is exactly the drifted tables: ONLY keeps a drifted
+-- partitioned parent from also locking already-owned partitions, matching
+-- ALTER TABLE ... OWNER TO, which does not recurse. A re-run on an
+-- already-bootstrapped database therefore takes no AccessExclusiveLock on
+-- application tables. The locks are held to COMMIT, so a first activation or
+-- a repair blocks readers of the drifted tables for the whole bootstrap.
+-- Sequences cannot be LOCKed and are never autovacuumed, so they are not part
+-- of this cycle.
 SELECT format(
   'LOCK TABLE %s IN ACCESS EXCLUSIVE MODE',
-  string_agg(format('%I.%I', n.nspname, c.relname), ', ' ORDER BY n.nspname, c.relname)
+  string_agg(format('ONLY %I.%I', n.nspname, c.relname), ', ' ORDER BY n.nspname, c.relname)
 )
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -727,7 +733,8 @@ SELECT format('ALTER FUNCTION steward_bootstrap.auth_rotate_refresh_token(text,t
 
 -- ALTER ... OWNER TO takes AccessExclusiveLock even when the owner is already
 -- correct, so only drifted objects are re-owned. The drifted tables were
--- already locked at the top of this transaction, before any catalog write.
+-- already locked at the top of this transaction, before any write to their
+-- catalog entries.
 SELECT format('ALTER TABLE %I.%I OWNER TO %I', n.nspname, c.relname, :'steward_migration_role')
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
