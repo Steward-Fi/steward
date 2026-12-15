@@ -1,8 +1,22 @@
 # Formal verification
 
-`packages/invariants` holds Quint models of Steward's security-critical protocols, a model-based replay harness that drives real workspace code with Quint traces, and an offline checker for audit-log and gate-receipt traces.
+`packages/invariants` holds Dafny proofs of pure decisions, Quint models of Steward's security-critical protocols, a model-based replay harness that drives real workspace code with Quint traces, and an offline checker for audit-log and gate-receipt traces.
 
-## Specs
+## Dafny proofs
+
+`packages/invariants/dafny/delegation_attenuation.dfy` proves scope and limit
+narrowing for `assertAttenuatedScope` on parsed inputs, including transitivity
+along a chain. The corresponding `delegation-attenuation.test.ts` exercises
+its witnesses against the real helper. This is not a proof of input parsing,
+ancestor liveness, or budget reservation.
+
+Install Dafny 4.11.0 on `PATH` (see the pinned Linux archive and checksum in
+`.github/workflows/formal-invariants.yml`). Run `bun run scripts/gate.ts --target dafny-verify --strict-tools --no-cache` to check drift and verify all proofs.
+Use the same drift headers as Quint, substantive postconditions, and concrete
+acceptance and rejection witnesses. Do not disable verification or termination
+checking, introduce axioms, or assume proof obligations.
+
+## Quint specs
 
 | Spec | Protocol | Covered code |
 | --- | --- | --- |

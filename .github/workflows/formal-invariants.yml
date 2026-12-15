@@ -48,6 +48,17 @@ jobs:
             | tar -xz -C "$HOME/.quint/rust-evaluator-v0.7.1"
           chmod +x "$HOME/.quint/rust-evaluator-v0.7.1/quint_evaluator"
 
+      - name: Install Dafny (4.11.0, bundled runtime and Z3)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o dafny.zip \
+            "https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-x64-ubuntu-22.04.zip"
+          echo "a46a9ff7cdd720f7955854c78e95df13f4cfe6b80691b05f8654fe19e8267179  dafny.zip" | sha256sum --check -
+          unzip -q dafny.zip
+          "$RUNNER_TEMP/dafny/dafny" --version
+          echo "$RUNNER_TEMP/dafny" >> "$GITHUB_PATH"
+
       - name: Run formal gate
         run: bun run scripts/gate.ts --strict-tools --no-cache
 
