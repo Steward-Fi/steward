@@ -860,6 +860,17 @@ jobs:
           # The whole api suite drives this one server from a single IP; the
           # default 100-req/60s per-IP gate 429s the sharded test flood.
           STEWARD_RATE_LIMIT_MAX_REQUESTS: "1000000"
+          # This server shares steward_test with the Integration tests (API)
+          # step. Its background workers sweep every tenant in that database,
+          # so they would claim, deliver and sign rows that the integration
+          # tests own (for example the provider audit outbox). The smoke
+          # server only needs to serve HTTP, so keep every worker off.
+          STEWARD_PROVIDER_RESERVATION_SWEEPER: "false"
+          STEWARD_WEBHOOK_RETRY_WORKER: "false"
+          STEWARD_ACCOUNT_WALLET_LIFECYCLE_SWEEPER: "false"
+          STEWARD_TRANSACTION_RECEIPT_POLLER: "false"
+          STEWARD_TENANT_DELETION_REVOCATION_SWEEPER: "false"
+          STEWARD_RETENTION_DISABLED: "true"
         run: |
           bun run packages/api/src/index.ts > /tmp/steward-api-integration.log 2>&1 &
           echo $! > /tmp/steward-api-integration.pid
