@@ -20,7 +20,13 @@ import {
   parseDriftHeader,
 } from "../check-formal-vacuity";
 import { scanContent } from "../check-hygiene";
-import { defaultGateSpecs, evaluateVerdictsFailClosed, type GateStepSpec, runGate } from "../gate";
+import {
+  defaultGateSpecs,
+  evaluateVerdictsFailClosed,
+  type GateStepSpec,
+  resolveExecutionOrder,
+  runGate,
+} from "../gate";
 
 const REPO = resolve(import.meta.dir, "../..");
 
@@ -500,6 +506,67 @@ describe("Dafny formal gate", () => {
     expect(spec?.command).toContain(file);
     expect(spec?.command.join(" ")).not.toMatch(/--allow-(?:warnings|axioms)/);
     expect(spec?.dependsOn).toContain("formal-vacuity");
+  });
+  it("runs all three proof layers for the documented local target", () => {
+    const order = resolveExecutionOrder(defaultGateSpecs(REPO), "dafny-audit").map((s) => s.name);
+    expect(order).toEqual(["formal-vacuity", "dafny-verify", "dafny-audit"]);
+    const playbook = readFileSync(join(REPO, "docs/playbooks/formal-verification.md"), "utf8");
+    expect(playbook).toContain("scripts/gate.ts --target dafny-audit --strict-tools --no-cache");
+    expect(playbook).not.toContain("--target dafny-verify");
+  });
+  // `?` and `'` are identifier characters in Dafny, so these are plain names.
+  const named = [
+    "module M {",
+    "  predicate iterator?() { true }",
+    "  predicate method?() { false }",
+    "  predicate trait?() { true }",
+    "  predicate assume'() { true }",
+    "  predicate _expect() { true }",
+    "  const include2 := 1",
+    "  const replaces? := 2",
+    "  lemma Named()",
+    "    ensures iterator?() && !method?() && trait?() && assume'() && _expect()",
+    "  {}",
+    "}",
+  ].join("\n");
+  it("accepts identifiers that only resemble keywords, in both scans", () => {
+    expect(auditDafnySpec(file, header + named)).toEqual([]);
+    // As `dafny resolve --rprint` 4.11 prints the same module.
+    const printed = [
+      "module M {",
+      "  predicate iterator?()",
+      "  {",
+      "    true",
+      "  }",
+      "",
+      "  predicate method?()",
+      "  {",
+      "    false",
+      "  }",
+      "",
+      "  const replaces?: int := 2",
+      "",
+      "  lemma Named()",
+      "    ensures iterator?() && !method?() && trait?() && assume'() && _expect()",
+      "  {",
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+    expect(auditResolvedDafny(file, printed)).toEqual([]);
+  });
+  it("still rejects the real keywords next to such identifiers", () => {
+    const rules = (text: string) => auditDafnySpec(file, header + text).map((f) => f.rule);
+    expect(rules(`${named}\niterator I() yields (x: int) { }`)).toEqual(["no-iterator"]);
+    expect(rules(`${named}\ntrait T { }`)).toEqual(["no-trait"]);
+    expect(rules(`${named}\nlemma L() { assume iterator?(); }`)).toEqual(["no-assume"]);
+    expect(rules(`${proof}\nlemma L() ensures true? ensures (true) {}`)).toEqual([
+      "no-trivial-ensures",
+    ]);
+    const bodyless = "module M {\n  method Mt()\n\n  predicate method?()\n  {\n    true\n  }\n}\n";
+    expect(auditResolvedDafny(file, bodyless)).toEqual([
+      expect.objectContaining({ rule: "require-body", line: 2 }),
+    ]);
   });
   it("audits the proof with Dafny's own tools and no axiom allowance", () => {
     const spec = defaultGateSpecs(REPO).find((s) => s.name === "dafny-audit");

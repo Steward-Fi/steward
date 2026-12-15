@@ -11,10 +11,11 @@ its witnesses against the real helper. This is not a proof of input parsing,
 ancestor liveness, or budget reservation.
 
 Install Dafny 4.11.0 on `PATH` (see the pinned Linux archive and checksum in
-`.github/workflows/formal-invariants.yml`). To check drift and verify all proofs:
+`.github/workflows/formal-invariants.yml`). To check drift and run all three
+proof layers described below (`formal-vacuity`, `dafny-verify`, `dafny-audit`):
 
 ```sh
-bun run scripts/gate.ts --target dafny-verify --strict-tools --no-cache
+bun run scripts/gate.ts --target dafny-audit --strict-tools --no-cache
 ```
 
 Use the same drift headers as Quint, substantive postconditions, and concrete
@@ -37,50 +38,74 @@ check that independently:
    text at all. It requires zero `dafny audit` findings, then reads the program
    `dafny resolve --rprint` prints and requires a body on every lemma, method,
    function, predicate, constructor and iterator, with no axiom, no
-   `abstract`/`replaceable` module and no `witness *`. The only exemption is the
+   `abstract`/`replaceable` module and no `witness *`. Keywords are matched as
+   whole Dafny tokens, so names such as `method?` are not mistaken for them. The only exemption is the
    contract-free `reveal_` lemma Dafny generates for an `opaque` function.
 
 The verifier's own logs cannot serve as layer 3: `--log-format csv` lists only
 what was verified, and a declaration without a body is simply absent from it.
 The resolved program is the one output of 4.11 that lists every declaration.
 
-Measured with Dafny 4.11.0 by appending each construct to the real proof.
-"Silent" means `dafny verify` exits 0 with no warning.
+Every cell below was measured with Dafny 4.11.0 by appending the construct to
+a copy of the real proof and running each layer on its own. "Silent" means
+`dafny verify` exits 0 with no warning. The audit column is the number of
+`dafny audit` findings. "Resolve fails" means `dafny resolve` itself exits
+non-zero on a warning, which the step treats as a finding. "With a
+postcondition" means the declaration has an `ensures`; "no postcondition" means
+it has none, with or without a `requires`.
 
-| Construct without a proof | `dafny verify` | `dafny audit` | Source scan | Resolved audit |
+| Construct | `dafny verify` | `dafny audit` | Source scan | Resolved audit |
 | --- | --- | --- | --- | --- |
-| `@Axiom` or `{:axiom}` lemma | silent | reports | `no-unproved-axiom` | `no-unproved-axiom` |
-| `@Axiom` after the char literal `'\"'` | silent | reports | `no-unproved-axiom` | `no-unproved-axiom` |
-| `assume {:axiom} false` | silent | reports | `no-assume` | `no-unproved-axiom` |
-| bodyless lemma or function in a `replaceable module` | silent | **silent** | `no-replaceable-module` | `require-body` |
-| `replaces` module | warns | reports | `no-replaceable-module` | fails |
-| bodyless lemma in an `abstract module`, used through `import X : A` | silent | **silent** | `no-abstract-module` | `require-body` |
-| bodyless lemma in an `abstract module`, used through `refines` | warns | reports | `no-abstract-module` | fails |
-| bodyless instance lemma or function in a `trait` | silent | reports | `no-trait` | `require-body` |
-| `iterator` (generated members are axioms) | silent | reports | `no-iterator` | `require-body` |
-| `witness *` on a subset type or newtype | silent | **silent** | `no-unchecked-witness` | `no-unchecked-witness` |
-| bodyless lemma or function returning a `witness *` type | silent | reports | `no-unchecked-witness` | `require-body` |
-| bodyless function or method with no postcondition | silent | **silent** | not flagged | `require-body` |
-| `include` of a file holding an axiom | silent | **silent** | `no-include` | `no-unproved-axiom` |
-| `decreases *` | silent | reports | `no-decreases-star` | not flagged |
-| bodyless `lemma`, `least lemma`, `twostate lemma`, `ghost method`, `method`, `function`, `ghost function`, `predicate`, `opaque` function with `ensures` | warns | reports | not flagged | fails |
-| the same as a static or instance member of a class, datatype, newtype or abstract type; a bodyless constructor; a static trait member | warns | reports | not flagged (`no-trait` for traits) | fails |
-| the same in a nested module, the default module, behind `export provides`/`reveals`, or in a plain module that is then refined | warns | reports | not flagged | fails |
-| `forall` statement or `while` loop without a body | warns | reports | not flagged | fails |
-| `{:extern}`, `{:verify false}`, `assume false` | warns | reports | flagged | fails |
-| `refines` with `...` strengthening a postcondition | proof fails | silent | not flagged | not flagged |
-| `ghost const c: int`, `type T(00)`, `ghost witness 1` (controls) | silent | silent | allowed | allowed |
+| bodyless `@Axiom` or `{:axiom}` lemma | silent | 1 | `no-unproved-axiom` | `no-unproved-axiom`, `require-body` |
+| the same after the char literal `'\"'` | silent | 1 | `no-unproved-axiom` | `no-unproved-axiom`, `require-body` |
+| `assume {:axiom} false` | silent | 1 | `no-unproved-axiom`, `no-assume` | `no-unproved-axiom` |
+| bodyless lemma or function with a postcondition in a `replaceable module` | silent | 0 | `no-replaceable-module` | `no-abstract-module`, `require-body` |
+| `replaces` module | warns | 1 | `no-replaceable-module` | resolve fails |
+| bodyless lemma with a postcondition in an `abstract module`, used through `import X : A` | silent | 0 | `no-abstract-module` | `no-abstract-module`, `require-body` |
+| the same, used through `refines` | warns | 1 | `no-abstract-module` | resolve fails |
+| `trait`: bodyless instance lemma or function with a postcondition | silent | 1 | `no-trait` | `require-body` |
+| `trait`: bodyless instance or static member, no postcondition | silent | 0 | `no-trait` | `require-body` |
+| `trait`: bodyless static lemma with a postcondition | warns | 1 | `no-trait` | resolve fails |
+| `trait` in which every member has a body | silent | 0 | `no-trait` | clean |
+| `iterator` without a body | silent | 3 | `no-iterator` | `require-body` |
+| `iterator` with a body | silent | 3 | `no-iterator` | clean |
+| `witness *` on a subset type or newtype | silent | 0 | `no-unchecked-witness` | `no-unchecked-witness` |
+| bodyless lemma or function returning a `witness *` type | silent | 1 | `no-unchecked-witness` | `no-unchecked-witness`, `require-body` |
+| bodyless lemma, function, predicate or method, no postcondition: in a module, the default module, a nested module, behind `export provides`, or in a module that is refined | silent | 0 | clean | `require-body` |
+| the same as a member of a class (static or instance function, method, lemma, constructor), datatype, newtype or abstract type | silent | 0 | clean | `require-body` |
+| `include` of a file holding an axiom | silent | 0 | `no-include` | `no-unproved-axiom`, `require-body` |
+| `decreases *` | silent | 1 | `no-decreases-star` | clean |
+| bodyless `lemma`, `least lemma`, `twostate lemma`, `ghost method`, `method`, `function`, `ghost function`, `predicate` or `opaque` function, with a postcondition | warns | 1 | clean | resolve fails |
+| the same as a static or instance member of a class, a constructor, or a member of a datatype, newtype or abstract type | warns | 1 | clean | resolve fails |
+| the same in a nested module, the default module, or behind `export provides`/`reveals` | warns | 1 | clean | resolve fails |
+| the same in a plain module that is then refined | warns | 2 | clean | resolve fails |
+| `{:auto_generated}` or `{:compile false}` on such a lemma | warns | 1 | clean | resolve fails |
+| `forall` statement without a body | warns | 1 | clean | resolve fails |
+| `while` loop without a body | proof fails, and warns | 1 | clean | resolve fails |
+| `{:extern}`, `{:verify false}`, `assume false` | warns | 1 | `no-external-contract`, `no-verify-false`, `no-assume` | resolve fails |
+| `refines` with `...` strengthening a postcondition | proof fails | 0 | clean | clean |
+| controls: `ghost const c: int`, `type T(00)`, `ghost witness 1`, an `opaque` function with its `reveal`, a function `by method`, functions named `iterator?` and `method?` | silent | 0 | clean | clean |
 
-"Fails" in the last column means `dafny resolve` itself exits non-zero on the
-warning, which the step treats as a finding. Every row except the controls and
-the `...` refinement (which Dafny proves or rejects on its own) fails the gate,
-and every row that is silent in both Dafny columns is caught by two layers,
-except a bodyless declaration with no postcondition, which only the resolved
-audit rejects (it asserts nothing by itself).
+How many layers stop each construct that `dafny verify` accepts silently:
+
+- One layer, the resolved audit: every bodyless declaration with no
+  postcondition, including every such class, datatype, newtype and abstract
+  type member. Dafny neither warns about nor audits these.
+- One layer, the source scan: a trait whose members all have bodies. That is a
+  policy ban (a trait is the only place a bodyless member with a postcondition
+  is silent), not an unproved fact.
+- Two layers, `dafny audit` and the source scan, but not the resolved audit: an
+  iterator with a body, because the printer shows its generated axioms only
+  inside a comment, and `decreases *`.
+- Two layers or more for every other silent row.
+
+The `...` refinement is the one row only `dafny verify` stops, by failing the
+proof. Only the controls pass every layer.
 
 `{:fuel}` and `@Fuel` stay banned although they only affect completeness: no
-proof here needs them. Classes remain allowed because Dafny warns about every
-bodyless class member.
+proof here needs them. Classes remain allowed: Dafny warns about a bodyless
+class member that has a postcondition, and the resolved audit rejects one that
+has none.
 
 ## Quint specs
 

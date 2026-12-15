@@ -385,10 +385,23 @@ export function lexDafny(content: string): { code: string; errors: DafnyLexError
   return { code: out.join(""), errors };
 }
 
+/**
+ * Regex source matching any of `words` as a whole Dafny token. `\b` is wrong
+ * for Dafny: `?` and `'` are identifier characters, so `method?` and `lemma'`
+ * are ordinary names, not keywords.
+ */
+const dafnyWord = (words: string) => `(?<![A-Za-z0-9_?'])(?:${words})(?![A-Za-z0-9_?'])`;
+const dafnyWords = (words: string, flags = "g") => new RegExp(dafnyWord(words), flags);
+
 /** Bodyless `reveal_` lemma Dafny 4.11 generates for an `opaque` function. */
 const GENERATED_REVEAL =
   /^\s*static lemma \{:axiom\} \{:auto_generated\} \{:opaque_reveal\} \{:verify false\} \{:revealedFunction [A-Za-z0-9_?']+\} reveal_[A-Za-z0-9_?']+\(\)$/;
-const CALLABLE = /\b(?:lemma|method|function|predicate|constructor|iterator)\b/;
+const CALLABLE = dafnyWords("lemma|method|function|predicate|constructor|iterator", "");
+const BY_METHOD = new RegExp(String.raw`${dafnyWord("by")}\s+${dafnyWord("method")}`, "g");
+const BODYLESS_MODULE = new RegExp(
+  String.raw`${dafnyWord("abstract|replaceable")}\s+${dafnyWord("module")}|${dafnyWord("replaces")}`,
+);
+const WITNESS_STAR = String.raw`${dafnyWord("witness")}\s*\*`;
 
 /**
  * Audits the program `dafny resolve --rprint` prints: Dafny's own parse, after
@@ -413,20 +426,27 @@ export function auditResolvedDafny(file: string, printed: string): VacuityFindin
   const indent = (text: string) => text.length - text.trimStart().length;
   const push = (index: number, rule: string, detail: string) =>
     findings.push({ file, line: index + 1, rule, detail });
+  // First non-blank line after `index` at or left of `column`; -1 for any line.
+  const nextLine = (index: number, column: number): string | undefined => {
+    for (let j = index + 1; j < lines.length; j++) {
+      const candidate = lines[j] ?? "";
+      if (candidate.trim() !== "" && (column < 0 || indent(candidate) <= column)) return candidate;
+    }
+    return undefined;
+  };
   for (const [index, line] of lines.entries()) {
-    const next = lines.slice(index + 1).find((l) => l.trim() !== "");
-    const generated =
-      GENERATED_REVEAL.test(raw[index] ?? "") &&
-      (next === undefined || indent(next) <= indent(line));
-    if (generated) continue;
+    if (GENERATED_REVEAL.test(raw[index] ?? "")) {
+      const next = nextLine(index, -1);
+      if (next === undefined || indent(next) <= indent(line)) continue;
+    }
     if (/\{\s*:\s*axiom\b/.test(line))
       push(index, "no-unproved-axiom", `axiom in the resolved program: ${line.trim()}`);
-    if (/\b(?:abstract|replaceable)\s+module\b|\breplaces\b/.test(line))
+    if (BODYLESS_MODULE.test(line))
       push(index, "no-abstract-module", `module without bodies: ${line.trim()}`);
-    if (/\bwitness\s*\*/.test(line))
+    if (new RegExp(WITNESS_STAR).test(line))
       push(index, "no-unchecked-witness", "`witness *` leaves the type possibly empty");
-    if (!CALLABLE.test(line.replace(/\bby\s+method\b/g, ""))) continue;
-    const after = lines.slice(index + 1).find((l) => l.trim() !== "" && indent(l) <= indent(line));
+    if (!CALLABLE.test(line.replace(BY_METHOD, ""))) continue;
+    const after = nextLine(index, indent(line));
     if (after === undefined || after.trim() !== "{" || indent(after) !== indent(line))
       push(index, "require-body", `declaration without a body: ${line.trim()}`);
   }
@@ -454,6 +474,7 @@ export function auditDafnySpec(
   // Dafny 4.11 Ref sections 11 and 13.6 (audit). Prefix attributes are
   // rewritten to legacy ones, sometimes under different names (@VerifyOnly).
   // Reject verification controls outright rather than parse their arguments.
+  // Deliberately `\b`, stricter than Dafny: `{:axiom?}` is rejected too.
   const forbidAttribute = (names: string, rule: string, detail: string) =>
     reject(new RegExp(String.raw`(?:\{\s*:\s*|@\s*)(?:${names})\b`, "gi"), rule, detail);
   forbidAttribute("axiom", "no-unproved-axiom", "axioms introduce unproved facts");
@@ -491,45 +512,55 @@ export function auditDafnySpec(
   // Fuel only affects completeness. Banned because no proof here needs it;
   // if one does, allow raising it rather than routing around this rule.
   forbidAttribute("fuel", "no-custom-fuel", "use the default recursive unfolding limits");
-  reject(/\bassume\b/g, "no-assume", "`assume` is a proof bypass");
+  reject(dafnyWords("assume"), "no-assume", "`assume` is a proof bypass");
   reject(
-    /\bexpect\b/g,
+    dafnyWords("expect"),
     "no-expect",
     "`expect` is checked at runtime but assumed during verification",
   );
   reject(
-    /\binclude\b/g,
+    dafnyWords("include"),
     "no-include",
     "included files can escape verification and the drift audit",
   );
   reject(
-    /\babstract\s+module\b/g,
+    new RegExp(String.raw`${dafnyWord("abstract")}\s+${dafnyWord("module")}`, "g"),
     "no-abstract-module",
     "abstract modules permit contracts without bodies",
   );
   // Dafny 4.11 warns about no missing body in a replaceable module, and
   // `dafny audit` reports none either.
   reject(
-    /\breplaceable\b|\breplaces\b/g,
+    dafnyWords("replaceable|replaces"),
     "no-replaceable-module",
     "replaceable modules permit contracts without bodies, with no warning",
   );
   reject(
-    /\btrait\b/g,
+    dafnyWords("trait"),
     "no-trait",
     "instance members of a trait may omit their bodies with no warning",
   );
-  reject(/\biterator\b/g, "no-iterator", "the members Dafny generates for an iterator are axioms");
   reject(
-    /\bwitness\s*\*/g,
+    dafnyWords("iterator"),
+    "no-iterator",
+    "the members Dafny generates for an iterator are axioms",
+  );
+  reject(
+    new RegExp(WITNESS_STAR, "g"),
     "no-unchecked-witness",
     "`witness *` leaves the type possibly empty, which makes properties over it vacuous",
   );
-  reject(/\bdecreases\s*\*/g, "no-decreases-star", "`decreases *` disables termination checking");
+  reject(
+    new RegExp(String.raw`${dafnyWord("decreases")}\s*\*`, "g"),
+    "no-decreases-star",
+    "`decreases *` disables termination checking",
+  );
   // Only whole literal clauses, not e.g. `requires 0 == 1 + x` or a
   // disjunction. This is a lint, not a general satisfiability check.
-  const literalRequires =
-    /\brequires\b\s*(?:\(\s*)*(?:false\b|([0-9]+)\s*==\s*([0-9]+))(?:\s*\))*\s*(?=$|\{|\b(?:requires|ensures|reads|modifies|decreases)\b)/g;
+  const literalRequires = new RegExp(
+    String.raw`${dafnyWord("requires")}\s*(?:\(\s*)*(?:${dafnyWord("false")}|([0-9]+)\s*==\s*([0-9]+))(?:\s*\))*\s*(?=$|\{|${dafnyWord("requires|ensures|reads|modifies|decreases")})`,
+    "g",
+  );
   for (const match of code.matchAll(literalRequires)) {
     if (match[1] !== undefined && match[2] !== undefined && BigInt(match[1]) === BigInt(match[2]))
       continue;
@@ -540,9 +571,14 @@ export function auditDafnySpec(
       detail: "a contradictory precondition makes the proof vacuous",
     });
   }
-  const trivial = /\bensures\b\s*(?:\(\s*)*true\b/g;
+  const trivial = new RegExp(
+    String.raw`${dafnyWord("ensures")}\s*(?:\(\s*)*${dafnyWord("true")}`,
+    "g",
+  );
   reject(trivial, "no-trivial-ensures", "`ensures true` proves nothing");
-  const hasEnsures = /\bensures\s*\S/.test(code.replace(trivial, ""));
+  const hasEnsures = new RegExp(String.raw`${dafnyWord("ensures")}\s*\S`).test(
+    code.replace(trivial, ""),
+  );
   if (!hasEnsures) {
     findings.push({
       file,

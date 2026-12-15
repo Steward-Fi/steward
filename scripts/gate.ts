@@ -246,7 +246,8 @@ export function defaultGateSpecs(root: string): readonly GateStepSpec[] {
     },
     {
       name: "dafny-audit",
-      dependsOn: ["formal-vacuity"],
+      // After dafny-verify, so this one target runs all three proof layers.
+      dependsOn: ["dafny-verify"],
       inputGlobs: [
         DAFNY_GLOB,
         "scripts/check-dafny-soundness.ts",
