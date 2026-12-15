@@ -308,14 +308,77 @@ export function auditDafnySpec(
       findings.push({ file, line: code.slice(0, match.index).split("\n").length, rule, detail });
     }
   };
-  reject(
-    /\{\s*:\s*verify\b\s*(?:\(\s*)*false\b/gi,
-    "no-verify-false",
-    "`{:verify false}` bypasses verification",
+  // Dafny 4.11 Ref sections 11 and 13.6 (audit). Prefix attributes are
+  // rewritten to legacy ones, sometimes under different names (@VerifyOnly).
+  // Reject verification controls outright rather than parse their arguments.
+  const forbidAttribute = (names: string, rule: string, detail: string) =>
+    reject(new RegExp(String.raw`(?:\{\s*:\s*|@\s*)(?:${names})\b`, "gi"), rule, detail);
+  forbidAttribute("axiom", "no-unproved-axiom", "axioms introduce unproved facts");
+  forbidAttribute("verify", "no-verify-false", "verification must not be overridden");
+  forbidAttribute(
+    "only|VerifyOnly|selective_checking|start_checking_here",
+    "no-selective-verification",
+    "selective checking can turn other assertions or entire declarations into assumptions",
   );
-  reject(/\{\s*:\s*axiom\b/gi, "no-unproved-axiom", "`{:axiom}` introduces unproved assumptions");
+  forbidAttribute(
+    "extern|synthesize",
+    "no-external-contract",
+    "external or synthesized bodies do not prove their contracts",
+  );
+  forbidAttribute(
+    "assumption|assume_concurrent",
+    "no-assumed-state",
+    "ghost state and concurrency safety must not be assumed",
+  );
+  forbidAttribute(
+    "termination|AssumeCrossModuleTermination",
+    "no-assumed-termination",
+    "cross-module termination must not be assumed",
+  );
+  forbidAttribute(
+    "ignore|verified_under",
+    "no-ignored-proof",
+    "declarations must not be ignored or marked previously verified",
+  );
+  forbidAttribute(
+    "options|nowarn",
+    "no-verifier-options",
+    "keep verifier options and warning policy under gate control",
+  );
+  // Fuel is unfolding control, not an axiom. Keep the standard unfolding
+  // policy for these proofs; splitting assertion batches is still allowed.
+  forbidAttribute("fuel", "no-custom-fuel", "use the default recursive unfolding limits");
   reject(/\bassume\b/g, "no-assume", "`assume` is a proof bypass");
+  reject(
+    /\bexpect\b/g,
+    "no-expect",
+    "`expect` is checked at runtime but assumed during verification",
+  );
+  reject(
+    /\binclude\b/g,
+    "no-include",
+    "included files can escape verification and the drift audit",
+  );
+  reject(
+    /\babstract\s+module\b/g,
+    "no-abstract-module",
+    "abstract modules permit contracts without bodies",
+  );
   reject(/\bdecreases\s*\*/g, "no-decreases-star", "`decreases *` disables termination checking");
+  // Only whole literal clauses, not e.g. `requires 0 == 1 + x` or a
+  // disjunction. This is a lint, not a general satisfiability check.
+  const literalRequires =
+    /\brequires\b\s*(?:\(\s*)*(?:false\b|([0-9]+)\s*==\s*([0-9]+))(?:\s*\))*\s*(?=$|\{|\b(?:requires|ensures|reads|modifies|decreases)\b)/g;
+  for (const match of code.matchAll(literalRequires)) {
+    if (match[1] !== undefined && match[2] !== undefined && BigInt(match[1]) === BigInt(match[2]))
+      continue;
+    findings.push({
+      file,
+      line: code.slice(0, match.index).split("\n").length,
+      rule: "no-impossible-requires",
+      detail: "a contradictory precondition makes the proof vacuous",
+    });
+  }
   const trivial = /\bensures\b\s*(?:\(\s*)*true\b/g;
   reject(trivial, "no-trivial-ensures", "`ensures true` proves nothing");
   const hasEnsures = /\bensures\s*\S/.test(code.replace(trivial, ""));

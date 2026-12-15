@@ -313,24 +313,71 @@ describe("Dafny formal gate", () => {
       auditDafnySpec(file, header + "lemma Plus(x:int) ensures x+1 > x {} // assume false"),
     ).toEqual([]);
   });
-  for (const [code, rule] of [
-    ["{:verify false}", "no-verify-false"],
-    ["{:verify /* nested /* x */ */\n false }", "no-verify-false"],
-    ["{:axiom }", "no-unproved-axiom"],
-    ['var s := "//"; assume false;', "no-assume"],
-    ["ensures\n (true)", "no-trivial-ensures"],
-    ["decreases /* reason */ *", "no-decreases-star"],
+  const proof = "lemma Plus(x:int) ensures x+1 > x {}";
+  for (const [rule, examples] of [
+    [
+      "no-verify-false",
+      ["{:verify false}", "{:verify /* nested /* x */ */\n false }", "@Verify(false)"],
+    ],
+    ["no-unproved-axiom", ["{:axiom }", "@Axiom"]],
+    [
+      "no-selective-verification",
+      ["{:only}", "@VerifyOnly", "{:selective_checking}", "{:start_checking_here}"],
+    ],
+    ["no-external-contract", ["{:extern}", "{:synthesize}", "@Synthesize"]],
+    ["no-assumed-state", ["{:assumption}", "{:assume_concurrent}"]],
+    [
+      "no-assumed-termination",
+      ["{:termination false}", "@AssumeCrossModuleTermination", "{:AssumeCrossModuleTermination}"],
+    ],
+    ["no-ignored-proof", ["{:ignore}", "{:verified_under}"]],
+    ["no-verifier-options", ["{:options}", "@Options", "{:nowarn}"]],
+    ["no-custom-fuel", ["{:fuel 0,0}", "@Fuel(0,0)"]],
+    [
+      "no-assume",
+      ['var s := "//"; assume false;', "assume {:axiom} false;", "assume x;", "(assume x; x)"],
+    ],
+    ["no-expect", ["expect false;"]],
+    ["no-include", ['include "outside.dfy"']],
+    ["no-abstract-module", ["abstract module M {}"]],
+    [
+      "no-impossible-requires",
+      ["requires false", "requires (0 == 1)", "requires 12 == 13 ensures x > 0"],
+    ],
+    ["no-trivial-ensures", ["ensures\n (true)"]],
+    ["no-decreases-star", ["decreases /* reason */ *"]],
   ] as const) {
-    it(`rejects ${code}`, () => {
-      expect(auditDafnySpec(file, header + code)).toContainEqual(
-        expect.objectContaining({ rule, line: 3 }),
-      );
-    });
+    for (const code of examples) {
+      it(`rejects ${code} across lines but ignores comments`, () => {
+        const multiline = code.replace(/(\{:|@|\bassume\b|^(?!var\b)\w+)/, "$1\n");
+        for (const text of [code, multiline]) {
+          expect(auditDafnySpec(file, header + text)).toContainEqual(
+            expect.objectContaining({ rule, line: 3 }),
+          );
+          expect(auditDafnySpec(file, `${header}/* ${text} */\n${proof}`)).toEqual([]);
+        }
+      });
+    }
   }
+  it("allows proof splitting, nonliteral preconditions and attribute text in strings", () => {
+    expect(
+      auditDafnySpec(
+        file,
+        header +
+          `@IsolateAssertions
+      lemma {:vcs_split_on_every_assert} Plus(x:int)
+        requires 0 == 1 + x
+        requires false || x < 0
+        requires 12 == 12
+        ensures x+1 > x { var s := "@Axiom"; }`,
+      ),
+    ).toEqual([]);
+  });
   it("verifies the proof with a strict tool requirement", () => {
     const spec = defaultGateSpecs(REPO).find((s) => s.name === "dafny-verify");
     expect(spec?.requiredTool).toBe("dafny");
     expect(spec?.command).toContain(file);
+    expect(spec?.command.join(" ")).not.toMatch(/--allow-(?:warnings|axioms)/);
     expect(spec?.dependsOn).toContain("formal-vacuity");
   });
 });
