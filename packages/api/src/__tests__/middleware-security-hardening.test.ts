@@ -70,12 +70,23 @@ describe("middleware security hardening", () => {
     expect(tenantCorsSource).toContain('env === "development" || env === "test"');
     expect(tenantCorsSource).toContain("return c.newResponse(null, 403)");
     expect(tenantCorsSource).toContain("TENANT_ID_RE.test(tenantId)");
-    expect(tenantCorsSource).toContain("MAX_CORS_CACHE_ENTRIES");
-    // Bogus/unknown tenant headers are negative-cached briefly (SEC-067).
-    expect(tenantCorsSource).toContain("NEGATIVE_CACHE_TTL_MS");
-    expect(tenantCorsSource).toContain("if (!row && clientRows.length === 0) {");
-    expect(tenantCorsSource).toContain("if (origins.includes(origin))");
-    expect(tenantCorsSource).not.toContain('origins.includes("*")');
+    // Unknown hints never allocate entries or select a tenant capability.
+    expect(tenantCorsSource).toContain("for (const tenantId of await internalJobTenantIds())");
+    expect(tenantCorsSource).toContain("runInternalJobForTenant(tenantId, CORS_JOB");
+    expect(tenantCorsSource).toContain("eq(tenantAppClientsTable.enabled, true)");
+    expect(tenantCorsSource).toContain("snapshot.byTenant.get(tenantId)?.has(origin)");
+    expect(tenantCorsSource).toContain("snapshot.all.has(origin)");
+    expect(tenantCorsSource).not.toMatch(/\.(?:has|includes)\(["']\*["']\)/);
+    expect(tenantCorsSource).toContain('origin === "*"');
+    expect(tenantCorsSource).toContain('allowDevelopmentWildcard ? "*" : ""');
+    expect(tenantCorsSource).toContain("const key = getDatabaseIdentity()");
+    expect(tenantCorsSource).toContain("workerSnapshots.size >= MAX_WORKER_AUTHORITIES");
+    expect(tenantCorsSource).toContain("workerSnapshots.delete(oldest)");
+    expect(tenantCorsSource).toContain("entry.expiresAt <= Date.now()");
+    expect(tenantCorsSource).toContain("MAX_LOOKUP_ATTEMPTS = 2");
+    expect(tenantCorsSource).toContain("attempt < MAX_LOOKUP_ATTEMPTS");
+    expect(tenantCorsSource).toContain("cache !== snapshots || cache.get(key) !== entry");
+    expect(tenantCorsSource).toContain("if (cache.get(key) === entry) cache.delete(key)");
     // ACAO depends on both Origin and the tenant header (SEC-067).
     expect(tenantCorsSource).toContain('"Origin, X-Steward-Tenant"');
     // Vary is established before DB lookups/early 403s so denied responses
@@ -83,9 +94,10 @@ describe("middleware security hardening", () => {
     const tenantCorsBody = tenantCorsSource.slice(
       tenantCorsSource.indexOf("export async function tenantCors"),
     );
-    expect(tenantCorsBody.indexOf('c.header("Vary"')).toBeLessThan(
-      tenantCorsBody.indexOf("await getAllAllowedOrigins()"),
-    );
+    const vary = tenantCorsBody.indexOf('c.header("Vary", "Origin, X-Steward-Tenant")');
+    expect(vary).toBeGreaterThanOrEqual(0);
+    expect(tenantCorsBody.indexOf("await allowsOrigin(")).toBeGreaterThan(vary);
+    expect(tenantCorsBody.indexOf("return c.newResponse(null, 403)")).toBeGreaterThan(vary);
     expect(tenantCorsSource).toContain("X-Steward-Request-Timestamp");
     expect(tenantCorsSource).toContain("X-Steward-Request-Expires-At");
     expect(contextSource).toContain("headerTenant && headerTenant !== payload.tenantId");

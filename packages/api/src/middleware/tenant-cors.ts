@@ -1,30 +1,21 @@
 /**
- * tenant-cors.ts — Per-tenant dynamic CORS middleware
- *
- * Replaces the global `cors({ origin: "*" })` setup with a middleware that:
- *  - Reads the tenant from the X-Steward-Tenant header
- *  - Looks up that tenant's allowed_origins from tenant_configs
- *  - Validates the request Origin against the list
- *  - Falls back to wildcard (*) for tenants with no configured origins (dev mode)
- *  - Fails closed when tenant origin configuration cannot be loaded
- *  - Caches origin lists in memory with a 60 s TTL to avoid per-request DB hits
- *  - Reads each allowlist inside a transaction-local internal-job tenant
- *    capability, because CORS runs before authentication and FORCE RLS hides
- *    every tenant row from the shared app connection without tenant context
- *
- * Usage in index.ts:
- *   import { tenantCors } from "./middleware/tenant-cors";
- *   app.use("*", tenantCors);
+ * Pre-auth CORS reads tenant config and enabled client origins under separate
+ * RLS transactions for platform-enumerated tenants. A tenant hint restricts
+ * exact matches to that tenant. Headerless preflights use the union.
+ * Only explicit development and test environments bypass storage with `*`.
+ * Lookup failures deny preflight and omit CORS headers on other responses.
  */
 
+import { createHash } from "node:crypto";
 import {
   getDatabaseIdentity,
   getDb,
+  hasPGLiteOverride,
   tenantAppClients as tenantAppClientsTable,
   tenantConfigs as tenantConfigsTable,
 } from "@stwd/db";
 import { redactedThrownDiagnostics } from "@stwd/shared";
-import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
+import { runtimeEnvironmentIdentity, runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import { and, eq } from "drizzle-orm";
 import type { Context, Next } from "hono";
 import { internalJobTenantIds, runInternalJobForTenant } from "../services/tenant-job";
@@ -67,24 +58,59 @@ async function readTenantOriginsUnderRls(tenantId: string): Promise<Set<string> 
 // union, but a tenant hint must only match that tenant's own allowlist. Never
 // use a request header as authority to mint an internal job capability.
 interface OriginSnapshot {
-  all: Set<string>;
-  byTenant: Map<string, Set<string>>;
+  readonly all: ReadonlySet<string>;
+  readonly byTenant: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
-// Only share a rebuild within the same root database. A request-owned Worker
-// handle must not lend its connection or results to another database.
-let snapshots = new WeakMap<object, { expiresAt: number; pending: Promise<OriginSnapshot> }>();
+const MAX_LOOKUP_ATTEMPTS = 2;
+const MAX_WORKER_AUTHORITIES = 8;
+interface SnapshotEntry {
+  expiresAt: number;
+  pending: Promise<OriginSnapshot>;
+}
+interface PublishedSnapshot {
+  expiresAt: number;
+  snapshot: OriginSnapshot;
+}
+
+// A pending promise belongs to one root handle. Only completed data can
+// cross Worker requests, never a connection or a request-bound promise.
+let snapshots = new WeakMap<object, SnapshotEntry>();
+const workerSnapshots = new Map<string, PublishedSnapshot>();
+
+function workerAuthority(): string | undefined {
+  if (
+    runtimeEnvironmentValue("STEWARD_RUNTIME") !== "workers" ||
+    !runtimeEnvironmentIdentity() ||
+    runtimeEnvironmentValue("DATABASE_DRIVER") !== "neon-websocket" ||
+    runtimeEnvironmentValue("STEWARD_DB_MODE") === "pglite" ||
+    runtimeEnvironmentValue("STEWARD_PGLITE_MEMORY") === "true" ||
+    hasPGLiteOverride()
+  )
+    return;
+  const bindings = [
+    "DATABASE_URL",
+    "STEWARD_APP_DATABASE_ROLE",
+    "STEWARD_PLATFORM_DATABASE_URL",
+    "STEWARD_PLATFORM_DATABASE_ROLE",
+  ].map(runtimeEnvironmentValue);
+  if (!bindings.every(Boolean)) return;
+  return createHash("sha256").update(JSON.stringify(bindings)).digest("hex");
+}
 
 export function invalidateTenantCorsCache(_tenantId: string): void {
-  // Drop both views together, including any pending rebuild. An older load
-  // cannot publish into the replacement map after a configuration change.
   snapshots = new WeakMap();
+  workerSnapshots.clear();
 }
 
-async function loadOrigins(): Promise<OriginSnapshot> {
+// Personal tenant owners can configure origins too. Do not truncate inventory
+// or publish partial results on error. Use one transaction at a time and stop
+// scheduling work as soon as this build is superseded.
+async function loadOrigins(current: () => boolean): Promise<OriginSnapshot> {
   const all = new Set<string>();
   const byTenant = new Map<string, Set<string>>();
   for (const tenantId of await internalJobTenantIds()) {
+    if (!current()) break;
     if (!TENANT_ID_RE.test(tenantId) || tenantId === "system" || tenantId === "platform") continue;
     const origins = await readTenantOriginsUnderRls(tenantId);
     if (!origins?.size) continue;
@@ -95,24 +121,46 @@ async function loadOrigins(): Promise<OriginSnapshot> {
 }
 
 async function allowsOrigin(origin: string, tenantId?: string): Promise<boolean> {
-  if (tenantId && !TENANT_ID_RE.test(tenantId)) return false;
+  if (origin === "*" || (tenantId && !TENANT_ID_RE.test(tenantId))) return false;
   const key = getDatabaseIdentity();
-  const cache = snapshots;
-  let entry = cache.get(key);
-  if (!entry || entry.expiresAt <= Date.now()) {
-    entry = { expiresAt: Date.now() + CACHE_TTL_MS, pending: loadOrigins() };
-    cache.set(key, entry);
+  const authority = workerAuthority();
+  for (let attempt = 0; attempt < MAX_LOOKUP_ATTEMPTS; attempt++) {
+    const cache = snapshots;
+    const shared = authority ? workerSnapshots.get(authority) : undefined;
+    if (shared && shared.expiresAt > Date.now()) return matches(shared.snapshot, origin, tenantId);
+    let entry = cache.get(key);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      entry = {
+        expiresAt: Date.now() + CACHE_TTL_MS,
+        pending: loadOrigins(() => cache === snapshots && cache.get(key) === entry),
+      };
+      cache.set(key, entry);
+    }
+    try {
+      const snapshot = await entry.pending;
+      if (cache !== snapshots || cache.get(key) !== entry) continue;
+      if (authority) {
+        // Another handle may have finished while this request was reading.
+        if (workerSnapshots.get(authority) !== shared) continue;
+        if (!shared && workerSnapshots.size >= MAX_WORKER_AUTHORITIES) {
+          const oldest = workerSnapshots.keys().next().value;
+          if (oldest !== undefined) workerSnapshots.delete(oldest);
+        }
+        workerSnapshots.set(authority, { expiresAt: entry.expiresAt, snapshot });
+      }
+      return matches(snapshot, origin, tenantId);
+    } catch (error) {
+      if (cache.get(key) === entry) cache.delete(key);
+      throw error;
+    }
   }
-  try {
-    const snapshot = await entry.pending;
-    if (cache !== snapshots || cache.get(key) !== entry) return false;
-    return tenantId
-      ? snapshot.byTenant.get(tenantId)?.has(origin) === true
-      : snapshot.all.has(origin);
-  } catch (error) {
-    if (cache.get(key) === entry) cache.delete(key);
-    throw error;
-  }
+  return false;
+}
+
+function matches(snapshot: OriginSnapshot, origin: string, tenantId?: string): boolean {
+  return tenantId
+    ? snapshot.byTenant.get(tenantId)?.has(origin) === true
+    : snapshot.all.has(origin);
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
