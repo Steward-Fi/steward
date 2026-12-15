@@ -50562,6 +50562,128 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/safe/proposals/{proposalId}/readiness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                proposalId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Re-check a Safe proposal using its stored signatures
+         * @description Requires an owner or admin session with recent MFA. Returns the proposal with readiness. Pending proposals must pass signer independence, quorum and live governance checks. A failed preflight returns 200 with ready=false and a reason; retry after recovery. Already-ready proposals return ready=true without another preflight or audit. Execution payloads still require fresh checks. Missing or foreign proposals return 404; terminal proposals or concurrent signature changes return 409.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    proposalId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description JSON response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: true;
+                            data: {
+                                readiness: {
+                                    ready: boolean;
+                                    reason?: string;
+                                    violations?: {
+                                        [key: string]: unknown;
+                                    }[];
+                                };
+                            } & {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+                /** @description JSON response */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+                /** @description JSON response */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @constant */
+                            ok: false;
+                            error: string;
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/safe/proposals/{proposalId}/execution-payload": {
         parameters: {
             query?: never;

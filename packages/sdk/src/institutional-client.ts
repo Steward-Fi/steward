@@ -28,6 +28,7 @@ import type {
   ListSafeProposalsOptions,
   ProtectedAgentRecord,
   ProtectedApprovalResult,
+  RecheckSafeReadinessResult,
   RegisterSafeAccountInput,
   RejectProtectedApprovalInput,
   RejectProtectedApprovalResult,
@@ -76,6 +77,7 @@ export interface SafeMultisigClient {
     proposalId: string,
     input: SubmitSafeSignatureInput,
   ): Promise<SubmitSafeSignatureResult>;
+  recheckReadiness(proposalId: string): Promise<RecheckSafeReadinessResult>;
   executeProposal(
     proposalId: string,
     input?: ExecuteSafeProposalInput,
@@ -183,6 +185,14 @@ export function createSafeMultisigClient(request: InstitutionalRequestFn): SafeM
         {
           method: "POST",
           body: stringifyBigIntSafe(input),
+        },
+      ),
+
+    recheckReadiness: (proposalId) =>
+      request<RecheckSafeReadinessResult>(
+        `/safe/proposals/${encodeURIComponent(proposalId)}/readiness`,
+        {
+          method: "POST",
         },
       ),
 

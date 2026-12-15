@@ -169,6 +169,14 @@ export interface SubmitSafeSignatureResult extends SafeProposalRecord {
   readiness: SafeProposalReadiness;
 }
 
+export interface RecheckSafeReadinessResult extends SafeProposalRecord {
+  readiness: {
+    ready: boolean;
+    reason?: string;
+    violations?: { code: string; message: string; subjects?: string[] }[];
+  };
+}
+
 export interface ExecuteSafeProposalInput {
   /** Optional caller-supplied idempotency key for execution payload generation. */
   idempotencyKey?: string;
