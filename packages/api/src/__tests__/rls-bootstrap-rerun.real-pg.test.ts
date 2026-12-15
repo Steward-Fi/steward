@@ -2,14 +2,15 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { createPostgresClient } from "@stwd/db";
 import { isolatedRlsDatabase } from "./isolated-rls-database";
 
-// Re-running rls-bootstrap.sql on an already-bootstrapped database must not
-// take AccessExclusiveLock on relations the migration role already owns.
-// `ALTER ... OWNER TO` takes that lock even when the owner is unchanged, so a
-// no-op ownership pass blocks live readers for up to the script's 10s
-// lock_timeout and can deadlock with autovacuum's pg_class update on
-// drizzle.__drizzle_migrations (CI flake F2). Drifted objects must still be
-// re-owned. The proof replays the full deployment chain on a disposable
-// database, never the shared CI schema.
+// rls-bootstrap.sql must not deadlock with autovacuum (CI flake F2). Its ACL
+// statements rewrite pg_class tuples, and an autovacuum worker that holds
+// ShareUpdateExclusiveLock on a table waits on that tuple for its stats
+// update. If bootstrap then requests AccessExclusiveLock on the same table
+// (ALTER ... OWNER TO), the two wait on each other. The script therefore
+// skips already-owned objects, so a re-run takes no AccessExclusiveLock on
+// them, and locks drifted tables before its first catalog write. Drifted
+// objects must still be re-owned. The proof replays the full deployment chain
+// on a disposable database, never the shared CI schema.
 setDefaultTimeout(240_000);
 
 const source = process.env.DATABASE_URL;
@@ -21,6 +22,13 @@ const isolated = isolatedRlsDatabase(source, "bootstrap_rerun");
 const { isolatedUrl, roles, options } = isolated;
 const inspector = createPostgresClient(isolatedUrl.href, options);
 const reader = createPostgresClient(isolatedUrl.href, { ...options, statementTimeoutMs: 60_000 });
+// Stands in for an autovacuum worker on the ledger table. Its own lock_timeout
+// bounds a wait on bootstrap's transaction below the script's 10s timeout.
+const holder = createPostgresClient(isolatedUrl.href, {
+  ...options,
+  lockTimeoutMs: 5000,
+  statementTimeoutMs: 60_000,
+});
 
 interface OwnershipSummary {
   tables: number;
@@ -85,11 +93,9 @@ async function rerunBootstrapBehindReader(): Promise<string[]> {
     const relations = held.map((row) => row.relation);
     expect(relations.length).toBeGreaterThan(0);
     await tx.unsafe(`LOCK TABLE ${relations.join(", ")} IN ACCESS SHARE MODE`);
-    const started = Date.now();
+    // Any AccessExclusiveLock request on a held table would queue behind this
+    // reader until the script's lock_timeout fails the whole bootstrap.
     await isolated.operator("rls-bootstrap", isolatedUrl.href);
-    // The script's own lock_timeout is 10s; a re-run that never queued on the
-    // reader finishes well inside it.
-    expect(Date.now() - started).toBeLessThan(10_000);
     // The reader still holds every lock it took, so nothing displaced it.
     const [lockRow] = await tx<{ locked: number }[]>`
       SELECT count(*)::int AS locked FROM pg_locks
@@ -109,7 +115,7 @@ describe("rls-bootstrap re-run ownership pass", () => {
 
   afterAll(async () => {
     await isolated.dispose(async () => {
-      await Promise.allSettled([inspector.end(), reader.end()]);
+      await Promise.allSettled([inspector.end(), reader.end(), holder.end()]);
     });
   });
 
@@ -120,7 +126,7 @@ describe("rls-bootstrap re-run ownership pass", () => {
     expectFullyOwned(await ownership());
   });
 
-  test("a re-run on an already-bootstrapped database takes no lock on already-owned tables", async () => {
+  test("a re-run takes no AccessExclusiveLock on already-owned tables", async () => {
     const before = await ownership();
     const relations = await rerunBootstrapBehindReader();
     expect(relations).toContain("drizzle.__drizzle_migrations");
@@ -160,9 +166,14 @@ describe("rls-bootstrap re-run ownership pass", () => {
     // operator DDL leaves behind.
     await inspector.unsafe(`ALTER TABLE ${tbl} OWNER TO CURRENT_USER`);
     await inspector.unsafe(`ALTER TYPE ${typ} OWNER TO CURRENT_USER`);
+    // A standalone sequence is not re-owned through any table, so only the
+    // ALTER SEQUENCE branch can repair it.
+    const standalone = "public.bootstrap_rerun_standalone_seq";
+    await inspector.unsafe(`CREATE SEQUENCE ${standalone}`);
+    await inspector.unsafe("ALTER SCHEMA drizzle OWNER TO CURRENT_USER");
     const drifted = await ownership();
     expect(drifted.tables_owned).toBe(drifted.tables - 1);
-    expect(drifted.sequences_owned).toBe(drifted.sequences - 1);
+    expect(drifted.sequences_owned).toBe(drifted.sequences - 2);
     expect(drifted.types_owned).toBe(drifted.types - 1);
 
     // The reader holds only the still-owned tables, so the re-run takes its
@@ -171,13 +182,67 @@ describe("rls-bootstrap re-run ownership pass", () => {
     expect(relations).not.toContain(tbl);
     expect(relations.length).toBe(drifted.tables - 1);
 
-    const [resolved] = await inspector<{ tbl: string; seq: string; typ: string }[]>`
+    const [resolved] = await inspector<
+      { tbl: string; seq: string; standalone: string; typ: string; schema: string }[]
+    >`
       SELECT
         (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = ${tbl}::regclass) AS tbl,
         (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = ${seq}::regclass) AS seq,
-        (SELECT pg_get_userbyid(typowner) FROM pg_type WHERE oid = ${typ}::regtype) AS typ
+        (SELECT pg_get_userbyid(relowner) FROM pg_class
+          WHERE oid = ${standalone}::regclass) AS standalone,
+        (SELECT pg_get_userbyid(typowner) FROM pg_type WHERE oid = ${typ}::regtype) AS typ,
+        (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'drizzle') AS schema
     `;
-    expect(resolved).toEqual({ tbl: roles.migration, seq: roles.migration, typ: roles.migration });
+    expect(resolved).toEqual({
+      tbl: roles.migration,
+      seq: roles.migration,
+      standalone: roles.migration,
+      typ: roles.migration,
+      schema: roles.migration,
+    });
+    expectFullyOwned(await ownership());
+  });
+
+  test("a drifted ledger table is locked before any catalog write, so autovacuum cannot deadlock it", async () => {
+    const ledger = "drizzle.__drizzle_migrations";
+    await inspector.unsafe(`ALTER TABLE ${ledger} OWNER TO CURRENT_USER`);
+    let bootstrap: Promise<unknown> | undefined;
+    await holder.begin(async (tx) => {
+      const [self] = await tx<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+      // Autovacuum's VACUUM ANALYZE holds this mode for the whole run.
+      await tx.unsafe(`LOCK TABLE ${ledger} IN SHARE UPDATE EXCLUSIVE MODE`);
+      // Settle into a value so a failure surfaces at the assertion below,
+      // not as an unhandled rejection while the holder is still open.
+      bootstrap = isolated.operator("rls-bootstrap", isolatedUrl.href).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      // Bootstrap must now be queued for AccessExclusiveLock behind the holder.
+      let waiting = 0;
+      for (let attempt = 0; attempt < 200 && waiting === 0; attempt += 1) {
+        const [row] = await inspector<{ waiting: number }[]>`
+          SELECT count(*)::int AS waiting FROM pg_locks
+          WHERE locktype = 'relation' AND relation = ${ledger}::regclass
+            AND mode = 'AccessExclusiveLock' AND NOT granted AND pid <> ${self?.pid ?? 0}
+        `;
+        waiting = row?.waiting ?? 0;
+        if (waiting === 0) await Bun.sleep(25);
+      }
+      expect(waiting).toBe(1);
+      // Autovacuum's final stats update rewrites the ledger's pg_class row. If
+      // bootstrap had already rewritten that row (the ledger GRANT) before
+      // queueing for the relation, this would wait on bootstrap's transaction
+      // and close a deadlock cycle.
+      const [locked] = await tx<{ oid: number }[]>`
+        SELECT oid::int AS oid FROM pg_class WHERE oid = ${ledger}::regclass FOR UPDATE
+      `;
+      expect(locked?.oid).toBeGreaterThan(0);
+    });
+    expect(await bootstrap).toBeNull();
+    const [owner] = await inspector<{ owner: string }[]>`
+      SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE oid = ${ledger}::regclass
+    `;
+    expect(owner?.owner).toBe(roles.migration);
     expectFullyOwned(await ownership());
   });
 });
