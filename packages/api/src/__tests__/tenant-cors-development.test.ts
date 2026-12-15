@@ -1,17 +1,31 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
-import { withRuntimeEnvironment } from "@stwd/shared/runtime-env";
+import { runtimeEnvironmentIdentity, withRuntimeEnvironment } from "@stwd/shared/runtime-env";
 import { Hono } from "hono";
 
 let databaseReads = 0;
 const originalNodeEnv = process.env.NODE_ENV;
 
 mock.module("@stwd/db", () => ({
+  getDatabaseIdentity: () => runtimeEnvironmentIdentity(),
   getDb: () => {
     databaseReads += 1;
     throw new Error("database deliberately unavailable");
   },
   tenantAppClients: {},
   tenantConfigs: {},
+}));
+
+// Origin storage is read through RLS-scoped internal tenant jobs; count those
+// reads too so the wildcard path is proven not to touch either seam.
+mock.module("../services/tenant-job", () => ({
+  internalJobTenantIds: async () => {
+    databaseReads += 1;
+    throw new Error("database deliberately unavailable");
+  },
+  runInternalJobForTenant: async () => {
+    databaseReads += 1;
+    throw new Error("database deliberately unavailable");
+  },
 }));
 
 describe("tenant CORS development wildcard", () => {
@@ -64,6 +78,24 @@ describe("tenant CORS development wildcard", () => {
     expect(response.status).toBe(403);
     expect(response.headers.get("access-control-allow-origin")).toBeNull();
     expect(databaseReads).toBe(1);
+  });
+
+  test("denies hinted requests and retries failed rebuilds on the same database", async () => {
+    databaseReads = 0;
+    const app = new Hono();
+    app.use("*", tenantCors);
+    app.get("/resource", (c) => c.text("ok"));
+    await withRuntimeEnvironment({ NODE_ENV: "production" }, async () => {
+      for (const method of ["OPTIONS", "GET"]) {
+        const response = await app.request("/resource", {
+          method,
+          headers: { Origin: "https://console.example.com", "X-Steward-Tenant": "acme" },
+        });
+        expect(response.status).toBe(method === "OPTIONS" ? 403 : 200);
+        expect(response.headers.get("access-control-allow-origin")).toBeNull();
+      }
+    });
+    expect(databaseReads).toBe(2);
   });
 
   test("isolates overlapping development, production, and missing bindings", async () => {

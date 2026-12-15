@@ -8,6 +8,9 @@
  *  - Falls back to wildcard (*) for tenants with no configured origins (dev mode)
  *  - Fails closed when tenant origin configuration cannot be loaded
  *  - Caches origin lists in memory with a 60 s TTL to avoid per-request DB hits
+ *  - Reads each allowlist inside a transaction-local internal-job tenant
+ *    capability, because CORS runs before authentication and FORCE RLS hides
+ *    every tenant row from the shared app connection without tenant context
  *
  * Usage in index.ts:
  *   import { tenantCors } from "./middleware/tenant-cors";
@@ -15,6 +18,7 @@
  */
 
 import {
+  getDatabaseIdentity,
   getDb,
   tenantAppClients as tenantAppClientsTable,
   tenantConfigs as tenantConfigsTable,
@@ -23,113 +27,92 @@ import { redactedThrownDiagnostics } from "@stwd/shared";
 import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import { and, eq } from "drizzle-orm";
 import type { Context, Next } from "hono";
+import { internalJobTenantIds, runInternalJobForTenant } from "../services/tenant-job";
 
 // ─── Cache ────────────────────────────────────────────────────────────────────
 
-interface CacheEntry {
-  origins: string[];
-  expiresAt: number;
+const CACHE_TTL_MS = 60_000;
+const TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const CORS_JOB = "tenant-cors";
+
+/**
+ * Read one tenant's configured origins under its own transaction-local RLS
+ * capability. The tenant GUC is SET LOCAL inside that transaction only, so it
+ * can never outlive the lookup or leak to another request on the same pooled
+ * connection. Returns null when the tenant has no CORS configuration rows.
+ */
+async function readTenantOriginsUnderRls(tenantId: string): Promise<Set<string> | null> {
+  return runInternalJobForTenant(tenantId, CORS_JOB, async () => {
+    const db = getDb();
+    const [row] = await db
+      .select({ allowedOrigins: tenantConfigsTable.allowedOrigins })
+      .from(tenantConfigsTable)
+      .where(eq(tenantConfigsTable.tenantId, tenantId));
+    const clientRows = await db
+      .select({ allowedOrigins: tenantAppClientsTable.allowedOrigins })
+      .from(tenantAppClientsTable)
+      .where(
+        and(eq(tenantAppClientsTable.tenantId, tenantId), eq(tenantAppClientsTable.enabled, true)),
+      );
+    if (!row && clientRows.length === 0) return null;
+    const origins = new Set<string>(row?.allowedOrigins ?? []);
+    for (const client of clientRows) {
+      for (const origin of client.allowedOrigins ?? []) origins.add(origin);
+    }
+    return origins;
+  });
 }
 
-const CACHE_TTL_MS = 60_000; // 60 seconds
-// Unknown/bogus tenant ids are negative-cached briefly so repeated requests
-// carrying a random X-Steward-Tenant header don't each cost two DB queries.
-const NEGATIVE_CACHE_TTL_MS = 10_000; // 10 seconds
-const MAX_CORS_CACHE_ENTRIES = 1_000;
-const TENANT_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
-const originsCache = new Map<string, CacheEntry>();
-
-function cacheTenantOrigins(tenantId: string, origins: string[], ttlMs: number, now: number): void {
-  if (originsCache.size >= MAX_CORS_CACHE_ENTRIES) {
-    const oldest = originsCache.keys().next().value;
-    if (oldest) originsCache.delete(oldest);
-  }
-  originsCache.set(tenantId, { origins, expiresAt: now + ttlMs });
+// Browsers omit custom headers on preflight. Headerless requests need the
+// union, but a tenant hint must only match that tenant's own allowlist. Never
+// use a request header as authority to mint an internal job capability.
+interface OriginSnapshot {
+  all: Set<string>;
+  byTenant: Map<string, Set<string>>;
 }
 
-async function getTenantOrigins(tenantId: string): Promise<string[]> {
-  if (!TENANT_ID_RE.test(tenantId)) return [];
+// Only share a rebuild within the same root database. A request-owned Worker
+// handle must not lend its connection or results to another database.
+let snapshots = new WeakMap<object, { expiresAt: number; pending: Promise<OriginSnapshot> }>();
 
-  const now = Date.now();
-  const cached = originsCache.get(tenantId);
-  if (cached && cached.expiresAt > now) return cached.origins;
-
-  const db = getDb();
-  const [row] = await db
-    .select({ allowedOrigins: tenantConfigsTable.allowedOrigins })
-    .from(tenantConfigsTable)
-    .where(eq(tenantConfigsTable.tenantId, tenantId));
-
-  const clientRows = await db
-    .select({ allowedOrigins: tenantAppClientsTable.allowedOrigins })
-    .from(tenantAppClientsTable)
-    .where(
-      and(eq(tenantAppClientsTable.tenantId, tenantId), eq(tenantAppClientsTable.enabled, true)),
-    );
-
-  if (!row && clientRows.length === 0) {
-    cacheTenantOrigins(tenantId, [], NEGATIVE_CACHE_TTL_MS, now);
-    return [];
-  }
-
-  const origins = new Set<string>(row?.allowedOrigins ?? []);
-  for (const client of clientRows) {
-    for (const origin of client.allowedOrigins ?? []) origins.add(origin);
-  }
-  const originList = [...origins];
-  cacheTenantOrigins(tenantId, originList, CACHE_TTL_MS, now);
-  return originList;
+export function invalidateTenantCorsCache(_tenantId: string): void {
+  // Drop both views together, including any pending rebuild. An older load
+  // cannot publish into the replacement map after a configuration change.
+  snapshots = new WeakMap();
 }
 
-/** Evict a tenant's origin list from cache (call after updating tenant config). */
-export function invalidateTenantCorsCache(tenantId: string): void {
-  originsCache.delete(tenantId);
-  globalOriginsCache = null;
+async function loadOrigins(): Promise<OriginSnapshot> {
+  const all = new Set<string>();
+  const byTenant = new Map<string, Set<string>>();
+  for (const tenantId of await internalJobTenantIds()) {
+    if (!TENANT_ID_RE.test(tenantId) || tenantId === "system" || tenantId === "platform") continue;
+    const origins = await readTenantOriginsUnderRls(tenantId);
+    if (!origins?.size) continue;
+    byTenant.set(tenantId, origins);
+    for (const origin of origins) all.add(origin);
+  }
+  return { all, byTenant };
 }
 
-// ─── Global origin set (header-less requests) ────────────────────────────────
-//
-// Browsers NEVER send custom headers (X-Steward-Tenant) on CORS preflight
-// OPTIONS requests, and several SDK flows (e.g. passkey login/options) carry
-// the tenant in the BODY, not the header. Keying CORS exclusively off the
-// header therefore breaks every real browser in production (no ACAO headers →
-// "failed to fetch"). For requests without a tenant header we fall back to
-// checking the Origin against the union of ALL tenants' allowed origins —
-// the Origin is the actual security principal for CORS, the tenant header is
-// only a routing hint.
-
-interface GlobalOriginsCacheEntry {
-  origins: Set<string>;
-  expiresAt: number;
-}
-
-let globalOriginsCache: GlobalOriginsCacheEntry | null = null;
-
-async function getAllAllowedOrigins(): Promise<Set<string>> {
-  const now = Date.now();
-  if (globalOriginsCache && globalOriginsCache.expiresAt > now) {
-    return globalOriginsCache.origins;
+async function allowsOrigin(origin: string, tenantId?: string): Promise<boolean> {
+  if (tenantId && !TENANT_ID_RE.test(tenantId)) return false;
+  const key = getDatabaseIdentity();
+  const cache = snapshots;
+  let entry = cache.get(key);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    entry = { expiresAt: Date.now() + CACHE_TTL_MS, pending: loadOrigins() };
+    cache.set(key, entry);
   }
-
-  const db = getDb();
-  const tenantRows = await db
-    .select({ allowedOrigins: tenantConfigsTable.allowedOrigins })
-    .from(tenantConfigsTable);
-  const clientRows = await db
-    .select({ allowedOrigins: tenantAppClientsTable.allowedOrigins })
-    .from(tenantAppClientsTable)
-    .where(eq(tenantAppClientsTable.enabled, true));
-
-  const origins = new Set<string>();
-  for (const row of tenantRows) {
-    for (const origin of row.allowedOrigins ?? []) origins.add(origin);
+  try {
+    const snapshot = await entry.pending;
+    if (cache !== snapshots || cache.get(key) !== entry) return false;
+    return tenantId
+      ? snapshot.byTenant.get(tenantId)?.has(origin) === true
+      : snapshot.all.has(origin);
+  } catch (error) {
+    if (cache.get(key) === entry) cache.delete(key);
+    throw error;
   }
-  for (const row of clientRows) {
-    for (const origin of row.allowedOrigins ?? []) origins.add(origin);
-  }
-
-  globalOriginsCache = { origins, expiresAt: now + CACHE_TTL_MS };
-  return origins;
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -165,63 +148,17 @@ export async function tenantCors(c: Context, next: Next): Promise<Response | und
 
   let allowOrigin = allowDevelopmentWildcard ? "*" : "";
 
-  if (!allowDevelopmentWildcard && !tenantId && origin) {
-    // No tenant header (true for ALL browser preflights and any SDK call that
-    // carries the tenant in the body). Allow the request iff the Origin is in
-    // any tenant's allowlist.
+  if (!allowDevelopmentWildcard && origin) {
     try {
-      const allOrigins = await getAllAllowedOrigins();
-      if (allOrigins.has(origin)) {
-        allowOrigin = origin;
-      } else {
-        if (c.req.method === "OPTIONS") {
-          return c.newResponse(null, 403);
-        }
-        await next();
-        return;
-      }
+      if (await allowsOrigin(origin, tenantId)) allowOrigin = origin;
     } catch (err) {
       console.warn(
-        "[tenant-cors] Failed to load global origins, denying CORS",
+        "[tenant-cors] Failed to load origins, denying CORS",
         redactedThrownDiagnostics(err),
       );
-      if (c.req.method === "OPTIONS") {
-        return c.newResponse(null, 403);
-      }
-      await next();
-      return;
     }
-  } else if (!allowDevelopmentWildcard && tenantId && origin) {
-    try {
-      const origins = await getTenantOrigins(tenantId);
-      if (origins.length > 0) {
-        if (origins.includes(origin)) {
-          // Exact match — echo back the request origin
-          allowOrigin = origin;
-        } else {
-          // Origin not in the allowlist — block preflight, let main requests through
-          // without CORS headers so the browser enforces the deny.
-          if (c.req.method === "OPTIONS") {
-            return c.newResponse(null, 403);
-          }
-          await next();
-          return;
-        }
-      } else {
-        if (c.req.method === "OPTIONS") {
-          return c.newResponse(null, 403);
-        }
-        await next();
-        return;
-      }
-    } catch (err) {
-      console.warn(
-        "[tenant-cors] Failed to load origins for tenant, denying CORS",
-        redactedThrownDiagnostics(err),
-      );
-      if (c.req.method === "OPTIONS") {
-        return c.newResponse(null, 403);
-      }
+    if (!allowOrigin) {
+      if (c.req.method === "OPTIONS") return c.newResponse(null, 403);
       await next();
       return;
     }

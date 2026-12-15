@@ -753,6 +753,14 @@ jobs:
           grep -Eq '^[[:space:]]*2 pass$' "$RUNNER_TEMP/tenant-rls-operator.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/tenant-rls-operator.log"
 
+      - name: Pre-auth discovery and tenant CORS (restricted Postgres roles)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/api/src/__tests__/discovery-cors.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/discovery-cors.log"
+          grep -Eq '^[[:space:]]*4 pass$' "$RUNNER_TEMP/discovery-cors.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/discovery-cors.log"
+
       - name: Protected agent personal tenant deletion guard (restricted Postgres roles)
         env: *race_postgres_env
         run: |
