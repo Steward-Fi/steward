@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import {
   __resetAuditHmacKeyCacheForTests,
+  auditEvents,
   getDb,
   safeAccounts,
   safeProposals,
@@ -88,7 +89,7 @@ function makeMockReadClient(): SafeReadClient {
 function makeApp(opts: {
   tenantId: string;
   userId?: string;
-  authMode: "owner-mfa" | "owner-no-mfa" | "api-key";
+  authMode: "owner-mfa" | "owner-no-mfa" | "api-key" | "member" | "stale";
 }) {
   const app = new Hono<{ Variables: AppVariables }>();
   app.use("*", async (c, next) => {
@@ -97,9 +98,11 @@ function makeApp(opts: {
       c.set("authType", "api-key");
     } else {
       c.set("authType", "session-jwt");
-      c.set("tenantRole", "owner");
+      c.set("tenantRole", opts.authMode === "member" ? "member" : "owner");
       c.set("userId", opts.userId ?? USER_A);
-      if (opts.authMode === "owner-mfa") {
+      if (opts.authMode === "stale") {
+        c.set("sessionMfaVerifiedAt", Date.now() - 600_000);
+      } else if (opts.authMode !== "owner-no-mfa") {
         c.set("sessionMfaVerifiedAt", Date.now());
       }
     }
@@ -477,5 +480,151 @@ describe("Safe multisig orchestrator API routes (/safe/*)", () => {
     const p2Get = await appA.request(`/safe/proposals/${p2.data.id}`);
     const p2After = (await p2Get.json()) as { data: { status: string } };
     expect(p2After.data.status).toBe("rejected");
+  });
+});
+
+describe("Safe proposal readiness re-check", () => {
+  async function setup() {
+    const app = makeApp({ tenantId: TENANT_A, authMode: "owner-mfa" });
+    const { body } = await registerHybridSafe(app);
+    const created = await app.request(`/safe/accounts/${body.data.id}/proposals`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to: TARGET_ADDRESS, value: "1000", data: "0x", nonce: "7" }),
+    });
+    expect(created.status).toBe(201);
+    const { data } = (await created.json()) as { data: { id: string; safeTxHash: Hex } };
+    const path = `/safe/proposals/${data.id}`;
+    const post = (suffix: string) => app.request(`${path}/${suffix}`, { method: "POST" });
+    async function sign(owner: typeof stewardOwner) {
+      const managed = owner === stewardOwner;
+      const response = await app.request(`${path}/signatures`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          owner: owner.address,
+          kind: "eip712",
+          signature: await owner.sign({ hash: data.safeTxHash }),
+          source: managed ? "steward" : "external",
+          signerKind: managed ? "kms" : "hardware",
+        }),
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    }
+    return { id: data.id, path, post, sign };
+  }
+
+  test("recovers all stored signatures after the last preflight fails, without a second ready audit", async () => {
+    mockState.threshold = 3;
+    const { id, post, sign } = await setup();
+    await sign(stewardOwner);
+    await sign(hardwareOwner);
+    mockState.rpcOffline = true;
+    const pending = {
+      data: { status: "pending", readiness: { ready: false, reason: "rpc_unavailable" } },
+    };
+    expect(await sign(recoveryOwner)).toMatchObject(pending);
+    const offline = await post("readiness");
+    expect(offline.status).toBe(200);
+    expect(await offline.json()).toMatchObject(pending);
+    const [stored] = await getDb().select().from(safeProposals).where(eq(safeProposals.id, id));
+    expect(stored.status).toBe("pending");
+    expect(stored.signatures).toHaveLength(3);
+    mockState.rpcOffline = false;
+    const recovered = await post("readiness");
+    expect(recovered.status).toBe(200);
+    const ready = await recovered.text();
+    expect(JSON.parse(ready)).toMatchObject({
+      data: { id, status: "ready", readiness: { ready: true } },
+    });
+    expect((await post("execution-payload")).status).toBe(200);
+    mockState.rpcOffline = true;
+    const repeated = await post("readiness");
+    expect(repeated.status).toBe(200);
+    expect(await repeated.text()).toBe(ready);
+    expect((await post("execution-payload")).status).toBe(503);
+    const events = await getDb().select().from(auditEvents).where(eq(auditEvents.resourceId, id));
+    expect(events.filter((e) => e.action === "safe_proposal.ready")).toHaveLength(1);
+  });
+
+  for (const change of ["cancel", "append"] as const) {
+    test(`does not promote stale approvals across a concurrent ${change}`, async () => {
+      const { id, post, sign } = await setup();
+      await sign(stewardOwner);
+      mockState.rpcOffline = true;
+      await sign(hardwareOwner);
+      mockState.rpcOffline = false;
+      // Interleave a second request after the snapshot read but before the promotion lock.
+      safeRoutesModule.setSafeReadClientFactoryForTests(() => ({
+        ...makeMockReadClient(),
+        async getChainId() {
+          safeRoutesModule.setSafeReadClientFactoryForTests(() => null);
+          if (change === "cancel") expect((await post("cancel")).status).toBe(200);
+          else await sign(recoveryOwner);
+          return CHAIN_ID;
+        },
+      }));
+      expect((await post("readiness")).status).toBe(409);
+      const [row] = await getDb().select().from(safeProposals).where(eq(safeProposals.id, id));
+      expect(row.status).toBe(change === "cancel" ? "cancelled" : "pending");
+      expect(row.signatures).toHaveLength(change === "cancel" ? 2 : 3);
+    });
+  }
+
+  for (const preflight of ["healthy", "offline"] as const) {
+    test(`a concurrent signature promotes once while the re-check RPC is ${preflight}`, async () => {
+      const { id, post, sign } = await setup();
+      await sign(stewardOwner);
+      mockState.rpcOffline = true;
+      await sign(hardwareOwner);
+      mockState.rpcOffline = false;
+      let appended: unknown;
+      safeRoutesModule.setSafeReadClientFactoryForTests(() => ({
+        ...makeMockReadClient(),
+        async getChainId() {
+          // Let the appender complete its own healthy preflight before this one returns.
+          safeRoutesModule.setSafeReadClientFactoryForTests(() => makeMockReadClient());
+          appended = await sign(recoveryOwner);
+          if (preflight === "offline") throw new Error("rpc unavailable");
+          return CHAIN_ID;
+        },
+      }));
+      const recheck = await post("readiness");
+      expect(recheck.status).toBe(200);
+      const ready = { data: { id, status: "ready", readiness: { ready: true } } };
+      expect(appended).toMatchObject(ready);
+      const result = await recheck.json();
+      if (preflight === "healthy") {
+        expect(result).toMatchObject(ready);
+      } else {
+        expect(result).toMatchObject({
+          data: { id, status: "pending", readiness: { ready: false, reason: "rpc_unavailable" } },
+        });
+      }
+      const [row] = await getDb().select().from(safeProposals).where(eq(safeProposals.id, id));
+      expect(row.status).toBe("ready");
+      expect(row.signatures).toHaveLength(3);
+      const events = await getDb().select().from(auditEvents).where(eq(auditEvents.resourceId, id));
+      expect(events.filter((e) => e.action === "safe_proposal.ready")).toHaveLength(1);
+    });
+  }
+
+  test("requires an authorized tenant session, quorum and an open proposal", async () => {
+    const { path, post, sign } = await setup();
+    for (const authMode of ["member", "api-key", "stale"] as const) {
+      const denied = makeApp({ tenantId: TENANT_A, authMode });
+      expect((await denied.request(`${path}/readiness`, { method: "POST" })).status).toBe(403);
+    }
+    const foreign = makeApp({ tenantId: TENANT_B, userId: USER_B, authMode: "owner-mfa" });
+    expect((await foreign.request(`${path}/readiness`, { method: "POST" })).status).toBe(404);
+    await sign(stewardOwner);
+    const below = await post("readiness");
+    expect(below.status).toBe(200);
+    expect(await below.json()).toMatchObject({
+      data: { status: "pending", readiness: { ready: false } },
+    });
+    expect((await post("cancel")).status).toBe(200);
+    expect((await post("readiness")).status).toBe(409);
   });
 });

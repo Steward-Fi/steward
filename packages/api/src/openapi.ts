@@ -7956,6 +7956,40 @@ export function getOpenApiSpec() {
           },
         },
       },
+      "/safe/proposals/{proposalId}/readiness": {
+        parameters: [parameter("proposalId", "path")],
+        post: {
+          tags: ["Safe"],
+          summary: "Re-check a Safe proposal using its stored signatures",
+          description:
+            "Requires an owner or admin session with recent MFA. Returns the proposal with readiness. Pending proposals must pass signer independence, quorum and live governance checks. A failed re-check preflight returns 200 with ready=false and a reason, even after concurrent signatures. At promotion, changed signatures return 409 if the proposal is still pending, or 200 with ready=true if a concurrent signature made it ready. Already-ready proposals return ready=true without another preflight or audit. Execution payloads still require fresh checks. Missing or foreign proposals return 404; terminal proposals return 409.",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(
+              apiResponse({
+                type: "object",
+                additionalProperties: true,
+                required: ["readiness"],
+                properties: {
+                  readiness: {
+                    type: "object",
+                    required: ["ready"],
+                    properties: {
+                      ready: { type: "boolean" },
+                      reason: stringSchema,
+                      violations: {
+                        type: "array",
+                        items: { type: "object", additionalProperties: true },
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+            ...errorResponses(),
+          },
+        },
+      },
       "/safe/proposals/{proposalId}/execution-payload": {
         parameters: [parameter("proposalId", "path")],
         post: {

@@ -1945,7 +1945,7 @@ the database deduplicates by tenant, account and hash, not by nonce
 ### What the relation checks
 
 - `invAccess`, `invInert`: owner or admin session context, plus recent MFA
-  on writes and payload requests (`safe.ts:131-149,496,659,736,934,1079,1166`);
+  on writes and payload requests (`safe.ts:131-149,496,659,736,934,1107,1122,1209`);
   single-resource reads omit MFA (`safe.ts:642,861`). Tenant-scoped lookups
   return not found (`safe.ts:430-460`). Denials leave the modeled rows alone.
   MFA age is measured from `sessionMfaVerifiedAt` at the handler check,
@@ -1977,21 +1977,27 @@ the database deduplicates by tenant, account and hash, not by nonce
   B can submit A's device ID: the signature persists but readiness fails.
   Explicit IDs take precedence over configured defaults (`safe.ts:958-960`,
   `signer-independence.ts:277-285`); this is not device attestation.
+- `invRecheck`, `invPreflight`: a pending proposal can be promoted without
+  another signature only after passing independence, quorum and live checks.
+  An already-ready response is inert, not a fresh preflight. Terminal rows
+  cannot be reopened (`safe.ts:1033-1119`). The locked re-check refuses
+  promotion if a signature was appended during RPC. This last condition is
+  tested at the API boundary, not by the sequential model.
 - `invPayload`, `invTerminal`: payload generation checks ready status, live
   governance, exact next nonce and quorum, packs signatures and writes an
-  audit event, not a proposal update (`safe.ts:1087-1159`). Cancellation and
-  refresh rejection are terminal here (`safe.ts:702-714,940-942,1174-1182`).
+  audit event, not a proposal update (`safe.ts:1130-1202`). Cancellation and
+  refresh rejection are terminal here (`safe.ts:702-714,940-942,1217-1225`).
 
 ### Important limits and observed behavior
 
 - No execution, broadcast, transaction service or execute-once guard exists
-  in this router (`safe.ts:29-30,1078-1163`). Fetching twice succeeds while
+  in this router (`safe.ts:29-30,1121-1206`). Fetching twice succeeds while
   the nonce stays next. A subsequent consumed nonce blocks the payload.
   The `executed` schema value is not a transition of this model.
 - Readiness is **not monotonic**. A further valid signature resets ready to
   pending before a separate preflight/transaction. Even a failed preflight
   leaves that signature committed, with HTTP 200 and a readiness reason
-  (`safe.ts:1000-1005,1024-1072`). Below quorum the router checks cached
+  (`safe.ts:1000-1005,1024-1104`). Below quorum the router checks cached
   owners, not fresh chain membership. A ready row is not a statement about
   the current chain. Refresh does not revive a rejected proposal.
 - The relation does not cover concurrent requests or the gap between the two
@@ -2013,22 +2019,26 @@ monotonic chain history. Ephemeral keys sign real typed data. Replay checks
 HTTP verdict/readiness, persisted account and proposal identity, transfer,
 nonce, hash, threshold, status and ordered signature bytes after each step,
 plus packed signatures and calldata on payload success
-(`safe-multisig-adapter.ts:340-499,525-555`).
+(`safe-multisig-adapter.ts:331-534,559-590`).
 
-Ten Quint witnesses (`safe_multisig_orchestrator.qnt:159-279`) precede 32
-random schedules. In particular `:190-206` asserts repeat fetch and denial
-on nonce advance, `:208-217` checks invalid and conflicting signatures,
-`:232-254` exercises rotation and threshold change, and `:256-263` exercises
-ready-to-pending demotion. The clean and mutant harness assertions are in
-`src/__tests__/invariants.test.ts:106-120,124-133`.
+Twelve Quint witnesses (`safe_multisig_orchestrator.qnt:173-324`) precede 32
+random schedules. `recheckReachableTest` stores all three signatures, fails
+preflight twice, then recovers and fetches a payload. This is a reachability
+witness, not an eventual RPC availability guarantee. `recheckRejectTest`
+covers missing, foreign, unauthorized, below-quorum, conflicting and rejected
+cases. `payloadReachableTest` checks repeat fetch and denial on nonce advance;
+`demotionReachableTest` checks ready-to-pending demotion. The clean and mutant harness assertions are in
+`src/__tests__/invariants.test.ts:106-120,124-137`.
 
 Separate API assertions (`packages/api/src/__tests__/safe-routes.test.ts`):
-missing MFA and API key denial `:215-226`, conflicting roles `:228-253`,
-foreign account read `:268-270`, delegatecall denial `:298-310`, custody
-and non-owner rejections `:330-358`, pending/duplicate/ready `:360-407`,
-packed payload and stale/offline denial `:409-435`, cancellation `:450-456`
-and threshold refresh rejecting a pending proposal `:458-479` (threshold
-change, not an owner replacement despite the test title).
+missing MFA and API key denial `:218-229`, conflicting roles `:231-256`,
+foreign account read `:271-273`, delegatecall denial `:301-313`, custody
+and non-owner rejections `:333-361`, pending/duplicate/ready `:363-410`,
+packed payload and stale/offline denial `:412-438`, cancellation `:453-459`
+and threshold refresh rejecting a pending proposal `:461-482` (threshold
+change, not an owner replacement despite the test title). Readiness tests
+at `:486-590` check recovery, idempotent audit, payload preflight, concurrent
+append and cancellation, session gates, tenant isolation and below quorum.
 
 ### Mutant inventory
 
@@ -2048,9 +2058,16 @@ Related model properties and observed parity differences:
 - `safe_skip_ready`: present a cancelled proposal with quorum as ready for
   the payload request. The real quorum and nonce checks pass, so the router
   returns executable calldata instead of 409 `notReady` (`invPayload`,
-  `invTerminal`; `safe_multisig_orchestrator.qnt:190-206`). The mutant test
+  `invTerminal`; `safe_multisig_orchestrator.qnt:233-249`). The mutant test
   requires this success-versus-denial divergence, not a changed error reason
-  (`src/__tests__/invariants.test.ts:130-133`).
+  (`src/__tests__/invariants.test.ts:134-137`).
+- `safe_recheck_skip_quorum`: lower the cached and live threshold from three
+  to two for the re-check only. Two approvals promote a three-required row.
+- `safe_recheck_skip_live`: supply healthy governance despite an outage on
+  re-check. The fully signed pending row incorrectly becomes ready.
+- `safe_recheck_ignore_terminal`: present a cancelled quorum as pending for
+  re-check. Its response is ready instead of closed. All three re-check kills
+  require a ready response, not merely a different error.
 - `safe_stale_payload`, `safe_future_payload`: report the proposal nonce
   instead of a consumed or not-yet-next nonce. Payload succeeds instead of
   409 (`invPayload`). The stale probe follows successful fetches.
@@ -2059,6 +2076,6 @@ No double-execution mutant is possible here. Other gaps: no dedicated
 mutants for the second quorum check, signature packing, hash recomputation,
 proposal-specific tenant predicate, role conflicts, refresh invalidation,
 registration version bounds, custody/source matching, signature recovery,
-preflight at proposal creation or before promotion to ready, delegatecall
+preflight at proposal creation or during signature submission, delegatecall
 rejection, terminal cancelled/rejected guards on signing and cancellation,
 the rejected-status payload guard, or audit atomicity.

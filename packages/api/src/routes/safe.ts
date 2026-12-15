@@ -1021,55 +1021,98 @@ safeRoutes.post("/proposals/:proposalId/signatures", async (c) => {
       return { row, quorum };
     });
 
-    let row = updated.row;
-    let readiness: { ready: boolean; reason?: string; violations?: unknown } = { ready: false };
-    if (updated.quorum.passed && updated.quorum.quorum?.satisfied) {
-      // Fresh on-chain preflight before declaring the proposal executable.
-      const live = await readLiveGovernance({
-        chainId: account.chainId,
-        safeAddress: account.safeAddress,
-        expectedOwners: account.owners,
-        expectedThreshold: account.threshold,
-        proposalNonce: tx.nonce,
-      });
-      if (live.ok) {
-        const [readyRow] = await withTenantAuditedTransaction(
-          tenantId,
-          async (txRaw, appendAudit) => {
-            const dbTx = txRaw as typeof db;
-            const locked = await lockProposal(dbTx, tenantId, proposalId);
-            if (locked.status !== "pending") return [locked];
-            const result = await dbTx
-              .update(safeProposals)
-              .set({ status: "ready", updatedAt: new Date() })
-              .where(and(eq(safeProposals.tenantId, tenantId), eq(safeProposals.id, proposalId)))
-              .returning();
-            await appendAudit({
-              ...auditContext(c),
-              action: "safe_proposal.ready",
-              resourceType: "safe_proposal",
-              resourceId: proposalId,
-              metadata: { safeTxHash: proposal.safeTxHash, collected: locked.signatures.length },
-            });
-            return result;
-          },
-        );
-        row = readyRow;
-        readiness = { ready: row.status === "ready" };
-      } else {
-        readiness = { ready: false, reason: live.reason };
-      }
-    } else if (!updated.quorum.passed) {
-      readiness = {
-        ready: false,
-        reason: "signer_independence",
-        violations: updated.quorum.violations,
-      };
-    }
+    return await checkReadiness(c, account, updated.row, {
+      quorum: updated.quorum,
+      nonce: tx.nonce,
+    });
+  } catch (error) {
+    return routeError(c, error);
+  }
+});
 
-    return c.json<
-      ApiResponse<ReturnType<typeof proposalResponse> & { readiness: typeof readiness }>
-    >({ ok: true, data: { ...proposalResponse(row), readiness } });
+// Signature submission already evaluated the committed approvals for its audit.
+async function checkReadiness(
+  c: SafeContext,
+  account: SafeAccountRow,
+  proposal: SafeProposalRow,
+  committed?: { quorum: ReturnType<typeof evaluateQuorum>; nonce: bigint },
+) {
+  const tenantId = c.get("tenantId");
+  const proposalId = proposal.id;
+  const quorum = committed?.quorum ?? evaluateQuorum(account, proposal.signatures ?? []);
+  let row = proposal;
+  let readiness: { ready: boolean; reason?: string; violations?: unknown } = { ready: false };
+  if (proposal.status === "ready") {
+    readiness = { ready: true };
+  } else if (quorum.passed && quorum.quorum?.satisfied) {
+    // Fresh on-chain preflight before declaring the proposal executable.
+    const live = await readLiveGovernance({
+      chainId: account.chainId,
+      safeAddress: account.safeAddress,
+      expectedOwners: account.owners,
+      expectedThreshold: account.threshold,
+      proposalNonce: committed?.nonce ?? proposalTx(proposal).nonce,
+    });
+    if (live.ok) {
+      const [readyRow] = await withTenantAuditedTransaction(
+        tenantId,
+        async (txRaw, appendAudit) => {
+          const dbTx = txRaw as typeof db;
+          const locked = await lockProposal(dbTx, tenantId, proposalId);
+          if (locked.status !== "pending") {
+            if (!committed && locked.status !== "ready") {
+              throw new SafeRouteError(`proposal is ${locked.status}`, 409);
+            }
+            return [locked];
+          }
+          // A concurrent append can invalidate independence during the RPC.
+          // Never promote a different signature set on a re-check.
+          if (!committed && locked.signatures.length !== proposal.signatures.length) {
+            throw new SafeRouteError("proposal signatures changed; retry readiness", 409);
+          }
+          const result = await dbTx
+            .update(safeProposals)
+            .set({ status: "ready", updatedAt: new Date() })
+            .where(and(eq(safeProposals.tenantId, tenantId), eq(safeProposals.id, proposalId)))
+            .returning();
+          await appendAudit({
+            ...auditContext(c),
+            action: "safe_proposal.ready",
+            resourceType: "safe_proposal",
+            resourceId: proposalId,
+            metadata: { safeTxHash: proposal.safeTxHash, collected: locked.signatures.length },
+          });
+          return result;
+        },
+      );
+      row = readyRow;
+      readiness = { ready: row.status === "ready" };
+    } else {
+      readiness = { ready: false, reason: live.reason };
+    }
+  } else if (!quorum.passed) {
+    readiness = {
+      ready: false,
+      reason: "signer_independence",
+      violations: quorum.violations,
+    };
+  }
+
+  return c.json<ApiResponse<ReturnType<typeof proposalResponse> & { readiness: typeof readiness }>>(
+    { ok: true, data: { ...proposalResponse(row), readiness } },
+  );
+}
+
+safeRoutes.post("/proposals/:proposalId/readiness", async (c) => {
+  const denied = requireAdmin(c, "Safe proposal readiness", true);
+  if (denied) return denied;
+  try {
+    const proposalId = parseUuidParam(c.req.param("proposalId"), "Safe proposal");
+    const { proposal, account } = await loadProposalWithAccount(c.get("tenantId"), proposalId);
+    if (proposal.status !== "pending" && proposal.status !== "ready") {
+      throw new SafeRouteError(`proposal is ${proposal.status}`, 409);
+    }
+    return await checkReadiness(c, account, proposal);
   } catch (error) {
     return routeError(c, error);
   }

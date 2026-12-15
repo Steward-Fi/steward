@@ -200,6 +200,7 @@ export type {
   ProtectedOfficerApprovalRecord,
   ProtectedSignerConfig,
   ProtectedSignerReviewDigestPolicy,
+  RecheckSafeReadinessResult,
   RegisterSafeAccountInput,
   RejectProtectedApprovalInput,
   RejectProtectedApprovalResult,

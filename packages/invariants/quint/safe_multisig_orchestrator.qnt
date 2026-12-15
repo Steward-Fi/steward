@@ -1,5 +1,5 @@
 // covered_files: packages/api/src/routes/safe.ts, packages/policy-engine/src/signer-independence.ts, packages/vault/src/safe-orchestrator.ts, packages/db/src/schema.ts, packages/auth/src/tenant-switch.ts
-// last_checked_sha: 57e6bf8e
+// last_checked_sha: 71638b90
 // Sequential route profile. One tenant's Safe, one SafeTx (nonce 7 or 8,
 // unique hash for that account), three owners. A is managed, B and C external;
 // D can replace C. Policy: distinct physical signers and at least one external.
@@ -77,6 +77,14 @@ module safe_multisig_orchestrator {
     } else if (missing or s.status == "absent") "noProposal"
     else if (k == "proposal") "found"
     else if (k == "sign") signatureVerdict(s, q)
+    else if (k == "recheck") {
+      if (not(openStatus(s.status))) "closed"
+      else if (s.status == "ready") "alreadyReady"
+      else if (not(distinct(s.devices))) "signer_independence"
+      else if (s.signed.length() < s.threshold) "pending"
+      else if (preflight(q.rpc) != "ok") preflight(q.rpc)
+      else "ready"
+    }
     else if (k == "cancel") { if (openStatus(s.status)) "cancelled" else "closed" }
     else if (s.status != "ready") "notReady"
     else if (preflight(q.rpc) != "ok") preflight(q.rpc)
@@ -93,6 +101,7 @@ module safe_multisig_orchestrator {
       threshold: if (q.rpc == "resize") 5 - s.threshold else s.threshold,
       status: if (openStatus(s.status)) "rejected" else s.status }
     else if (v == "created") { ...s, status: "pending", required: s.threshold, nonce: txNonce(s, q) }
+    else if (q.kind == "recheck" and v == "ready") s.with("status", "ready")
     else if (v == "cancelled") s.with("status", "cancelled")
     else if (q.kind == "sign" and acceptedSign(v)) { ...s,
       signed: s.signed.append(signer(q.input)), devices: s.devices.append(device(q.input)),
@@ -110,8 +119,9 @@ module safe_multisig_orchestrator {
   }
   action normal(k: str): bool = call(k, "owner", "ok", "ok")
   action sign(i: str, r: str): bool = call("sign", "owner", i, r)
+  action recheckReadiness(actor: str, rpc: str): bool = call("recheck", actor, "ok", rpc)
   action step = {
-    nondet kind = Set("register", "account", "refresh", "propose", "proposal", "sign", "cancel", "payload").oneOf()
+    nondet kind = Set("register", "account", "refresh", "propose", "proposal", "sign", "recheck", "cancel", "payload").oneOf()
     nondet actor = Set("owner", "admin", "key", "member", "foreign", "stale").oneOf()
     nondet rpc = Set("ok", "offline", "resize", "rotate", "consumed", "future").oneOf()
     nondet who = Set("A", "B", "C", "D", "alias", "spoof", "wrongHash").oneOf()
@@ -137,7 +147,11 @@ module safe_multisig_orchestrator {
     and (prior.status != "absent" implies store.nonce == prior.nonce and store.required == prior.required)
     and (outcome == "created" implies store.nonce == (if (request.input == "next") 8 else 7))
   val invInert = not(Set("registered", "created", "changed", "cancelled").contains(outcome)
-    or (request.kind == "sign" and acceptedSign(outcome))) implies store == prior
+    or (request.kind == "sign" and acceptedSign(outcome))
+    or (request.kind == "recheck" and outcome == "ready")) implies store == prior
+  val invRecheck = request.kind == "recheck" implies
+    (outcome == "ready" implies prior.status == "pending" and store == prior.with("status", "ready"))
+    and (outcome == "alreadyReady" implies prior.status == "ready")
   val invRefresh = outcome == "changed" implies
     (prior.owners != store.owners or prior.threshold != store.threshold)
     and (openStatus(prior.status) implies store.status == "rejected")
@@ -154,7 +168,36 @@ module safe_multisig_orchestrator {
   val invTerminal = Set("cancelled", "rejected").contains(prior.status) implies
     store.status == prior.status and store.signed == prior.signed and store.required == prior.required
   val inv = invAccess and invBinding and invInert and invAccount and invRefresh and invAppend and invSigners and invReady
-    and invPreflight and invPayload and invTerminal
+    and invPreflight and invPayload and invTerminal and invRecheck
+
+  run recheckReachableTest = init
+    .then(normal("register")).expect(outcome == "registered" and inv)
+    .then(normal("propose")).expect(outcome == "created" and inv)
+    .then(sign("A", "ok")).expect(outcome == "pending" and inv)
+    .then(sign("B", "ok")).expect(outcome == "ready" and inv)
+    .then(sign("C", "offline")).expect(outcome == "rpc_unavailable" and store.status == "pending"
+      and store.signed.length() == 3 and inv)
+    .then(recheckReadiness("owner", "offline")).expect(outcome == "rpc_unavailable" and inv)
+    .then(recheckReadiness("admin", "ok")).expect(outcome == "ready" and inv)
+    .then(recheckReadiness("owner", "offline")).expect(outcome == "alreadyReady" and inv)
+    .then(normal("payload")).expect(outcome == "payload" and inv)
+    .then(normal("cancel")).expect(outcome == "cancelled" and inv)
+    .then(recheckReadiness("owner", "ok")).expect(outcome == "closed" and inv)
+
+  run recheckRejectTest = init
+    .then(recheckReadiness("owner", "ok")).expect(outcome == "noProposal" and inv)
+    .then(normal("register")).expect(outcome == "registered" and inv)
+    .then(normal("propose")).expect(outcome == "created" and inv)
+    .then(recheckReadiness("key", "ok")).expect(outcome == "forbidden" and inv)
+    .then(recheckReadiness("member", "ok")).expect(outcome == "forbidden" and inv)
+    .then(recheckReadiness("stale", "ok")).expect(outcome == "mfa" and inv)
+    .then(recheckReadiness("foreign", "ok")).expect(outcome == "noProposal" and inv)
+    .then(sign("A", "ok")).expect(outcome == "pending" and inv)
+    .then(recheckReadiness("owner", "ok")).expect(outcome == "pending" and inv)
+    .then(sign("alias", "ok")).expect(outcome == "signer_independence" and inv)
+    .then(recheckReadiness("owner", "ok")).expect(outcome == "signer_independence" and inv)
+    .then(call("refresh", "owner", "ok", "resize")).expect(outcome == "changed" and inv)
+    .then(recheckReadiness("owner", "ok")).expect(outcome == "closed" and inv)
 
   run missingRejectTest = init
     .then(normal("account")).expect(outcome == "noAccount" and inv)
@@ -249,6 +292,7 @@ module safe_multisig_orchestrator {
     .then(sign("C", "ok")).expect(outcome == "nonOwner" and inv)
     .then(sign("D", "ok")).expect(outcome == "pending" and inv)
     .then(sign("A", "ok")).expect(outcome == "pending" and inv)
+    .then(recheckReadiness("owner", "ok")).expect(outcome == "pending" and inv)
     .then(sign("B", "ok")).expect(outcome == "ready" and inv)
     .then(normal("payload")).expect(outcome == "payload" and inv)
     .then(call("refresh", "owner", "ok", "resize")).expect(outcome == "changed" and inv)

@@ -28,6 +28,9 @@ export const SAFE_MUTANTS = [
   "safe_non_owner",
   "safe_ignore_independence",
   "safe_skip_ready",
+  "safe_recheck_skip_quorum",
+  "safe_recheck_skip_live",
+  "safe_recheck_ignore_terminal",
   "safe_stale_payload",
   "safe_future_payload",
 ] as const;
@@ -100,7 +103,8 @@ function txNonce(q: RequestStep, prior: Snapshot) {
   return BigInt(asInt(prior.nonce, "nonce") || (q.input === "next" ? 8 : 7));
 }
 function client(q: RequestStep, prior: Snapshot, mode: Mode): SafeReadClient | null {
-  if (q.rpc === "offline") return null;
+  if (q.rpc === "offline" && !(q.kind === "recheck" && mode === "safe_recheck_skip_live"))
+    return null;
   const cached = owners(prior);
   const discover = q.kind === "register" || !cached.length;
   const live = discover
@@ -109,6 +113,8 @@ function client(q: RequestStep, prior: Snapshot, mode: Mode): SafeReadClient | n
       ? ["A", "B", cached.includes("C") ? "D" : "C"]
       : cached;
   const threshold = discover ? 2 : asInt(prior.threshold, "threshold");
+  // Keep live governance consistent with the substituted cached threshold.
+  const lowerThreshold = skipQuorum(q, mode, threshold, list(prior.signed).length);
   const maskNonce =
     q.kind === "payload" &&
     ((mode === "safe_stale_payload" && q.rpc === "consumed") ||
@@ -126,7 +132,7 @@ function client(q: RequestStep, prior: Snapshot, mode: Mode): SafeReadClient | n
         case "getOwners":
           return live.map(address);
         case "getThreshold":
-          return BigInt(q.rpc === "resize" ? 5 - threshold : threshold);
+          return BigInt(lowerThreshold ? 2 : q.rpc === "resize" ? 5 - threshold : threshold);
         case "nonce":
           return nonce;
         case "VERSION":
@@ -202,14 +208,39 @@ async function bodyFor(q: RequestStep, nonce: bigint) {
   };
 }
 
+function skipQuorum(q: RequestStep, mode: Mode, threshold: number, signatures: number) {
+  return (
+    q.kind === "recheck" &&
+    mode === "safe_recheck_skip_quorum" &&
+    threshold === 3 &&
+    signatures === 2
+  );
+}
+
 // Substitute one input to a real check for this request only. Restore the
 // fixture before observing parity so a setup write cannot itself kill a mutant.
 async function withRowMutation(q: RequestStep, mode: Mode, run: () => Promise<Response>) {
   const db = getDb();
-  if (mode === "none" || !(q.kind === "sign" || q.kind === "payload")) return run();
+  if (mode === "none" || !["sign", "payload", "recheck"].includes(q.kind)) return run();
   const [a] = await db.select().from(safeAccounts);
   const [p] = await db.select().from(safeProposals);
   if (!a || !p) return run();
+  if (skipQuorum(q, mode, a.threshold, p.signatures.length)) {
+    await db.update(safeAccounts).set({ threshold: 2 });
+    try {
+      return await run();
+    } finally {
+      await db.update(safeAccounts).set({ threshold: a.threshold });
+    }
+  }
+  if (q.kind === "recheck" && mode === "safe_recheck_ignore_terminal" && p.status === "cancelled") {
+    await db.update(safeProposals).set({ status: "pending" });
+    try {
+      return await run();
+    } finally {
+      await db.update(safeProposals).set({ status: p.status });
+    }
+  }
   if (
     q.kind === "payload" &&
     mode === "safe_skip_ready" &&
@@ -313,6 +344,7 @@ class SafeSut {
       propose: `${a}/proposals`,
       proposal: p,
       sign: `${p}/signatures`,
+      recheck: `${p}/readiness`,
       payload: `${p}/execution-payload`,
       cancel: `${p}/cancel`,
     };
@@ -342,7 +374,7 @@ class SafeSut {
     if (!res.ok) {
       const failure = rejection(res.status, json.error ?? "");
       if (
-        q.kind === "sign" &&
+        (q.kind === "sign" || q.kind === "recheck") &&
         ["rpc_unavailable", "nonce_consumed", "owners_drift", "threshold_drift"].includes(failure)
       )
         return `rejected:${failure}`;
@@ -397,6 +429,7 @@ class SafeSut {
       );
       return "payload";
     }
+    if (q.kind === "recheck") check(d.status, s.status, "proposal status");
     if (q.kind === "propose") this.proposal = String(d.id);
     check(
       [d.id, d.safeAccountId, d.status, d.requiredThreshold],
@@ -409,9 +442,11 @@ class SafeSut {
       list(s.signed).map(address),
       "response owners",
     );
-    if (q.kind === "sign") {
+    if (q.kind === "sign" || q.kind === "recheck") {
       const ready = d.readiness as { ready: boolean; reason?: string };
       check(ready.ready, d.status === "ready", "readiness");
+      if (q.kind === "recheck" && prior.status === "ready" && ready.ready && !ready.reason)
+        return "alreadyReady";
       return ready.reason ?? (ready.ready ? "ready" : "pending");
     }
     return q.kind === "propose" ? "created" : q.kind === "cancel" ? "cancelled" : "found";

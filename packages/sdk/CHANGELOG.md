@@ -7,6 +7,7 @@
 
 ### Added
 - Document in generated API types that `POST /auth/oidc/token` re-checks the client's current tenant binding. A code issued before an operator re-binds the client to another tenant is now refused with `400 invalid_grant` and stays consumed.
+- Retry Safe proposal readiness with `client.safe.recheckReadiness(proposalId)` after a transient preflight failure, without resubmitting signatures. Generated types include `POST /safe/proposals/{proposalId}/readiness`.
 - Delegation grant responses now carry `grantorType` (`agent`, `api-key`, `user`, or `system`) next to `grantorId` in generated API types. An agent may revoke a grant directly as its issuer only when `grantorType` is `agent`; an agent whose id merely equals `api-key` or a user id no longer inherits revoke rights over that principal's grants.
 - Caller-chosen agent ids on `POST /agents/protected`, `POST /platform/tenants/:id/agents` and its batch route now return `400` with code `AGENT_ID_RESERVED` for the reserved principal names `api-key`, `system`, `platform` and `user` (any case) and for uuid-shaped ids, which are reserved for user ids. Server-generated ids are unaffected.
 - Document the shared TOTP and recovery-code budget in generated API types. The fifth invalid code now returns `429` with `mfa_challenge_exhausted` instead of `401`. SMS exhaustion also directs users to restart login.
