@@ -25,6 +25,27 @@ SELECT set_config('steward.bootstrap.migration_role', :'steward_migration_role',
 SELECT set_config('steward.bootstrap.definer_role', :'steward_bootstrap_role', true);
 SELECT set_config('steward.bootstrap.platform_role', :'steward_platform_role', true);
 
+-- Take every exclusive table lock the ownership pass below will need before
+-- this transaction writes any catalog row. The ACL statements further down
+-- rewrite pg_class tuples (for example the drizzle ledger GRANT); if a drifted
+-- table's AccessExclusiveLock were requested only afterwards, an autovacuum
+-- worker holding ShareUpdateExclusiveLock on it could block that request while
+-- itself waiting on our pg_class tuple for its stats update: a deadlock.
+-- Locking up front, in stable name order, means we wait on autovacuum (which
+-- the deadlock detector cancels) and never the other way round. Only drifted
+-- tables are locked, so a re-run on an already-bootstrapped database takes no
+-- AccessExclusiveLock on application tables. Sequences cannot be LOCKed and
+-- are never autovacuumed, so they are not part of this cycle.
+SELECT format(
+  'LOCK TABLE %s IN ACCESS EXCLUSIVE MODE',
+  string_agg(format('%I.%I', n.nspname, c.relname), ', ' ORDER BY n.nspname, c.relname)
+)
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname IN ('public', 'drizzle') AND c.relkind IN ('r', 'p')
+  AND pg_get_userbyid(c.relowner) <> :'steward_migration_role'
+HAVING count(*) > 0 \gexec
+
 DO $$
 BEGIN
   IF current_setting('steward.bootstrap.app_role') IN (
@@ -705,9 +726,8 @@ SELECT format('ALTER FUNCTION steward_bootstrap.auth_app_clients_subject(text) O
 SELECT format('ALTER FUNCTION steward_bootstrap.auth_rotate_refresh_token(text,text,text,text,timestamptz) OWNER TO %I', :'steward_bootstrap_role') \gexec
 
 -- ALTER ... OWNER TO takes AccessExclusiveLock even when the owner is already
--- correct, so re-owning only drifted objects keeps a re-run from blocking live
--- readers and from deadlocking with autovacuum's pg_class update on a table
--- this transaction already granted on (drizzle.__drizzle_migrations).
+-- correct, so only drifted objects are re-owned. The drifted tables were
+-- already locked at the top of this transaction, before any catalog write.
 SELECT format('ALTER TABLE %I.%I OWNER TO %I', n.nspname, c.relname, :'steward_migration_role')
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
