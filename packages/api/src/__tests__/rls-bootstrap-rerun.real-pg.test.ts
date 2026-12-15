@@ -226,7 +226,7 @@ describe("rls-bootstrap re-run ownership pass", () => {
             AND mode = 'AccessExclusiveLock' AND NOT granted AND pid <> ${self?.pid ?? 0}
         `;
         waiting = row?.waiting ?? 0;
-        if (waiting === 0) await Bun.sleep(25);
+        if (waiting === 0) await new Promise((resolve) => setTimeout(resolve, 25));
       }
       expect(waiting).toBe(1);
       // Autovacuum's final stats update rewrites the ledger's pg_class row. If
