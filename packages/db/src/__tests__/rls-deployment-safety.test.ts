@@ -10,7 +10,25 @@ import {
   EXPECTED_RLS_POLICY_DEFINITIONS,
 } from "../rls-policy-manifest.generated";
 
+const maintenanceName: string = "steward_migration_maintenance";
+
+function maintenancePolicy(relation_name: string) {
+  return {
+    relation_name,
+    policy_name: maintenanceName,
+    owner: "steward_migrator",
+    owner_only: true,
+    command: "*",
+    permissive: true,
+    roles: "steward_migrator",
+    using_expression: " ( TRUE ) " as string | null,
+    check_expression: "true" as string | null,
+  };
+}
+
 function database(options?: {
+  beforeActivation?: boolean;
+  maintenance?: (rows: ReturnType<typeof maintenancePolicy>[]) => void;
   unsafeRole?: boolean;
   policyDrift?: boolean;
   relationDrift?: boolean;
@@ -83,9 +101,11 @@ function database(options?: {
           relrowsecurity: EXPECTED_RLS_POLICY_DEFINITIONS.some(
             (policy) => policy.relation_name === relation.relation_name,
           ),
-          relforcerowsecurity: EXPECTED_RLS_POLICY_DEFINITIONS.some(
-            (policy) => policy.relation_name === relation.relation_name,
-          ),
+          relforcerowsecurity:
+            !options?.beforeActivation &&
+            EXPECTED_RLS_POLICY_DEFINITIONS.some(
+              (policy) => policy.relation_name === relation.relation_name,
+            ),
         }));
         if (options?.partialCapabilities) {
           const capability = EXPECTED_PUBLIC_RELATIONS.find(
@@ -323,7 +343,14 @@ function database(options?: {
         (policy) => policy.policy_group === "core" || options?.capabilities,
       ).map(({ policy_group: _group, ...policy }) => ({ ...policy }));
       if (options?.policyDrift) policies[0] = { ...policies[0], using_expression: "true" };
-      return policies;
+      const maintenance = [...new Set(policies.map((policy) => policy.relation_name))].map(
+        maintenancePolicy,
+      );
+      options?.maintenance?.(maintenance);
+      return [
+        ...policies.filter((policy) => policy.policy_name !== maintenanceName),
+        ...maintenance,
+      ];
     },
   };
 }
@@ -399,6 +426,80 @@ describe("RLS deployment safety gate", () => {
         ...roles,
       }),
     ).rejects.toThrow("RLS_DEPLOYMENT_RELATION_INVENTORY_DRIFT");
+  });
+
+  const drift = "RLS_DEPLOYMENT_MAINTENANCE_POLICY_DRIFT";
+  for (const [label, change] of Object.entries({
+    PUBLIC: { roles: "PUBLIC", owner_only: false },
+    app: { roles: roles.expectedRole, owner_only: false },
+    platform: { roles: roles.expectedPlatformRole, owner_only: false },
+    "extra role": { roles: "steward_migrator,other", owner_only: false },
+    "noncanonical role array": { owner_only: false },
+    "wrong owner": { owner: "other", roles: "other" },
+    restrictive: { permissive: false },
+    "wrong command": { command: "r" },
+    USING: { using_expression: "false" },
+    CHECK: { check_expression: "false" },
+    "omitted USING": { using_expression: null },
+    "omitted CHECK": { check_expression: null },
+  })) {
+    test(`rejects maintenance policy drift: ${label}`, async () => {
+      const db = database({ maintenance: (rows) => Object.assign(rows[0], change) });
+      await expect(assertRlsDeploymentSafety(db, roles)).rejects.toThrow(drift);
+    });
+  }
+
+  test("requires exactly one maintenance policy per protected relation, including capabilities", async () => {
+    for (const maintenance of [
+      (rows: ReturnType<typeof maintenancePolicy>[]) => rows.pop(),
+      (rows: ReturnType<typeof maintenancePolicy>[]) => rows.push(rows[0]),
+      (rows: ReturnType<typeof maintenancePolicy>[]) => rows.push(maintenancePolicy("accounts")),
+      (rows: ReturnType<typeof maintenancePolicy>[]) =>
+        rows.splice(
+          rows.findIndex((row) => row.relation_name === "capabilities"),
+          1,
+        ),
+    ]) {
+      await expect(
+        assertRlsDeploymentSafety(database({ capabilities: true, maintenance }), roles),
+      ).rejects.toThrow(drift);
+    }
+  });
+
+  test("requires a migration role even before activation", async () => {
+    await expect(
+      assertRlsDeploymentSafety(database(), {
+        ...roles,
+        expectedMigrationRole: "",
+        requireActivated: false,
+      }),
+    ).rejects.toThrow("RLS_DEPLOYMENT_ROLE_EXPECTATION_INVALID");
+  });
+
+  test("only pre-activation can omit the whole maintenance set, never accept an unsafe policy", async () => {
+    const absent = database({ beforeActivation: true, maintenance: (rows) => rows.splice(0) });
+    await expect(
+      assertRlsDeploymentSafety(absent, { ...roles, requireActivated: false }),
+    ).resolves.toBeUndefined();
+    for (const requireActivated of [false, true]) {
+      await expect(
+        assertRlsDeploymentSafety(database({ maintenance: (rows) => rows.splice(0) }), {
+          ...roles,
+          requireActivated,
+        }),
+      ).rejects.toThrow(drift);
+    }
+    await expect(
+      assertRlsDeploymentSafety(
+        database({
+          beforeActivation: true,
+          maintenance: (rows) => {
+            rows[0].roles = "PUBLIC";
+          },
+        }),
+        { ...roles, requireActivated: false },
+      ),
+    ).rejects.toThrow(drift);
   });
 
   test("rejects unsafe roles, same-count policy replacement, and extra relations", async () => {
