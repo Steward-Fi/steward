@@ -640,6 +640,14 @@ jobs:
           grep -Eq '^[[:space:]]*7 pass$' "$RUNNER_TEMP/trade-pm-cas.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/trade-pm-cas.log"
 
+      - name: Tenant RLS operator repair and lifecycle (restricted Postgres roles)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/db/src/__tests__/tenant-rls-operator-postgres.test.ts 2>&1 | tee "$RUNNER_TEMP/tenant-rls-operator.log"
+          grep -Eq '^[[:space:]]*2 pass$' "$RUNNER_TEMP/tenant-rls-operator.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/tenant-rls-operator.log"
+
       - name: Protected agent personal tenant deletion guard (restricted Postgres roles)
         env: *race_postgres_env
         run: |
