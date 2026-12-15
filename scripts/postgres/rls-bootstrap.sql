@@ -704,15 +704,21 @@ SELECT format('ALTER FUNCTION steward_bootstrap.auth_tenant_config_subject(text)
 SELECT format('ALTER FUNCTION steward_bootstrap.auth_app_clients_subject(text) OWNER TO %I', :'steward_bootstrap_role') \gexec
 SELECT format('ALTER FUNCTION steward_bootstrap.auth_rotate_refresh_token(text,text,text,text,timestamptz) OWNER TO %I', :'steward_bootstrap_role') \gexec
 
+-- ALTER ... OWNER TO takes AccessExclusiveLock even when the owner is already
+-- correct, so re-owning only drifted objects keeps a re-run from blocking live
+-- readers and from deadlocking with autovacuum's pg_class update on a table
+-- this transaction already granted on (drizzle.__drizzle_migrations).
 SELECT format('ALTER TABLE %I.%I OWNER TO %I', n.nspname, c.relname, :'steward_migration_role')
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname IN ('public', 'drizzle') AND c.relkind IN ('r', 'p')
+  AND pg_get_userbyid(c.relowner) <> :'steward_migration_role'
 ORDER BY n.nspname, c.relname \gexec
 SELECT format('ALTER SEQUENCE %I.%I OWNER TO %I', n.nspname, c.relname, :'steward_migration_role')
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname IN ('public', 'drizzle') AND c.relkind = 'S'
+  AND pg_get_userbyid(c.relowner) <> :'steward_migration_role'
 ORDER BY n.nspname, c.relname \gexec
 -- Restricted migrations must own checked-in enums/domains before later
 -- migrations can extend them (for example transaction_status in 0119).
@@ -720,9 +726,13 @@ SELECT format('ALTER TYPE %I.%I OWNER TO %I', n.nspname, t.typname, :'steward_mi
 FROM pg_type t
 JOIN pg_namespace n ON n.oid = t.typnamespace
 WHERE n.nspname = 'public' AND t.typtype IN ('e', 'd')
+  AND pg_get_userbyid(t.typowner) <> :'steward_migration_role'
 ORDER BY n.nspname, t.typname \gexec
 SELECT format('ALTER SCHEMA drizzle OWNER TO %I', :'steward_migration_role')
-WHERE EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'drizzle') \gexec
+WHERE EXISTS (
+  SELECT 1 FROM pg_namespace
+  WHERE nspname = 'drizzle' AND pg_get_userbyid(nspowner) <> :'steward_migration_role'
+) \gexec
 
 -- Future objects inherit the same split when migrations run as the migration role.
 SELECT format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public REVOKE EXECUTE ON ROUTINES FROM PUBLIC', :'steward_migration_role') \gexec
