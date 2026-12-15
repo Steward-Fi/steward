@@ -18,7 +18,7 @@ This file is a router. Task-specific procedures live in [`docs/playbooks/`](docs
 
 ## Verification gate
 
-- `bun run scripts/gate.ts --strict-tools` runs the formal gate DAG: `hygiene`, `formal-vacuity`, `dafny-verify`, `quint-check`, `itf-replay`, `itf-mutant`, `trace-checker`. Receipts land in `.runs/gates/` (ignored).
+- `bun run scripts/gate.ts --strict-tools` runs the formal gate DAG: `hygiene`, `formal-vacuity`, `dafny-verify`, `dafny-audit`, `quint-check`, `itf-replay`, `itf-mutant`, `trace-checker`. Receipts land in `.runs/gates/` (ignored).
 - `bun run scripts/gate.ts --target <name>` runs one target and its dependencies; add `--require-clean` before tagging a release and `--no-cache` to force a re-run.
 - `bun scripts/check-hygiene.ts --diff origin/develop` scans only your changes for private or internal leaks.
 

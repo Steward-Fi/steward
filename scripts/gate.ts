@@ -245,6 +245,20 @@ export function defaultGateSpecs(root: string): readonly GateStepSpec[] {
       timeoutMs: 120_000,
     },
     {
+      name: "dafny-audit",
+      dependsOn: ["formal-vacuity"],
+      inputGlobs: [
+        DAFNY_GLOB,
+        "scripts/check-dafny-soundness.ts",
+        "scripts/check-formal-vacuity.ts",
+      ],
+      // Dafny's own view of the proofs: zero `dafny audit` findings, and a body
+      // on every declaration of the resolved program.
+      command: ["bun", "scripts/check-dafny-soundness.ts", ...expandGlobs(root, [DAFNY_GLOB])],
+      requiredTool: "dafny",
+      timeoutMs: 120_000,
+    },
+    {
       name: "quint-check",
       dependsOn: ["formal-vacuity"],
       inputGlobs: ["packages/invariants/package.json", "packages/invariants/quint/*.qnt"],

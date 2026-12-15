@@ -11,6 +11,8 @@
  *   not also touch the spec
  * - proof bypasses (`assume`, `{:verify false}`, `{:axiom}`, `decreases *`) or tautologies
  *   (`val inv = true`, `.expect(true)`, `ensures true`)
+ * - Dafny text this scanner cannot tokenize, or a Dafny construct that may omit
+ *   bodies silently (see docs/playbooks/formal-verification.md)
  * - no `val inv` state invariant
  * - no reachability witness (`run *ReachableTest`) or no adversarial witness
  *   (`run *RejectTest`), or a witness without any `.expect(...)` assertion
@@ -261,36 +263,174 @@ export function auditQuintSpec(
   return findings;
 }
 
-// Dafny permits nested block comments. Mask strings too, so tokens in a
-// literal neither count as a contract nor hide a subsequent proof bypass.
-function dafnyCode(content: string): string {
-  let depth = 0;
-  const chars = content.split("");
-  for (let i = 0; i < content.length; i++) {
+/** A place where the Dafny text does not follow the lexical grammar this scanner knows. */
+export interface DafnyLexError {
+  readonly line: number;
+  readonly detail: string;
+}
+
+const DAFNY_ID_START = /[A-Za-z_?']/;
+const DAFNY_ID_CHAR = /[A-Za-z0-9_?']/;
+const DAFNY_ESCAPE = /^\\(?:['"\\0nrt]|U\{[0-9A-Fa-f]{1,6}\})/;
+const DAFNY_NUMBER =
+  /^(?:0x[0-9A-Fa-f](?:_?[0-9A-Fa-f])*|[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*)?(?:e[+-]?[0-9]+)?)/;
+
+/**
+ * Tokenizes Dafny 4.11 text (reference manual section 2, checked against the
+ * 4.11 scanner) and blanks every comment, string and character literal, so the
+ * rules below see code only. Line breaks are kept, so offsets map to lines.
+ *
+ * - `//` ends at LF or CR; `/* *\/` nests; neither starts inside a literal.
+ * - `"..."` takes the escapes of DAFNY_ESCAPE and no raw line break; `@"..."`
+ *   is verbatim, ends at a lone quote and writes a quote as two.
+ * - A quote may start an identifier (`'a`, `x'`, `x''`, `'ab'`) or a character
+ *   literal (`'a'`, `'\n'`, `'\''`, `'\"'`, `'\U{22}'`). As in the scanner the
+ *   longest match wins, and a tie is a character literal.
+ *
+ * Text outside this grammar is reported instead of guessed at: a token boundary
+ * this scanner gets wrong could hide a proof bypass from every rule.
+ */
+export function lexDafny(content: string): { code: string; errors: DafnyLexError[] } {
+  const out = content.split("");
+  const errors: DafnyLexError[] = [];
+  const n = content.length;
+  const fail = (at: number, detail: string) =>
+    errors.push({ line: content.slice(0, at).split("\n").length, detail });
+  const blank = (from: number, to: number) => {
+    for (let j = from; j < to; j++) if (out[j] !== "\n" && out[j] !== "\r") out[j] = " ";
+  };
+  const escapeLength = (at: number) =>
+    DAFNY_ESCAPE.exec(content.slice(at, at + 10))?.[0].length ?? 0;
+  /** End of the character literal opening at `at`, or -1 if there is none. */
+  const charLiteralEnd = (at: number): number => {
+    let j = at + 1;
+    if (content[j] === "\\") {
+      const length = escapeLength(j);
+      if (length === 0) return -1;
+      j += length;
+    } else {
+      const point = content.codePointAt(j);
+      if (point === undefined || point === 0x27 || point === 0x0a || point === 0x0d) return -1;
+      j += point > 0xffff ? 2 : 1;
+    }
+    return content[j] === "'" ? j + 1 : -1;
+  };
+  let i = 0;
+  while (i < n) {
     const start = i;
-    if (content.startsWith("/*", i)) {
-      depth++;
-      i++;
-    } else if (depth > 0) {
-      if (content.startsWith("*/", i)) {
-        depth--;
-        i++;
-      }
-    } else if (content.startsWith("//", i)) {
-      while (i + 1 < content.length && content[i + 1] !== "\n") i++;
-    } else if (content.startsWith(`'"'`, i)) {
+    const c = content.charAt(i);
+    if (content.startsWith("//", i)) {
+      while (i < n && content[i] !== "\n" && content[i] !== "\r") i++;
+      blank(start, i);
+    } else if (content.startsWith("/*", i)) {
+      let depth = 1;
       i += 2;
-    } else if (content[i] === '"') {
-      const verbatim = content[i - 1] === "@";
-      while (++i < content.length) {
-        if (!verbatim && content[i] === "\\") i++;
-        else if (verbatim && content.startsWith('""', i)) i++;
-        else if (content[i] === '"') break;
+      while (i < n && depth > 0) {
+        if (content.startsWith("/*", i)) {
+          depth++;
+          i += 2;
+        } else if (content.startsWith("*/", i)) {
+          depth--;
+          i += 2;
+        } else i++;
       }
-    } else continue;
-    for (let j = start; j <= i; j++) if (chars[j] !== "\n") chars[j] = " ";
+      if (depth > 0) fail(start, "unterminated block comment");
+      blank(start, i);
+    } else if (content.startsWith('@"', i)) {
+      i += 2;
+      let closed = false;
+      while (i < n && !closed) {
+        if (content.startsWith('""', i)) i += 2;
+        else closed = content[i++] === '"';
+      }
+      if (!closed) fail(start, "unterminated verbatim string");
+      blank(start, i);
+    } else if (c === '"') {
+      i++;
+      let closed = false;
+      while (i < n && !closed) {
+        const ch = content[i];
+        if (ch === "\\") {
+          const length = escapeLength(i);
+          if (length === 0) fail(i, "unknown escape in a string literal");
+          i += length === 0 ? 2 : length;
+        } else {
+          if (ch === "\n" || ch === "\r") fail(i, "line break in a string literal");
+          closed = ch === '"';
+          i++;
+        }
+      }
+      if (!closed) fail(start, "unterminated string literal");
+      blank(start, i);
+    } else if (DAFNY_ID_START.test(c)) {
+      i++;
+      while (i < n && DAFNY_ID_CHAR.test(content.charAt(i))) i++;
+      const literalEnd = c === "'" ? charLiteralEnd(start) : -1;
+      if (literalEnd >= i) {
+        i = literalEnd;
+        blank(start, i);
+      }
+    } else if (/[0-9]/.test(c)) {
+      i += DAFNY_NUMBER.exec(content.slice(i))?.[0].length ?? 1;
+      if (i < n && DAFNY_ID_CHAR.test(content.charAt(i)))
+        fail(i, "identifier character directly after a numeric literal");
+    } else {
+      const code = c.charCodeAt(0);
+      if (c === "\\") fail(i, "backslash outside a literal");
+      else if (code > 0x7e || (code < 0x20 && c !== "\t" && c !== "\n" && c !== "\r"))
+        fail(i, "character outside the Dafny alphabet outside a literal or comment");
+      i++;
+    }
   }
-  return chars.join("");
+  return { code: out.join(""), errors };
+}
+
+/** Bodyless `reveal_` lemma Dafny 4.11 generates for an `opaque` function. */
+const GENERATED_REVEAL =
+  /^\s*static lemma \{:axiom\} \{:auto_generated\} \{:opaque_reveal\} \{:verify false\} \{:revealedFunction [A-Za-z0-9_?']+\} reveal_[A-Za-z0-9_?']+\(\)$/;
+const CALLABLE = /\b(?:lemma|method|function|predicate|constructor|iterator)\b/;
+
+/**
+ * Audits the program `dafny resolve --rprint` prints: Dafny's own parse, after
+ * refinement and attribute rewriting, in the printer's fixed layout (a body
+ * brace alone on a line at the indentation of its declaration, clauses deeper).
+ *
+ * Every callable must have a body. Dafny 4.11 accepts some without one and
+ * without a warning, each of which can hand out `false`: members of a
+ * `replaceable` or `abstract` module, instance members of a trait, and lemmas
+ * or functions that only return a value of a possibly empty type.
+ */
+export function auditResolvedDafny(file: string, printed: string): VacuityFinding[] {
+  const { code, errors } = lexDafny(printed);
+  const findings: VacuityFinding[] = errors.map((e) => ({
+    file,
+    line: e.line,
+    rule: "unlexable-dafny",
+    detail: e.detail,
+  }));
+  const raw = printed.split("\n");
+  const lines = code.split("\n");
+  const indent = (text: string) => text.length - text.trimStart().length;
+  const push = (index: number, rule: string, detail: string) =>
+    findings.push({ file, line: index + 1, rule, detail });
+  for (const [index, line] of lines.entries()) {
+    const next = lines.slice(index + 1).find((l) => l.trim() !== "");
+    const generated =
+      GENERATED_REVEAL.test(raw[index] ?? "") &&
+      (next === undefined || indent(next) <= indent(line));
+    if (generated) continue;
+    if (/\{\s*:\s*axiom\b/.test(line))
+      push(index, "no-unproved-axiom", `axiom in the resolved program: ${line.trim()}`);
+    if (/\b(?:abstract|replaceable)\s+module\b|\breplaces\b/.test(line))
+      push(index, "no-abstract-module", `module without bodies: ${line.trim()}`);
+    if (/\bwitness\s*\*/.test(line))
+      push(index, "no-unchecked-witness", "`witness *` leaves the type possibly empty");
+    if (!CALLABLE.test(line.replace(/\bby\s+method\b/g, ""))) continue;
+    const after = lines.slice(index + 1).find((l) => l.trim() !== "" && indent(l) <= indent(line));
+    if (after === undefined || after.trim() !== "{" || indent(after) !== indent(line))
+      push(index, "require-body", `declaration without a body: ${line.trim()}`);
+  }
+  return findings;
 }
 
 /** Audits one Dafny spec. */
@@ -302,7 +442,10 @@ export function auditDafnySpec(
   const file = normalizePath(relativePath);
   const findings: VacuityFinding[] = [...auditSpecDriftHeader(file, content, root)];
   // Preserve line numbers and token boundaries across comments and newlines.
-  const code = dafnyCode(content);
+  const { code, errors } = lexDafny(content);
+  for (const e of errors) {
+    findings.push({ file, line: e.line, rule: "unlexable-dafny", detail: e.detail });
+  }
   const reject = (pattern: RegExp, rule: string, detail: string) => {
     for (const match of code.matchAll(pattern)) {
       findings.push({ file, line: code.slice(0, match.index).split("\n").length, rule, detail });
@@ -345,8 +488,8 @@ export function auditDafnySpec(
     "no-verifier-options",
     "keep verifier options and warning policy under gate control",
   );
-  // Fuel is unfolding control, not an axiom. Keep the standard unfolding
-  // policy for these proofs; splitting assertion batches is still allowed.
+  // Fuel only affects completeness. Banned because no proof here needs it;
+  // if one does, allow raising it rather than routing around this rule.
   forbidAttribute("fuel", "no-custom-fuel", "use the default recursive unfolding limits");
   reject(/\bassume\b/g, "no-assume", "`assume` is a proof bypass");
   reject(
@@ -363,6 +506,24 @@ export function auditDafnySpec(
     /\babstract\s+module\b/g,
     "no-abstract-module",
     "abstract modules permit contracts without bodies",
+  );
+  // Dafny 4.11 warns about no missing body in a replaceable module, and
+  // `dafny audit` reports none either.
+  reject(
+    /\breplaceable\b|\breplaces\b/g,
+    "no-replaceable-module",
+    "replaceable modules permit contracts without bodies, with no warning",
+  );
+  reject(
+    /\btrait\b/g,
+    "no-trait",
+    "instance members of a trait may omit their bodies with no warning",
+  );
+  reject(/\biterator\b/g, "no-iterator", "the members Dafny generates for an iterator are axioms");
+  reject(
+    /\bwitness\s*\*/g,
+    "no-unchecked-witness",
+    "`witness *` leaves the type possibly empty, which makes properties over it vacuous",
   );
   reject(/\bdecreases\s*\*/g, "no-decreases-star", "`decreases *` disables termination checking");
   // Only whole literal clauses, not e.g. `requires 0 == 1 + x` or a
