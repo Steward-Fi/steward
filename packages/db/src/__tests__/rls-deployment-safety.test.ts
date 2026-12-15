@@ -20,6 +20,8 @@ function database(options?: {
   functionDrift?: boolean;
   functionAclDrift?: boolean;
   appAclDrift?: boolean;
+  noLedgerAccess?: boolean;
+  writableLedger?: boolean;
   appDatabaseAclDrift?: boolean;
   platformAclDrift?: boolean;
   publicDefiner?: boolean;
@@ -257,6 +259,17 @@ function database(options?: {
           ...usersInsertColumns.map((column) => `column:public.users.${column}:INSERT:false`),
           ...usersUpdateColumns.map((column) => `column:public.users.${column}:UPDATE:false`),
         ];
+        if (!options?.noLedgerAccess) {
+          appAcls.push(
+            "schema:drizzle:USAGE:false",
+            "relation:drizzle.__drizzle_migrations:SELECT:false",
+          );
+          if (options?.capabilities) {
+            appAcls.push("relation:drizzle.__drizzle_migrations_plugin_capabilities:SELECT:false");
+          }
+        }
+        if (options?.writableLedger)
+          appAcls.push("relation:drizzle.__drizzle_migrations:INSERT:false");
         if (options?.appAclDrift) appAcls.push("relation:public.users:TRUNCATE:false");
         return appAcls.sort().map((acl) => ({ acl }));
       }
@@ -336,6 +349,21 @@ describe("RLS deployment safety gate", () => {
 
   test("accepts only the exact safe role, relation/partition shape, and policies", async () => {
     await expect(assertRlsDeploymentSafety(database(), roles)).resolves.toBeUndefined();
+  });
+
+  test("requires read-only Drizzle grants only for Drizzle readiness", async () => {
+    const stewardOwned = { ...roles, migrationReadinessMode: "steward-owned" as const };
+    await expect(
+      assertRlsDeploymentSafety(database({ noLedgerAccess: true }), stewardOwned),
+    ).resolves.toBeUndefined();
+    await expect(assertRlsDeploymentSafety(database(), stewardOwned)).rejects.toThrow(
+      "RLS_DEPLOYMENT_APP_ACL_DRIFT",
+    );
+    for (const options of [{ noLedgerAccess: true }, { writableLedger: true }]) {
+      await expect(assertRlsDeploymentSafety(database(options), roles)).rejects.toThrow(
+        "RLS_DEPLOYMENT_APP_ACL_DRIFT",
+      );
+    }
   });
 
   test("accepts an installed capabilities group even when the plugin is disabled", async () => {

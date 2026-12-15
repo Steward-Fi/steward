@@ -26,6 +26,7 @@ const APP_EXECUTABLE_FUNCTIONS = [
   "steward_bootstrap.ensure_system_tenant()",
   "steward_bootstrap.session_subject(uuid,text)",
   "steward_bootstrap.tenant_api_key_subject(text)",
+  "steward_bootstrap.tenant_set_user_deactivation(text,uuid,uuid,boolean)",
   "steward_bootstrap.user_token_revocation_subject(uuid)",
 ] as const;
 
@@ -281,6 +282,7 @@ export async function assertRlsDeploymentSafety(
     expectedBootstrapRole: string;
     expectedMigrationRole: string;
     requireActivated?: boolean;
+    migrationReadinessMode?: "drizzle" | "steward-owned";
   },
 ): Promise<void> {
   const roleName = /^[A-Za-z_][A-Za-z0-9_$-]{0,62}$/;
@@ -854,7 +856,20 @@ export async function assertRlsDeploymentSafety(
       ORDER BY identity
     `),
   );
+  // Bootstrap grants only the reads needed by Drizzle readiness. Never expect
+  // access to another application's ledger in Steward-owned mode.
+  const ledgerAcls =
+    options.migrationReadinessMode === "steward-owned"
+      ? []
+      : [
+          "schema:drizzle:USAGE:false",
+          "relation:drizzle.__drizzle_migrations:SELECT:false",
+          ...(enabledGroups.has("capabilities")
+            ? ["relation:drizzle.__drizzle_migrations_plugin_capabilities:SELECT:false"]
+            : []),
+        ];
   const expectedAppNamedAcls = [
+    ...ledgerAcls,
     "schema:public:USAGE:false",
     "schema:steward_bootstrap:USAGE:false",
     "schema:steward_rls:USAGE:false",
