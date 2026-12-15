@@ -21,6 +21,65 @@ Use the same drift headers as Quint, substantive postconditions, and concrete
 acceptance and rejection witnesses. Do not disable verification or termination
 checking, introduce axioms, or assume proof obligations.
 
+### Three layers against unproved facts
+
+A proof file must not be able to state `false` and still pass. Three gate steps
+check that independently:
+
+1. `dafny-verify` runs `dafny verify` with warnings as errors (never
+   `--allow-warnings` or `--allow-axioms`).
+2. `formal-vacuity` tokenizes the source (comments, strings, verbatim strings,
+   character literals, primed identifiers, following the Dafny 4.11 lexical
+   grammar) and rejects bypass constructs. Text it cannot tokenize is itself a
+   finding (`unlexable-dafny`), so a literal the scanner would read differently
+   from Dafny cannot hide code.
+3. `dafny-audit` (`scripts/check-dafny-soundness.ts`) does not read the source
+   text at all. It requires zero `dafny audit` findings, then reads the program
+   `dafny resolve --rprint` prints and requires a body on every lemma, method,
+   function, predicate, constructor and iterator, with no axiom, no
+   `abstract`/`replaceable` module and no `witness *`. The only exemption is the
+   contract-free `reveal_` lemma Dafny generates for an `opaque` function.
+
+The verifier's own logs cannot serve as layer 3: `--log-format csv` lists only
+what was verified, and a declaration without a body is simply absent from it.
+The resolved program is the one output of 4.11 that lists every declaration.
+
+Measured with Dafny 4.11.0 by appending each construct to the real proof.
+"Silent" means `dafny verify` exits 0 with no warning.
+
+| Construct without a proof | `dafny verify` | `dafny audit` | Source scan | Resolved audit |
+| --- | --- | --- | --- | --- |
+| `@Axiom` or `{:axiom}` lemma | silent | reports | `no-unproved-axiom` | `no-unproved-axiom` |
+| `@Axiom` after the char literal `'\"'` | silent | reports | `no-unproved-axiom` | `no-unproved-axiom` |
+| `assume {:axiom} false` | silent | reports | `no-assume` | `no-unproved-axiom` |
+| bodyless lemma or function in a `replaceable module` | silent | **silent** | `no-replaceable-module` | `require-body` |
+| `replaces` module | warns | reports | `no-replaceable-module` | fails |
+| bodyless lemma in an `abstract module`, used through `import X : A` | silent | **silent** | `no-abstract-module` | `require-body` |
+| bodyless lemma in an `abstract module`, used through `refines` | warns | reports | `no-abstract-module` | fails |
+| bodyless instance lemma or function in a `trait` | silent | reports | `no-trait` | `require-body` |
+| `iterator` (generated members are axioms) | silent | reports | `no-iterator` | `require-body` |
+| `witness *` on a subset type or newtype | silent | **silent** | `no-unchecked-witness` | `no-unchecked-witness` |
+| bodyless lemma or function returning a `witness *` type | silent | reports | `no-unchecked-witness` | `require-body` |
+| bodyless function or method with no postcondition | silent | **silent** | not flagged | `require-body` |
+| `include` of a file holding an axiom | silent | **silent** | `no-include` | `no-unproved-axiom` |
+| `decreases *` | silent | reports | `no-decreases-star` | not flagged |
+| bodyless `lemma`, `least lemma`, `twostate lemma`, `ghost method`, `method`, `function`, `ghost function`, `predicate`, `opaque` function with `ensures` | warns | reports | not flagged | fails |
+| the same as a static or instance member of a class, datatype, newtype or abstract type; a bodyless constructor; a static trait member | warns | reports | not flagged (`no-trait` for traits) | fails |
+| the same in a nested module, the default module, behind `export provides`/`reveals`, or in a plain module that is then refined | warns | reports | not flagged | fails |
+| `forall` statement or `while` loop without a body | warns | reports | not flagged | fails |
+| `{:extern}`, `{:verify false}`, `assume false` | warns | reports | flagged | fails |
+| `refines` with `...` strengthening a postcondition | proof fails | silent | not flagged | not flagged |
+| `ghost const c: int`, `type T(00)`, `ghost witness 1` (controls) | silent | silent | allowed | allowed |
+
+"Fails" in the last column means `dafny resolve` itself exits non-zero on the
+warning, which the step treats as a finding. Every row except the controls and
+the `...` refinement (which Dafny proves or rejects on its own) fails the gate,
+and every row that is silent in both Dafny columns is caught by two layers.
+
+`{:fuel}` and `@Fuel` stay banned although they only affect completeness: no
+proof here needs them. Classes remain allowed because Dafny warns about every
+bodyless class member.
+
 ## Quint specs
 
 | Spec | Protocol | Covered code |
