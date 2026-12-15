@@ -14,11 +14,11 @@ This file is a router. Task-specific procedures live in [`docs/playbooks/`](docs
 - Missing, empty, malformed, or unknown input is a deny. No silent defaults that widen authority.
 - A check that did not run is not a pass. A skipped tool, a timeout, or a crashed step is a failure.
 - Never weaken a test, invariant, or gate to make a change pass. Fix the code or document the accepted risk in review.
-- When a covered file changes (see `// covered_files:` in `packages/invariants/quint/*.qnt`), re-verify the spec and bump `// last_checked_sha:` in the same commit.
+- When a covered file changes (see `// covered_files:` in `packages/invariants/quint/*.qnt` and `packages/invariants/dafny/*.dfy`), re-verify the spec and bump `// last_checked_sha:` in the same commit.
 
 ## Verification gate
 
-- `bun run scripts/gate.ts --strict-tools` runs the formal gate DAG: `hygiene`, `formal-vacuity`, `quint-check`, `itf-replay`, `itf-mutant`, `trace-checker`. Receipts land in `.runs/gates/` (ignored).
+- `bun run scripts/gate.ts --strict-tools` runs the formal gate DAG: `hygiene`, `formal-vacuity`, `dafny-verify`, `dafny-audit`, `quint-check`, `itf-replay`, `itf-mutant`, `trace-checker`. Receipts land in `.runs/gates/` (ignored).
 - `bun run scripts/gate.ts --target <name>` runs one target and its dependencies; add `--require-clean` before tagging a release and `--no-cache` to force a re-run.
 - `bun scripts/check-hygiene.ts --diff origin/develop` scans only your changes for private or internal leaks.
 

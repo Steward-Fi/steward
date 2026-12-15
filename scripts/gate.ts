@@ -173,7 +173,9 @@ function readGitMetadata(root: string): { gitSha: string; dirty: boolean } {
   return { gitSha: new TextDecoder().decode(sha.stdout).trim(), dirty };
 }
 
+const DAFNY_GLOB = "packages/invariants/dafny/*.dfy";
 const INVARIANTS_INPUTS = [
+  DAFNY_GLOB,
   "packages/invariants/package.json",
   "packages/invariants/quint/*.qnt",
   "packages/invariants/src/**/*.ts",
@@ -224,9 +226,38 @@ export function defaultGateSpecs(root: string): readonly GateStepSpec[] {
       inputGlobs: ["scripts/check-formal-vacuity.ts", ...INVARIANTS_INPUTS],
       command: ["bun", "scripts/check-formal-vacuity.ts"],
       timeoutMs: 30_000,
-      // Vacuity supplies diagnostics, not artifacts: quint-check includes it in
+      // Vacuity supplies diagnostics, not artifacts: both provers include it in
       // the plan and digest but can run on the same sources even if it finds drift.
       continueOnFailure: true,
+    },
+    {
+      name: "dafny-verify",
+      dependsOn: ["formal-vacuity"],
+      inputGlobs: [
+        DAFNY_GLOB,
+        "packages/shared/src/delegation.ts",
+        "packages/api/src/services/delegation-chains.ts",
+        "packages/api/src/routes/delegations.ts",
+      ],
+      // No shell interpolation. With no proofs, `dafny verify` itself fails.
+      command: ["dafny", "verify", ...expandGlobs(root, [DAFNY_GLOB])],
+      requiredTool: "dafny",
+      timeoutMs: 120_000,
+    },
+    {
+      name: "dafny-audit",
+      // After dafny-verify, so this one target runs all three proof layers.
+      dependsOn: ["dafny-verify"],
+      inputGlobs: [
+        DAFNY_GLOB,
+        "scripts/check-dafny-soundness.ts",
+        "scripts/check-formal-vacuity.ts",
+      ],
+      // Dafny's own view of the proofs: zero `dafny audit` findings, and a body
+      // on every declaration of the resolved program.
+      command: ["bun", "scripts/check-dafny-soundness.ts", ...expandGlobs(root, [DAFNY_GLOB])],
+      requiredTool: "dafny",
+      timeoutMs: 120_000,
     },
     {
       name: "quint-check",
