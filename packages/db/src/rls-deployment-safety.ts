@@ -848,25 +848,31 @@ export async function assertRlsDeploymentSafety(
       ORDER BY acl
     `),
   );
-  const sequenceRows = rowsOf<{ identity: string }>(
+  const catalogRows = rowsOf<{ schema_name: string; identity: string }>(
     await db.execute(sql`
-      SELECT namespace.nspname || '.' || relation.relname AS identity
+      SELECT namespace.nspname AS schema_name,
+        namespace.nspname || '.' || relation.relname AS identity
       FROM pg_class relation JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
-      WHERE namespace.nspname = 'public' AND relation.relkind = 'S'
+      WHERE (namespace.nspname = 'public' AND relation.relkind = 'S')
+         OR (namespace.nspname = 'drizzle' AND relation.relkind IN ('r', 'p')
+             AND starts_with(relation.relname, '__drizzle_migrations_plugin_'))
       ORDER BY identity
     `),
   );
-  // Bootstrap grants only the reads needed by Drizzle readiness. Never expect
-  // access to another application's ledger in Steward-owned mode.
+  const sequenceRows = catalogRows.filter((row) => row.schema_name === "public");
+  // Bootstrap grants the same read-only bundle regardless of readiness mode.
+  // Steward-owned deployments may omit it entirely, but never hold a subset.
+  const ledgerUsage = "schema:drizzle:USAGE:false";
   const ledgerAcls =
-    options.migrationReadinessMode === "steward-owned"
+    options.migrationReadinessMode === "steward-owned" &&
+    !appNamedAcls.some((row) => row.acl === ledgerUsage)
       ? []
       : [
-          "schema:drizzle:USAGE:false",
+          ledgerUsage,
           "relation:drizzle.__drizzle_migrations:SELECT:false",
-          ...(enabledGroups.has("capabilities")
-            ? ["relation:drizzle.__drizzle_migrations_plugin_capabilities:SELECT:false"]
-            : []),
+          ...catalogRows
+            .filter((row) => row.schema_name === "drizzle")
+            .map((row) => `relation:${row.identity}:SELECT:false`),
         ];
   const expectedAppNamedAcls = [
     ...ledgerAcls,

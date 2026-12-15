@@ -2,6 +2,8 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import postgres from "postgres";
+import { createDb } from "../client";
+import { assertRlsDeploymentSafety } from "../rls-deployment-safety";
 
 const describeWithPostgres = process.env.DATABASE_URL ? describe : describe.skip;
 setDefaultTimeout(360_000);
@@ -579,6 +581,20 @@ describeWithPostgres("SEC-169 operator lifecycle on the real Steward schema", ()
         }
       } finally {
         await restrictedMigrator.end();
+      }
+
+      // The same bootstrap and activation scripts run in both readiness modes.
+      const app = createDb(appDatabaseUrl());
+      try {
+        await assertRlsDeploymentSafety(app.db, {
+          expectedRole: appRole,
+          expectedPlatformRole: platformRole,
+          expectedMigrationRole: migrationRole,
+          expectedBootstrapRole: definerRole,
+          migrationReadinessMode: "steward-owned",
+        });
+      } finally {
+        await app.client.end();
       }
 
       const startupPlatformKey = `rls-startup-platform-key-${suffix}`;

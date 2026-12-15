@@ -22,6 +22,8 @@ function database(options?: {
   appAclDrift?: boolean;
   noLedgerAccess?: boolean;
   writableLedger?: boolean;
+  secondPlugin?: boolean;
+  missingPluginRead?: boolean;
   appDatabaseAclDrift?: boolean;
   platformAclDrift?: boolean;
   publicDefiner?: boolean;
@@ -30,6 +32,10 @@ function database(options?: {
   personalLockAclDrift?: boolean;
   onQuery?: (statement: unknown, queryNumber: number) => void;
 }) {
+  const pluginLedgers = [
+    ...(options?.capabilities ? ["drizzle.__drizzle_migrations_plugin_capabilities"] : []),
+    ...(options?.secondPlugin ? ["drizzle.__drizzle_migrations_plugin_example"] : []),
+  ];
   let query = 0;
   return {
     async execute(statement: unknown) {
@@ -264,8 +270,9 @@ function database(options?: {
             "schema:drizzle:USAGE:false",
             "relation:drizzle.__drizzle_migrations:SELECT:false",
           );
-          if (options?.capabilities) {
-            appAcls.push("relation:drizzle.__drizzle_migrations_plugin_capabilities:SELECT:false");
+          for (const identity of pluginLedgers) {
+            if (options?.missingPluginRead && identity === pluginLedgers.at(-1)) continue;
+            appAcls.push(`relation:${identity}:SELECT:false`);
           }
         }
         if (options?.writableLedger)
@@ -273,7 +280,9 @@ function database(options?: {
         if (options?.appAclDrift) appAcls.push("relation:public.users:TRUNCATE:false");
         return appAcls.sort().map((acl) => ({ acl }));
       }
-      if (query === 12) return [];
+      if (query === 12) {
+        return pluginLedgers.map((identity) => ({ schema_name: "drizzle", identity }));
+      }
       if (query === 13) return options?.publicDefiner ? [{ identity: "public.hostile()" }] : [];
       if (query === 14) return [];
       if (query === 15) {
@@ -351,19 +360,32 @@ describe("RLS deployment safety gate", () => {
     await expect(assertRlsDeploymentSafety(database(), roles)).resolves.toBeUndefined();
   });
 
-  test("requires read-only Drizzle grants only for Drizzle readiness", async () => {
-    const stewardOwned = { ...roles, migrationReadinessMode: "steward-owned" as const };
+  test("accepts only the complete read-only bootstrap grants in either mode", async () => {
+    const plugins = { capabilities: true, secondPlugin: true };
+    for (const migrationReadinessMode of ["drizzle", "steward-owned"] as const) {
+      const modeRoles = { ...roles, migrationReadinessMode };
+      await expect(
+        assertRlsDeploymentSafety(database(plugins), modeRoles),
+      ).resolves.toBeUndefined();
+      for (const drift of [{ writableLedger: true }, { missingPluginRead: true }]) {
+        await expect(
+          assertRlsDeploymentSafety(database({ ...plugins, ...drift }), modeRoles),
+        ).rejects.toThrow("RLS_DEPLOYMENT_APP_ACL_DRIFT");
+      }
+    }
+  });
+
+  test("only Steward-owned readiness can omit all ledger grants", async () => {
+    const noGrants = { noLedgerAccess: true };
     await expect(
-      assertRlsDeploymentSafety(database({ noLedgerAccess: true }), stewardOwned),
+      assertRlsDeploymentSafety(database(noGrants), {
+        ...roles,
+        migrationReadinessMode: "steward-owned",
+      }),
     ).resolves.toBeUndefined();
-    await expect(assertRlsDeploymentSafety(database(), stewardOwned)).rejects.toThrow(
+    await expect(assertRlsDeploymentSafety(database(noGrants), roles)).rejects.toThrow(
       "RLS_DEPLOYMENT_APP_ACL_DRIFT",
     );
-    for (const options of [{ noLedgerAccess: true }, { writableLedger: true }]) {
-      await expect(assertRlsDeploymentSafety(database(options), roles)).rejects.toThrow(
-        "RLS_DEPLOYMENT_APP_ACL_DRIFT",
-      );
-    }
   });
 
   test("accepts an installed capabilities group even when the plugin is disabled", async () => {
