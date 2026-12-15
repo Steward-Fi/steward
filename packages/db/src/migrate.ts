@@ -143,7 +143,20 @@ export function assertCoreMigrationLedgerIntegrity(
       throw new Error("[migrate] Core migration journal contains a duplicate Steward entry");
     }
     recordedIdentities.add(identity);
-    recordedIndices.push(match.index);
+    // Repair appends 0118 after any newer migrations already on disk. Restore
+    // only that identity to its journal position for the order check, keeping
+    // ledger id order for every other row (including future upgrades).
+    const previous = expected[match.index - 1];
+    if (
+      match.entry.tag === SHIPPED_COLLISION_SUCCESSOR_TAG &&
+      previous?.tag === SHIPPED_COLLISION_PREDECESSOR_TAG &&
+      previous.when === match.entry.when &&
+      recordedIdentities.has(`${previous.when}:${previous.hash}`)
+    ) {
+      recordedIndices.splice(recordedIndices.indexOf(match.index - 1) + 1, 0, match.index);
+    } else {
+      recordedIndices.push(match.index);
+    }
   }
 
   if (
@@ -1974,7 +1987,11 @@ export async function runMigrations(options?: {
               transaction: async <T>(use: (migrationTx: typeof tx) => Promise<T>) => use(tx),
             },
           } as unknown as PostgresJsDatabase<Record<string, unknown>>;
-          await migrate(migrationDb, { migrationsFolder: MIGRATIONS_FOLDER });
+          // A completed repair needs no Drizzle DDL. Even CREATE SCHEMA IF
+          // NOT EXISTS requires database CREATE, revoked after provisioning.
+          if (transactionalRows.length < journal.entries.length) {
+            await migrate(migrationDb, { migrationsFolder: MIGRATIONS_FOLDER });
+          }
         }
 
         const afterRows = queryRows<CoreMigrationLedgerRow>(
