@@ -269,6 +269,82 @@ export async function assertPlatformDatabaseAuthority(
   }
 }
 
+/** Exported as a test seam only. Use assertRlsDeploymentSafety for readiness. */
+export async function assertRlsPolicySafety(
+  db: SqlDatabase,
+  options: { expectedMigrationRole: string; requireActivated?: boolean },
+  enabledGroups: ReadonlySet<string>,
+) {
+  const expectedPolicies = EXPECTED_RLS_POLICY_DEFINITIONS.filter((row) =>
+    enabledGroups.has(row.policy_group),
+  );
+  const policies = rowsOf<{
+    relation_name: string;
+    policy_name: string;
+    owner: string;
+    owner_only: boolean;
+    command: string;
+    permissive: boolean;
+    roles: string;
+    using_expression: string | null;
+    check_expression: string | null;
+  }>(
+    await db.execute(sql`
+      SELECT relation.relname AS relation_name, policy.polname AS policy_name,
+        pg_get_userbyid(relation.relowner) AS owner,
+        policy.polroles = ARRAY[relation.relowner]::oid[] AS owner_only,
+        policy.polcmd::text AS command, policy.polpermissive AS permissive,
+        CASE WHEN policy.polroles = ARRAY[0::oid] THEN 'PUBLIC'
+             ELSE array_to_string(ARRAY(
+               SELECT role.rolname FROM pg_roles role
+               WHERE role.oid = ANY(policy.polroles) ORDER BY role.rolname
+             ), ',') END AS roles,
+        pg_get_expr(policy.polqual, policy.polrelid) AS using_expression,
+        pg_get_expr(policy.polwithcheck, policy.polrelid) AS check_expression
+      FROM pg_policy policy
+      JOIN pg_class relation ON relation.oid = policy.polrelid
+      JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+      WHERE namespace.nspname = 'public'
+      ORDER BY relation.relname, policy.polname
+    `),
+  );
+  // Activation creates one deployment-specific policy per protected table. Never
+  // use a role captured during manifest generation as its source of authority.
+  const maintenance: string = "steward_migration_maintenance";
+  const missing = new Set<string>(expectedPolicies.map((policy) => policy.relation_name));
+  const expectedCount = missing.size;
+  const ordinaryPolicies = [];
+  for (const { owner, owner_only, ...policy } of policies) {
+    if (policy.policy_name !== maintenance) {
+      ordinaryPolicies.push(policy);
+      continue;
+    }
+    if (
+      !missing.delete(policy.relation_name) ||
+      policy.command !== "*" ||
+      policy.permissive !== true ||
+      owner_only !== true ||
+      owner !== options.expectedMigrationRole ||
+      policy.roles !== owner ||
+      // pg_get_expr already deparses parenthesized boolean constants as "true".
+      policy.using_expression !== "true" ||
+      policy.check_expression !== "true"
+    ) {
+      throw new Error("RLS_DEPLOYMENT_MAINTENANCE_POLICY_DRIFT");
+    }
+  }
+  // Before first activation the whole set may be absent, never partially installed.
+  if (missing.size && (options.requireActivated !== false || missing.size !== expectedCount)) {
+    throw new Error("RLS_DEPLOYMENT_MAINTENANCE_POLICY_DRIFT");
+  }
+  const comparablePolicies = expectedPolicies
+    .filter((policy) => policy.policy_name !== maintenance)
+    .map(({ policy_group: _group, ...row }) => row);
+  if (stable(ordinaryPolicies) !== stable(comparablePolicies)) {
+    throw new Error("RLS_DEPLOYMENT_POLICY_DEFINITION_DRIFT");
+  }
+}
+
 /**
  * Load-bearing production gate for the SEC-169 deployment role and catalog.
  * It deliberately runs through the exact application connection before traffic
@@ -290,6 +366,7 @@ export async function assertRlsDeploymentSafety(
     !roleName.test(options.expectedRole) ||
     !roleName.test(options.expectedPlatformRole) ||
     !roleName.test(options.expectedBootstrapRole) ||
+    !options.expectedMigrationRole ||
     !roleName.test(options.expectedMigrationRole)
   ) {
     throw new Error("RLS_DEPLOYMENT_ROLE_EXPECTATION_INVALID");
@@ -377,6 +454,7 @@ export async function assertRlsDeploymentSafety(
             AND NOT migration.rolcreatedb AND NOT migration.rolcreaterole
             AND NOT migration.rolreplication
             AND NOT pg_has_role(${options.expectedRole}, migration.oid, 'MEMBER')
+            AND NOT pg_has_role(${options.expectedPlatformRole}, migration.oid, 'MEMBER')
             AND NOT pg_has_role(
               migration.oid, ${options.expectedBootstrapRole}, 'MEMBER'
             )
@@ -535,9 +613,6 @@ export async function assertRlsDeploymentSafety(
   const expectedRelations = EXPECTED_PUBLIC_RELATIONS.filter((row) =>
     enabledGroups.has(row.policy_group),
   );
-  const expectedPolicies = EXPECTED_RLS_POLICY_DEFINITIONS.filter((row) =>
-    enabledGroups.has(row.policy_group),
-  );
   const relationShape = relations.map(
     ({ relrowsecurity: _enabled, relforcerowsecurity: _forced, ...row }) => row,
   );
@@ -545,52 +620,23 @@ export async function assertRlsDeploymentSafety(
   if (stable(relationShape) !== stable(comparableRelations)) {
     throw new Error("RLS_DEPLOYMENT_RELATION_INVENTORY_DRIFT");
   }
-  if (options.requireActivated !== false) {
-    const protectedRelations = new Set<string>(
-      expectedPolicies.map((policy) => policy.relation_name),
-    );
-    if (
-      relations.some(
-        (relation) =>
-          protectedRelations.has(relation.relation_name) &&
-          (!relation.relrowsecurity || !relation.relforcerowsecurity),
-      )
-    ) {
-      throw new Error("RLS_DEPLOYMENT_NOT_ENABLED_AND_FORCED");
-    }
+  const protectedRelations = new Set<string>(expectedRlsRelationNames);
+  const activated = relations.every(
+    (relation) =>
+      !protectedRelations.has(relation.relation_name) ||
+      (relation.relrowsecurity && relation.relforcerowsecurity),
+  );
+  if (!activated && options.requireActivated !== false) {
+    throw new Error("RLS_DEPLOYMENT_NOT_ENABLED_AND_FORCED");
   }
 
-  const policies = rowsOf<{
-    relation_name: string;
-    policy_name: string;
-    command: string;
-    permissive: boolean;
-    roles: string;
-    using_expression: string | null;
-    check_expression: string | null;
-  }>(
-    await db.execute(sql`
-      SELECT relation.relname AS relation_name, policy.polname AS policy_name,
-        policy.polcmd::text AS command, policy.polpermissive AS permissive,
-        CASE WHEN policy.polroles = ARRAY[0::oid] THEN 'PUBLIC'
-             ELSE array_to_string(ARRAY(
-               SELECT role.rolname FROM pg_roles role
-               WHERE role.oid = ANY(policy.polroles) ORDER BY role.rolname
-             ), ',') END AS roles,
-        pg_get_expr(policy.polqual, policy.polrelid) AS using_expression,
-        pg_get_expr(policy.polwithcheck, policy.polrelid) AS check_expression
-      FROM pg_policy policy
-      JOIN pg_class relation ON relation.oid = policy.polrelid
-      JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
-      WHERE namespace.nspname = 'public'
-        AND policy.polname <> 'steward_migration_maintenance'
-      ORDER BY relation.relname, policy.polname
-    `),
+  // A fully activated catalog intentionally overrides `requireActivated: false`.
+  // Even a pre-activation caller must then see the complete maintenance set.
+  await assertRlsPolicySafety(
+    db,
+    { expectedMigrationRole: options.expectedMigrationRole, requireActivated: activated },
+    enabledGroups,
   );
-  const comparablePolicies = expectedPolicies.map(({ policy_group: _group, ...row }) => row);
-  if (stable(policies) !== stable(comparablePolicies)) {
-    throw new Error("RLS_DEPLOYMENT_POLICY_DEFINITION_DRIFT");
-  }
 
   const functions = rowsOf<{
     identity: string;

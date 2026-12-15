@@ -775,8 +775,8 @@ BEGIN
     OR p.polcmd <> '*'
     OR NOT p.polpermissive
     OR p.polroles <> ARRAY[c.relowner]::oid[]
-    OR lower(regexp_replace(pg_get_expr(p.polqual, p.polrelid), '[[:space:]()]', '', 'g')) <> 'true'
-    OR lower(regexp_replace(pg_get_expr(p.polwithcheck, p.polrelid), '[[:space:]()]', '', 'g')) <> 'true';
+    OR pg_get_expr(p.polqual, p.polrelid) IS DISTINCT FROM 'true'
+    OR pg_get_expr(p.polwithcheck, p.polrelid) IS DISTINCT FROM 'true';
   IF missing IS NOT NULL THEN
     RAISE EXCEPTION 'SEC-169 maintenance policy unsafe for: %', missing;
   END IF;
