@@ -203,7 +203,7 @@ describe("rls-bootstrap re-run ownership pass", () => {
     expectFullyOwned(await ownership());
   });
 
-  test("a drifted ledger table is locked before any catalog write, so autovacuum cannot deadlock it", async () => {
+  test("a drifted ledger table is locked before its catalog entry is written, so autovacuum cannot deadlock it", async () => {
     const ledger = "drizzle.__drizzle_migrations";
     await inspector.unsafe(`ALTER TABLE ${ledger} OWNER TO CURRENT_USER`);
     let bootstrap: Promise<unknown> | undefined;
@@ -244,5 +244,43 @@ describe("rls-bootstrap re-run ownership pass", () => {
     `;
     expect(owner?.owner).toBe(roles.migration);
     expectFullyOwned(await ownership());
+  });
+
+  test("a drifted partitioned parent does not lock its already-owned partitions", async () => {
+    // LOCK TABLE recurses to partitions unless ONLY is given, but ALTER TABLE
+    // ... OWNER TO does not. The lock prepass must match the ownership pass,
+    // so a reader of an already-owned partition never blocks bootstrap.
+    const parent = "drizzle.bootstrap_rerun_parent";
+    const child = "drizzle.bootstrap_rerun_child";
+    await inspector.unsafe(`CREATE TABLE ${parent} (k integer) PARTITION BY RANGE (k)`);
+    await inspector.unsafe(`CREATE TABLE ${child} PARTITION OF ${parent} DEFAULT`);
+    await inspector.unsafe(`ALTER TABLE ONLY ${child} OWNER TO ${roles.migration}`);
+    const ownerOf = async (relation: string) => {
+      const [row] = await inspector<{ owner: string }[]>`
+        SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE oid = ${relation}::regclass
+      `;
+      return row?.owner;
+    };
+    expect(await ownerOf(parent)).not.toBe(roles.migration);
+    expect(await ownerOf(child)).toBe(roles.migration);
+
+    const outcome = await reader.begin(async (tx) => {
+      await tx.unsafe(`LOCK TABLE ONLY ${child} IN ACCESS SHARE MODE`);
+      // An AccessExclusiveLock request on the child would queue behind this
+      // reader until the script's lock_timeout fails the whole bootstrap.
+      const result = await isolated.operator("rls-bootstrap", isolatedUrl.href).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      const [held] = await tx<{ locked: number }[]>`
+        SELECT count(*)::int AS locked FROM pg_locks
+        WHERE pid = pg_backend_pid() AND locktype = 'relation'
+          AND mode = 'AccessShareLock' AND granted AND relation = ${child}::regclass
+      `;
+      return { result, locked: held?.locked };
+    });
+    expect(outcome).toEqual({ result: null, locked: 1 });
+    expect(await ownerOf(parent)).toBe(roles.migration);
+    expect(await ownerOf(child)).toBe(roles.migration);
   });
 });
