@@ -46,6 +46,17 @@ afterEach(async () => {
 });
 
 describe("identity JWKS discovery", () => {
+  it("rejects internal and malformed tenants before discovery lookup", async () => {
+    for (const document of ["jwks.json", "openid-configuration"]) {
+      for (const id of ["system", "platform", "_id", "-id", ".id", ":id"]) {
+        const response = await identityDiscoveryRoutes.request(
+          `/tenants/${id}/.well-known/${document}`,
+        );
+        expect(response.status).toBe(id === "system" || id === "platform" ? 404 : 400);
+      }
+    }
+  });
+
   it("keeps identity-token and discovery routes on each overlapping Worker authority", async () => {
     const { db, client } = await createPGLiteDb("memory://");
     setPGLiteOverride(db, async () => {

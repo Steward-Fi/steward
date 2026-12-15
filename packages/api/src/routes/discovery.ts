@@ -6,8 +6,8 @@ import {
   IdentityJwtConfigurationError,
   isAsymmetricIdentityJwtConfigured,
 } from "@stwd/auth";
-import { getDb, tenants } from "@stwd/db";
-import { eq } from "drizzle-orm";
+import { getDb } from "@stwd/db";
+import { sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 
 const IDENTITY_DISCOVERY_UNAVAILABLE = "Identity discovery unavailable";
@@ -17,7 +17,7 @@ function tenantIdentityIssuer(baseUrl: string, tenantId: string): string {
 }
 
 function isValidDiscoveryTenantId(value: string): boolean {
-  return /^[a-zA-Z0-9_\-.:]{1,64}$/.test(value);
+  return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(value);
 }
 
 function discoveryMetadata(requestUrl: string, tenantId?: string) {
@@ -82,13 +82,17 @@ async function jwksResponse(c: Context) {
   }
 }
 
+// Pre-auth discovery has no tenant GUC. Project only the id from the same
+// fixed-shape bootstrap subject as auth instead of scanning FORCE RLS rows.
 async function tenantExists(tenantId: string): Promise<boolean> {
-  const [row] = await getDb()
-    .select({ id: tenants.id })
-    .from(tenants)
-    .where(eq(tenants.id, tenantId))
-    .limit(1);
-  return Boolean(row);
+  if (tenantId === "system" || tenantId === "platform") return false;
+  const result = await getDb().execute(
+    sql`SELECT tenant_id FROM steward_bootstrap.auth_tenant_subject(${tenantId}, NULL::uuid)`,
+  );
+  const rows = (
+    Array.isArray(result) ? result : ((result as { rows?: unknown[] } | null)?.rows ?? [])
+  ) as Array<{ tenant_id?: unknown }>;
+  return rows.some((row) => row.tenant_id === tenantId);
 }
 
 identityDiscoveryRoutes.get("/.well-known/jwks.json", (c) => jwksResponse(c));
