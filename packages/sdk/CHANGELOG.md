@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.12.0 - 2026-12-15
+
 ### Internal
 - Type-check test files in CI through a test-only `tsconfig.test.json`. No runtime or published API change.
 
