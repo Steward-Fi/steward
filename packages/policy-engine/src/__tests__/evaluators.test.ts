@@ -96,6 +96,18 @@ describe("Contract Allowlist Policy", () => {
     );
   });
 
+  it("requires both rule and contract chain scopes to match", async () => {
+    const scoped = makeContractAllowlistRule({
+      chainIds: [1, 10],
+      contracts: [{ address: contract, selectors: [selector], chainId: 10 }],
+    });
+    for (const chainId of [1, 10, 137]) {
+      const ctx = makeContext();
+      const request = { ...ctx.request, to: contract, data: selector, chainId };
+      expect((await evaluatePolicy(scoped, { ...ctx, request })).passed).toBe(chainId === 10);
+    }
+  });
+
   it("passes when target contract and selector are explicitly allowed", async () => {
     const result = await evaluatePolicy(
       rule,
@@ -994,6 +1006,25 @@ describe("Spending Limit Policy", () => {
 
     expect(result.passed).toBe(false);
     expect(result.reason).toContain("weekly spending limit");
+  });
+
+  it("does not reprice historical SPL units as lamports and denies an unpriced legacy window", async () => {
+    const ctx = makeContext({
+      request: { ...makeContext().request, chainId: 101, value: "1" },
+      spentToday: 1n,
+      spentThisWeek: 1n,
+      solanaUsdHistory: { day: { native: "1000000000", spl: "1" }, week: { unknown: null } },
+      priceOracle: {
+        ...unavailablePriceOracle,
+        weiToUsd: async (raw, _chain, mint) =>
+          mint === "spl" ? 90 : raw === "1000000000" ? 10 : 1,
+      },
+    });
+    expect((await evaluatePolicy(makeSpendingRule({ maxPerDayUsd: 100 }), ctx)).passed).toBe(false);
+    expect((await evaluatePolicy(makeSpendingRule({ maxPerDayUsd: 101 }), ctx)).passed).toBe(true);
+    expect((await evaluatePolicy(makeSpendingRule({ maxPerWeekUsd: 99999 }), ctx)).passed).toBe(
+      false,
+    );
   });
 
   it("fails closed when a USD spending limit cannot be priced", async () => {

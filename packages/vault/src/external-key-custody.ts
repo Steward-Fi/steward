@@ -1,9 +1,22 @@
-import type { ChainFamily } from "@stwd/shared";
+import type { ChainFamily, SignTypedDataRequest } from "@stwd/shared";
 
 export type ExternalKeySigningAvailability = "not-supported" | "provider-signing";
 
-/** Public compatibility marker for operator-supplied custody providers. */
+/** Public compatibility marker for v1 operator-supplied custody providers. */
 export const EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION = 1 as const;
+/** Public compatibility marker for v2 providers (EIP-1559 + EIP-712 + EIP-191). */
+export const EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION_V2 = 2 as const;
+
+export type ExternalKeyCustodyContractVersion =
+  | typeof EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION
+  | typeof EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION_V2;
+
+export interface ExternalKeyCustodyCapabilities {
+  readonly eip1559: boolean;
+  readonly typedData: boolean;
+  readonly signMessage: boolean;
+  readonly rawDigest?: boolean;
+}
 
 export interface ExternalKeyHandleDescriptor {
   providerId: string;
@@ -43,6 +56,12 @@ export interface ExternalKeySignTransactionRequest {
   value: string;
   data?: string;
   gasLimit?: string;
+  /** Optional EIP-1559 max fee per gas in wei (decimal string). */
+  maxFeePerGas?: string;
+  /** Optional EIP-1559 max priority fee per gas in wei (decimal string). */
+  maxPriorityFeePerGas?: string;
+  /** Explicit EVM transaction type preference; defaults to provider capability. */
+  txType?: "legacy" | "eip1559";
   nonce?: number;
   broadcast: boolean;
   rpcUrl?: string;
@@ -56,6 +75,40 @@ export interface ExternalKeySignTransactionRequest {
 export interface ExternalKeySignTransactionResult {
   result: string;
   broadcast: boolean;
+}
+
+export interface ExternalKeySignTypedDataRequest {
+  tenantId: string;
+  agentId: string;
+  chainFamily: Extract<ChainFamily, "evm">;
+  address: string;
+  handle: ExternalKeyHandleDescriptor;
+  venue?: string | null;
+  domain: SignTypedDataRequest["domain"];
+  types: SignTypedDataRequest["types"];
+  primaryType: string;
+  value: Record<string, unknown>;
+}
+
+export interface ExternalKeySignTypedDataResult {
+  signature: string;
+  digest: string;
+  signerAddress: string;
+}
+
+export interface ExternalKeySignMessageRequest {
+  tenantId: string;
+  agentId: string;
+  chainFamily: Extract<ChainFamily, "evm" | "solana">;
+  address: string;
+  handle: ExternalKeyHandleDescriptor;
+  venue?: string | null;
+  message: string;
+}
+
+export interface ExternalKeySignMessageResult {
+  signature: string;
+  signerAddress: string;
 }
 
 /**
@@ -107,7 +160,8 @@ export interface ExternalKeyHandleRegistration {
 
 export interface ExternalKeyCustodyProvider {
   id: string;
-  readonly contractVersion: typeof EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION;
+  readonly contractVersion: ExternalKeyCustodyContractVersion;
+  readonly capabilities?: ExternalKeyCustodyCapabilities;
   registerKeyHandle(
     request: ExternalKeyHandleImportRequest,
   ): Promise<ExternalKeyHandleRegistration>;
@@ -115,19 +169,36 @@ export interface ExternalKeyCustodyProvider {
   signTransaction?(
     request: ExternalKeySignTransactionRequest,
   ): Promise<ExternalKeySignTransactionResult>;
+  signTypedData?(request: ExternalKeySignTypedDataRequest): Promise<ExternalKeySignTypedDataResult>;
+  signMessage?(request: ExternalKeySignMessageRequest): Promise<ExternalKeySignMessageResult>;
 }
 
+export function assertExternalKeyCustodyProvider(provider: ExternalKeyCustodyProvider): void {
+  if (
+    provider.contractVersion !== EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION &&
+    provider.contractVersion !== EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION_V2
+  ) {
+    throw new Error(
+      `Unsupported external key custody contract version: ${String(provider.contractVersion)}`,
+    );
+  }
+  if (!provider.id?.trim() || typeof provider.registerKeyHandle !== "function") {
+    throw new Error("External key custody provider does not implement the registration contract");
+  }
+}
+
+/**
+ * Strict v1 compatibility marker check, kept for v1 conformance suites and
+ * integrators that pin the v1 contract. Vault itself accepts v1 or v2 via
+ * {@link assertExternalKeyCustodyProvider}.
+ */
 export function assertExternalKeyCustodyProviderV1(provider: ExternalKeyCustodyProvider): void {
   if (provider.contractVersion !== EXTERNAL_KEY_CUSTODY_CONTRACT_VERSION) {
     throw new Error(
       `Unsupported external key custody contract version: ${String(provider.contractVersion)}`,
     );
   }
-  if (!provider.id?.trim() || typeof provider.registerKeyHandle !== "function") {
-    throw new Error(
-      "External key custody provider does not implement the v1 registration contract",
-    );
-  }
+  assertExternalKeyCustodyProvider(provider);
 }
 
 const PRIVATE_MATERIAL_FIELD_NAMES = new Set([
@@ -158,6 +229,18 @@ export function externalKeyCustodyUnavailableError(): Error {
 export function externalKeySigningUnavailableError(): Error {
   return new Error(
     "External key custody signing provider is not configured for this wallet; hardware/HSM signing is disabled",
+  );
+}
+
+export function externalKeyTypedDataSigningUnavailableError(): Error {
+  return new Error(
+    "External key custody provider does not support EIP-712 typed-data signing for this wallet",
+  );
+}
+
+export function externalKeyMessageSigningUnavailableError(): Error {
+  return new Error(
+    "External key custody provider does not support message signing for this wallet",
   );
 }
 

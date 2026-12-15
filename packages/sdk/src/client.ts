@@ -1,4 +1,19 @@
 import { assertSecureBaseUrl, stripTrailingSlashes } from "./base-url.ts";
+import {
+  type ApplicationPrincipalsClient,
+  createApplicationPrincipalsClient,
+  createHostedWalletsClient,
+  createProtectedSignersClient,
+  createSafeMultisigClient,
+  type HostedWalletsClient,
+  type ProtectedSignersClient,
+  type SafeMultisigClient,
+  stringifyBigIntSafe,
+} from "./institutional-client.ts";
+import type {
+  SignMessageWithCustodyInput,
+  SignTypedDataWithCustodyInput,
+} from "./institutional-types.ts";
 import type {
   AgentAccountSummary,
   AgentBalance,
@@ -156,6 +171,30 @@ export interface BatchCreateResult {
   errors: Array<{ id: string; error: string }>;
 }
 
+export interface AgentListOptions {
+  limit?: number;
+  offset?: number;
+}
+
+export interface AgentListResult {
+  agents: AgentIdentity[];
+  limit: number;
+  offset: number;
+}
+
+type DecodedAgentListResult = {
+  result: AgentListResult;
+  legacyArray: boolean;
+};
+
+type DecodedTransactionListResult = {
+  result: TransactionListResult;
+  legacyArray: boolean;
+};
+
+const MAX_LIST_PAGE_SIZE = 200;
+const MAX_LIST_OFFSET = 100_000;
+
 export interface WalletBatchSpec {
   /** Client-side reference id used only for partial-failure reporting. */
   id: string;
@@ -234,15 +273,28 @@ export interface SignTransactionInput {
   data?: string;
   chainId?: number;
   broadcast?: boolean; // default true; set false to get signed tx without broadcasting
+  /** Optional caller-supplied action reference for idempotent lookup and reconciliation. */
+  executionRef?: string;
+  /** Optional EIP-1559 maxFeePerGas in wei (decimal string or bigint). */
+  maxFeePerGas?: string | bigint;
+  /** Optional EIP-1559 maxPriorityFeePerGas in wei (decimal string or bigint). */
+  maxPriorityFeePerGas?: string | bigint;
+  /** Optional explicit EVM transaction envelope type. */
+  txType?: "legacy" | "eip1559";
 }
 
-export type SignTransactionOptions = StewardSignerAuthOptions;
+export interface SignTransactionOptions extends StewardSignerAuthOptions {
+  /** Optional caller-supplied Idempotency-Key header for replay-safe signing. */
+  idempotencyKey?: string;
+}
 
 export interface SignTypedDataInput {
   domain: TypedDataDomain;
   types: Record<string, TypedDataField[]>;
   primaryType: string;
   value: Record<string, unknown>;
+  chainId?: number;
+  executionRef?: string;
 }
 
 export type SignTypedDataOptions = StewardSignerAuthOptions;
@@ -321,7 +373,10 @@ export interface SignMessageResult {
   signature: string;
 }
 
-export type SignMessageOptions = StewardSignerAuthOptions;
+export interface SignMessageOptions extends StewardSignerAuthOptions {
+  /** Optional caller-supplied action reference for idempotent lookup and auditing. */
+  executionRef?: string;
+}
 
 export interface SignRawHashInput {
   hash: `0x${string}`;
@@ -521,20 +576,27 @@ type IdempotencyOptions = {
   idempotencyKey?: string;
 };
 
+function utf8Bytes(input: string): Uint8Array<ArrayBuffer> {
+  // Materialize an ArrayBuffer-backed view for WebCrypto. Depending on the
+  // runtime typings, TextEncoder may otherwise expose ArrayBufferLike, which
+  // also includes SharedArrayBuffer and is not a valid BufferSource here.
+  return new TextEncoder().encode(input).slice();
+}
+
 async function sha256Hex(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  const digest = await crypto.subtle.digest("SHA-256", utf8Bytes(input));
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 async function hmacSha256Hex(secret: string, canonical: string): Promise<string> {
   const key = await crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(secret),
+    utf8Bytes(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
   );
-  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
+  const signature = await crypto.subtle.sign("HMAC", key, utf8Bytes(canonical));
   return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
@@ -1006,6 +1068,21 @@ export interface UserAccountUnlinkResult {
   issuedBefore: number;
 }
 
+/** Evidence returned when unlink's irreversible session cutoff succeeded but its DB unit failed. */
+export interface UserAccountUnlinkFailureEvidence {
+  accountUnlinked: false;
+  sessionsRevoked: true;
+  issuedBefore: number;
+}
+
+/** Evidence returned when transfer cutoffs succeeded but the ownership/audit unit failed. */
+export interface LinkedAccountTransferFailureEvidence {
+  accountTransferred: false;
+  sessionsRevoked: true;
+  fromIssuedBefore: number;
+  toIssuedBefore: number;
+}
+
 export interface UserEthereumWalletLinkNonce {
   nonce: string;
   message: string;
@@ -1106,7 +1183,8 @@ export type TransferActionStatus =
   | "broadcast"
   | "confirmed"
   | "failed"
-  | "outcome_unknown";
+  | "outcome_unknown"
+  | "retired";
 export interface TransferAction {
   id: string;
   type: "transfer";
@@ -1213,7 +1291,15 @@ export interface StewardMfaRequiredErrorData {
   mfaVerifiedAt?: number | null;
 }
 
-export type StewardErrorResponse = { results?: PolicyResult[] } & StewardMfaRequiredErrorData;
+export type StewardErrorResponse = {
+  results?: PolicyResult[];
+  accountUnlinked?: false;
+  accountTransferred?: false;
+  sessionsRevoked?: true;
+  issuedBefore?: number;
+  fromIssuedBefore?: number;
+  toIssuedBefore?: number;
+} & StewardMfaRequiredErrorData;
 
 function errorMessageRequiresMfa(message: string): boolean {
   const normalized = message.toLowerCase();
@@ -1227,7 +1313,7 @@ function errorMessageRequiresMfa(message: string): boolean {
 
 type ApiRequestResult<TSuccess, TFailure> =
   | { ok: true; status: number; data: TSuccess }
-  | { ok: false; status: number; error: string; data?: TFailure };
+  | { ok: false; status: number; error: string; data?: TFailure; code?: string };
 
 function parseAgentIdentity(agent: AgentIdentity): AgentIdentity {
   return {
@@ -1368,9 +1454,13 @@ export class StewardApiError<TData = unknown> extends Error {
   readonly data?: TData;
   readonly mfaRequired: boolean;
 
-  constructor(message: string, status: number, data?: TData) {
+  /** Machine-readable API error code, when supplied by the endpoint. */
+  readonly code?: string;
+
+  constructor(message: string, status: number, data?: TData, code?: string) {
     super(message);
     this.name = "StewardApiError";
+    this.code = code;
     this.status = status;
     this.data = data;
     this.mfaRequired =
@@ -1481,6 +1571,33 @@ export class StewardClient {
       MAX_RESPONSE_BODY_BYTES,
     );
   }
+
+  private readonly requestOrThrow = async <TSuccess>(
+    path: string,
+    init: RequestInit = {},
+  ): Promise<TSuccess> => {
+    const response = await this.request<TSuccess, StewardErrorResponse>(path, init);
+    if (!response.ok) {
+      throw new StewardApiError(response.error, response.status, response.data);
+    }
+    return response.data;
+  };
+
+  /** First-class Safe v1.4.1+ / ERC-1271 multisig orchestration client. */
+  readonly safe: SafeMultisigClient = createSafeMultisigClient(this.requestOrThrow);
+
+  /** Generalized protected signer provisioning and attested officer approval client. */
+  readonly protectedSigners: ProtectedSignersClient = createProtectedSignersClient(
+    this.requestOrThrow,
+  );
+
+  /** Proposal-only `apk_` application principal and MFA-gated proposal execution client. */
+  readonly applicationPrincipals: ApplicationPrincipalsClient = createApplicationPrincipalsClient(
+    this.requestOrThrow,
+  );
+
+  /** Institutional hosted wallet signing, export, and digest-bound WebAuthn step-up client. */
+  readonly hostedWallets: HostedWalletsClient = createHostedWalletsClient(this.requestOrThrow);
 
   readonly tradeSessions = {
     create: async (input: CreateTradeSessionInput): Promise<CreateTradeSessionResult> => {
@@ -2184,13 +2301,17 @@ export class StewardClient {
     tx: SignTransactionInput,
     options?: SignTransactionOptions,
   ): Promise<SignTransactionResult> {
+    const baseHeaders = signerHeaders(options) as Record<string, string> | undefined;
+    const headers = options?.idempotencyKey
+      ? { ...(baseHeaders ?? {}), "Idempotency-Key": options.idempotencyKey }
+      : baseHeaders;
     const response = await this.request<
       { txHash: string },
       StewardPendingApproval | StewardBroadcastOutcomeUnknown | StewardErrorResponse
     >(`/vault/${encodeURIComponent(agentId)}/sign`, {
       method: "POST",
-      headers: signerHeaders(options),
-      body: JSON.stringify(tx),
+      headers,
+      body: stringifyBigIntSafe(tx),
     });
 
     if (response.ok) {
@@ -2387,14 +2508,100 @@ export class StewardClient {
     return parseAgentIdentity(response.data);
   }
 
+  /**
+   * List all agents for backwards compatibility, walking every canonical API page.
+   * Use {@link listAgentsPage} when explicit pagination metadata is needed.
+   */
   async listAgents(): Promise<AgentIdentity[]> {
-    const response = await this.request<AgentIdentity[], StewardErrorResponse>("/agents");
+    const agents: AgentIdentity[] = [];
+    const seenAgentIds = new Set<string>();
+    let requestedOffset = 0;
+
+    while (true) {
+      const decoded = await this.requestAgentListPage({
+        limit: MAX_LIST_PAGE_SIZE,
+        offset: requestedOffset,
+      });
+      const page = decoded.result;
+      if (!decoded.legacyArray && page.offset !== requestedOffset) {
+        throw new StewardApiError("Invalid agent list pagination response", 0, page);
+      }
+      for (const agent of page.agents) {
+        if (seenAgentIds.has(agent.id)) {
+          throw new StewardApiError("Duplicate agent in paginated response", 0, page);
+        }
+        seenAgentIds.add(agent.id);
+        agents.push(agent);
+      }
+
+      if (decoded.legacyArray || page.agents.length === 0 || page.agents.length < page.limit) {
+        return agents;
+      }
+
+      const nextOffset = page.offset + page.agents.length;
+      if (
+        !Number.isSafeInteger(nextOffset) ||
+        nextOffset <= requestedOffset ||
+        nextOffset > MAX_LIST_OFFSET
+      ) {
+        throw new StewardApiError("Invalid agent list pagination response", 0, page);
+      }
+      requestedOffset = nextOffset;
+    }
+  }
+
+  /** List one page of agents with the canonical API pagination metadata. */
+  async listAgentsPage(options: AgentListOptions = {}): Promise<AgentListResult> {
+    return (await this.requestAgentListPage(options)).result;
+  }
+
+  private async requestAgentListPage(options: AgentListOptions): Promise<DecodedAgentListResult> {
+    const params = new URLSearchParams();
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    if (options.offset !== undefined) params.set("offset", String(options.offset));
+    const query = params.toString();
+    const response = await this.request<AgentIdentity[] | AgentListResult, StewardErrorResponse>(
+      `/agents${query ? `?${query}` : ""}`,
+    );
 
     if (!response.ok) {
       throw new StewardApiError(response.error, response.status, response.data);
     }
 
-    return response.data.map(parseAgentIdentity);
+    // Steward versions before agent-list pagination returned a bare array.
+    // Keep that response compatibility narrow and expose truthful synthetic
+    // metadata rather than requiring downstream consumers to branch on shape.
+    if (Array.isArray(response.data)) {
+      return {
+        result: {
+          agents: response.data.map(parseAgentIdentity),
+          limit: response.data.length,
+          offset: 0,
+        },
+        legacyArray: true,
+      };
+    }
+
+    if (
+      !Array.isArray(response.data.agents) ||
+      !Number.isSafeInteger(response.data.limit) ||
+      response.data.limit < 1 ||
+      response.data.limit > MAX_LIST_PAGE_SIZE ||
+      response.data.agents.length > response.data.limit ||
+      !Number.isSafeInteger(response.data.offset) ||
+      response.data.offset < 0 ||
+      response.data.offset > MAX_LIST_OFFSET
+    ) {
+      throw new StewardApiError("Invalid agent list response", 0, response.data);
+    }
+
+    return {
+      result: {
+        ...response.data,
+        agents: response.data.agents.map(parseAgentIdentity),
+      },
+      legacyArray: false,
+    };
   }
 
   /**
@@ -2420,16 +2627,82 @@ export class StewardClient {
    * original sign request.
    */
   async getTransactionHistory(agentId: string): Promise<TxRecord[]> {
-    const response = await this.request<TxRecord[] | TransactionListResult, StewardErrorResponse>(
-      `/vault/${encodeURIComponent(agentId)}/history`,
-    );
+    const records: TxRecord[] = [];
+    const seenTransactionIds = new Set<string>();
+    let requestedOffset = 0;
 
+    while (true) {
+      const decoded = await this.requestTransactionHistoryPage(agentId, requestedOffset);
+      const page = decoded.result;
+      if (!decoded.legacyArray && page.offset !== requestedOffset) {
+        throw new StewardApiError("Invalid transaction history pagination response", 0, page);
+      }
+      for (const transaction of page.transactions) {
+        if (seenTransactionIds.has(transaction.id)) {
+          throw new StewardApiError("Duplicate transaction in paginated history", 0, page);
+        }
+        seenTransactionIds.add(transaction.id);
+        records.push(transaction);
+      }
+      if (
+        decoded.legacyArray ||
+        page.transactions.length === 0 ||
+        page.transactions.length < page.limit
+      ) {
+        return records;
+      }
+
+      const nextOffset = page.offset + page.transactions.length;
+      if (
+        !Number.isSafeInteger(nextOffset) ||
+        nextOffset <= requestedOffset ||
+        nextOffset > MAX_LIST_OFFSET
+      ) {
+        throw new StewardApiError("Invalid transaction history pagination response", 0, page);
+      }
+      requestedOffset = nextOffset;
+    }
+  }
+
+  private async requestTransactionHistoryPage(
+    agentId: string,
+    offset: number,
+  ): Promise<DecodedTransactionListResult> {
+    const response = await this.request<TxRecord[] | TransactionListResult, StewardErrorResponse>(
+      `/vault/${encodeURIComponent(agentId)}/history?limit=${MAX_LIST_PAGE_SIZE}&offset=${offset}`,
+    );
     if (!response.ok) {
       throw new StewardApiError(response.error, response.status, response.data);
     }
-
-    const records = Array.isArray(response.data) ? response.data : response.data.transactions;
-    return records.map(parseTxRecord);
+    if (Array.isArray(response.data)) {
+      return {
+        result: {
+          transactions: response.data.map(parseTxRecord),
+          limit: response.data.length,
+          offset: 0,
+        },
+        legacyArray: true,
+      };
+    }
+    if (
+      !Array.isArray(response.data.transactions) ||
+      !Number.isSafeInteger(response.data.limit) ||
+      response.data.limit < 1 ||
+      response.data.limit > MAX_LIST_PAGE_SIZE ||
+      response.data.transactions.length > response.data.limit ||
+      !Number.isSafeInteger(response.data.offset) ||
+      response.data.offset < 0 ||
+      response.data.offset > MAX_LIST_OFFSET
+    ) {
+      throw new StewardApiError("Invalid transaction history response", 0, response.data);
+    }
+    return {
+      result: {
+        ...response.data,
+        transactions: response.data.transactions.map(parseTxRecord),
+      },
+      legacyArray: false,
+    };
   }
 
   async listTransactions(
@@ -2519,15 +2792,29 @@ export class StewardClient {
 
   async signMessage(
     agentId: string,
-    message: string,
+    message: string | SignMessageWithCustodyInput,
     options?: SignMessageOptions,
   ): Promise<SignMessageResult> {
+    const payload: { message: string; executionRef?: string } =
+      typeof message === "string"
+        ? {
+            message,
+            ...(options?.executionRef !== undefined ? { executionRef: options.executionRef } : {}),
+          }
+        : {
+            message: message.message,
+            ...(message.executionRef !== undefined
+              ? { executionRef: message.executionRef }
+              : options?.executionRef !== undefined
+                ? { executionRef: options.executionRef }
+                : {}),
+          };
     const response = await this.request<SignMessageResult, StewardErrorResponse>(
       `/vault/${encodeURIComponent(agentId)}/sign-message`,
       {
         method: "POST",
         headers: signerHeaders(options),
-        body: JSON.stringify({ message }),
+        body: JSON.stringify(payload),
       },
     );
 
@@ -2648,15 +2935,43 @@ export class StewardClient {
    */
   async signTypedData(
     agentId: string,
-    input: SignTypedDataInput,
+    input: SignTypedDataInput | SignTypedDataWithCustodyInput,
     options?: SignTypedDataOptions,
   ): Promise<SignTypedDataResult> {
+    let payload: SignTypedDataInput;
+    if ("value" in input && input.value !== undefined) {
+      payload = input as SignTypedDataInput;
+    } else {
+      const custodyInput = input as SignTypedDataWithCustodyInput;
+      if (
+        custodyInput.chainId !== undefined &&
+        custodyInput.domain.chainId !== undefined &&
+        custodyInput.chainId !== custodyInput.domain.chainId
+      ) {
+        throw new StewardApiError("chainId does not match typed-data domain", 0);
+      }
+      payload = {
+        domain: {
+          ...custodyInput.domain,
+          ...(custodyInput.domain.chainId === undefined && custodyInput.chainId !== undefined
+            ? { chainId: custodyInput.chainId }
+            : {}),
+        },
+        types: custodyInput.types,
+        primaryType: custodyInput.primaryType,
+        value: custodyInput.message ?? {},
+        ...(custodyInput.chainId !== undefined ? { chainId: custodyInput.chainId } : {}),
+        ...(custodyInput.executionRef !== undefined
+          ? { executionRef: custodyInput.executionRef }
+          : {}),
+      };
+    }
     const response = await this.request<SignTypedDataResult, StewardErrorResponse>(
       `/vault/${encodeURIComponent(agentId)}/sign-typed-data`,
       {
         method: "POST",
         headers: signerHeaders(options),
-        body: JSON.stringify(input),
+        body: stringifyBigIntSafe(payload),
       },
     );
 
@@ -3784,7 +4099,9 @@ export class StewardClient {
         body: JSON.stringify(input),
       },
     );
-    if (!response.ok) throw new StewardApiError(response.error, response.status, response.data);
+    if (!response.ok) {
+      throw new StewardApiError(response.error, response.status, response.data, response.code);
+    }
     return response.data;
   }
 
@@ -3846,7 +4163,12 @@ export class StewardClient {
     return response.data;
   }
 
-  /** Unlink a linked account from the authenticated user. Requires another login method. */
+  /**
+   * Unlink a linked account from the authenticated user. Requires another login method.
+   * The session-revocation cutoff is irreversible: if the following DB/audit transaction
+   * fails, `StewardApiError.data` reports `{ accountUnlinked: false,
+   * sessionsRevoked: true, issuedBefore }` and the caller must sign in again before retrying.
+   */
   async unlinkUserAccount(
     provider: string,
     providerAccountId: string,
@@ -5750,11 +6072,14 @@ export class StewardClient {
     );
 
     if (!payload.ok) {
+      // Copy only a string discriminator; never forward other top-level fields.
+      const code = (payload as { code?: unknown }).code;
       return {
         ok: false,
         status: response.status,
         error: payload.error ?? `Request failed with status ${response.status}`,
         data: payload.data as TFailure | undefined,
+        ...(typeof code === "string" ? { code } : {}),
       };
     }
 
@@ -5799,15 +6124,17 @@ export class StewardClient {
     if (!merged.has("Accept")) {
       merged.set("Accept", "application/json");
     }
-    if (this.platformKey) {
-      merged.set("X-Steward-Platform-Key", this.platformKey);
-    } else if (this.bearerToken) {
-      merged.set("Authorization", `Bearer ${this.bearerToken}`);
-    } else if (this.appId && this.appSecret) {
-      merged.set("Authorization", `Basic ${btoa(`${this.appId}:${this.appSecret}`)}`);
-      merged.set("X-Steward-App-Id", this.appId);
-    } else if (this.apiKey) {
-      merged.set("X-Steward-Key", this.apiKey);
+    if (!merged.has("X-Steward-Application-Key")) {
+      if (this.platformKey) {
+        merged.set("X-Steward-Platform-Key", this.platformKey);
+      } else if (this.bearerToken) {
+        merged.set("Authorization", `Bearer ${this.bearerToken}`);
+      } else if (this.appId && this.appSecret) {
+        merged.set("Authorization", `Basic ${btoa(`${this.appId}:${this.appSecret}`)}`);
+        merged.set("X-Steward-App-Id", this.appId);
+      } else if (this.apiKey) {
+        merged.set("X-Steward-Key", this.apiKey);
+      }
     }
     if (this.tenantId) {
       merged.set("X-Steward-Tenant", this.tenantId);

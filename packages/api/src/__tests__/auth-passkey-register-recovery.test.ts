@@ -164,24 +164,22 @@ describe("passkey verified-email registration recovery", () => {
     expect(await retry.json()).toMatchObject({ code: "passkey_already_registered" });
   });
 
-  it("allows cross-RP registration and omits the other RP credential from exclusions", async () => {
+  it("refuses a verified-email grant for an existing account with a cross-RP passkey", async () => {
+    // A grant proves inbox control, not account ownership. Adding a passkey to
+    // an existing account goes through an authenticated step-up session.
     const response = await requestWithGrant(CROSS_RP_EMAIL, "cross-rp-email-grant");
-    expect(response.status).toBe(200);
-    const options = (await response.json()) as RegistrationOptions;
-    expect(options.rp.id).toBe(CURRENT_RP_ID);
-    expect(options.excludeCredentials ?? []).toEqual([]);
-    expect(JSON.stringify(options)).not.toContain(CROSS_RP_CREDENTIAL_ID);
+    expect(response.status).toBe(409);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: false, code: "account_exists" });
+    expect(JSON.stringify(body)).not.toContain(CROSS_RP_CREDENTIAL_ID);
   });
 
-  it("does not guess legacy RP provenance and lets the browser adjudicate it", async () => {
+  it("refuses a verified-email grant for an existing account with a legacy passkey", async () => {
     const response = await requestWithGrant(LEGACY_EMAIL, "legacy-email-grant");
-    expect(response.status).toBe(200);
-    const options = (await response.json()) as RegistrationOptions;
-    expect(options.rp.id).toBe(CURRENT_RP_ID);
-    expect(options.excludeCredentials).toContainEqual({
-      id: LEGACY_CREDENTIAL_ID,
-      type: "public-key",
-    });
+    expect(response.status).toBe(409);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: false, code: "account_exists" });
+    expect(JSON.stringify(body)).not.toContain(LEGACY_CREDENTIAL_ID);
   });
 
   it("returns fresh registration options for an unknown verified account", async () => {

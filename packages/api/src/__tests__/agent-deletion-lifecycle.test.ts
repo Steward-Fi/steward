@@ -1,14 +1,18 @@
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { revocationStore } from "@stwd/auth";
 import {
   __resetAuditHmacKeyCacheForTests,
   agents,
+  agentWallets,
   auditEvents,
+  encryptedChainKeys,
   getDb,
   intents,
   pendingProxyRequests,
+  policies,
   providerAccounts,
   providerActionBindings,
   providerOperations,
@@ -22,10 +26,12 @@ import {
   workspaces,
 } from "@stwd/db";
 import { capabilities, capabilityGrants, capabilityInvocations } from "@stwd/plugin-capabilities";
-import { and, eq } from "drizzle-orm";
+import { canonicalJsonStringify } from "@stwd/shared";
+import { and, eq, sql } from "drizzle-orm";
 import { migrate as pgliteMigrate } from "drizzle-orm/pglite/migrator";
 import { Hono } from "hono";
 import type { AppVariables } from "../services/context";
+import { runTenantDeletionRevocationSweepForTenant } from "../services/tenant-deletion-revocation-scheduler";
 import {
   cleanupAgentBehaviorTestDatabase,
   setupAgentBehaviorTestDatabase,
@@ -66,6 +72,10 @@ setDefaultTimeout(60_000);
 
 let tenantApp: Hono<{ Variables: AppVariables }>;
 let platformRoutes: Awaited<typeof import("../routes/platform")>["platformRoutes"];
+
+function executeRows<T>(result: unknown): T[] {
+  return (Array.isArray(result) ? result : ((result as { rows?: T[] }).rows ?? [])) as T[];
+}
 
 async function createAgent(agentId: string): Promise<void> {
   await getDb().insert(agents).values({
@@ -472,6 +482,7 @@ beforeAll(async () => {
     });
 
   const { agentRoutes } = await import("../routes/agents");
+  const { vaultRoutes } = await import("../routes/vault");
   tenantApp = new Hono<{ Variables: AppVariables }>();
   tenantApp.use("*", async (c, next) => {
     c.set("tenantId", TENANT_ID);
@@ -482,6 +493,7 @@ beforeAll(async () => {
     await next();
   });
   tenantApp.route("/agents", agentRoutes);
+  tenantApp.route("/vault", vaultRoutes);
   tenantApp.onError((_error, c) => c.json({ ok: false, error: "Internal server error" }, 500));
   ({ platformRoutes } = await import("../routes/platform"));
 });
@@ -499,6 +511,212 @@ afterAll(async () => {
 });
 
 describe("agent deletion upstream credential boundary", () => {
+  it("commits tenant deletion with durable revocation outbox when post-commit external revocation fails", async () => {
+    const tenantId = `revocation-failure-${crypto.randomUUID()}`;
+    const agentId = `revocation-failure-agent-${crypto.randomUUID()}`;
+    await getDb()
+      .insert(tenants)
+      .values({
+        id: tenantId,
+        name: tenantId,
+        apiKeyHash: `hash-${tenantId}`,
+      });
+    await getDb().insert(agents).values({
+      id: agentId,
+      tenantId,
+      name: agentId,
+      walletAddress: "0x1234567890123456789012345678901234567890",
+    });
+    const originalRevokeAgentTokens = revocationStore.revokeAgentTokens.bind(revocationStore);
+    const invoked: string[] = [];
+    revocationStore.revokeAgentTokens = async (id) => {
+      invoked.push(id);
+      throw new Error("injected shared revocation failure");
+    };
+    try {
+      const response = await platformTenantDelete(tenantId);
+      expect(response.status).toBe(200);
+      expect(await getDb().select().from(tenants).where(eq(tenants.id, tenantId))).toHaveLength(0);
+      expect(await getDb().select().from(agents).where(eq(agents.id, agentId))).toHaveLength(0);
+      const events = await getDb()
+        .select({ action: auditEvents.action, metadata: auditEvents.metadata })
+        .from(auditEvents)
+        .where(eq(auditEvents.tenantId, tenantId));
+      // The durable tenant.delete outbox event commits atomically; completion is
+      // deferred while external revocation fails so the retry sweep picks it up.
+      expect(events).toContainEqual({
+        action: "tenant.delete",
+        metadata: expect.objectContaining({
+          agentTokenRevocationTargets: 1,
+          userTokenRevocationTargets: 0,
+          agentIds: [agentId],
+          userIds: [],
+          revocationJobId: expect.any(String),
+        }),
+      });
+      expect(
+        events.filter((event) => event.action === "tenant.delete.token_revocation_completed"),
+      ).toHaveLength(0);
+      expect(invoked).toEqual([agentId]);
+      const jobId = events.find((e) => e.action === "tenant.delete")?.metadata.revocationJobId;
+      expect(typeof jobId === "string" && jobId.trim().length > 0).toBe(true);
+      revocationStore.revokeAgentTokens = originalRevokeAgentTokens;
+      expect((await runTenantDeletionRevocationSweepForTenant(tenantId)).completed).toBe(1);
+      expect((await runTenantDeletionRevocationSweepForTenant(tenantId)).completed).toBe(0);
+      const completions = await getDb()
+        .select()
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.tenantId, tenantId),
+            eq(auditEvents.action, "tenant.delete.token_revocation_completed"),
+          ),
+        );
+      expect(completions.map((e) => e.metadata.revocationJobId)).toEqual([jobId]);
+    } finally {
+      revocationStore.revokeAgentTokens = originalRevokeAgentTokens;
+      await getDb().delete(agents).where(eq(agents.id, agentId));
+      await getDb().delete(tenants).where(eq(tenants.id, tenantId));
+    }
+  });
+
+  it("deletes a plugin-populated tenant: linked transactions are locked before capability cleanup (#966)", async () => {
+    const tenantId = `plugin-populated-${crypto.randomUUID()}`;
+    const agentId = `plugin-populated-agent-${crypto.randomUUID()}`;
+    await getDb()
+      .insert(tenants)
+      .values({ id: tenantId, name: tenantId, apiKeyHash: `hash-${tenantId}` });
+    await getDb().insert(agents).values({
+      id: agentId,
+      tenantId,
+      name: agentId,
+      walletAddress: "0x1234567890123456789012345678901234567890",
+    });
+    await getDb()
+      .insert(transactions)
+      .values({
+        id: `tx-${agentId}`.slice(0, 64),
+        agentId,
+        status: "confirmed",
+        toAddress: "0x1234567890123456789012345678901234567890",
+        value: "0",
+        chainId: 8453,
+      });
+    const capabilityId = crypto.randomUUID();
+    const routeId = crypto.randomUUID();
+    await getDb()
+      .insert(capabilities)
+      .values({
+        id: capabilityId,
+        tenantId,
+        name: `capability-${capabilityId}`,
+        secretId: crypto.randomUUID(),
+        host: "api.example.test",
+        pathPattern: "/v1/*",
+        method: "POST",
+        injectKey: "Authorization",
+      });
+    await getDb().insert(secretRoutes).values({
+      id: routeId,
+      tenantId,
+      agentId,
+      secretId: crypto.randomUUID(),
+      hostPattern: "api.example.test",
+      pathPattern: "/v1/*",
+      method: "POST",
+      injectAs: "header",
+      injectKey: "Authorization",
+    });
+    await getDb().insert(capabilityGrants).values({
+      id: crypto.randomUUID(),
+      tenantId,
+      agentId,
+      capabilityId,
+      secretRouteId: routeId,
+      status: "active",
+    });
+    // The request-scope checker is active on the platform router: capability
+    // rows (class 9) locked before linked transactions (class 8) would throw.
+    const response = await platformTenantDelete(tenantId);
+    expect(response.status).toBe(200);
+    expect(await getDb().select().from(tenants).where(eq(tenants.id, tenantId))).toHaveLength(0);
+    expect(
+      await getDb().select().from(capabilities).where(eq(capabilities.tenantId, tenantId)),
+    ).toHaveLength(0);
+    expect(
+      await getDb().select().from(capabilityGrants).where(eq(capabilityGrants.tenantId, tenantId)),
+    ).toHaveLength(0);
+    expect(
+      await getDb().select().from(transactions).where(eq(transactions.agentId, agentId)),
+    ).toHaveLength(0);
+    const [deletion] = await getDb()
+      .select({ metadata: auditEvents.metadata })
+      .from(auditEvents)
+      .where(and(eq(auditEvents.tenantId, tenantId), eq(auditEvents.action, "tenant.delete")));
+    expect(
+      (deletion?.metadata as { capabilityCleanup?: { capabilitiesRemoved?: number } } | null)
+        ?.capabilityCleanup?.capabilitiesRemoved,
+    ).toBe(1);
+  });
+
+  it("blocks tenant deletion on approved execution before revocation or deletion audit", async () => {
+    const tenantId = `approved-tenant-deletion-${crypto.randomUUID()}`;
+    const agentId = `approved-delete-${crypto.randomUUID()}`;
+    const transactionId = crypto.randomUUID();
+    await getDb().insert(tenants).values({ id: tenantId, name: tenantId, apiKeyHash: tenantId });
+    await getDb().insert(agents).values({
+      id: agentId,
+      tenantId,
+      name: agentId,
+      walletAddress: "0x1234567890123456789012345678901234567890",
+    });
+    await getDb()
+      .insert(transactions)
+      .values({
+        id: transactionId,
+        agentId,
+        status: "approved",
+        toAddress: "monero-pre-relay",
+        value: "1000000000",
+        chainId: 301,
+        actionType: "monero_transfer",
+        actionPayload: { type: "monero_transfer", relayState: "prepared" },
+        policyResults: [],
+      });
+    let revocations = 0;
+    const originalRevokeAgentTokens = revocationStore.revokeAgentTokens.bind(revocationStore);
+    const originalRevokeUserTokens = revocationStore.revokeUserTokens.bind(revocationStore);
+    revocationStore.revokeAgentTokens = async () => {
+      revocations += 1;
+      return Date.now();
+    };
+    revocationStore.revokeUserTokens = async () => {
+      revocations += 1;
+      return Date.now();
+    };
+    try {
+      const response = await platformTenantDelete(tenantId);
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toEqual({
+        ok: false,
+        error: "Tenant has unresolved transaction execution",
+      });
+      expect(revocations).toBe(0);
+      expect(
+        await getDb()
+          .select()
+          .from(auditEvents)
+          .where(and(eq(auditEvents.tenantId, tenantId), eq(auditEvents.action, "tenant.delete"))),
+      ).toHaveLength(0);
+    } finally {
+      revocationStore.revokeAgentTokens = originalRevokeAgentTokens;
+      revocationStore.revokeUserTokens = originalRevokeUserTokens;
+      await getDb().delete(transactions).where(eq(transactions.id, transactionId));
+      await getDb().delete(agents).where(eq(agents.id, agentId));
+      await getDb().delete(tenants).where(eq(tenants.id, tenantId));
+    }
+  });
+
   it("refuses tenant-admin deletion while an active sealed lease remains", async () => {
     await expectBlockedDeletion("tenant", "active");
   });
@@ -590,6 +808,11 @@ describe("agent deletion upstream credential boundary", () => {
     const agentId = `capability-existing-${crypto.randomUUID()}`;
     await createAgent(agentId);
     const { grantId, routeId } = await createCapability(agentId);
+    await getDb().execute(sql`
+      INSERT INTO public.capability_rate_limit_buckets (
+        tenant_id, agent_id, surface, reservations
+      ) VALUES (${TENANT_ID}, ${agentId}, 'invoke', ARRAY[clock_timestamp()])
+    `);
 
     expect((await tenantDelete(agentId)).status).toBe(200);
     expect(
@@ -604,6 +827,15 @@ describe("agent deletion upstream credential boundary", () => {
         .from(secretRoutes)
         .where(eq(secretRoutes.id, routeId as string)),
     ).toMatchObject([{ enabled: false }]);
+    expect(
+      executeRows(
+        await getDb().execute(sql`
+          SELECT tenant_id
+          FROM public.capability_rate_limit_buckets
+          WHERE tenant_id = ${TENANT_ID} AND agent_id = ${agentId}
+        `),
+      ),
+    ).toHaveLength(0);
 
     let reactivationError: unknown;
     try {
@@ -736,6 +968,13 @@ describe("agent deletion upstream credential boundary", () => {
       capabilityId: activeCapabilityId,
       decision: "allow",
     });
+    await getDb().execute(sql`
+      INSERT INTO public.capability_rate_limit_buckets (
+        tenant_id, agent_id, surface, reservations
+      ) VALUES
+        (${tenantId}, ${activeAgentId}, 'invoke', ARRAY[clock_timestamp()]),
+        (${tenantId}, ${terminalAgentId}, 'issue', ARRAY[clock_timestamp()])
+    `);
 
     const response = await platformTenantDelete(tenantId);
     expect(response.status).toBe(200);
@@ -745,6 +984,15 @@ describe("agent deletion upstream credential boundary", () => {
     ).toHaveLength(0);
     expect(
       await getDb().select().from(capabilities).where(eq(capabilities.tenantId, tenantId)),
+    ).toHaveLength(0);
+    expect(
+      executeRows(
+        await getDb().execute(sql`
+          SELECT tenant_id
+          FROM public.capability_rate_limit_buckets
+          WHERE tenant_id = ${tenantId}
+        `),
+      ),
     ).toHaveLength(0);
     expect(
       await getDb().select().from(secretRoutes).where(eq(secretRoutes.tenantId, tenantId)),
@@ -759,41 +1007,117 @@ describe("agent deletion upstream credential boundary", () => {
       .select({ action: auditEvents.action, metadata: auditEvents.metadata })
       .from(auditEvents)
       .where(eq(auditEvents.tenantId, tenantId));
+    const job = deletionEvents.find((e) => e.action === "tenant.delete")?.metadata;
+    const jobId = job?.revocationJobId;
+    expect(typeof jobId === "string" && jobId.trim().length > 0).toBe(true);
+    expect(Array.isArray(job?.agentIds) && [...job.agentIds].sort()).toEqual(
+      [activeAgentId, terminalAgentId].sort(),
+    );
     expect(deletionEvents).toContainEqual({
       action: "tenant.delete",
-      metadata: {
+      metadata: expect.objectContaining({
         agentTokenRevocationTargets: 2,
         userTokenRevocationTargets: 0,
+        agentIds: job?.agentIds,
+        userIds: [],
+        revocationJobId: jobId,
         capabilityCleanup: {
           activeGrantsRetired: 1,
           terminalGrantsRemoved: 1,
           capabilitiesRemoved: 2,
+          rateLimitBucketsRemoved: 2,
           invocationEvidenceRetained: 1,
         },
-      },
+      }),
     });
     expect(deletionEvents).toContainEqual({
       action: "tenant.delete.token_revocation_completed",
-      metadata: {
-        agentRevocationCutoffsEstablished: 2,
-        userRevocationCutoffsEstablished: 0,
-      },
+      metadata: expect.objectContaining({
+        targetTenantId: tenantId,
+        revocationJobId: jobId,
+        agentTokenRevocationTargets: 2,
+        userTokenRevocationTargets: 0,
+        failures: 0,
+      }),
     });
     await getDb().delete(capabilityInvocations).where(eq(capabilityInvocations.id, invocationId));
   });
 
-  it("refuses both routed and direct deletion while signed execution is unresolved", async () => {
+  for (const unresolvedStatus of ["approved", "signed"] as const) {
+    it(`refuses both routed and direct deletion while ${unresolvedStatus} execution is unresolved`, async () => {
+      const agentId = `${unresolvedStatus}-execution-${crypto.randomUUID()}`;
+      const transactionId = crypto.randomUUID();
+      await createAgent(agentId);
+      await getDb().insert(transactions).values({
+        id: transactionId,
+        agentId,
+        status: unresolvedStatus,
+        toAddress: "0x1234567890123456789012345678901234567890",
+        value: "0",
+        chainId: 1,
+      });
+
+      const response = await tenantDelete(agentId);
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toEqual({
+        ok: false,
+        error: "Agent has unresolved execution evidence; reconcile it first",
+      });
+
+      if (USING_REAL_POSTGRES) {
+        let directDeleteError: unknown;
+        try {
+          await getDb().delete(agents).where(eq(agents.id, agentId));
+        } catch (error) {
+          directDeleteError = error;
+        }
+        expect(directDeleteError).toBeInstanceOf(Error);
+        expect((directDeleteError as { cause?: { code?: string } }).cause?.code).toBe("55000");
+        expect(await getDb().select().from(agents).where(eq(agents.id, agentId))).toHaveLength(1);
+      }
+      await getDb().delete(transactions).where(eq(transactions.id, transactionId));
+      expect((await tenantDelete(agentId)).status).toBe(200);
+    });
+  }
+
+  it("retires an authoritatively expired signed Solana artifact before mounted deletion", async () => {
     const agentId = `signed-execution-${crypto.randomUUID()}`;
     const transactionId = crypto.randomUUID();
+    const signedArtifactEvidence = {
+      version: 1 as const,
+      chainFamily: "solana" as const,
+      artifactSignature:
+        "4oL4p7QvN3UH7V5wMGZgW5PuzEk4A9LXLHk9RxAoKjDKuLbQBsfXN8kEvKfj5K1oEJa8wFF6RVp2h7pP9w2f51ZV",
+      signer: "11111111111111111111111111111111",
+      recentBlockhash: "11111111111111111111111111111111",
+      blockhashKind: "recent" as const,
+      lastValidBlockHeight: 100,
+      rawIntentDigest: "a".repeat(64),
+    };
     await createAgent(agentId);
-    await getDb().insert(transactions).values({
-      id: transactionId,
-      agentId,
-      status: "signed",
-      toAddress: "0x1234567890123456789012345678901234567890",
-      value: "0",
-      chainId: 1,
-    });
+    await getDb()
+      .insert(transactions)
+      .values({
+        id: transactionId,
+        agentId,
+        status: "signed",
+        toAddress: "0x1234567890123456789012345678901234567890",
+        value: "0",
+        chainId: 101,
+        txHash:
+          "4oL4p7QvN3UH7V5wMGZgW5PuzEk4A9LXLHk9RxAoKjDKuLbQBsfXN8kEvKfj5K1oEJa8wFF6RVp2h7pP9w2f51ZV",
+        actionType: "solana_transaction",
+        actionPayload: {
+          artifactSignature:
+            "4oL4p7QvN3UH7V5wMGZgW5PuzEk4A9LXLHk9RxAoKjDKuLbQBsfXN8kEvKfj5K1oEJa8wFF6RVp2h7pP9w2f51ZV",
+          recentBlockhash: "11111111111111111111111111111111",
+          blockhashKind: "recent",
+        },
+        signedArtifactEvidence,
+        signedArtifactEvidenceDigest: createHash("sha256")
+          .update(canonicalJsonStringify(signedArtifactEvidence))
+          .digest("hex"),
+      });
 
     const response = await tenantDelete(agentId);
     expect(response.status).toBe(409);
@@ -813,7 +1137,82 @@ describe("agent deletion upstream credential boundary", () => {
       expect((directDeleteError as { cause?: { code?: string } }).cause?.code).toBe("55000");
       expect(await getDb().select().from(agents).where(eq(agents.id, agentId))).toHaveLength(1);
     }
-    await getDb().delete(transactions).where(eq(transactions.id, transactionId));
+    const context = await import("../services/context");
+    const originalInspect = context.vault.inspectSolanaSignedArtifact.bind(context.vault);
+    context.vault.inspectSolanaSignedArtifact = async () => ({ result: "absent_expired" });
+    try {
+      const retirement = await tenantApp.request(
+        `/vault/${agentId}/transactions/${transactionId}/retire-signed`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ reason: "retire test-only expired artifact before deletion" }),
+        },
+      );
+      expect(retirement.status).toBe(200);
+      expect(await retirement.json()).toMatchObject({
+        ok: true,
+        data: { txId: transactionId, status: "retired" },
+      });
+      expect((await tenantDelete(agentId)).status).toBe(200);
+      const [retirementAudit] = await getDb()
+        .select({ metadata: auditEvents.metadata })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.resourceId, transactionId),
+            eq(auditEvents.action, "vault.signed_artifact.retired"),
+          ),
+        );
+      expect(retirementAudit?.metadata).toMatchObject({ signedArtifactEvidence });
+    } finally {
+      context.vault.inspectSolanaSignedArtifact = originalInspect;
+    }
+  });
+
+  it("counts a generic autonomous intent reservation as unresolved execution", async () => {
+    const agentId = `intent-reservation-${crypto.randomUUID()}`;
+    const intentId = crypto.randomUUID();
+    await createAgent(agentId);
+    await getDb()
+      .insert(intents)
+      .values({
+        id: intentId,
+        tenantId: TENANT_ID,
+        agentId,
+        intentType: "wallet_action",
+        status: "executing",
+        createdByType: "user",
+        createdById: crypto.randomUUID(),
+        payload: { action: "transfer" },
+        executionResult: {
+          recoveryVersion: 1,
+          state: "reserved",
+          reservationId: crypto.randomUUID(),
+        },
+      });
+
+    const blocked = await tenantDelete(agentId);
+    expect(blocked.status).toBe(409);
+    await expect(blocked.json()).resolves.toEqual({
+      ok: false,
+      error: "Agent has unresolved execution evidence; reconcile it first",
+    });
+
+    if (USING_REAL_POSTGRES) {
+      let directDeleteError: unknown;
+      try {
+        await getDb().delete(agents).where(eq(agents.id, agentId));
+      } catch (error) {
+        directDeleteError = error;
+      }
+      expect(directDeleteError).toBeInstanceOf(Error);
+      expect((directDeleteError as { cause?: { code?: string } }).cause?.code).toBe("55000");
+      expect(await getDb().select().from(agents).where(eq(agents.id, agentId))).toHaveLength(1);
+      expect(await getDb().select().from(intents).where(eq(intents.id, intentId))).toHaveLength(1);
+    }
+
+    await getDb().update(intents).set({ status: "failed" }).where(eq(intents.id, intentId));
     expect((await tenantDelete(agentId)).status).toBe(200);
   });
 
@@ -882,6 +1281,111 @@ describe("agent deletion upstream credential boundary", () => {
       .set({ status: "stub_failed" })
       .where(eq(providerActionBindings.intentId, intentId));
     expect((await tenantDelete(agentId)).status).toBe(200);
+  });
+
+  it("refuses tenant, platform and direct deletion of a protected agent and keeps its rows (#966)", async () => {
+    const agentId = `protected-${crypto.randomUUID()}`;
+    await createAgent(agentId);
+    await getDb()
+      .update(agents)
+      .set({
+        isProtected: true,
+        protectedConfig: {
+          version: 1,
+          pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+          officerUserIds: [crypto.randomUUID()],
+          requiredApprovals: 1,
+          reviewDigestPolicy: "required",
+        },
+      })
+      .where(eq(agents.id, agentId));
+    await getDb().insert(encryptedChainKeys).values({
+      agentId,
+      chainFamily: "evm",
+      venue: null,
+      ciphertext: "c",
+      iv: "i",
+      tag: "t",
+      salt: "s",
+    });
+    await getDb().insert(agentWallets).values({
+      agentId,
+      chainFamily: "evm",
+      venue: null,
+      address: "0x1234567890123456789012345678901234567890",
+    });
+    await getDb().insert(policies).values({
+      id: crypto.randomUUID(),
+      agentId,
+      type: "allowed-chains",
+      enabled: true,
+      config: {},
+    });
+
+    for (const response of [await tenantDelete(agentId), await platformDelete(agentId)]) {
+      expect(response.status).toBe(403);
+      expect(((await response.json()) as { code?: string }).code).toBe("PROTECTED_AGENT_IMMUTABLE");
+    }
+    const { deleteAgentAuthority } = await import("../services/agent-deletion");
+    expect(
+      await deleteAgentAuthority({
+        tenantId: TENANT_ID,
+        agentId,
+        completionAudit: {
+          tenantId: TENANT_ID,
+          actorType: "platform",
+          action: "agent.delete",
+          resourceType: "agent",
+          resourceId: agentId,
+          metadata: {},
+        },
+      }),
+    ).toBe("protected");
+
+    const count = async (
+      table: typeof agents | typeof encryptedChainKeys | typeof agentWallets | typeof policies,
+    ) =>
+      (
+        await getDb()
+          .select({ n: sql<number>`count(*)::int` })
+          .from(table)
+          .where(
+            table === agents
+              ? eq(agents.id, agentId)
+              : eq((table as typeof policies).agentId, agentId),
+          )
+      )[0]?.n;
+    expect(await count(agents)).toBe(1);
+    expect(await count(encryptedChainKeys)).toBe(1);
+    expect(await count(agentWallets)).toBe(1);
+    expect(await count(policies)).toBe(1);
+    const deletionAudits = await getDb()
+      .select({ action: auditEvents.action })
+      .from(auditEvents)
+      .where(
+        and(
+          eq(auditEvents.tenantId, TENANT_ID),
+          eq(auditEvents.resourceId, agentId),
+          eq(auditEvents.action, "agent.delete"),
+        ),
+      );
+    expect(deletionAudits).toEqual([]);
+
+    // An unprotected sibling still deletes through the same path.
+    const ordinary = `ordinary-${crypto.randomUUID()}`;
+    await createAgent(ordinary);
+    expect((await platformDelete(ordinary)).status).toBe(200);
+    expect(await getDb().select().from(agents).where(eq(agents.id, ordinary))).toEqual([]);
+
+    // The suite shares TENANT_ID. A protected agent left behind makes every
+    // later tenant deletion refuse with the protected-agent 403, which takes
+    // precedence over lease and provider conflicts, so the later tenant
+    // deletion cases would observe this fixture instead of their own state.
+    await getDb()
+      .update(agents)
+      .set({ isProtected: false, protectedConfig: null })
+      .where(eq(agents.id, agentId));
+    await getDb().delete(agents).where(eq(agents.id, agentId));
   });
 
   it("retains resolved intent-only provider evidence after agent deletion", async () => {
@@ -1277,6 +1781,41 @@ describe("agent deletion upstream credential boundary", () => {
       }
     },
   );
+
+  for (const target of ["tenant", "agent"] as const) {
+    it.skipIf(!USING_REAL_POSTGRES)(
+      `locks the deletion fence before the audit chain for ${target} delete`,
+      async () => {
+        const scope = await createProviderIntentRaceScope(`lock-order-${target}`);
+        const holder = postgres(process.env.DATABASE_URL as string, { max: 1 });
+        const observer = postgres(process.env.DATABASE_URL as string, { max: 1 });
+        let deletion: Promise<Response> | undefined;
+        try {
+          await holder.begin(async (tx) => {
+            const [{ pid }] = await tx<{ pid: number }[]>`select pg_backend_pid() as pid`;
+            await tx`select public.steward_lock_tenant_deletion(${scope.tenantId})`;
+            deletion =
+              target === "tenant"
+                ? platformTenantDelete(scope.tenantId)
+                : platformRoutes.request(`/tenants/${scope.tenantId}/agents/${scope.agentId}`, {
+                    method: "DELETE",
+                    headers: { "X-Steward-Platform-Key": PLATFORM_KEY },
+                  });
+            expect(await waitUntilBackendBlockedBy(observer, pid)).toBe(true);
+            const [{ available }] = await tx<
+              { available: boolean }[]
+            >`select pg_try_advisory_xact_lock(hashtextextended(${`steward_audit_${scope.tenantId}`}, 0)) as available`;
+            expect(available).toBe(true);
+          });
+          expect((await deletion)?.status).toBe(200);
+        } finally {
+          await deletion;
+          await platformTenantDelete(scope.tenantId);
+          await Promise.all([holder.end(), observer.end()]);
+        }
+      },
+    );
+  }
 
   it.skipIf(!USING_REAL_POSTGRES)(
     "retains an intent-only provider action that commits before tenant deletion",

@@ -47,9 +47,11 @@
 import { createPublicKey, randomBytes, verify as verifySignature } from "node:crypto";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { parseXml2JsFromString } from "@node-saml/node-saml/lib/xml";
 import {
   ACCESS_TOKEN_EXPIRY,
   ACCESS_TOKEN_EXPIRY_SECONDS,
+  assertCanonicalEmailCallbackPath,
   assertPinnedDnsTransportSupported,
   assertPublicHttpsEndpoint,
   assertTokenNotRevoked,
@@ -58,12 +60,17 @@ import {
   buildSamlAuthorizeUrl,
   ChallengeStore,
   createPublicInternetLookup,
+  type DirectLoginMethodName,
+  directLoginMethodDisabled,
   EmailAuth,
   type EmailAuthConfig,
   EmailDeliveryError,
   EmailDeliveryNotConfiguredError,
   evaluateSiwePolicy,
+  evaluateTenantSwitchLoginPolicy,
+  extractSessionProvenanceClaims,
   type FarcasterLoginPayload,
+  findUnusedRecoveryCode,
   generateApiKey,
   generateRecoveryCodes,
   generateTotpSecret,
@@ -71,11 +78,12 @@ import {
   getIdentityJwtIssuer,
   getProviderConfig,
   hashSha256Hex,
+  hasRecentOwnMfaStepUp,
   IdentityJwtConfigurationError,
   InMemoryRecoveryCodeStore,
   isBuiltInProvider,
-  isDevSecretAllowed,
   isValidE164,
+  type LoginMethodName,
   type MagicLinkTemplateData,
   type ManagedSmsOtpProvider,
   MockEmailInbox,
@@ -88,8 +96,11 @@ import {
   otpTemplateValues,
   PasskeyAuth,
   PhoneAuth,
+  providerLoginMethodDisabled,
+  REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
   type RecoveryCodeStore,
   ResendProvider,
+  readOwnStringClaim,
   renderCustomTemplate,
   revocationStore,
   SmsChallengeInProgressError,
@@ -97,8 +108,10 @@ import {
   SmsVerificationNotAttemptedError,
   type StoreBackend,
   type StoredRecoveryCode,
+  sessionHasRecentFactorEnrollmentStepUp,
   signAccessToken,
   signIdentityJwtPayload,
+  stripTenantScopedSessionClaims,
   type TelegramLoginPayload,
   TokenStore,
   TwilioSmsProvider,
@@ -120,6 +133,7 @@ import {
   getDb,
   hasTenantTransactionDatabase,
   refreshTokens,
+  sessions,
   type TenantEmailConfig,
   tenantContextFromAuthenticatedPrincipal,
   tenantSamlAssertionReplays,
@@ -128,6 +142,7 @@ import {
   tenants,
   users,
   userTenants,
+  withTenantAuditedTransactionOnDb,
   withTenantRlsTransaction,
   withTenantTransactionDatabase,
 } from "@stwd/db";
@@ -140,8 +155,8 @@ import {
   type TenantSamlSsoConfig,
   type TenantTestAccountConfig,
 } from "@stwd/shared";
-import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
-import { KeyStore, provisionUserWallet, Vault } from "@stwd/vault";
+import { runtimeEnvironmentIdentity, runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
+import { type KeyStore, provisionUserWallet, Vault } from "@stwd/vault";
 import bs58 from "bs58";
 import { and, eq, gte, inArray, isNull, lt, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
@@ -158,20 +173,26 @@ import {
 } from "../services/auth-abuse";
 import { defaultAuthTenantId } from "../services/default-auth-tenant";
 import { verifyEip1271 } from "../services/eip1271";
+import { canonicalHttpsRequestOrigin } from "../services/magic-link-url";
 import {
   isAllowedOidcClientSecretEnvForTenant,
   normalizeOidcProviders,
 } from "../services/oidc-provider-config";
+import { withPlatformAuthorityDatabase } from "../services/platform-authority-database";
 import { socketPeerFromEnv } from "../services/runtime-gate";
 import { buildSamlServiceProviderUrls } from "../services/saml-sso-config";
 import { lockUserSession } from "../services/session-lock";
 import { testAccountOtpMatches } from "../services/test-account-credentials";
-import { getConfiguredVault } from "../services/vault-factory";
+import {
+  _clearConfiguredVaultsForTests,
+  getConfiguredKeyStore,
+  getConfiguredVault,
+} from "../services/vault-factory";
 import { dispatchWebhook } from "../services/webhook-dispatch";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-async function withVerifiedAuthTenant<T>(
+export async function withVerifiedAuthTenant<T>(
   tenantId: string,
   subject: string,
   callback: () => Promise<T>,
@@ -184,7 +205,8 @@ async function withVerifiedAuthTenant<T>(
     userId: subject,
   });
   const driver =
-    process.env.STEWARD_DB_MODE === "pglite" || process.env.STEWARD_PGLITE_MEMORY === "true"
+    runtimeEnvironmentValue("STEWARD_DB_MODE") === "pglite" ||
+    runtimeEnvironmentValue("STEWARD_PGLITE_MEMORY") === "true"
       ? "pglite"
       : getDatabaseDriver();
   return withTenantRlsTransaction(getDb() as never, driver, context, async (tx) =>
@@ -204,7 +226,8 @@ async function withPreAuthTenant<T>(
     subject: "public-auth-flow",
   });
   const driver =
-    process.env.STEWARD_DB_MODE === "pglite" || process.env.STEWARD_PGLITE_MEMORY === "true"
+    runtimeEnvironmentValue("STEWARD_DB_MODE") === "pglite" ||
+    runtimeEnvironmentValue("STEWARD_PGLITE_MEMORY") === "true"
       ? "pglite"
       : getDatabaseDriver();
   return withTenantRlsTransaction(getDb() as never, driver, context, async (tx) =>
@@ -260,9 +283,9 @@ function normalizeEmailDomain(value: unknown): string | null {
  * not preserved.
  */
 function trustedProxyHops(): number {
-  const raw = process.env.STEWARD_TRUSTED_PROXY_HOPS?.trim();
+  const raw = runtimeEnvironmentValue("STEWARD_TRUSTED_PROXY_HOPS")?.trim();
   if (raw === undefined || raw === "") {
-    return process.env.STEWARD_TRUST_PROXY_HEADERS === "true" ? 1 : 0;
+    return runtimeEnvironmentValue("STEWARD_TRUST_PROXY_HEADERS") === "true" ? 1 : 0;
   }
   // Canonical non-negative integer only: "1.5" must not truncate into trust.
   if (!/^\d+$/.test(raw)) return 0;
@@ -340,7 +363,7 @@ function logNoTrustedClientIpDiag(c: Context, hops: number): void {
  * never a shared "global" bucket, never open.
  */
 export function trustedClientIp(c: Context): string | undefined {
-  const trustCloudflare = process.env.STEWARD_TRUST_CLOUDFLARE === "true";
+  const trustCloudflare = runtimeEnvironmentValue("STEWARD_TRUST_CLOUDFLARE") === "true";
   if (trustCloudflare) {
     const cf = c.req.header("cf-connecting-ip")?.trim();
     if (cf && isIP(cf)) return cf;
@@ -427,7 +450,7 @@ let coarseSubjectWarnedAt = 0;
  * that edge invariant, so deployments should prefer STEWARD_TRUSTED_PROXY_HOPS
  * or a socket-bearing entry. checkAuthRateLimit widens the coarse budget by
  * AUTH_RATE_LIMIT_FALLBACK_HEADROOM because many clients share each bucket.
- * No configuration yields the old literal "global" chokepoint (#268), and no
+ * No configuration yields the literal "global" chokepoint, and no
  * client-controlled free text ever reaches Redis unhashed.
  */
 function authRateLimitSubject(c: Context): { subject: string; coarse: boolean } {
@@ -436,7 +459,10 @@ function authRateLimitSubject(c: Context): { subject: string; coarse: boolean } 
   const peer = socketPeerFromEnv(c.env);
   if (peer && isIP(peer)) return { subject: `ip:${clientIpBucket(peer)}`, coarse: false };
   const now = Date.now();
-  if (process.env.NODE_ENV === "production" && now - coarseSubjectWarnedAt >= 60_000) {
+  if (
+    runtimeEnvironmentValue("NODE_ENV") === "production" &&
+    now - coarseSubjectWarnedAt >= 60_000
+  ) {
     coarseSubjectWarnedAt = now;
     console.warn(
       "[AuthRateLimit] No trusted client IP (set STEWARD_TRUSTED_PROXY_HOPS=2 on Railway); auth rate limits fall back to coarse per-host buckets instead of per-client budgets",
@@ -450,8 +476,8 @@ function authRateLimitSubject(c: Context): { subject: string; coarse: boolean } 
 
 function allowAuthRateLimitSoftFail(): boolean {
   return (
-    process.env.NODE_ENV !== "production" ||
-    process.env.STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL === "true"
+    runtimeEnvironmentValue("NODE_ENV") !== "production" ||
+    runtimeEnvironmentValue("STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL") === "true"
   );
 }
 
@@ -467,7 +493,7 @@ function allowAuthRateLimitSoftFail(): boolean {
  * isolate on Workers, which only tightens it).
  */
 function authRateLimitOutageValveMax(): number {
-  const raw = process.env.STEWARD_AUTH_RATE_LIMIT_OUTAGE_VALVE_MAX;
+  const raw = runtimeEnvironmentValue("STEWARD_AUTH_RATE_LIMIT_OUTAGE_VALVE_MAX");
   if (raw === undefined || raw === "") return 300;
   const parsed = Number.parseInt(raw, 10);
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : 300;
@@ -523,13 +549,14 @@ export async function checkAuthRateLimit(
   windowMs: number,
   max: number,
   subjectOverride?: string,
+  options: { strictDurable?: boolean } = {},
 ): Promise<{ allowed: boolean; retryAfterSecs?: number }> {
   const resolved =
     subjectOverride !== undefined
       ? { subject: subjectOverride, coarse: false }
       : authRateLimitSubject(c);
   const effectiveMax = resolved.coarse ? max * AUTH_RATE_LIMIT_FALLBACK_HEADROOM : max;
-  const key = `ratelimit:auth:${endpoint}:${hashSha256Hex(resolved.subject)}:${windowMs}`;
+  const key = `ratelimit:auth:${endpoint}:${hashSha256Hex(resolved.subject)}:${windowMs}:${effectiveMax}`;
 
   const deny = (retryAfterSecs: number) => {
     const headers = formatRateLimitHeaders({
@@ -545,7 +572,9 @@ export async function checkAuthRateLimit(
 
   try {
     const redisMw = await import("../middleware/redis.js");
-    if (!redisMw.isRedisAvailable()) {
+    const redisClient = redisMw.getRedisClient();
+    if (!redisClient) {
+      if (options.strictDurable) return deny(60);
       if (allowAuthRateLimitSoftFail()) return { allowed: true };
       if (redisMw.isRedisConfigured() && authRateLimitOutageAllow(endpoint)) {
         return { allowed: true };
@@ -554,12 +583,13 @@ export async function checkAuthRateLimit(
     }
 
     const { checkRateLimit } = await import("@stwd/redis");
-    const result = await checkRateLimit(key, windowMs, effectiveMax);
+    const result = await checkRateLimit(key, windowMs, effectiveMax, redisClient);
     if (!result.allowed) {
       return deny(Math.ceil(result.resetMs / 1000));
     }
     return { allowed: true };
   } catch (err) {
+    if (options.strictDurable) return deny(60);
     if (allowAuthRateLimitSoftFail()) return { allowed: true };
     // Any step above can throw — the dynamic imports, the availability probe,
     // or checkRateLimit itself — so a throw is NOT proof Redis was seen
@@ -575,7 +605,22 @@ export const SMS_VERIFY_MAX_FAILED_ATTEMPTS = 5;
 const SMS_VERIFY_FAILED_ATTEMPT_TTL_MS = 10 * 60 * 1000;
 const TOTP_VERIFY_MAX_FAILED_ATTEMPTS = 5;
 const TOTP_VERIFY_FAILED_ATTEMPT_TTL_MS = 10 * 60 * 1000;
-const FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS = 5 * 60 * 1000;
+
+function mfaExhausted(
+  c: Context,
+  code: "mfa_challenge_exhausted" | "mfa_code_attempts_exhausted",
+  error: string,
+) {
+  return c.json({ ok: false, code, error }, 429);
+}
+
+function mfaChallengeExhausted(c: Context) {
+  return mfaExhausted(
+    c,
+    "mfa_challenge_exhausted",
+    "Too many invalid codes. Start a new MFA challenge.",
+  );
+}
 
 function smsVerifyAttemptKey(phone: string, purpose: string): string {
   return `sms-verify-attempts:${hashSha256Hex(`${purpose}:${phone}`)}`;
@@ -670,14 +715,31 @@ async function getTotpVerifyFailedAttempts(scope: string): Promise<number> {
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
 }
 
-async function recordTotpVerifyFailure(scope: string): Promise<number> {
-  const next = (await getTotpVerifyFailedAttempts(scope)) + 1;
-  await getMfaBackend().set(
+/**
+ * Reserves one TOTP or recovery-code verification attempt for `scope` before
+ * the code is checked, so the attempt budget is a hard cap under concurrency.
+ *
+ * `increment` is atomic on every backend, so each request receives a distinct
+ * attempt number and at most `TOTP_VERIFY_MAX_FAILED_ATTEMPTS` requests per
+ * window ever reach verification. A request whose attempt exceeds the budget
+ * is `exhausted` and must be refused without verifying its code. A failed
+ * verification is already counted by its reservation and is never recorded
+ * again; a successful one clears the scope.
+ *
+ * Callers first run the non-mutating `get` pre-check, so sequential requests
+ * after exhaustion neither grow the counter nor extend its TTL. Only requests
+ * that race past the pre-check can push the counter above the budget.
+ *
+ * Fail closed: if verification throws after a reservation, the reservation is
+ * kept and the error propagates unchanged. An infrastructure failure can cost
+ * the caller an attempt but can never grant an extra one.
+ */
+async function reserveTotpAttempt(scope: string): Promise<{ attempt: number; exhausted: boolean }> {
+  const attempt = await getMfaBackend().increment(
     totpVerifyAttemptKey(scope),
-    String(next),
     TOTP_VERIFY_FAILED_ATTEMPT_TTL_MS,
   );
-  return next;
+  return { attempt, exhausted: attempt > TOTP_VERIFY_MAX_FAILED_ATTEMPTS };
 }
 
 async function clearTotpVerifyFailures(scope: string): Promise<void> {
@@ -715,23 +777,6 @@ async function getTenantAppClientLoginMethods(
   return (row?.login_methods as TenantAuthAbuseConfig["loginMethods"] | undefined) ?? undefined;
 }
 
-type LoginMethodName =
-  | "passkey"
-  | "email"
-  | "sms"
-  | "whatsapp"
-  | "totp"
-  | "siwe"
-  | "siws"
-  | "telegram"
-  | "farcaster"
-  | "oauth"
-  | "oidc";
-
-function loginMethodProviderKey(providerId: string | undefined): string {
-  return providerId?.trim().toLowerCase() ?? "";
-}
-
 async function requireTenantLoginMethodAllowed(
   c: Context,
   tenantId: string | undefined,
@@ -744,20 +789,19 @@ async function requireTenantLoginMethodAllowed(
     (await getTenantAppClientLoginMethods(tenantId, clientId)) ??
     (await getTenantAuthAbuseConfig(tenantId)).loginMethods;
   if (!loginMethods) return null;
-  if (method !== "oauth" && method !== "oidc" && loginMethods[method] === false) {
+  if (method !== "oauth" && method !== "oidc" && directLoginMethodDisabled(loginMethods, method)) {
     return c.json<ApiResponse>(
       { ok: false, error: `${method} login is disabled for this tenant` },
       403,
     );
   }
-  const normalizedProviderId = loginMethodProviderKey(providerId);
-  if (method === "oauth" && loginMethods.oauth?.[normalizedProviderId] === false) {
+  if (method === "oauth" && providerLoginMethodDisabled(loginMethods, "oauth", providerId)) {
     return c.json<ApiResponse>(
       { ok: false, error: "OAuth login is disabled for this tenant" },
       403,
     );
   }
-  if (method === "oidc" && loginMethods.oidc?.[normalizedProviderId] === false) {
+  if (method === "oidc" && providerLoginMethodDisabled(loginMethods, "oidc", providerId)) {
     return c.json<ApiResponse>({ ok: false, error: "OIDC login is disabled for this tenant" }, 403);
   }
   return null;
@@ -891,7 +935,7 @@ export async function createSessionToken(
   return signAccessToken({ address, tenantId, ...extra }, expiresIn);
 }
 
-async function isActiveTenantMember(userId: string, tenantId: string): Promise<boolean> {
+export async function isActiveTenantMember(userId: string, tenantId: string): Promise<boolean> {
   return withVerifiedAuthTenant(tenantId, userId, async () => {
     const [row] = await getDb()
       .select({ userId: users.id })
@@ -1017,7 +1061,64 @@ type RefreshRotationResult =
   | { status: "invalid" }
   | { status: "deactivated"; userId: string; tenantId: string }
   | { status: "not_member"; userId: string; tenantId: string }
-  | { status: "revoked"; userId: string; tenantId: string };
+  | { status: "revoked"; userId: string; tenantId: string }
+  | {
+      status: "switch_refused";
+      userId: string;
+      tenantId: string;
+      code: "step_up_required" | "login_method_not_allowed" | "not_member";
+      error: string;
+    };
+
+/**
+ * Re-run the target tenant's login policy for the method that created the
+ * session. A cross-tenant refresh must fail closed if provenance is missing or
+ * unrecognized, must not let a user enter a tenant through a method/provider
+ * that tenant has disabled, and must require a target-trusted SSO issuer on
+ * SSO-required email domains.
+ */
+export async function tenantSwitchLoginPolicyError(
+  targetTenantId: string,
+  claims: Record<string, unknown>,
+  email: string | undefined,
+  targetActiveSamlIdpEntityId?: string | null,
+): Promise<string | null> {
+  const loginMethods = (await getTenantAuthAbuseConfig(targetTenantId)).loginMethods;
+  const decision = evaluateTenantSwitchLoginPolicy(claims, loginMethods);
+  if (!decision.ok) return decision.error;
+  const authMethod = decision.method;
+
+  if (email && (await isSsoRequiredForEmailDomain(targetTenantId, email))) {
+    if (authMethod === "saml") {
+      const samlIdpEntityId = readOwnStringClaim(claims, "samlIdpEntityId");
+      if (
+        !samlIdpEntityId ||
+        !targetActiveSamlIdpEntityId ||
+        targetActiveSamlIdpEntityId !== samlIdpEntityId
+      ) {
+        return "This email domain requires SSO through an identity provider trusted by this tenant";
+      }
+    } else if (authMethod === "oidc") {
+      const oidcIssuer = readOwnStringClaim(claims, "oidcIssuer");
+      if (!oidcIssuer) {
+        return "This email domain requires SSO through an identity provider trusted by this tenant";
+      }
+      const targetProviders = await getTenantOidcProviders(targetTenantId);
+      const trustedMatch = targetProviders.some(
+        (provider) =>
+          provider.enabled !== false &&
+          provider.issuer === oidcIssuer &&
+          !providerLoginMethodDisabled(loginMethods, "oidc", provider.id),
+      );
+      if (!trustedMatch) {
+        return "This email domain requires SSO through an identity provider trusted by this tenant";
+      }
+    } else {
+      return "This email domain requires SSO for this tenant";
+    }
+  }
+  return null;
+}
 
 type UsedRefreshTokenRecord = {
   userId?: string;
@@ -1059,14 +1160,21 @@ async function rotateRefreshTokenForUserSession(
   const tenantId = subject?.tenant_id ?? used?.tenantId;
   const userId = subject?.user_id ?? used?.userId;
   if (!tenantId || !userId) return { status: "invalid" };
+  // Read target tenant's active SAML IdP before entering the source-tenant
+  // RLS transaction so cross-tenant policy checks never nest tenant contexts.
+  const targetActiveSamlIdpEntityId =
+    requestedTenantId && requestedTenantId !== tenantId
+      ? await tenantSwitchSamlIssuer(requestedTenantId)
+      : null;
   return withVerifiedAuthTenant(tenantId, userId, () =>
-    rotateRefreshTokenInsideTenant(raw, requestedTenantId),
+    rotateRefreshTokenInsideTenant(raw, requestedTenantId, targetActiveSamlIdpEntityId),
   );
 }
 
 async function rotateRefreshTokenInsideTenant(
   raw: string,
   requestedTenantId?: string,
+  targetActiveSamlIdpEntityId?: string | null,
 ): Promise<RefreshRotationResult> {
   const db = getDb();
   const now = new Date();
@@ -1135,8 +1243,18 @@ async function rotateRefreshTokenInsideTenant(
     }
 
     const targetTenantId = requestedTenantId ?? record.tenantId;
+    const switchingTenant = targetTenantId !== record.tenantId;
     const membership = await authTenantSubject(targetTenantId, record.userId);
     if (!membership?.membership_role) {
+      if (switchingTenant) {
+        return {
+          status: "switch_refused",
+          userId: record.userId,
+          tenantId: record.tenantId,
+          code: "not_member",
+          error: "Not a member of this tenant",
+        };
+      }
       await tx
         .delete(refreshTokens)
         .where(
@@ -1153,8 +1271,40 @@ async function rotateRefreshTokenInsideTenant(
 
     const walletAddress = user?.walletAddress ?? "";
     const email = user?.email ?? undefined;
-    const sessionClaims =
+    const storedClaims =
       (await readMfaJson<Record<string, unknown>>(`refresh:claims:${record.tokenHash}`)) ?? {};
+
+    // Cross-tenant switch: same bar as /user/me/tenants/switch. Refuse before
+    // any mutation so the presented token stays usable in its own tenant.
+    if (switchingTenant) {
+      if (!hasRecentOwnMfaStepUp(storedClaims, REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS)) {
+        return {
+          status: "switch_refused",
+          userId: record.userId,
+          tenantId: record.tenantId,
+          code: "step_up_required",
+          error: "Tenant switching requires a recent MFA step-up session",
+        };
+      }
+      const policyError = await tenantSwitchLoginPolicyError(
+        targetTenantId,
+        storedClaims,
+        email,
+        targetActiveSamlIdpEntityId,
+      );
+      if (policyError) {
+        return {
+          status: "switch_refused",
+          userId: record.userId,
+          tenantId: record.tenantId,
+          code: "login_method_not_allowed",
+          error: policyError,
+        };
+      }
+    }
+    const sessionClaims = switchingTenant
+      ? stripTenantScopedSessionClaims(storedClaims)
+      : storedClaims;
     await getMfaBackend().delete(`refresh:claims:${record.tokenHash}`);
 
     const newAccessToken = await createSessionToken(walletAddress, targetTenantId, {
@@ -1235,6 +1385,10 @@ export async function verifySessionToken(token: string): Promise<{
   exp?: number;
   iat?: number;
   authMethod?: string;
+  oauthProvider?: string;
+  oidcProviderId?: string;
+  oidcIssuer?: string;
+  samlIdpEntityId?: string;
   factorEnrollmentVerifiedAt?: number;
   mfaVerifiedAt?: number;
   mfaMethod?: string;
@@ -1251,6 +1405,10 @@ export async function verifySessionToken(token: string): Promise<{
       exp?: number;
       iat?: number;
       authMethod?: string;
+      oauthProvider?: string;
+      oidcProviderId?: string;
+      oidcIssuer?: string;
+      samlIdpEntityId?: string;
       factorEnrollmentVerifiedAt?: number;
       mfaVerifiedAt?: number;
       mfaMethod?: string;
@@ -1292,6 +1450,33 @@ export async function verifySessionToken(token: string): Promise<{
   }
 }
 
+// ─── Lazy store fallback guard ───────────────────────────────────────────────
+//
+// Every auth store getter below falls back to a process-local memory store if
+// it is used before initAuthStores() selected a shared backend. That is fine
+// for tests and local development, but in production or on Workers it would
+// silently drop single-use guarantees across processes. Refuse it there, with
+// the same STEWARD_ALLOW_MEMORY_AUTH_STORES escape hatch as the startup gate.
+
+let _authStoresInitialized = false;
+
+function requiresDurableAuthStores(): boolean {
+  return (
+    (runtimeEnvironmentValue("NODE_ENV") === "production" ||
+      runtimeEnvironmentValue("STEWARD_RUNTIME") === "workers") &&
+    runtimeEnvironmentValue("STEWARD_ALLOW_MEMORY_AUTH_STORES") !== "true"
+  );
+}
+
+function assertLazyAuthStoreAllowed(store: string): void {
+  if (_authStoresInitialized || !requiresDurableAuthStores()) return;
+  throw new Error(
+    `Durable auth storage is required; the ${store} store was used before initAuthStores() ` +
+      "selected Redis/Postgres. Configure Redis/Postgres or explicitly set " +
+      "STEWARD_ALLOW_MEMORY_AUTH_STORES=true for a single-instance deployment.",
+  );
+}
+
 // ─── Nonce store (SIWE / SIWS) ───────────────────────────────────────────────
 //
 // Backed by the same StoreBackend abstraction the challenge/token stores use,
@@ -1313,6 +1498,7 @@ type SiweNonceRecord = {
 };
 
 function getNonceBackend(): import("@stwd/auth").StoreBackend {
+  assertLazyAuthStoreAllowed("siweNonce");
   if (_nonceBackend) return _nonceBackend;
   // Lazily fall back to a fresh in-memory backend if initAuthStores() hasn't
   // been called yet (e.g. tests or Workers cold-boot before middleware runs).
@@ -1403,6 +1589,21 @@ let _authStoreSources: AuthStoreSources = {
   importSession: "memory",
 };
 let _phoneAuth: PhoneAuth | null = null;
+interface RuntimeAuthClientCache {
+  phoneAuth: PhoneAuth | null;
+}
+let _runtimeAuthClients = new WeakMap<object, RuntimeAuthClientCache>();
+
+function runtimeAuthClientCache(): RuntimeAuthClientCache | null {
+  const identity = runtimeEnvironmentIdentity();
+  if (!identity) return null;
+  let cache = _runtimeAuthClients.get(identity);
+  if (!cache) {
+    cache = { phoneAuth: null };
+    _runtimeAuthClients.set(identity, cache);
+  }
+  return cache;
+}
 
 export type AuthStoreSource = "redis" | "postgres" | "memory";
 export type AuthStoreSources = {
@@ -1477,18 +1678,21 @@ export async function initAuthStores(usePostgres = false): Promise<void> {
     ttlMs: EMAIL_GRANT_TTL_MS,
   });
   _importSessionBackend = importSessionBackend;
+  _authStoresInitialized = true;
 
   const { initUserLinkChallengeStores } = await import("./user.js");
   initUserLinkChallengeStores(challengeBackend);
 
   // Reset singletons so they pick up the new stores on next use
-  _passkeyAuth = null;
+  _passkeyAuthByRequest = new WeakMap();
   _phoneAuth = null;
-  _passkeyAuthByOrigin.clear();
-  _emailAuthByTenant.clear();
+  _passkeyAuthWithoutRequest.clear();
+  _runtimeAuthClients = new WeakMap();
+  _emailAuthByRequest = new WeakMap();
 }
 
 function getChallengeStore(): ChallengeStore {
+  assertLazyAuthStoreAllowed("challenge");
   _challengeStore ??= new ChallengeStore();
   return _challengeStore;
 }
@@ -1501,6 +1705,7 @@ function getChallengeStore(): ChallengeStore {
 export { getChallengeStore as getAuthChallengeStore };
 
 function getOAuthCodeStore(): ChallengeStore {
+  assertLazyAuthStoreAllowed("oauthCode");
   _oauthCodeStore ??= new ChallengeStore({ ttlMs: OAUTH_CODE_TTL_MS });
   return _oauthCodeStore;
 }
@@ -1517,6 +1722,7 @@ const EMAIL_GRANT_TTL_MS = 5 * 60 * 1000;
 let _emailGrantStore: ChallengeStore | null = null;
 
 function getEmailGrantStore(): ChallengeStore {
+  assertLazyAuthStoreAllowed("emailGrant");
   _emailGrantStore ??= new ChallengeStore({ ttlMs: EMAIL_GRANT_TTL_MS });
   return _emailGrantStore;
 }
@@ -1563,6 +1769,95 @@ async function peekEmailGrant(grant: string, email: string, tenantId: string): P
   }
 }
 
+// ── Verified-email first passkey enrollment intent ──────────────────────────
+//
+// A verified-email grant proves control of an inbox, not ownership of an
+// account. It may therefore only create the FIRST credential of an account
+// that this grant flow itself created. /passkey/register/options issues a
+// short-lived intent bound to (user, tenant, RP) only when it just created the
+// user row (or re-issues one it already holds for a retry), and
+// /passkey/register/verify consumes it under the user row lock immediately
+// before inserting the credential, after re-checking that the account still
+// has no credential or linked identity. Every other account must add a
+// passkey from an authenticated session with step-up.
+
+// Durable pending first-enrollment sentinel stored in Postgres `sessions` inside
+// the same DB transaction as user creation and credential enrollment. Unlike an
+// ephemeral KV intent, abandoning the ceremony or rolling back the DB transaction
+// leaves the pending marker intact so a fresh verified-email grant for the same
+// (user, tenant, RP) can recover without stranding the account.
+type PasskeyFirstEnrollmentIntent = { userId: string; tenantId: string; rpId: string };
+
+const PASSKEY_FIRST_ENROLLMENT_TOKEN_PREFIX = "passkey-first-enrollment:v1:";
+const PASSKEY_FIRST_ENROLLMENT_DURABLE_EXPIRY = new Date("9999-12-31T00:00:00.000Z");
+
+class PasskeyCredentialConflictError extends Error {
+  constructor() {
+    super("Passkey credential is already registered");
+    this.name = "PasskeyCredentialConflictError";
+  }
+}
+
+function passkeyFirstEnrollmentToken(intent: PasskeyFirstEnrollmentIntent): string {
+  return `${PASSKEY_FIRST_ENROLLMENT_TOKEN_PREFIX}${intent.userId}:${encodeURIComponent(intent.tenantId)}:${encodeURIComponent(intent.rpId)}`;
+}
+
+async function hasDurablePasskeyFirstEnrollment(
+  db: PasskeyEnrollmentDb,
+  intent: PasskeyFirstEnrollmentIntent,
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: sessions.id })
+    .from(sessions)
+    .where(
+      and(
+        eq(sessions.userId, intent.userId),
+        eq(sessions.sessionToken, passkeyFirstEnrollmentToken(intent)),
+      ),
+    )
+    .limit(1);
+  return Boolean(row);
+}
+
+type PasskeyEnrollmentDb = Pick<ReturnType<typeof getDb>, "select">;
+
+/**
+ * True only for an account with no sign-in material at all: unverified email,
+ * no wallet, no passkey, no linked OAuth/OIDC/SIWE account, no TOTP or SMS.
+ */
+async function isBareAccountForGrantEnrollment(
+  db: PasskeyEnrollmentDb,
+  user: typeof users.$inferSelect,
+): Promise<boolean> {
+  if (user.emailVerified || user.walletAddress || user.isGuest || user.deactivatedAt) return false;
+  const [credential] = await db
+    .select({ id: authenticators.id })
+    .from(authenticators)
+    .where(eq(authenticators.userId, user.id))
+    .limit(1);
+  if (credential) return false;
+  const [linked] = await db
+    .select({ id: accounts.id })
+    .from(accounts)
+    .where(eq(accounts.userId, user.id))
+    .limit(1);
+  if (linked) return false;
+  if (await hasTotpEnabled(user.id)) return false;
+  if (await getSmsMfa(user.id)) return false;
+  return true;
+}
+
+function accountExistsResponse(c: Context) {
+  return c.json<ApiResponse & { code: "account_exists" }>(
+    {
+      ok: false,
+      error: "Account exists. Sign in, then add a passkey from settings.",
+      code: "account_exists",
+    },
+    409,
+  );
+}
+
 /**
  * Test-only seam for exercising verified-email enrollment routes without
  * sending or scraping an OTP. Production grants are still issued exclusively
@@ -1576,6 +1871,21 @@ export async function _seedEmailGrantForTests(
   await getEmailGrantStore().set(
     emailGrantKey(grant),
     JSON.stringify({ email: email.toLowerCase().trim(), tenantId }),
+  );
+}
+
+/**
+ * Test-only seam: attach stored session claims (as a login would) to a refresh
+ * token that a test inserted directly into `refresh_tokens`.
+ */
+export async function _seedRefreshSessionClaimsForTests(
+  rawRefreshToken: string,
+  claims: Record<string, unknown>,
+): Promise<void> {
+  await writeMfaJson(
+    `refresh:claims:${hashToken(rawRefreshToken)}`,
+    claims,
+    REFRESH_TOKEN_EXPIRY_DAYS * 86400 * 1000,
   );
 }
 
@@ -1634,8 +1944,8 @@ async function markOidcIdTokenUsedOnce(
   return inserted ? { ok: true } : { ok: false, response: "replayed" };
 }
 
-function isUnsafeUnboundOAuthProviderCodeExchangeAllowed(): boolean {
-  return process.env.STEWARD_ALLOW_UNBOUND_OAUTH_PROVIDER_CODE_EXCHANGE === "true";
+export function isUnsafeUnboundOAuthProviderCodeExchangeAllowed(): boolean {
+  return runtimeEnvironmentValue("STEWARD_ALLOW_UNBOUND_OAUTH_PROVIDER_CODE_EXCHANGE") === "true";
 }
 
 function isValidPkceCodeVerifier(value: string): boolean {
@@ -1651,18 +1961,26 @@ async function pkceChallengeForVerifier(verifier: string, method: string): Promi
 }
 
 function getTokenStore(): TokenStore {
+  assertLazyAuthStoreAllowed("token");
   _tokenStore ??= new TokenStore();
   return _tokenStore;
 }
 
 function getMfaBackend(): StoreBackend {
+  assertLazyAuthStoreAllowed("mfa");
   if (_mfaBackend) return _mfaBackend;
   const { MemoryBackend } = require("@stwd/auth") as typeof import("@stwd/auth");
   _mfaBackend = new MemoryBackend();
   return _mfaBackend;
 }
 
+/** Test-only failure-injection seam for mounted MFA lifecycle coverage. */
+export function _getAuthMfaBackendForTests(): StoreBackend {
+  return getMfaBackend();
+}
+
 export function getImportSessionBackend(): StoreBackend {
+  assertLazyAuthStoreAllowed("importSession");
   if (_importSessionBackend) return _importSessionBackend;
   const { MemoryBackend } = require("@stwd/auth") as typeof import("@stwd/auth");
   _importSessionBackend = new MemoryBackend();
@@ -1681,8 +1999,14 @@ export function getAuthStoreSources(): AuthStoreSources {
  */
 export function assertAuthStoresAreSafe(sources: AuthStoreSources = getAuthStoreSources()): void {
   const requiresDurableStores =
-    process.env.NODE_ENV === "production" || process.env.STEWARD_RUNTIME === "workers";
-  if (!requiresDurableStores || process.env.STEWARD_ALLOW_MEMORY_AUTH_STORES === "true") return;
+    runtimeEnvironmentValue("NODE_ENV") === "production" ||
+    runtimeEnvironmentValue("STEWARD_RUNTIME") === "workers";
+  if (
+    !requiresDurableStores ||
+    runtimeEnvironmentValue("STEWARD_ALLOW_MEMORY_AUTH_STORES") === "true"
+  ) {
+    return;
+  }
 
   const memoryStores = Object.entries(sources)
     .filter(([, source]) => source === "memory")
@@ -1710,8 +2034,43 @@ export function decryptImportSessionJson<T>(value: string): T {
   return JSON.parse(getOAuthKeyStore().decrypt(encrypted)) as T;
 }
 
-let _passkeyAuth: PasskeyAuth | null = null;
-const _passkeyAuthByOrigin = new Map<string, PasskeyAuth>();
+let _passkeyAuthByRequest = new WeakMap<object, Map<string, PasskeyAuth>>();
+const _passkeyAuthWithoutRequest = new Map<string, PasskeyAuth>();
+
+export type PasskeyRuntimeAuthority = Readonly<{
+  defaultRpID: string;
+  defaultOrigin: string;
+  rpName: string;
+  allowedOrigins: readonly string[];
+}>;
+
+/** Resolve WebAuthn authority from the active immutable request binding. */
+export function resolvePasskeyRuntimeAuthority(): PasskeyRuntimeAuthority {
+  const defaultRpID = runtimeEnvironmentValue("PASSKEY_RP_ID") || "steward.fi";
+  const defaultOrigin = runtimeEnvironmentValue("PASSKEY_ORIGIN") || "https://steward.fi";
+  const rpName = runtimeEnvironmentValue("PASSKEY_RP_NAME") || "Steward";
+  const allowedOrigins = (runtimeEnvironmentValue("PASSKEY_ALLOWED_ORIGINS") || defaultOrigin)
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+  return Object.freeze({
+    defaultRpID,
+    defaultOrigin,
+    rpName,
+    allowedOrigins: Object.freeze(allowedOrigins),
+  });
+}
+
+function passkeyAuthCache(): Map<string, PasskeyAuth> {
+  const identity = runtimeEnvironmentIdentity();
+  if (!identity) return _passkeyAuthWithoutRequest;
+  let cache = _passkeyAuthByRequest.get(identity);
+  if (!cache) {
+    cache = new Map();
+    _passkeyAuthByRequest.set(identity, cache);
+  }
+  return cache;
+}
 
 /**
  * Get PasskeyAuth for a specific origin (multi-tenant passkey support).
@@ -1758,25 +2117,21 @@ function resolveRpID(requestHostname: string, allowedOrigins: string[], fallback
 }
 
 function getPasskeyAuth(requestOrigin?: string): PasskeyAuth {
-  const defaultRpID = process.env.PASSKEY_RP_ID || "steward.fi";
-  const defaultOrigin = process.env.PASSKEY_ORIGIN || "https://steward.fi";
-  const rpName = process.env.PASSKEY_RP_NAME || "Steward";
+  const { defaultRpID, defaultOrigin, rpName, allowedOrigins } = resolvePasskeyRuntimeAuthority();
+  const cache = passkeyAuthCache();
 
   // If no origin provided, use the default singleton
   if (!requestOrigin) {
-    if (!_passkeyAuth) {
-      const origins = (process.env.PASSKEY_ALLOWED_ORIGINS || defaultOrigin)
-        .split(",")
-        .map((o) => o.trim())
-        .filter(Boolean);
-      _passkeyAuth = new PasskeyAuth({
-        rpName,
-        rpID: defaultRpID,
-        origin: origins.length > 1 ? origins : defaultOrigin,
-        challengeStore: getChallengeStore(),
-      });
-    }
-    return _passkeyAuth;
+    const cached = cache.get("default:configuration");
+    if (cached) return cached;
+    const auth = new PasskeyAuth({
+      rpName,
+      rpID: defaultRpID,
+      origin: allowedOrigins.length > 1 ? [...allowedOrigins] : defaultOrigin,
+      challengeStore: getChallengeStore(),
+    });
+    cache.set("default:configuration", auth);
+    return auth;
   }
 
   // Parse origin to get hostname
@@ -1788,10 +2143,7 @@ function getPasskeyAuth(requestOrigin?: string): PasskeyAuth {
   }
 
   // Validate against allowed origins
-  const allowed = (process.env.PASSKEY_ALLOWED_ORIGINS || defaultOrigin)
-    .split(",")
-    .map((o) => o.trim())
-    .filter(Boolean);
+  const allowed = [...allowedOrigins];
   if (!allowed.includes(requestOrigin) && requestHostname !== defaultRpID) {
     return getPasskeyAuth(); // not in allowed list, use default
   }
@@ -1802,7 +2154,8 @@ function getPasskeyAuth(requestOrigin?: string): PasskeyAuth {
   const rpID = resolveRpID(requestHostname, allowed, defaultRpID);
 
   // Cache per rpID
-  const cached = _passkeyAuthByOrigin.get(rpID);
+  const cacheKey = `rp:${rpID}`;
+  const cached = cache.get(cacheKey);
   if (cached) return cached;
 
   // Origin list passed to PasskeyAuth covers all variants the browser may
@@ -1815,50 +2168,45 @@ function getPasskeyAuth(requestOrigin?: string): PasskeyAuth {
     origin: acceptedOrigins,
     challengeStore: getChallengeStore(),
   });
-  _passkeyAuthByOrigin.set(rpID, auth);
+  cache.set(cacheKey, auth);
   return auth;
+}
+
+/** Test seam for verifying request-bound PasskeyAuth generation isolation. */
+export function _getPasskeyAuthForTests(requestOrigin?: string): PasskeyAuth {
+  return getPasskeyAuth(requestOrigin);
 }
 
 // ─── EmailAuth cache ──────────────────────────────────────────────────────────
 
-const _emailAuthByTenant = new Map<string, Promise<EmailAuth>>();
-let _emailKeyStore: KeyStore | null = null;
-let _oauthKeyStore: KeyStore | null = null;
+const EMAIL_AUTH_REQUEST_CACHE_TTL_MS = 30_000;
+interface EmailAuthRequestCacheEntry {
+  readonly createdAt: number;
+  readonly pending: Promise<EmailAuth>;
+  readonly retirementTimer: ReturnType<typeof setTimeout>;
+}
+let _emailAuthByRequest = new WeakMap<object, Map<string, EmailAuthRequestCacheEntry>>();
+
+function retireEmailAuthCacheEntry(
+  tenants: Map<string, EmailAuthRequestCacheEntry>,
+  tenantId: string,
+  entry: EmailAuthRequestCacheEntry,
+): void {
+  if (tenants.get(tenantId) !== entry) return;
+  tenants.delete(tenantId);
+  clearTimeout(entry.retirementTimer);
+  void entry.pending.then(
+    (auth) => auth.disposeProvider(),
+    () => undefined,
+  );
+}
 
 function getEmailKeyStore(): KeyStore {
-  if (_emailKeyStore) return _emailKeyStore;
-
-  const masterPassword = process.env.STEWARD_MASTER_PASSWORD;
-  if (!masterPassword) {
-    if (!isDevSecretAllowed()) {
-      throw new Error(
-        "STEWARD_MASTER_PASSWORD is required. For local development only, set STEWARD_ALLOW_DEV_SECRETS=true to use the insecure dev key.",
-      );
-    }
-    _emailKeyStore = new KeyStore("dev-secret");
-    return _emailKeyStore;
-  }
-
-  _emailKeyStore = new KeyStore(masterPassword);
-  return _emailKeyStore;
+  return getConfiguredKeyStore(undefined, { allowDevSecretFallback: true });
 }
 
 function getOAuthKeyStore(): KeyStore {
-  if (_oauthKeyStore) return _oauthKeyStore;
-
-  const masterPassword = process.env.STEWARD_MASTER_PASSWORD;
-  if (!masterPassword) {
-    if (!isDevSecretAllowed()) {
-      throw new Error(
-        "STEWARD_MASTER_PASSWORD is required to encrypt OAuth provider tokens. For local development only, set STEWARD_ALLOW_DEV_SECRETS=true to use the insecure dev key.",
-      );
-    }
-    _oauthKeyStore = new KeyStore("dev-secret");
-    return _oauthKeyStore;
-  }
-
-  _oauthKeyStore = new KeyStore(masterPassword);
-  return _oauthKeyStore;
+  return getConfiguredKeyStore(undefined, { allowDevSecretFallback: true });
 }
 
 type OAuthEncryptedTokenFields = Pick<
@@ -1921,16 +2269,18 @@ export function decryptOAuthProviderToken(encrypted: {
 }
 
 function isMockEmailEnabled(): boolean {
-  if (process.env.EMAIL_PROVIDER === "mock" && process.env.NODE_ENV === "production") {
+  const provider = runtimeEnvironmentValue("EMAIL_PROVIDER");
+  const nodeEnvironment = runtimeEnvironmentValue("NODE_ENV");
+  if (provider === "mock" && nodeEnvironment === "production") {
     throw new Error(
       "EMAIL_PROVIDER=mock is forbidden in production. Unset EMAIL_PROVIDER or set RESEND_API_KEY.",
     );
   }
-  return process.env.EMAIL_PROVIDER === "mock" && process.env.NODE_ENV !== "production";
+  return provider === "mock" && nodeEnvironment !== "production";
 }
 
 function authTestInboxEnabled(): boolean {
-  return process.env.NODE_ENV === "test";
+  return runtimeEnvironmentValue("NODE_ENV") === "test";
 }
 
 function isEnabledTestAccount(
@@ -1960,7 +2310,7 @@ function invalidTestAccountCredentials() {
 
 /**
  * Map typed email-delivery failures to fail-closed HTTP responses
- * (elizaOS/eliza#18452): 503 when no delivery-capable provider is configured
+ * Returns 503 when no delivery-capable provider is configured
  * (challenge never issued), 502 when the provider rejected the send (the
  * challenge was already invalidated by EmailAuth). Returns null for any other
  * error so it propagates unchanged. Response bodies are generic — no
@@ -2033,14 +2383,24 @@ function globalEmailMagicLinkBaseUrl(): string {
     return parsed.origin;
   }
 
-  return runtimeEnvironmentValue("APP_URL")?.trim().replace(/\/$/, "") || "https://steward.fi";
+  // An absolute callback path always replaced any APP_URL path, so links are
+  // built on its origin. EmailAuth re-validates the result before sending.
+  const appUrl = runtimeEnvironmentValue("APP_URL")?.trim();
+  if (!appUrl) return "https://steward.fi";
+  try {
+    return new URL(appUrl).origin;
+  } catch {
+    return appUrl.replace(/\/$/, "");
+  }
 }
 
 function globalEmailMagicLinkCallbackPath(): string | undefined {
   const callbackPath = runtimeEnvironmentValue("EMAIL_MAGIC_LINK_CALLBACK_PATH")?.trim();
   if (!callbackPath) return undefined;
-  if (!callbackPath.startsWith("/") || callbackPath.startsWith("//")) {
-    throw new Error("EMAIL_MAGIC_LINK_CALLBACK_PATH must be a root-relative path");
+  try {
+    assertCanonicalEmailCallbackPath(callbackPath);
+  } catch {
+    throw new Error("EMAIL_MAGIC_LINK_CALLBACK_PATH must be a canonical root-relative path");
   }
   return callbackPath;
 }
@@ -2057,29 +2417,33 @@ function globalEmailBrandName(): string | undefined {
 function buildGlobalEmailAuth(overrides?: {
   baseUrl?: string;
   callbackPath?: string;
+  requireHttpsCallbackOrigin?: boolean;
   templateId?: string;
   brandName?: string;
   subjectOverride?: string;
   replyTo?: string;
   templates?: TenantEmailConfig["templates"];
 }): EmailAuth {
-  const resendKey = process.env.RESEND_API_KEY;
+  const resendKey = runtimeEnvironmentValue("RESEND_API_KEY");
+  const emailFrom = runtimeEnvironmentValue("EMAIL_FROM") || "login@steward.fi";
   // Mock takes precedence in non-production for deterministic e2e testing.
   const provider = isMockEmailEnabled()
     ? new MockEmailProvider()
     : resendKey
       ? new ResendProvider({
           apiKey: resendKey,
-          from: process.env.EMAIL_FROM || "login@steward.fi",
+          from: emailFrom,
         })
       : undefined;
 
   return new EmailAuth({
-    from: process.env.EMAIL_FROM || "login@steward.fi",
+    from: emailFrom,
     baseUrl: overrides?.baseUrl?.replace(/\/$/, "") || globalEmailMagicLinkBaseUrl(),
     callbackPath: overrides?.callbackPath || globalEmailMagicLinkCallbackPath(),
+    requireHttpsCallbackOrigin: overrides?.requireHttpsCallbackOrigin,
     provider,
     tokenStore: getTokenStore(),
+    codeVerifierSecret: runtimeEnvironmentValue("STEWARD_EMAIL_CODE_SECRET"),
     templateId: overrides?.templateId,
     brandName: overrides?.brandName || globalEmailBrandName(),
     subjectOverride: overrides?.subjectOverride,
@@ -2117,7 +2481,10 @@ async function loadTenantEmailConfig(tenantId: string): Promise<TenantEmailConfi
   return (await authTenantConfigSubject(tenantId))?.email_config ?? null;
 }
 
-async function createEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
+async function createEmailAuthForTenant(
+  tenantId: string,
+  overrides?: { magicLinkOrigin?: string },
+): Promise<EmailAuth> {
   const emailConfig = await loadTenantEmailConfig(tenantId);
 
   // Per-tenant magic-link override: when a tenant supplies its own
@@ -2125,10 +2492,20 @@ async function createEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
   // lands on the tenant's app (e.g. https://waifu.fun/auth/email/verify)
   // instead of Steward's built-in callback (which redirects to
   // EMAIL_AUTH_REDIRECT_BASE_URL and is hard-defaulted to elizacloud.ai).
-  const magicLinkBaseUrl = emailConfig?.magicLinkBaseUrl;
+  // A validated, allowlisted request origin (see
+  // resolveAllowlistedMagicLinkOrigin) may replace the stored base, but only
+  // for tenants that already opted into app-hosted callbacks; the tenant's
+  // callback path is kept either way.
+  const magicLinkBaseUrl = emailConfig?.magicLinkBaseUrl
+    ? (overrides?.magicLinkOrigin ?? emailConfig.magicLinkBaseUrl)
+    : undefined;
   const callbackPath = magicLinkBaseUrl
     ? emailConfig?.magicLinkCallbackPath || "/auth/email/verify"
     : undefined; // let EmailAuth fall through to its DEFAULT_CALLBACK
+  // Tenant-supplied link targets are re-validated on every read (rows written
+  // before write validation existed, or edited out of band). EmailAuth holds
+  // them to an exact https origin and refuses link emails if they fail.
+  const requireHttpsCallbackOrigin = magicLinkBaseUrl ? true : undefined;
 
   if (!emailConfig || !emailConfig.apiKeyEncrypted) {
     // No per-tenant Resend config (or only magic-link override) — use the
@@ -2139,6 +2516,7 @@ async function createEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
     return buildGlobalEmailAuth({
       baseUrl: magicLinkBaseUrl,
       callbackPath,
+      requireHttpsCallbackOrigin,
       templateId: emailConfig?.templateId,
       brandName: emailConfig?.brandName,
       subjectOverride: emailConfig?.subjectOverride,
@@ -2150,7 +2528,7 @@ async function createEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
   // We've already returned via buildGlobalEmailAuth above when apiKeyEncrypted
   // is missing, so it's safe to assume `emailConfig.from + apiKeyEncrypted`
   // are both present here.
-  const from = emailConfig.from || process.env.EMAIL_FROM || "login@steward.fi";
+  const from = emailConfig.from || runtimeEnvironmentValue("EMAIL_FROM") || "login@steward.fi";
   const provider =
     emailConfig.provider === "resend" && emailConfig.apiKeyEncrypted
       ? new ResendProvider({
@@ -2168,8 +2546,10 @@ async function createEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
     from,
     baseUrl,
     callbackPath: callbackPath || globalEmailMagicLinkCallbackPath(),
+    requireHttpsCallbackOrigin,
     provider,
     tokenStore: getTokenStore(),
+    codeVerifierSecret: runtimeEnvironmentValue("STEWARD_EMAIL_CODE_SECRET"),
     templateId: emailConfig.templateId,
     brandName: emailConfig.brandName || globalEmailBrandName(),
     subjectOverride: emailConfig.subjectOverride,
@@ -2178,28 +2558,159 @@ async function createEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
   });
 }
 
-export async function getEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
-  const cached = _emailAuthByTenant.get(tenantId);
-  if (cached) return cached;
+function cachedEmailAuth(cacheKey: string, create: () => Promise<EmailAuth>): Promise<EmailAuth> {
+  const requestIdentity = runtimeEnvironmentIdentity();
+  if (!requestIdentity) return create();
 
-  const pending = createEmailAuthForTenant(tenantId).catch((error) => {
-    _emailAuthByTenant.delete(tenantId);
+  let tenants = _emailAuthByRequest.get(requestIdentity);
+  const cached = tenants?.get(cacheKey);
+  if (cached && Date.now() - cached.createdAt < EMAIL_AUTH_REQUEST_CACHE_TTL_MS) {
+    return cached.pending;
+  }
+  if (cached && tenants) retireEmailAuthCacheEntry(tenants, cacheKey, cached);
+
+  let entry: EmailAuthRequestCacheEntry;
+  const pending = create().catch((error) => {
+    if (tenants?.get(cacheKey) === entry) tenants.delete(cacheKey);
     throw error;
   });
-  _emailAuthByTenant.set(tenantId, pending);
+  if (!tenants) {
+    tenants = new Map();
+    _emailAuthByRequest.set(requestIdentity, tenants);
+  }
+  const retirementTimer = setTimeout(() => {
+    if (tenants) retireEmailAuthCacheEntry(tenants, cacheKey, entry);
+  }, EMAIL_AUTH_REQUEST_CACHE_TTL_MS);
+  // A request-local cache deadline must not keep a Node/Bun process alive.
+  retirementTimer.unref?.();
+  entry = { createdAt: Date.now(), pending, retirementTimer };
+  tenants.set(cacheKey, entry);
   return pending;
 }
 
+/**
+ * Origin-specific cache entries are keyed `${tenantId}\u0000${origin}`. NUL
+ * cannot appear in a tenant id (TENANT_ID_RE) or in a serialized origin, so
+ * the prefix match in invalidateEmailAuthForTenant cannot cross tenants.
+ */
+const EMAIL_AUTH_ORIGIN_KEY_SEPARATOR = "\u0000";
+
+function emailAuthOriginCacheKey(tenantId: string, origin: string): string {
+  return `${tenantId}${EMAIL_AUTH_ORIGIN_KEY_SEPARATOR}${origin}`;
+}
+
+export async function getEmailAuthForTenant(tenantId: string): Promise<EmailAuth> {
+  return cachedEmailAuth(tenantId, () => createEmailAuthForTenant(tenantId));
+}
+
+/**
+ * Pick the origin a magic link should be built against for THIS request.
+ *
+ * A tenant can serve one Steward tenant from several web origins, while
+ * `magicLinkBaseUrl` is a single value. Without this, a user who starts
+ * sign-in on origin B receives a link that lands on origin A; the callback
+ * verifies but the session is stored under A and B never sees it.
+ *
+ * Returns the request origin only when ALL of these hold, otherwise null
+ * (callers then use the stored `magicLinkBaseUrl` unchanged):
+ *   - the tenant already has a stored `magicLinkBaseUrl` (tenants on Steward's
+ *     own callback are never redirected to an app origin),
+ *   - the `Origin` header is an https bare origin in canonical form (no path,
+ *     query, fragment, userinfo, or non-canonical spelling),
+ *   - it equals a trimmed entry of the tenant's `allowedOrigins`. A wildcard
+ *     entry never makes an arbitrary origin a valid link target, and http
+ *     entries (loopback development origins) never match.
+ * A failed tenant-config read is not evidence that an origin is trusted, so
+ * lookup errors also return null.
+ */
+async function resolveAllowlistedMagicLinkOrigin(
+  tenantId: string,
+  rawRequestOrigin: string | undefined,
+): Promise<string | null> {
+  const requestOrigin = canonicalHttpsRequestOrigin(rawRequestOrigin);
+  if (!requestOrigin) return null;
+
+  let config: AuthTenantConfigSubject | null;
+  try {
+    config = await authTenantConfigSubject(tenantId);
+  } catch (error) {
+    console.error(
+      "[auth] Failed to load tenant config for magic-link origin; using configured base URL:",
+      redactedThrownDiagnostics(error),
+    );
+    return null;
+  }
+
+  const storedBase = config?.email_config?.magicLinkBaseUrl;
+  if (!storedBase) return null;
+
+  const allowlisted = (config?.allowed_origins ?? []).some(
+    (entry) => typeof entry === "string" && entry.trim() !== "*" && entry.trim() === requestOrigin,
+  );
+  if (!allowlisted) return null;
+
+  let storedOrigin: string | null = null;
+  try {
+    storedOrigin = new URL(storedBase).origin;
+  } catch {
+    storedOrigin = null;
+  }
+  // Same origin as the stored base: share the tenant's ordinary EmailAuth.
+  if (storedOrigin === requestOrigin) return null;
+  return requestOrigin;
+}
+
+/**
+ * EmailAuth for `POST /auth/email/send`: identical to getEmailAuthForTenant
+ * unless resolveAllowlistedMagicLinkOrigin approves the request origin, in
+ * which case links are built against that origin. Instances are cached per
+ * {tenant, origin} so concurrent origins never share or clobber an instance.
+ */
+export async function getEmailAuthForTenantOrigin(
+  tenantId: string,
+  requestOrigin: string | undefined,
+): Promise<EmailAuth> {
+  const origin = await resolveAllowlistedMagicLinkOrigin(tenantId, requestOrigin);
+  if (!origin) return getEmailAuthForTenant(tenantId);
+  return cachedEmailAuth(emailAuthOriginCacheKey(tenantId, origin), () =>
+    createEmailAuthForTenant(tenantId, { magicLinkOrigin: origin }),
+  );
+}
+
 export function invalidateEmailAuthForTenant(tenantId: string): void {
-  _emailAuthByTenant.delete(tenantId);
+  const identity = runtimeEnvironmentIdentity();
+  if (!identity) return;
+  const tenants = _emailAuthByRequest.get(identity);
+  if (!tenants) return;
+  const originPrefix = `${tenantId}${EMAIL_AUTH_ORIGIN_KEY_SEPARATOR}`;
+  for (const [key, cached] of [...tenants]) {
+    if (key === tenantId || key.startsWith(originPrefix)) {
+      retireEmailAuthCacheEntry(tenants, key, cached);
+    }
+  }
 }
 
 export function clearEmailAuthTenantCacheForTests(): void {
-  _emailAuthByTenant.clear();
+  _emailAuthByRequest = new WeakMap();
+}
+
+/** Internal behavior hook: no cache generations outside the active request are reachable. */
+export function emailAuthRequestCacheSizeForTests(): number {
+  const identity = runtimeEnvironmentIdentity();
+  return identity ? (_emailAuthByRequest.get(identity)?.size ?? 0) : 0;
+}
+
+/** Test-only seam for exercising the bounded request-local authority lifetime. */
+export function expireEmailAuthTenantCacheForTests(tenantId: string): void {
+  const identity = runtimeEnvironmentIdentity();
+  if (!identity) return;
+  const tenants = _emailAuthByRequest.get(identity);
+  const cached = tenants?.get(tenantId);
+  if (cached && tenants) retireEmailAuthCacheEntry(tenants, tenantId, cached);
 }
 
 export function clearOAuthTokenKeyStoreForTests(): void {
-  _oauthKeyStore = null;
+  _clearConfiguredVaultsForTests();
 }
 
 /**
@@ -2341,8 +2852,15 @@ async function findOrCreateUserWithStatus(email: string): Promise<UserProvisionR
   const db = getDb();
   const [existing] = await db.select().from(users).where(eq(users.email, email));
   if (existing) return { user: existing, isNew: false };
-  const [newUser] = await db.insert(users).values({ email, emailVerified: false }).returning();
-  return { user: newUser, isNew: true };
+  const [inserted] = await db
+    .insert(users)
+    .values({ email, emailVerified: false })
+    .onConflictDoNothing({ target: users.email })
+    .returning();
+  if (inserted) return { user: inserted, isNew: true };
+  const [winner] = await db.select().from(users).where(eq(users.email, email));
+  if (!winner) throw new Error("Concurrent user provisioning did not produce a user");
+  return { user: winner, isNew: false };
 }
 
 async function findUserByEmail(email: string): Promise<typeof users.$inferSelect | null> {
@@ -2518,6 +3036,19 @@ function dispatchUserAuthenticated(tenantId: string, userId: string, authMethod?
   });
 }
 
+async function writeVerifiedAuthAudit(
+  tenantId: string,
+  subject: string,
+  event: Omit<Parameters<typeof writeAuditEvent>[0], "tenantId">,
+): Promise<void> {
+  await withVerifiedAuthTenant(tenantId, subject, () =>
+    writeAuditEvent({
+      tenantId,
+      ...event,
+    }),
+  );
+}
+
 async function writeAuthLoginAudit(
   c: Context,
   tenantId: string,
@@ -2533,7 +3064,7 @@ async function writeAuthLoginAudit(
       action: "auth.login",
       resourceType: "session",
       metadata: {
-        method: typeof claims?.authMethod === "string" ? claims.authMethod : "unknown",
+        method: readOwnStringClaim(claims, "authMethod") ?? "unknown",
         ...metadata,
       },
       ipAddress: c.req.header("x-forwarded-for") ?? null,
@@ -2599,8 +3130,8 @@ function ethereumWalletTenantId(address: string): string {
   return `eth:${address.toLowerCase()}`;
 }
 
-function getAllowedSiweDomains(): string[] {
-  const raw = process.env.SIWE_ALLOWED_DOMAINS?.trim();
+export function getAllowedSiweDomains(): string[] {
+  const raw = runtimeEnvironmentValue("SIWE_ALLOWED_DOMAINS")?.trim();
   if (raw) {
     const domains = raw
       .split(",")
@@ -2609,7 +3140,7 @@ function getAllowedSiweDomains(): string[] {
     if (domains.length > 0) return domains;
   }
 
-  const appUrl = process.env.APP_URL?.trim() || "https://steward.fi";
+  const appUrl = runtimeEnvironmentValue("APP_URL")?.trim() || "https://steward.fi";
   try {
     return [new URL(appUrl).host.toLowerCase()];
   } catch {
@@ -2740,10 +3271,16 @@ async function ensurePersonalTenant(userId: string, displayName: string): Promis
   const tenantId = `personal-${userId}`;
   return withVerifiedAuthTenant(tenantId, userId, async () => {
     const { hash } = generateApiKey();
-    await getDb()
-      .insert(tenants)
-      .values({ id: tenantId, name: displayName, apiKeyHash: hash })
-      .onConflictDoNothing();
+    await getDb().transaction(async (tx) => {
+      await tx
+        .insert(tenants)
+        .values({ id: tenantId, name: displayName, apiKeyHash: hash })
+        .onConflictDoNothing();
+      await tx
+        .insert(userTenants)
+        .values({ userId, tenantId, role: "owner" })
+        .onConflictDoNothing();
+    });
     return tenantId;
   });
 }
@@ -2759,7 +3296,24 @@ async function ensureUserTenantLink(
   role: string = "member",
 ): Promise<void> {
   await withVerifiedAuthTenant(tenantId, userId, async () => {
-    await getDb().insert(userTenants).values({ userId, tenantId, role }).onConflictDoNothing();
+    // Migration 0123 enforces that a canonical personal tenant has exactly
+    // one owner and no member-shaped alias. BEFORE triggers run even when a
+    // duplicate insert would later be suppressed by ON CONFLICT, so derive
+    // the only valid role before attempting the idempotent write.
+    const membershipRole = tenantId === `personal-${userId}` ? "owner" : role;
+    if (tenantId === "default") {
+      if (membershipRole !== "member" && membershipRole !== GUEST_TENANT_ROLE) {
+        throw new Error("Default tenant membership role is not permitted");
+      }
+      await getDb().execute(
+        sql`SELECT steward_bootstrap.ensure_default_membership(${userId}::uuid, ${membershipRole})`,
+      );
+      return;
+    }
+    await getDb()
+      .insert(userTenants)
+      .values({ userId, tenantId, role: membershipRole })
+      .onConflictDoNothing();
   });
 }
 
@@ -2811,6 +3365,10 @@ async function requireSession(c: Context): Promise<
         email?: string;
         iat?: number;
         authMethod?: string;
+        oauthProvider?: string;
+        oidcProviderId?: string;
+        oidcIssuer?: string;
+        samlIdpEntityId?: string;
         factorEnrollmentVerifiedAt?: number;
         mfaVerifiedAt?: number;
         mfaMethod?: string;
@@ -2856,38 +3414,12 @@ async function hasAnyDurableFactor(userId: string): Promise<boolean> {
   return Boolean(passkey);
 }
 
-function sessionHasRecentFactorEnrollmentStepUp(
-  session: Extract<Awaited<ReturnType<typeof requireSession>>, { ok: true }>,
-  existingDurableFactor: boolean,
-): boolean {
-  const now = Date.now();
-  if (
-    typeof session.payload.mfaVerifiedAt === "number" &&
-    now - session.payload.mfaVerifiedAt >= 0 &&
-    now - session.payload.mfaVerifiedAt <= FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS
-  ) {
-    return true;
-  }
-  if (existingDurableFactor && session.payload.authMethod !== "passkey") {
-    return false;
-  }
-  if (
-    typeof session.payload.factorEnrollmentVerifiedAt === "number" &&
-    Number.isFinite(session.payload.factorEnrollmentVerifiedAt) &&
-    now - session.payload.factorEnrollmentVerifiedAt >= 0 &&
-    now - session.payload.factorEnrollmentVerifiedAt <= FACTOR_ENROLLMENT_STEP_UP_MAX_AGE_MS
-  ) {
-    return true;
-  }
-  return false;
-}
-
 async function requireRecentFactorEnrollmentStepUp(
   c: Context,
   session: Extract<Awaited<ReturnType<typeof requireSession>>, { ok: true }>,
 ): Promise<Response | null> {
   const existingDurableFactor = await hasAnyDurableFactor(session.payload.userId);
-  if (sessionHasRecentFactorEnrollmentStepUp(session, existingDurableFactor)) return null;
+  if (sessionHasRecentFactorEnrollmentStepUp(session.payload, existingDurableFactor)) return null;
   return c.json<ApiResponse>(
     { ok: false, error: "Recent sign-in, MFA, or passkey re-authentication is required" },
     403,
@@ -2895,65 +3427,76 @@ async function requireRecentFactorEnrollmentStepUp(
 }
 
 export function getPhoneAuth(): PhoneAuth {
-  if (_phoneAuth) return _phoneAuth;
+  const runtimeCache = runtimeAuthClientCache();
+  const cached = runtimeCache?.phoneAuth ?? _phoneAuth;
+  if (cached) return cached;
 
   let provider: SmsProvider | undefined;
   let managedProvider: ManagedSmsOtpProvider | undefined;
-  if (process.env.SMS_PROVIDER === "mock" && process.env.NODE_ENV !== "production") {
+  if (
+    runtimeEnvironmentValue("SMS_PROVIDER") === "mock" &&
+    runtimeEnvironmentValue("NODE_ENV") !== "production"
+  ) {
     provider = new MockSmsProvider();
   } else {
     managedProvider = buildTwilioVerifyProviderFromEnvironment();
     if (
       !managedProvider &&
-      process.env.TWILIO_ACCOUNT_SID &&
-      process.env.TWILIO_AUTH_TOKEN &&
-      process.env.TWILIO_FROM
+      runtimeEnvironmentValue("TWILIO_ACCOUNT_SID") &&
+      runtimeEnvironmentValue("TWILIO_AUTH_TOKEN") &&
+      runtimeEnvironmentValue("TWILIO_FROM")
     ) {
       provider = new TwilioSmsProvider({
-        accountSid: process.env.TWILIO_ACCOUNT_SID,
-        authToken: process.env.TWILIO_AUTH_TOKEN,
-        from: process.env.TWILIO_FROM,
+        accountSid: runtimeEnvironmentValue("TWILIO_ACCOUNT_SID") as string,
+        authToken: runtimeEnvironmentValue("TWILIO_AUTH_TOKEN") as string,
+        from: runtimeEnvironmentValue("TWILIO_FROM") as string,
       });
-    } else if (!managedProvider && process.env.NODE_ENV === "production") {
+    } else if (!managedProvider && runtimeEnvironmentValue("NODE_ENV") === "production") {
       throw new Error("SMS provider not configured");
     }
   }
 
-  _phoneAuth = new PhoneAuth({
+  const phoneAuth = new PhoneAuth({
     provider,
     managedProvider,
     tokenStore: new TokenStore({ backend: getMfaBackend() }),
   });
-  return _phoneAuth;
+  if (runtimeCache) runtimeCache.phoneAuth = phoneAuth;
+  else _phoneAuth = phoneAuth;
+  return phoneAuth;
 }
 
 function buildTwilioVerifyProviderFromEnvironment(
-  env: NodeJS.ProcessEnv = process.env,
+  env?: NodeJS.ProcessEnv,
 ): TwilioVerifyProvider | undefined {
-  const verifyConfigured =
-    env.TWILIO_VERIFY_SERVICE_SID !== undefined ||
-    env.TWILIO_VERIFY_TOKEN_TTL_SECONDS !== undefined;
+  const readEnv = (key: string): string | undefined =>
+    env ? env[key] : runtimeEnvironmentValue(key);
+  const serviceSid = readEnv("TWILIO_VERIFY_SERVICE_SID");
+  const tokenTtlRaw = readEnv("TWILIO_VERIFY_TOKEN_TTL_SECONDS");
+  const verifyConfigured = serviceSid !== undefined || tokenTtlRaw !== undefined;
   if (!verifyConfigured) return undefined;
   return new TwilioVerifyProvider({
-    accountSid: env.TWILIO_ACCOUNT_SID ?? "",
-    authToken: env.TWILIO_AUTH_TOKEN ?? "",
-    serviceSid: env.TWILIO_VERIFY_SERVICE_SID ?? "",
-    tokenTtlSeconds: Number(env.TWILIO_VERIFY_TOKEN_TTL_SECONDS),
+    accountSid: readEnv("TWILIO_ACCOUNT_SID") ?? "",
+    authToken: readEnv("TWILIO_AUTH_TOKEN") ?? "",
+    serviceSid: serviceSid ?? "",
+    tokenTtlSeconds: Number(tokenTtlRaw),
   });
 }
 
 /** Fail app construction before health/readiness can accept malformed Verify config. */
-export function validatePhoneAuthProviderEnvironment(env: NodeJS.ProcessEnv = process.env): void {
-  if (env.SMS_PROVIDER === "mock" && env.NODE_ENV !== "production") return;
+export function validatePhoneAuthProviderEnvironment(env?: NodeJS.ProcessEnv): void {
+  const smsProvider = env ? env.SMS_PROVIDER : runtimeEnvironmentValue("SMS_PROVIDER");
+  const nodeEnv = env ? env.NODE_ENV : runtimeEnvironmentValue("NODE_ENV");
+  if (smsProvider === "mock" && nodeEnv !== "production") return;
   buildTwilioVerifyProviderFromEnvironment(env);
 }
 
 function isWhatsAppOtpEnabled(): boolean {
-  return process.env.WHATSAPP_OTP_ENABLED === "true";
+  return runtimeEnvironmentValue("WHATSAPP_OTP_ENABLED") === "true";
 }
 
 function isFarcasterLoginEnabled(): boolean {
-  return process.env.FARCASTER_LOGIN_ENABLED === "true";
+  return runtimeEnvironmentValue("FARCASTER_LOGIN_ENABLED") === "true";
 }
 
 const TELEGRAM_LOGIN_MAX_AGE_SEC = 24 * 60 * 60;
@@ -3202,8 +3745,14 @@ class MfaRecoveryCodeStore implements RecoveryCodeStore {
   }
 }
 
-const recoveryCodeStore: RecoveryCodeStore =
-  process.env.NODE_ENV === "test" ? new InMemoryRecoveryCodeStore() : new MfaRecoveryCodeStore();
+const durableRecoveryCodeStore: RecoveryCodeStore = new MfaRecoveryCodeStore();
+const testRecoveryCodeStore: RecoveryCodeStore = new InMemoryRecoveryCodeStore();
+
+function getRecoveryCodeStore(): RecoveryCodeStore {
+  return runtimeEnvironmentValue("NODE_ENV") === "test"
+    ? testRecoveryCodeStore
+    : durableRecoveryCodeStore;
+}
 
 type PendingMfaAuth = {
   mfaType: "totp" | "sms";
@@ -3246,7 +3795,9 @@ async function currentSessionMfaStepUpResponse(
     .from(users)
     .where(eq(users.id, session.payload.userId));
 
+  const provenanceClaims = extractSessionProvenanceClaims(session.payload);
   const mfaClaims = {
+    ...provenanceClaims,
     mfaVerifiedAt: Date.now(),
     mfaMethod: method,
     factorEnrollmentVerifiedAt: Date.now(),
@@ -3254,7 +3805,6 @@ async function currentSessionMfaStepUpResponse(
   const token = await createSessionToken(session.payload.address, session.payload.tenantId, {
     userId: session.payload.userId,
     email: session.payload.email,
-    authMethod: session.payload.authMethod,
     ...mfaClaims,
   });
   const refreshToken = await createRefreshToken(
@@ -3362,11 +3912,7 @@ async function buildAuthOrMfaResponse(
   }
   const token = await createSessionToken(address, tenantId, sessionClaims);
   const refreshToken = await createRefreshToken(userId, tenantId, sessionClaims);
-  dispatchUserAuthenticated(
-    tenantId,
-    userId,
-    typeof claims.authMethod === "string" ? claims.authMethod : undefined,
-  );
+  dispatchUserAuthenticated(tenantId, userId, readOwnStringClaim(claims, "authMethod"));
   return buildAuthResponse(token, refreshToken, user);
 }
 
@@ -3782,6 +4328,7 @@ async function provisionOidcUser(opts: {
     const claims: Record<string, unknown> = {
       userId: user.id,
       oidcProviderId: provider.id,
+      oidcIssuer: provider.issuer,
       oidcSubject: subject,
       emailVerified: emailVerified === true,
       authMethod: "oidc",
@@ -3956,6 +4503,7 @@ async function provisionSamlUser(opts: {
         {
           userId: user.id,
           samlSubject: subject,
+          samlIdpEntityId: config.idpEntityId,
           authMethod: "saml",
           email,
           emailVerified: true,
@@ -4123,10 +4671,9 @@ function resolveSamlMappedRole(config: TenantSamlSsoConfig, groups: string[]): s
 }
 
 function getEmailAuthRedirectBaseUrl(): string {
-  return (process.env.EMAIL_AUTH_REDIRECT_BASE_URL || "https://www.elizacloud.ai").replace(
-    /\/$/,
-    "",
-  );
+  return (
+    runtimeEnvironmentValue("EMAIL_AUTH_REDIRECT_BASE_URL") || "https://www.elizacloud.ai"
+  ).replace(/\/$/, "");
 }
 
 function buildEmailAuthRedirectUrl(params?: Record<string, string | undefined>): string {
@@ -4184,6 +4731,9 @@ function escapeOAuthCallbackHtml(value: string): string {
 
 function oauthCallbackPrefersHtml(c: Context): boolean {
   const accept = c.req.header("accept")?.toLowerCase() ?? "";
+  if (!accept.trim()) {
+    return c.req.header("sec-fetch-mode")?.toLowerCase() === "navigate";
+  }
   const qualityFor = (target: "application/json" | "text/html"): number | undefined => {
     const [targetType] = target.split("/");
     let bestMatch: { specificity: number; quality: number } | undefined;
@@ -4386,6 +4936,11 @@ function samlMetadataXml(config: TenantSamlSsoConfig): string {
 </EntityDescriptor>`;
 }
 
+/** Resolve the destination issuer before entering the source tenant transaction. */
+export async function tenantSwitchSamlIssuer(tenantId: string): Promise<string | null> {
+  return (await getActiveSamlSsoConfig(tenantId))?.idpEntityId ?? null;
+}
+
 async function getActiveSamlSsoConfig(tenantId: string): Promise<TenantSamlSsoConfig | null> {
   const row = await withPreAuthTenant(tenantId, "saml-config-read", async () => {
     const [candidate] = await getDb()
@@ -4478,6 +5033,44 @@ async function recordSamlAssertionReplay(
         expiresAt: new Date(Date.now() + 10 * 60_000),
       });
   });
+}
+
+async function assertSamlAcsTenantBinding(
+  samlResponse: string,
+  expectedAcsUrl: string,
+): Promise<void> {
+  const parsed = (await parseXml2JsFromString(
+    Buffer.from(samlResponse, "base64").toString("utf8"),
+  )) as {
+    Response?: {
+      $?: { Destination?: string };
+      Assertion?: Array<{
+        Subject?: Array<{
+          SubjectConfirmation?: Array<{
+            SubjectConfirmationData?: Array<{ $?: { Recipient?: string } }>;
+          }>;
+        }>;
+      }>;
+    };
+  };
+  const response = parsed.Response;
+  if (response?.$?.Destination !== expectedAcsUrl) {
+    throw new Error("SAML response destination did not match this tenant's ACS");
+  }
+  const recipients =
+    response.Assertion?.flatMap(
+      (assertion) =>
+        assertion.Subject?.flatMap(
+          (subject) =>
+            subject.SubjectConfirmation?.flatMap(
+              (confirmation) =>
+                confirmation.SubjectConfirmationData?.map((data) => data.$?.Recipient) ?? [],
+            ) ?? [],
+        ) ?? [],
+    ) ?? [];
+  if (recipients.length === 0 || recipients.some((recipient) => recipient !== expectedAcsUrl)) {
+    throw new Error("SAML assertion recipient did not match this tenant's ACS");
+  }
 }
 
 /**
@@ -4621,6 +5214,10 @@ auth.post("/saml/:tenantId/acs", async (c) => {
       emailAttribute: config.emailAttribute,
       groupsAttribute: config.groupsAttribute,
     });
+    await assertSamlAcsTenantBinding(samlResponse, config.acsUrl);
+    if (verified.issuer !== config.idpEntityId) {
+      throw new Error("SAML assertion issuer did not match the configured IdP");
+    }
     if (!(await isVerifiedSsoEmailDomainForTenant(tenantId, verified.email))) {
       redirectUrl.searchParams.set("error", "saml_email_domain_not_verified");
       return c.redirect(redirectUrl.toString(), 302);
@@ -4675,11 +5272,8 @@ auth.post("/saml/:tenantId/acs", async (c) => {
     const appState = await getChallengeStore().consume(`saml-app-state:${relayState}`);
     setRedirectFragment(redirectUrl, { code: exchangeCode, state: appState ?? undefined });
     return c.redirect(redirectUrl.toString(), 302);
-  } catch (err) {
-    return c.json<ApiResponse>(
-      { ok: false, error: err instanceof Error ? err.message : "SAML verification failed" },
-      401,
-    );
+  } catch {
+    return c.json<ApiResponse>({ ok: false, error: "SAML verification failed" }, 401);
   }
 });
 
@@ -4703,13 +5297,15 @@ auth.get("/providers", async (c) => {
   const tenantId = c.req.query("tenantId")?.trim() || c.req.header("X-Steward-Tenant")?.trim();
   const authAbuseConfig = tenantId ? await getTenantAuthAbuseConfig(tenantId) : {};
   const loginMethods = authAbuseConfig.loginMethods ?? {};
-  const methodEnabled = (method: keyof NonNullable<typeof authAbuseConfig.loginMethods>) =>
-    loginMethods[method] !== false;
-  const enabledOauth = oauth.filter((provider) => loginMethods.oauth?.[provider] !== false);
+  const methodEnabled = (method: DirectLoginMethodName) =>
+    !directLoginMethodDisabled(loginMethods, method);
+  const enabledOauth = oauth.filter(
+    (provider) => !providerLoginMethodDisabled(loginMethods, "oauth", provider),
+  );
   const oidc = tenantId
     ? (await getTenantOidcProviders(tenantId))
         .filter((provider) => provider.enabled !== false)
-        .filter((provider) => loginMethods.oidc?.[loginMethodProviderKey(provider.id)] !== false)
+        .filter((provider) => !providerLoginMethodDisabled(loginMethods, "oidc", provider.id))
         .map((provider) => provider.id)
     : [];
 
@@ -4735,7 +5331,8 @@ auth.get("/providers", async (c) => {
     discord: enabledOauth.includes("discord"),
     github: enabledOauth.includes("github"),
     twitter: enabledOauth.includes("twitter"),
-    telegram: methodEnabled("telegram") && Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
+    telegram:
+      methodEnabled("telegram") && Boolean(runtimeEnvironmentValue("TELEGRAM_BOT_TOKEN")?.trim()),
     farcaster: methodEnabled("farcaster") && isFarcasterLoginEnabled(),
     linkedin: enabledOauth.includes("linkedin"),
     spotify: enabledOauth.includes("spotify"),
@@ -4764,7 +5361,7 @@ auth.post("/telegram/challenge", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
   }
 
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const botToken = runtimeEnvironmentValue("TELEGRAM_BOT_TOKEN")?.trim();
   if (!botToken) {
     return c.json<ApiResponse>({ ok: false, error: "Telegram login is not configured" }, 503);
   }
@@ -4807,7 +5404,7 @@ auth.post("/telegram/verify", async (c) => {
   >(c);
   if (!body) return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
 
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const botToken = runtimeEnvironmentValue("TELEGRAM_BOT_TOKEN")?.trim();
   if (!botToken) {
     return c.json<ApiResponse>({ ok: false, error: "Telegram login is not configured" }, 503);
   }
@@ -5635,8 +6232,8 @@ auth.get("/test/inbox/:email", (c) => {
 
 auth.get("/test/sms-inbox/:phone", (c) => {
   if (
-    process.env.SMS_PROVIDER !== "mock" ||
-    process.env.NODE_ENV === "production" ||
+    runtimeEnvironmentValue("SMS_PROVIDER") !== "mock" ||
+    runtimeEnvironmentValue("NODE_ENV") === "production" ||
     !authTestInboxEnabled()
   ) {
     return c.json<ApiResponse>({ ok: false, error: "Not found" }, 404);
@@ -5673,8 +6270,8 @@ auth.post("/test/token", async (c) => {
   // supervised app-review / automation windows and disable it immediately
   // afterward. Never leave it enabled on an internet-reachable prod deploy.
   if (
-    process.env.NODE_ENV === "production" &&
-    process.env.STEWARD_ENABLE_PROD_TEST_ACCOUNT_TOKEN !== "true"
+    runtimeEnvironmentValue("NODE_ENV") === "production" &&
+    runtimeEnvironmentValue("STEWARD_ENABLE_PROD_TEST_ACCOUNT_TOKEN") !== "true"
   ) {
     return c.json<ApiResponse>(
       { ok: false, error: "Test account token exchange is disabled" },
@@ -5746,22 +6343,33 @@ auth.post("/test/token", async (c) => {
     if (!authResult.ok) {
       return c.json<ApiResponse>({ ok: false, error: authResult.error }, authResult.status);
     }
-    await writeAuditEvent({
-      tenantId,
-      actorType: "user",
-      actorId:
-        typeof authResult.response.user === "object" &&
-        authResult.response.user !== null &&
-        "id" in authResult.response.user
-          ? String(authResult.response.user.id)
-          : null,
+    const rawTestActorId =
+      typeof authResult.response.user === "object" &&
+      authResult.response.user !== null &&
+      "id" in authResult.response.user
+        ? authResult.response.user.id
+        : null;
+    const testActorId =
+      typeof rawTestActorId === "string" && rawTestActorId.trim().length > 0
+        ? rawTestActorId.trim()
+        : null;
+    const testLoginAudit = {
+      actorType: "user" as const,
+      actorId: testActorId,
       action: "auth.test_account.login",
       resourceType: "session",
       metadata: { method: "email" },
       ipAddress: c.req.header("x-forwarded-for") ?? null,
       userAgent: c.req.header("user-agent") ?? null,
-      requestId: null,
-    });
+      requestId: c.get("requestId") ?? null,
+    };
+    if (testActorId) {
+      await writeVerifiedAuthAudit(tenantId, testActorId, testLoginAudit);
+    } else {
+      await withPreAuthTenant(tenantId, "test-account-login-audit", () =>
+        writeAuditEvent({ tenantId, ...testLoginAudit }),
+      );
+    }
     return authExchangeJson(c, authResult.response);
   }
 
@@ -5790,9 +6398,9 @@ auth.post("/test/token", async (c) => {
       email: "",
       walletAddress: user.walletAddress,
     },
+    c,
   );
-  await writeAuditEvent({
-    tenantId,
+  await writeVerifiedAuthAudit(tenantId, user.id, {
     actorType: "user",
     actorId: user.id,
     action: "auth.test_account.login",
@@ -5800,7 +6408,7 @@ auth.post("/test/token", async (c) => {
     metadata: { method: "phone" },
     ipAddress: c.req.header("x-forwarded-for") ?? null,
     userAgent: c.req.header("user-agent") ?? null,
-    requestId: null,
+    requestId: c.get("requestId") ?? null,
   });
   return authExchangeJson(c, response);
 });
@@ -5908,12 +6516,10 @@ auth.post("/sms/verify", async (c) => {
   // stretch the attempt budget (~2x under a race).
   const attemptClaim = await claimSmsVerifyAttempt(body.phone, otpPurpose);
   if (!attemptClaim) {
-    return c.json<ApiResponse>(
-      {
-        ok: false,
-        error: "Too many invalid codes. Request a new code and try again later.",
-      },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid codes. Request a new code and try again later.",
     );
   }
 
@@ -6087,12 +6693,10 @@ auth.post("/whatsapp/verify", async (c) => {
   // stretch the attempt budget (~2x under a race).
   const attemptClaim = await claimSmsVerifyAttempt(body.phone, otpPurpose);
   if (!attemptClaim) {
-    return c.json<ApiResponse>(
-      {
-        ok: false,
-        error: "Too many invalid codes. Request a new code and try again later.",
-      },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid codes. Request a new code and try again later.",
     );
   }
 
@@ -6420,17 +7024,13 @@ auth.post("/verify", async (c) => {
     },
   );
 
-  await writeAuditEvent({
-    tenantId: effectiveTenantId,
-    actorType: "user",
-    actorId: user.id,
-    action: "auth.login",
-    resourceType: "session",
-    metadata: { method: "siwe", address, walletChain: "ethereum" },
-    ipAddress: c.req.header("x-forwarded-for") ?? null,
-    userAgent: c.req.header("user-agent") ?? null,
-    requestId: c.get("requestId") ?? null,
-  });
+  await writeAuthLoginAudit(
+    c,
+    effectiveTenantId,
+    user.id,
+    { authMethod: "siwe" },
+    { address, walletChain: "ethereum" },
+  );
 
   responseData.userId = user.id;
   responseData.address = address;
@@ -6780,8 +7380,7 @@ auth.post("/device/verify", async (c) => {
           approvedAt: Date.now(),
         };
   await saveDeviceAuthorizationRecordByHash(deviceCodeHash, next);
-  await writeAuditEvent({
-    tenantId: record.tenantId,
+  await writeVerifiedAuthAudit(record.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: action === "deny" ? "auth.device.deny" : "auth.device.approve",
@@ -7018,7 +7617,7 @@ auth.post("/mfa/totp/enroll", async (c) => {
   const secret = generateTotpSecret();
   const accountName =
     session.payload.email || session.payload.address || `user:${session.payload.userId}`;
-  const issuer = process.env.TOTP_ISSUER || "Steward";
+  const issuer = runtimeEnvironmentValue("TOTP_ISSUER") || "Steward";
 
   await writeMfaJson(
     mfaKey("totp:pending", session.payload.userId),
@@ -7082,8 +7681,7 @@ auth.post("/mfa/totp/verify", async (c) => {
       enabledAt: new Date().toISOString(),
       lastAcceptedStep: totpStepForDrift(result.drift),
     };
-    await writeAuditEvent({
-      tenantId: session.payload.tenantId,
+    await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
       actorType: "user",
       actorId: session.payload.userId,
       action: "mfa.enable.authorized",
@@ -7096,10 +7694,12 @@ auth.post("/mfa/totp/verify", async (c) => {
     });
     await writeMfaJson(mfaKey("totp:enabled", session.payload.userId), stored);
     await getMfaBackend().delete(mfaKey("totp:pending", session.payload.userId));
-    const recoveryCodes = await generateRecoveryCodes(recoveryCodeStore, session.payload.userId);
+    const recoveryCodes = await generateRecoveryCodes(
+      getRecoveryCodeStore(),
+      session.payload.userId,
+    );
     const { issuedBefore } = await revokeUserRefreshSessions(session.payload.userId);
-    await writeAuditEvent({
-      tenantId: session.payload.tenantId,
+    await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
       actorType: "user",
       actorId: session.payload.userId,
       action: "mfa.enabled",
@@ -7178,40 +7778,49 @@ auth.post("/mfa/totp/complete", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Invalid or expired MFA challenge" }, 401);
   }
   const attemptScope = `login:${challenge.userId}:${body.challengeId}`;
-  if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
+  const exhaustChallenge = async () => {
     await getMfaBackend().delete(challengeKey);
-    return c.json<ApiResponse>(
-      { ok: false, error: "Too many invalid codes. Start a new MFA challenge." },
-      429,
-    );
+    return mfaChallengeExhausted(c);
+  };
+  if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
+    return exhaustChallenge();
   }
+  if (!(await isActiveTenantMember(challenge.userId, challenge.tenantId))) {
+    return c.json<ApiResponse>({ ok: false, error: "User is not a member of this tenant" }, 403);
+  }
+  // Reserve the attempt before verifying either code type. The reservation
+  // already counts a failure, so a wrong code only decides the response.
+  const reservation = await reserveTotpAttempt(attemptScope);
+  if (reservation.exhausted) return exhaustChallenge();
+  const rejectCode = async () => {
+    if (reservation.attempt >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) return exhaustChallenge();
+    return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
+  };
 
   let method: "totp" | "recovery_code" = "totp";
   if (hasRecoveryCode) {
-    // SEC-146: consume the challenge BEFORE burning the recovery code. The
-    // burn is irreversible, so a concurrent completion must lose on the
-    // challenge consume — not forfeit a valid recovery code to a 401.
-    // Consequence: an invalid recovery code now consumes the challenge too
-    // (each guess needs a fresh MFA challenge), which is the fail-closed
-    // direction — the per-challenge attempt counter no longer applies here.
-    if ((await getMfaBackend().consume(challengeKey)) === null) {
-      return c.json<ApiResponse>({ ok: false, error: "Invalid or expired MFA challenge" }, 401);
-    }
-    const verified = await verifyRecoveryCode(
-      recoveryCodeStore,
+    // Validate without mutating either one-time credential. Until exhaustion,
+    // wrong codes leave the login retryable; a valid code is burned only after this
+    // request atomically wins the challenge claim.
+    const recoveryCode = await findUnusedRecoveryCode(
+      getRecoveryCodeStore(),
       challenge.userId,
       body.recoveryCode ?? "",
     );
-    if (!verified.valid) {
+    if (!recoveryCode) {
+      return rejectCode();
+    }
+    if ((await getMfaBackend().consume(challengeKey)) === null) {
+      return c.json<ApiResponse>({ ok: false, error: "Invalid or expired MFA challenge" }, 401);
+    }
+    if (!(await getRecoveryCodeStore().markUsed(recoveryCode.id, new Date()))) {
       return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
     }
     method = "recovery_code";
   } else {
     const verified = await verifyStoredTotp(challenge.userId, body.code ?? "");
     if (!verified.valid || !verified.stored || typeof verified.acceptedStep !== "number") {
-      const failures = await recordTotpVerifyFailure(attemptScope);
-      if (failures >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) await getMfaBackend().delete(challengeKey);
-      return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
+      return rejectCode();
     }
     if ((await getMfaBackend().consume(challengeKey)) === null) {
       return c.json<ApiResponse>({ ok: false, error: "Invalid or expired MFA challenge" }, 401);
@@ -7228,22 +7837,26 @@ auth.post("/mfa/totp/complete", async (c) => {
     mfaMethod: method,
     factorEnrollmentVerifiedAt: Date.now(),
   };
-  if (!(await isActiveTenantMember(challenge.userId, challenge.tenantId))) {
-    return c.json<ApiResponse>({ ok: false, error: "User is not a member of this tenant" }, 403);
-  }
   await writeAuthLoginAudit(c, challenge.tenantId, challenge.userId, challenge.claims, {
     mfaMethod: method,
   });
-  const token = await createSessionToken(challenge.address, challenge.tenantId, {
+  const sessionClaims = {
     ...(challenge.claims ?? {}),
-    userId: challenge.userId,
     ...mfaClaims,
+  };
+  const token = await createSessionToken(challenge.address, challenge.tenantId, {
+    ...sessionClaims,
+    userId: challenge.userId,
   });
-  const refreshToken = await createRefreshToken(challenge.userId, challenge.tenantId, mfaClaims);
+  const refreshToken = await createRefreshToken(
+    challenge.userId,
+    challenge.tenantId,
+    sessionClaims,
+  );
   dispatchUserAuthenticated(
     challenge.tenantId,
     challenge.userId,
-    typeof challenge.claims?.authMethod === "string" ? challenge.claims.authMethod : undefined,
+    readOwnStringClaim(challenge.claims, "authMethod"),
   );
   return c.json(buildAuthResponse(token, refreshToken, challenge.user));
 });
@@ -7278,29 +7891,31 @@ auth.post("/mfa/totp/step-up", async (c) => {
   }
 
   const attemptScope = `step-up:${session.payload.userId}`;
-  if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "Too many invalid codes. Please try again later." },
-      429,
+  if (
+    (await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS ||
+    (await reserveTotpAttempt(attemptScope)).exhausted
+  ) {
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid codes. Please try again later.",
     );
   }
 
   let method: "totp" | "recovery_code" = "totp";
   if (hasRecoveryCode) {
     const verified = await verifyRecoveryCode(
-      recoveryCodeStore,
+      getRecoveryCodeStore(),
       session.payload.userId,
       body?.recoveryCode ?? "",
     );
     if (!verified.valid) {
-      await recordTotpVerifyFailure(attemptScope);
       return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
     }
     method = "recovery_code";
   } else {
     const verified = await verifyStoredTotp(session.payload.userId, body?.code ?? "");
     if (!verified.valid || !verified.stored || typeof verified.acceptedStep !== "number") {
-      await recordTotpVerifyFailure(attemptScope);
       return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
     }
     await writeMfaJson(mfaKey("totp:enabled", session.payload.userId), {
@@ -7319,7 +7934,7 @@ auth.get("/mfa/recovery-codes/status", async (c) => {
 
   const enabled = await hasTotpEnabled(session.payload.userId);
   const remaining = enabled
-    ? await unusedRecoveryCodeCount(recoveryCodeStore, session.payload.userId)
+    ? await unusedRecoveryCodeCount(getRecoveryCodeStore(), session.payload.userId)
     : 0;
   return c.json({ ok: true, enabled, remaining });
 });
@@ -7343,21 +7958,23 @@ auth.post("/mfa/recovery-codes/regenerate", async (c) => {
   }
 
   const attemptScope = `manage:${session.payload.userId}:recovery-regenerate`;
-  if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "Too many invalid codes. Please try again later." },
-      429,
+  if (
+    (await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS ||
+    (await reserveTotpAttempt(attemptScope)).exhausted
+  ) {
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid codes. Please try again later.",
     );
   }
   const verified = await verifyStoredTotp(session.payload.userId, body.code);
   if (!verified.valid || !verified.stored || typeof verified.acceptedStep !== "number") {
-    await recordTotpVerifyFailure(attemptScope);
     return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
   }
   await clearTotpVerifyFailures(attemptScope);
 
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.recovery_codes.regenerate.authorized",
@@ -7372,9 +7989,8 @@ auth.post("/mfa/recovery-codes/regenerate", async (c) => {
     ...verified.stored,
     lastAcceptedStep: verified.acceptedStep,
   });
-  const recoveryCodes = await generateRecoveryCodes(recoveryCodeStore, session.payload.userId);
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  const recoveryCodes = await generateRecoveryCodes(getRecoveryCodeStore(), session.payload.userId);
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.recovery_codes.regenerate",
@@ -7509,9 +8125,10 @@ auth.post("/mfa/sms/verify", async (c) => {
   // concurrent requests cannot both pass a check-then-record boundary.
   const attemptClaim = await claimSmsVerifyAttempt(pending.phone, pendingPurpose);
   if (!attemptClaim) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "Too many invalid SMS verification attempts. Request a new code." },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid SMS verification attempts. Request a new code.",
     );
   }
 
@@ -7527,8 +8144,7 @@ auth.post("/mfa/sms/verify", async (c) => {
   }
   await clearSmsVerifyFailures(pending.phone, pendingPurpose);
 
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.enable.authorized",
@@ -7545,8 +8161,7 @@ auth.post("/mfa/sms/verify", async (c) => {
   });
   await getMfaBackend().delete(mfaKey("sms:pending", session.payload.userId));
   const { issuedBefore } = await revokeUserRefreshSessions(session.payload.userId);
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.enabled",
@@ -7643,15 +8258,12 @@ auth.post("/mfa/sms/complete", async (c) => {
   const otpPurpose = smsMfaChallengePurpose(body.challengeId);
   // Claim-first: atomically consume one attempt slot BEFORE verifying, so
   // concurrent requests cannot both pass a check-then-record boundary.
+  // Challenge-specific slots live for ten minutes, longer than the five-minute challenge.
   const attemptClaim = await claimSmsVerifyAttempt(smsMfa.phone, otpPurpose);
   if (!attemptClaim) {
-    return c.json<ApiResponse>(
-      {
-        ok: false,
-        error: "Too many invalid codes. Request a new code and try again later.",
-      },
-      429,
-    );
+    // Keep the challenge for any already claimed verification still in flight.
+    // Once all five checks fail, their slots outlive the challenge and block retries.
+    return mfaChallengeExhausted(c);
   }
 
   let verified: Awaited<ReturnType<PhoneAuth["verifyOtp"]>>;
@@ -7680,16 +8292,23 @@ auth.post("/mfa/sms/complete", async (c) => {
   await writeAuthLoginAudit(c, challenge.tenantId, challenge.userId, challenge.claims, {
     mfaMethod: "sms",
   });
-  const token = await createSessionToken(challenge.address, challenge.tenantId, {
+  const sessionClaims = {
     ...(challenge.claims ?? {}),
-    userId: challenge.userId,
     ...mfaClaims,
+  };
+  const token = await createSessionToken(challenge.address, challenge.tenantId, {
+    ...sessionClaims,
+    userId: challenge.userId,
   });
-  const refreshToken = await createRefreshToken(challenge.userId, challenge.tenantId, mfaClaims);
+  const refreshToken = await createRefreshToken(
+    challenge.userId,
+    challenge.tenantId,
+    sessionClaims,
+  );
   dispatchUserAuthenticated(
     challenge.tenantId,
     challenge.userId,
-    typeof challenge.claims?.authMethod === "string" ? challenge.claims.authMethod : undefined,
+    readOwnStringClaim(challenge.claims, "authMethod"),
   );
   return c.json(buildAuthResponse(token, refreshToken, challenge.user));
 });
@@ -7722,9 +8341,10 @@ auth.post("/mfa/sms/step-up", async (c) => {
   // concurrent requests cannot both pass a check-then-record boundary.
   const attemptClaim = await claimSmsVerifyAttempt(smsMfa.phone, otpPurpose);
   if (!attemptClaim) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "Too many invalid SMS verification attempts. Request a new code." },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid SMS verification attempts. Request a new code.",
     );
   }
 
@@ -7851,9 +8471,10 @@ const completePasskeyMfaHandler = async (c: Context) => {
   }
 
   let verification: Awaited<ReturnType<PasskeyAuth["verifyAuthentication"]>>;
+  const challengeKey = passkeyMfaChallengeKey(session.payload.userId, body.challengeId);
+  let expectedChallenge: string | null = null;
   try {
-    const challengeKey = passkeyMfaChallengeKey(session.payload.userId, body.challengeId);
-    const expectedChallenge = await getChallengeStore().get(challengeKey);
+    expectedChallenge = await getChallengeStore().get(challengeKey);
     if (!expectedChallenge) {
       return c.json<ApiResponse>({ ok: false, error: "Invalid or expired passkey challenge" }, 401);
     }
@@ -7863,9 +8484,6 @@ const completePasskeyMfaHandler = async (c: Context) => {
       cred.credentialPublicKey,
       cred.counter,
     );
-    if ((await getChallengeStore().consume(challengeKey)) === null) {
-      return c.json<ApiResponse>({ ok: false, error: "Invalid or expired passkey challenge" }, 401);
-    }
   } catch {
     return c.json<ApiResponse>({ ok: false, error: "Passkey MFA verification failed" }, 400);
   }
@@ -7888,6 +8506,13 @@ const completePasskeyMfaHandler = async (c: Context) => {
     return c.json<ApiResponse>({ ok: false, error: "Passkey MFA verification failed" }, 401);
   }
 
+  // Failed assertions and clone/counter checks must not burn a valid ceremony.
+  // Claim the challenge only after all verification has succeeded; this is the
+  // one-winner fence for concurrent submissions of the same assertion.
+  if ((await getChallengeStore().consume(challengeKey)) === null) {
+    return c.json<ApiResponse>({ ok: false, error: "Invalid or expired passkey challenge" }, 401);
+  }
+
   const updatedMfaCounters = await getDb()
     .update(authenticators)
     .set({
@@ -7898,6 +8523,12 @@ const completePasskeyMfaHandler = async (c: Context) => {
     .where(and(eq(authenticators.id, cred.id), eq(authenticators.counter, cred.counter)))
     .returning({ id: authenticators.id });
   if (updatedMfaCounters.length !== 1) {
+    // This request lost the credential-counter CAS to another valid ceremony.
+    // Restore its independently claimed challenge so the user can retry with
+    // the authenticator's newly advanced counter instead of losing both gates.
+    if (expectedChallenge) {
+      await getChallengeStore().set(challengeKey, expectedChallenge);
+    }
     console.warn(`[PasskeyAuth] Concurrent MFA counter update rejected for credential ${cred.id}`);
     return c.json<ApiResponse>({ ok: false, error: "Passkey MFA verification failed" }, 401);
   }
@@ -7912,15 +8543,19 @@ const completePasskeyMfaHandler = async (c: Context) => {
     .from(users)
     .where(eq(users.id, session.payload.userId));
 
+  const provenanceClaims = extractSessionProvenanceClaims(session.payload);
   const mfaClaims = {
+    ...provenanceClaims,
     mfaVerifiedAt: Date.now(),
     mfaMethod: "passkey",
     factorEnrollmentVerifiedAt: Date.now(),
   };
+  await writeAuthLoginAudit(c, session.payload.tenantId, session.payload.userId, session.payload, {
+    mfaMethod: "passkey",
+  });
   const token = await createSessionToken(session.payload.address, session.payload.tenantId, {
     userId: session.payload.userId,
     email: session.payload.email,
-    authMethod: session.payload.authMethod,
     ...mfaClaims,
   });
   const refreshToken = await createRefreshToken(
@@ -7969,12 +8604,10 @@ auth.post("/mfa/sms/unenroll", async (c) => {
   // concurrent requests cannot both pass a check-then-record boundary.
   const attemptClaim = await claimSmsVerifyAttempt(smsMfa.phone, otpPurpose);
   if (!attemptClaim) {
-    return c.json<ApiResponse>(
-      {
-        ok: false,
-        error: "Too many invalid codes. Request a new code and try again later.",
-      },
-      429,
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid codes. Request a new code and try again later.",
     );
   }
   let verified: Awaited<ReturnType<PhoneAuth["verifyOtp"]>>;
@@ -7989,8 +8622,7 @@ auth.post("/mfa/sms/unenroll", async (c) => {
   }
   await clearSmsVerifyFailures(smsMfa.phone, otpPurpose);
 
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.disable.authorized",
@@ -8003,8 +8635,7 @@ auth.post("/mfa/sms/unenroll", async (c) => {
   });
   await getMfaBackend().delete(mfaKey("sms:enabled", session.payload.userId));
   const { issuedBefore } = await revokeUserRefreshSessions(session.payload.userId);
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.disabled",
@@ -8047,21 +8678,23 @@ auth.post("/mfa/totp/unenroll", async (c) => {
   }
 
   const attemptScope = `manage:${session.payload.userId}:totp-unenroll`;
-  if ((await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "Too many invalid codes. Please try again later." },
-      429,
+  if (
+    (await getTotpVerifyFailedAttempts(attemptScope)) >= TOTP_VERIFY_MAX_FAILED_ATTEMPTS ||
+    (await reserveTotpAttempt(attemptScope)).exhausted
+  ) {
+    return mfaExhausted(
+      c,
+      "mfa_code_attempts_exhausted",
+      "Too many invalid codes. Please try again later.",
     );
   }
   const verified = await verifyStoredTotp(session.payload.userId, body.code);
   if (!verified.valid) {
-    await recordTotpVerifyFailure(attemptScope);
     return c.json<ApiResponse>({ ok: false, error: "Invalid code" }, 401);
   }
   await clearTotpVerifyFailures(attemptScope);
 
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.disable.authorized",
@@ -8075,8 +8708,7 @@ auth.post("/mfa/totp/unenroll", async (c) => {
   await getMfaBackend().delete(mfaKey("totp:enabled", session.payload.userId));
   await getMfaBackend().delete(mfaKey("recovery", session.payload.userId));
   const { issuedBefore } = await revokeUserRefreshSessions(session.payload.userId);
-  await writeAuditEvent({
-    tenantId: session.payload.tenantId,
+  await writeVerifiedAuthAudit(session.payload.tenantId, session.payload.userId, {
     actorType: "user",
     actorId: session.payload.userId,
     action: "mfa.disabled",
@@ -8118,9 +8750,8 @@ auth.post("/logout", async (c) => {
       };
       if (typeof payload.jti === "string" && typeof payload.exp === "number") {
         if (payload.tenantId) {
-          await writeAuditEvent({
-            tenantId: payload.tenantId,
-            actorType: "user",
+          const logoutAuthEvent = {
+            actorType: "user" as const,
             actorId: payload.userId ?? null,
             action: "auth.logout.authorized",
             resourceType: "session",
@@ -8128,7 +8759,15 @@ auth.post("/logout", async (c) => {
             ipAddress: c.req.header("x-forwarded-for") ?? null,
             userAgent: c.req.header("user-agent") ?? null,
             requestId: c.get("requestId") ?? null,
-          });
+          };
+          if (payload.userId) {
+            await writeVerifiedAuthAudit(payload.tenantId, payload.userId, logoutAuthEvent);
+          } else {
+            const logoutTenantId = payload.tenantId;
+            await withPreAuthTenant(logoutTenantId, "auth-logout-authorized-audit", () =>
+              writeAuditEvent({ tenantId: logoutTenantId, ...logoutAuthEvent }),
+            );
+          }
         }
         await revocationStore.revokeToken(payload.jti, payload.exp);
         auditCtx = {
@@ -8155,9 +8794,8 @@ auth.post("/logout", async (c) => {
     }
   }
   if (auditCtx.tenantId) {
-    await writeAuditEvent({
-      tenantId: auditCtx.tenantId,
-      actorType: "user",
+    const logoutEvent = {
+      actorType: "user" as const,
       actorId: auditCtx.userId ?? null,
       action: "auth.logout",
       resourceType: "session",
@@ -8165,7 +8803,15 @@ auth.post("/logout", async (c) => {
       ipAddress: c.req.header("x-forwarded-for") ?? null,
       userAgent: c.req.header("user-agent") ?? null,
       requestId: c.get("requestId") ?? null,
-    });
+    };
+    if (auditCtx.userId) {
+      await writeVerifiedAuthAudit(auditCtx.tenantId, auditCtx.userId, logoutEvent);
+    } else {
+      const logoutTenantId = auditCtx.tenantId;
+      await withPreAuthTenant(logoutTenantId, "auth-logout-audit", () =>
+        writeAuditEvent({ tenantId: logoutTenantId, ...logoutEvent }),
+      );
+    }
   }
   return c.json<ApiResponse>({ ok: true });
 });
@@ -8229,6 +8875,9 @@ auth.post("/refresh", async (c) => {
       { ok: false, error: "Session was revoked. Please sign in again." },
       401,
     );
+  }
+  if (rotatedRefresh.status === "switch_refused") {
+    return c.json({ ok: false, error: rotatedRefresh.error, code: rotatedRefresh.code }, 403);
   }
 
   const { record, newAccessToken, newRefreshToken } = rotatedRefresh;
@@ -8296,8 +8945,7 @@ auth.post("/revoke", async (c) => {
   });
   const existing = revoked[0];
   if (existing) {
-    await writeAuditEvent({
-      tenantId: existing.tenantId,
+    await writeVerifiedAuthAudit(existing.tenantId, existing.userId, {
       actorType: "user",
       actorId: existing.userId,
       action: "auth.refresh_token.revoke.authorized",
@@ -8309,8 +8957,7 @@ auth.post("/revoke", async (c) => {
     });
   }
   for (const revokedToken of revoked) {
-    await writeAuditEvent({
-      tenantId: revokedToken.tenantId,
+    await writeVerifiedAuthAudit(revokedToken.tenantId, revokedToken.userId, {
       actorType: "user",
       actorId: revokedToken.userId,
       action: "auth.refresh_token.revoke",
@@ -8345,8 +8992,7 @@ auth.delete("/sessions", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Token does not contain userId" }, 400);
   }
 
-  await writeAuditEvent({
-    tenantId: payload.tenantId,
+  await writeVerifiedAuthAudit(payload.tenantId, payload.userId, {
     actorType: "user",
     actorId: payload.userId,
     action: "auth.sessions.revoke_all.authorized",
@@ -8361,8 +9007,7 @@ auth.delete("/sessions", async (c) => {
     await revocationStore.revokeToken(payload.jti, payload.exp);
   }
 
-  await writeAuditEvent({
-    tenantId: payload.tenantId,
+  await writeVerifiedAuthAudit(payload.tenantId, payload.userId, {
     actorType: "user",
     actorId: payload.userId,
     action: "auth.sessions.revoke_all",
@@ -8431,9 +9076,83 @@ auth.post("/passkey/register/options", async (c) => {
     if (!grantOk) {
       return c.json<ApiResponse>({ ok: false, error: "Invalid or expired email grant" }, 401);
     }
-    const { user } = await findOrCreateUserWithStatus(email);
-    userId = user.id;
-    userEmail = user.email;
+    // SSO-required domains are refused before any user row is created.
+    const grantSsoResponse = await requireNonSsoEmailLoginAllowed(
+      c,
+      resolvedTenantId,
+      email,
+      "Passkey",
+    );
+    if (grantSsoResponse) return grantSsoResponse;
+    const grantRpId = getPasskeyAuth(c.req.header("origin")).rpID;
+    const enrollmentOutcome = await db.transaction(async (tx) => {
+      const [existing] = await tx.select().from(users).where(eq(users.email, email));
+      let user = existing;
+      let isNew = false;
+      if (!user) {
+        const [inserted] = await tx
+          .insert(users)
+          .values({ email, emailVerified: false })
+          .onConflictDoNothing({ target: users.email })
+          .returning();
+        if (inserted) {
+          user = inserted;
+          isNew = true;
+        } else {
+          const [winner] = await tx.select().from(users).where(eq(users.email, email));
+          if (!winner) throw new Error("Concurrent user provisioning did not produce a user");
+          user = winner;
+        }
+      }
+
+      const intent: PasskeyFirstEnrollmentIntent = {
+        userId: user.id,
+        tenantId: resolvedTenantId,
+        rpId: grantRpId,
+      };
+      if (isNew) {
+        await tx
+          .insert(sessions)
+          .values({
+            userId: user.id,
+            sessionToken: passkeyFirstEnrollmentToken(intent),
+            expiresAt: PASSKEY_FIRST_ENROLLMENT_DURABLE_EXPIRY,
+          })
+          .onConflictDoNothing({ target: sessions.sessionToken });
+        return { status: "ok" as const, user };
+      }
+
+      const sameRpCredential = await tx
+        .select({ id: authenticators.id })
+        .from(authenticators)
+        .where(and(eq(authenticators.userId, user.id), eq(authenticators.rpId, grantRpId)))
+        .limit(1);
+      if (sameRpCredential.length > 0) {
+        return { status: "passkey_already_registered" as const };
+      }
+      if (
+        !(await hasDurablePasskeyFirstEnrollment(tx, intent)) ||
+        !(await isBareAccountForGrantEnrollment(tx, user))
+      ) {
+        return { status: "account_exists" as const };
+      }
+      return { status: "ok" as const, user };
+    });
+    if (enrollmentOutcome.status === "passkey_already_registered") {
+      return c.json<ApiResponse & { code: "passkey_already_registered" }>(
+        {
+          ok: false,
+          error: "A passkey already exists for this email. Sign in with it instead.",
+          code: "passkey_already_registered",
+        },
+        409,
+      );
+    }
+    if (enrollmentOutcome.status === "account_exists") {
+      return accountExistsResponse(c);
+    }
+    userId = enrollmentOutcome.user.id;
+    userEmail = enrollmentOutcome.user.email;
     ssoTenantId = resolvedTenantId;
   } else {
     const session = await requireSession(c);
@@ -8572,8 +9291,23 @@ auth.post("/passkey/register/verify", async (c) => {
     if (!grantOk) {
       return c.json<ApiResponse>({ ok: false, error: "Invalid or expired email grant" }, 401);
     }
-    const found = await findOrCreateUserWithStatus(email);
-    user = found.user;
+    // The account must have been created by /passkey/register/options for
+    // this grant flow; verify never creates or adopts an account.
+    const found = await findUserByEmail(email);
+    if (!found) {
+      return c.json<ApiResponse>({ ok: false, error: "Start passkey registration again" }, 400);
+    }
+    if (
+      !(await hasDurablePasskeyFirstEnrollment(db, {
+        userId: found.id,
+        tenantId: grantTenantId,
+        rpId: getPasskeyAuth(c.req.header("origin")).rpID,
+      })) ||
+      !(await isBareAccountForGrantEnrollment(db, found))
+    ) {
+      return accountExistsResponse(c);
+    }
+    user = found;
   } else {
     const session = await requireSession(c);
     if (!session.ok) return session.response;
@@ -8647,27 +9381,98 @@ auth.post("/passkey/register/verify", async (c) => {
     if (!consumed) {
       return c.json<ApiResponse>({ ok: false, error: "Invalid or expired email grant" }, 401);
     }
-    // The OTP proved address ownership.
-    await db.update(users).set({ emailVerified: true }).where(eq(users.id, user.id));
-    user = { ...user, emailVerified: true };
   }
 
   const { credential, credentialDeviceType, credentialBackedUp } = verification.registrationInfo;
+  const authenticatorRow = {
+    userId: user.id,
+    credentialId: credential.id,
+    credentialPublicKey: uint8ArrayToBase64url(credential.publicKey),
+    rpId: passkeyAuth.rpID,
+    counter: credential.counter,
+    credentialDeviceType,
+    credentialBackedUp,
+    transports: (body.response.response as { transports?: string[] } | undefined)?.transports ?? [],
+  };
 
-  await db
-    .insert(authenticators)
-    .values({
-      userId: user.id,
-      credentialId: credential.id,
-      credentialPublicKey: uint8ArrayToBase64url(credential.publicKey),
+  if (usingGrant && grantTenantId) {
+    // First enrollment: re-check under the user row lock, atomically consume the
+    // durable Postgres pending-enrollment sentinel, and require the credential
+    // insert to succeed before marking the email verified. Any conflict or DB
+    // error rolls back the entire transaction so the pending marker remains
+    // recoverable with a fresh verified-email grant.
+    const enrollmentTenantId = grantTenantId;
+    const enrolledUserId = user.id;
+    const expectedPendingToken = passkeyFirstEnrollmentToken({
+      userId: enrolledUserId,
+      tenantId: enrollmentTenantId,
       rpId: passkeyAuth.rpID,
-      counter: credential.counter,
-      credentialDeviceType,
-      credentialBackedUp,
-      transports:
-        (body.response.response as { transports?: string[] } | undefined)?.transports ?? [],
-    })
-    .onConflictDoNothing();
+    });
+    let enrolled: typeof users.$inferSelect | null;
+    try {
+      enrolled = await db.transaction(async (tx) => {
+        await lockUserSession(tx, enrolledUserId);
+        const [locked] = await tx
+          .select()
+          .from(users)
+          .where(eq(users.id, enrolledUserId))
+          .for("update");
+        if (!locked || !(await isBareAccountForGrantEnrollment(tx, locked))) return null;
+        const consumedPending = await tx
+          .delete(sessions)
+          .where(
+            and(
+              eq(sessions.userId, enrolledUserId),
+              eq(sessions.sessionToken, expectedPendingToken),
+            ),
+          )
+          .returning({ id: sessions.id });
+        if (consumedPending.length === 0) return null;
+
+        const insertedAuth = await tx
+          .insert(authenticators)
+          .values(authenticatorRow)
+          .onConflictDoNothing()
+          .returning({ id: authenticators.id });
+        if (insertedAuth.length === 0) {
+          throw new PasskeyCredentialConflictError();
+        }
+        // The OTP proved address ownership and the credential row committed.
+        await tx.update(users).set({ emailVerified: true }).where(eq(users.id, enrolledUserId));
+        return { ...locked, emailVerified: true };
+      });
+    } catch (err) {
+      if (err instanceof PasskeyCredentialConflictError) {
+        return c.json<ApiResponse & { code: "credential_already_registered" }>(
+          {
+            ok: false,
+            error: "This passkey credential is already registered",
+            code: "credential_already_registered",
+          },
+          409,
+        );
+      }
+      throw err;
+    }
+    if (!enrolled) return accountExistsResponse(c);
+    user = enrolled;
+  } else {
+    const insertedAuth = await db
+      .insert(authenticators)
+      .values(authenticatorRow)
+      .onConflictDoNothing()
+      .returning({ id: authenticators.id });
+    if (insertedAuth.length === 0) {
+      return c.json<ApiResponse & { code: "credential_already_registered" }>(
+        {
+          ok: false,
+          error: "This passkey credential is already registered",
+          code: "credential_already_registered",
+        },
+        409,
+      );
+    }
+  }
 
   // Provision the user's personal wallet (idempotent)
   let walletAddress = user.walletAddress;
@@ -8980,7 +9785,9 @@ auth.post("/email/send", async (c) => {
       429,
     );
   }
-  const emailAuth = await getEmailAuthForTenant(resolvedTenantId);
+  // Build the link against the origin the user is actually on when that
+  // origin is allowlisted for the tenant (see resolveAllowlistedMagicLinkOrigin).
+  const emailAuth = await getEmailAuthForTenantOrigin(resolvedTenantId, c.req.header("origin"));
   let sent: Awaited<ReturnType<EmailAuth["sendMagicLink"]>>;
   try {
     sent = await emailAuth.sendMagicLink(email, { tenantId: resolvedTenantId });
@@ -9210,25 +10017,32 @@ auth.post("/email/code/verify", async (c) => {
   }
 
   const emailAuth = await getEmailAuthForTenant(resolvedTenantId);
-  const result = await emailAuth.verifyEmailLoginCode(email, code, resolvedTenantId);
-  if (!result.valid) {
+  const claim = await emailAuth.claimEmailLoginCode(email, code, resolvedTenantId);
+  if (!claim.valid) {
     return c.json<ApiResponse>(
       {
         ok: false,
         error:
-          result.reason === "locked"
+          claim.reason === "locked"
             ? "Too many verification attempts. Try again later."
             : "Invalid or expired code",
       },
-      result.reason === "locked" ? 429 : 401,
+      claim.reason === "locked" ? 429 : 401,
     );
   }
 
-  const authResult = await completeEmailAuth(c, email, body.tenantId);
-  if (!authResult.ok) {
-    return c.json<ApiResponse>({ ok: false, error: authResult.error }, authResult.status);
+  let committed = false;
+  try {
+    const authResult = await completeEmailAuth(c, email, body.tenantId);
+    if (!authResult.ok) {
+      return c.json<ApiResponse>({ ok: false, error: authResult.error }, authResult.status);
+    }
+    await claim.commit();
+    committed = true;
+    return authExchangeJson(c, authResult.response);
+  } finally {
+    if (!committed) await claim.rollback();
   }
-  return authExchangeJson(c, authResult.response);
 });
 
 auth.post("/email/status", async (c) => {
@@ -9259,7 +10073,11 @@ auth.post("/email/status", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: tenantHintError }, 404);
   }
   const emailAuth = await getEmailAuthForTenant(resolvedTenantId);
-  const status = await emailAuth.getEmailLoginStatus(body.challengeId, body.pollSecret);
+  const status = await emailAuth.getEmailLoginStatus(
+    body.challengeId,
+    body.pollSecret,
+    resolvedTenantId,
+  );
   return c.json<ApiResponse<{ status: string; expiresAt?: string }>>({
     ok: true,
     data: {
@@ -9528,6 +10346,12 @@ auth.post("/guest", async (c) => {
   // session cannot satisfy requireTenantLevel(). onConflictDoNothing keeps this
   // idempotent against a racing insert on the (userId, tenantId) unique index.
   await withVerifiedAuthTenant(tenantId, guest.id, async () => {
+    if (tenantId === "default") {
+      await getDb().execute(
+        sql`SELECT steward_bootstrap.ensure_default_membership(${guest.id}::uuid, ${GUEST_TENANT_ROLE})`,
+      );
+      return;
+    }
     await getDb()
       .insert(userTenants)
       .values({ userId: guest.id, tenantId, role: GUEST_TENANT_ROLE })
@@ -9554,8 +10378,7 @@ auth.post("/guest", async (c) => {
   const token = await createSessionToken(walletAddress ?? "", tenantId, sessionClaims);
   const refreshToken = await createRefreshToken(guest.id, tenantId, sessionClaims);
 
-  await writeAuditEvent({
-    tenantId,
+  await writeVerifiedAuthAudit(tenantId, guest.id, {
     actorType: "user",
     actorId: guest.id,
     action: "auth.guest.created",
@@ -9598,8 +10421,7 @@ auth.delete("/guest", async (c) => {
     );
   }
 
-  await writeAuditEvent({
-    tenantId,
+  await writeVerifiedAuthAudit(tenantId, userId, {
     actorType: "user",
     actorId: userId,
     action: "auth.guest.delete.authorized",
@@ -9611,24 +10433,35 @@ auth.delete("/guest", async (c) => {
     requestId: c.get("requestId") ?? null,
   });
 
-  await db.transaction(async (tx) => {
-    await tx.update(users).set({ deactivatedAt: new Date() }).where(eq(users.id, userId));
-    await tx.delete(refreshTokens).where(eq(refreshTokens.userId, userId));
-  });
-  await revocationStore.revokeUserTokens(userId);
-
-  await writeAuditEvent({
-    tenantId,
-    actorType: "user",
-    actorId: userId,
-    action: "auth.guest.deleted",
-    resourceType: "user",
-    resourceId: userId,
-    metadata: { method: "guest", wasAlreadyDeactivated: user.deactivatedAt !== null },
-    ipAddress: c.req.header("x-forwarded-for") ?? null,
-    userAgent: c.req.header("user-agent") ?? null,
-    requestId: c.get("requestId") ?? null,
-  });
+  const issuedBefore = await withPlatformAuthorityDatabase((platformDb) =>
+    withTenantAuditedTransactionOnDb(platformDb, tenantId, async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof platformDb;
+      await tx.execute(sql`SELECT set_config('steward.tenant_id', 'platform', true)`);
+      const [updated] = bootstrapRows<{ tokens_revoked_before: number }>(
+        await tx.execute(sql`
+        SELECT * FROM steward_bootstrap.platform_set_user_deactivation(${userId}::uuid, true)
+      `),
+      );
+      if (!updated) throw new Error("User not found");
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "auth.guest.deleted",
+        resourceType: "user",
+        resourceId: userId,
+        metadata: { method: "guest", wasAlreadyDeactivated: user.deactivatedAt !== null },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      });
+      return Number(updated.tokens_revoked_before);
+    }),
+  );
+  // The durable database boundary is authoritative. A guest cannot use the
+  // now-revoked token to retry this request, so cache refresh is deliberately
+  // best-effort after commit rather than an unreachable 503 contract.
+  await revocationStore.revokeUserTokens(userId, issuedBefore).catch(() => undefined);
 
   return c.json({
     ok: true,
@@ -9738,6 +10571,10 @@ auth.post("/guest/upgrade", async (c) => {
   // membership role is raised guest -> member only; never auto-escalated to
   // admin/owner, and the tenant is never changed (no cross-tenant escalation).
   await db.transaction(async (tx) => {
+    // Only the tenant-bound verified challenge above may authorize this promotion.
+    await tx.execute(sql`SELECT set_config('steward.user_id', ${userId}, true),
+      set_config('steward.tenant_id', ${tenantId}, true),
+      set_config('steward.verified_guest_upgrade', 'v1', true)`);
     await tx
       .update(users)
       .set({ email, emailVerified: true, isGuest: false, guestExpiresAt: null })
@@ -9762,8 +10599,7 @@ auth.post("/guest/upgrade", async (c) => {
   const token = await createSessionToken(user.walletAddress ?? "", tenantId, sessionClaims);
   const refreshToken = await createRefreshToken(userId, tenantId, sessionClaims);
 
-  await writeAuditEvent({
-    tenantId,
+  await writeVerifiedAuthAudit(tenantId, userId, {
     actorType: "user",
     actorId: userId,
     action: "auth.guest.upgraded",
@@ -10861,6 +11697,7 @@ async function provisionOAuthUser(opts: {
           userId: user.id,
           email,
           authMethod: "oauth",
+          oauthProvider: providerName,
         },
         { id: user.id, email, walletAddress },
         c,
@@ -10883,10 +11720,10 @@ async function provisionOAuthUser(opts: {
  * APP_URL is mandatory in production so a forged Host/X-Forwarded-Proto header
  * cannot influence the provider redirect_uri.
  */
-function authCallbackBaseUrl(c: Context): string {
-  const configured = process.env.APP_URL?.trim();
+export function authCallbackBaseUrl(c: Context): string {
+  const configured = runtimeEnvironmentValue("APP_URL")?.trim();
   if (configured) return configured.replace(/\/$/, "");
-  if (process.env.NODE_ENV === "production") {
+  if (runtimeEnvironmentValue("NODE_ENV") === "production") {
     throw new Error("APP_URL is required for OAuth/OIDC callback URLs in production");
   }
   return `${c.req.header("x-forwarded-proto") ?? "https"}://${c.req.header("host") ?? "localhost"}`;
@@ -11022,7 +11859,7 @@ async function exchangeOidcAuthorizationCode(opts: {
     if (!isAllowedOidcClientSecretEnvForTenant(provider.clientSecretEnv, tenantId)) {
       throw new Error("OIDC client secret env is outside the allowed tenant namespace");
     }
-    const secret = process.env[provider.clientSecretEnv];
+    const secret = getConfiguredOidcClientSecret(provider.clientSecretEnv);
     if (!secret) throw new Error(`OIDC client secret env ${provider.clientSecretEnv} is not set`);
     body.set("client_secret", secret);
   }
@@ -11071,16 +11908,21 @@ async function exchangeOidcAuthorizationCode(opts: {
   return payload.id_token.trim();
 }
 
+/** Read an allowlisted tenant OIDC secret from the active request binding. */
+export function getConfiguredOidcClientSecret(envName: string): string | undefined {
+  return runtimeEnvironmentValue(envName);
+}
+
 const OAUTH_REDIRECT_ALLOWLIST_ENV_KEYS = [
   "STEWARD_OAUTH_ALLOWED_REDIRECTS",
   "STEWARD_OAUTH_REDIRECT_ALLOWLIST",
 ] as const;
 
-function parseOAuthRedirectAllowlistEnv(): string[] {
+export function parseOAuthRedirectAllowlistEnv(): string[] {
   const entries = new Set<string>();
 
   for (const envName of OAUTH_REDIRECT_ALLOWLIST_ENV_KEYS) {
-    const raw = process.env[envName];
+    const raw = runtimeEnvironmentValue(envName);
     if (!raw) continue;
 
     for (const entry of raw.split(",")) {
@@ -11103,7 +11945,11 @@ function parseOAuthRedirectUri(redirectUri: string): URL {
   }
 
   if (redirectUrl.protocol === "http:") {
-    const host = redirectUrl.hostname.toLowerCase();
+    const serializedHost = redirectUrl.hostname.toLowerCase();
+    const host =
+      serializedHost.startsWith("[") && serializedHost.endsWith("]")
+        ? serializedHost.slice(1, -1)
+        : serializedHost;
     const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1";
     if (!isLoopback) {
       throw new Error("redirect_uri must use https except for loopback development origins");
@@ -11164,16 +12010,17 @@ async function getAllowedOAuthRedirectEntries(
   const resolvedTenantId = explicitTenantId || defaultAuthTenantId();
   const entries = new Set<string>();
 
+  const clientIdSupplied = clientId !== undefined;
   const normalizedClientId = normalizePublicClientId(clientId);
   const appClientRows = await authAppClientSubjects(resolvedTenantId);
 
-  if (normalizedClientId) {
+  if (clientIdSupplied) {
+    if (!normalizedClientId) return [];
     const client = appClientRows.find((candidate) => candidate.id === normalizedClientId);
-    if (client) {
-      for (const entry of client.allowed_redirect_urls ?? []) {
-        const trimmed = entry.trim();
-        if (trimmed && trimmed !== "*") entries.add(trimmed);
-      }
+    if (!client) return [];
+    for (const entry of client.allowed_redirect_urls ?? []) {
+      const trimmed = entry.trim();
+      if (trimmed && trimmed !== "*") entries.add(trimmed);
     }
     return [...entries];
   }
@@ -11193,7 +12040,12 @@ async function getAllowedOAuthRedirectEntries(
     }
   }
 
-  if (!explicitTenantId) {
+  // Deployment redirects are compatibility authority only when the caller did
+  // not name a tenant, or when an explicit tenant has no redirect authority
+  // records at all. Present-but-empty tenant/client configuration is an
+  // intentional deny and must never inherit the deployment-wide allowlist.
+  const hasTenantRedirectAuthority = config !== null || appClientRows.length > 0;
+  if (!explicitTenantId || !hasTenantRedirectAuthority) {
     for (const entry of parseOAuthRedirectAllowlistEnv()) {
       entries.add(entry);
     }

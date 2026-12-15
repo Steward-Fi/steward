@@ -13,7 +13,7 @@
  * in-memory PGLite DB + the REAL TradeSessionManager and proves them by
  * execution:
  *
- *   (a) venue rejection (submitOrder resolves status:"rejected") → 400 carrying
+ *   (a) venue rejection (submitOrder resolves kind:"rejected") → 400 carrying
  *       the venue error, the reserved spend is RELEASED (dailySpendUsd back to 0),
  *       a trade.order.canceled audit is written, NO trade.order.submitted audit
  *       exists, and an idempotent replay returns the same 400 WITHOUT re-hitting
@@ -57,9 +57,11 @@ import {
 import { agents, auditEvents, closeDb, getDb, tenants, tradeSessions } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { TradeSessionManager } from "@stwd/trade-sessions";
+import { Vault } from "@stwd/vault";
 import { HyperliquidAdapter } from "@stwd/venue-hyperliquid";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
+import type { StewardAppContext } from "../context";
 import type { AppVariables } from "../services/context";
 
 // size 1 @ limitPx 10 (a BUY, so estimateHyperliquidOrderUsd needs no price
@@ -79,6 +81,9 @@ let signSpy: ReturnType<typeof spyOn> | undefined;
 let submitSpy: ReturnType<typeof spyOn> | undefined;
 let updateLeverageSpy: ReturnType<typeof spyOn> | undefined;
 let fenceSpy: ReturnType<typeof spyOn> | undefined;
+let createTradeRoutesForTest: typeof import("../routes/trade").createTradeRoutes;
+let sharedTestContext: StewardAppContext;
+let vaultTypedSignSpy: ReturnType<typeof spyOn> | undefined;
 
 async function seedSession(
   allowedAssets: string[] = ["BTC"],
@@ -181,8 +186,10 @@ describe("Hyperliquid venue-submit spend-fence (real /hyperliquid/order path)", 
       (async (_input, cb) => cb(undefined)) as never,
     );
     const { createTradeRoutes } = await import("../routes/trade");
+    createTradeRoutesForTest = createTradeRoutes;
     const { testCtx } = await import("./_ctx");
-    tradeRoutes = createTradeRoutes(testCtx());
+    sharedTestContext = testCtx();
+    tradeRoutes = createTradeRoutes(sharedTestContext);
   });
 
   afterAll(async () => {
@@ -195,9 +202,36 @@ describe("Hyperliquid venue-submit spend-fence (real /hyperliquid/order path)", 
     signSpy?.mockRestore();
     submitSpy?.mockRestore();
     updateLeverageSpy?.mockRestore();
+    vaultTypedSignSpy?.mockRestore();
     signSpy = undefined;
     submitSpy = undefined;
     updateLeverageSpy = undefined;
+    vaultTypedSignSpy = undefined;
+  });
+
+  it("binds every Hyperliquid signature to the fenced session wallet", async () => {
+    const { tenantId, agentId, sessionId } = await seedSession();
+    const app = makeApp(tenantId, agentId, tradeRoutes);
+    vaultTypedSignSpy = spyOn(Vault.prototype, "signTypedData").mockResolvedValue(
+      `0x${"1".repeat(128)}1b`,
+    );
+    submitSpy = spyOn(HyperliquidAdapter.prototype, "submitOrder").mockResolvedValue({
+      orderId: "hl-wallet-bound",
+      kind: "accepted",
+      status: "filled",
+      filledQty: 1,
+      avgPrice: 10,
+    } as Awaited<ReturnType<HyperliquidAdapter["submitOrder"]>>);
+
+    const response = await postOrder(app, sessionId, crypto.randomUUID());
+    expect(response.status).toBe(200);
+    expect(vaultTypedSignSpy).toHaveBeenCalledTimes(1);
+    expect(vaultTypedSignSpy!.mock.calls[0]?.[0]).toMatchObject({
+      agentId,
+      tenantId,
+      venue: "hyperliquid",
+      expectedWalletAddress: "0x0000000000000000000000000000000000000001",
+    });
   });
 
   it("releases spend and cancels (no submitted audit) when the venue rejects the order", async () => {
@@ -208,6 +242,7 @@ describe("Hyperliquid venue-submit spend-fence (real /hyperliquid/order path)", 
       {} as Awaited<ReturnType<HyperliquidAdapter["signOrder"]>>,
     );
     submitSpy = spyOn(HyperliquidAdapter.prototype, "submitOrder").mockResolvedValue({
+      kind: "rejected",
       orderId: "hl-rejected-1",
       status: "rejected",
       error: "insufficient margin",
@@ -290,6 +325,7 @@ describe("Hyperliquid venue-submit spend-fence (real /hyperliquid/order path)", 
       callOrder.push("submit");
       return {
         orderId: "hl-ok-1",
+        kind: "accepted",
         status: "filled",
         filledQty: 1,
         avgPrice: 10,
@@ -338,6 +374,44 @@ describe("Hyperliquid venue-submit spend-fence (real /hyperliquid/order path)", 
     expect(authorized[0].seq).toBeLessThan(submitted[0].seq);
   });
 
+  it("repairs a post-submit audit outage on replay without a second venue submission", async () => {
+    const { tenantId, agentId, sessionId } = await seedSession();
+    let failSubmittedAudit = true;
+    const recoveryRoutes = createTradeRoutesForTest({
+      ...sharedTestContext,
+      writeAuditEvent: async (event) => {
+        if (failSubmittedAudit && event.action === "trade.order.submitted") {
+          throw new Error("injected post-submit audit outage");
+        }
+        return sharedTestContext.writeAuditEvent(event);
+      },
+    });
+    const app = makeApp(tenantId, agentId, recoveryRoutes);
+    signSpy = spyOn(HyperliquidAdapter.prototype, "signOrder").mockResolvedValue(
+      {} as Awaited<ReturnType<HyperliquidAdapter["signOrder"]>>,
+    );
+    submitSpy = spyOn(HyperliquidAdapter.prototype, "submitOrder").mockResolvedValue({
+      orderId: "hl-recovered-audit-1",
+      kind: "accepted",
+      status: "filled",
+      filledQty: 1,
+      avgPrice: 10,
+    } as Awaited<ReturnType<HyperliquidAdapter["submitOrder"]>>);
+
+    const key = crypto.randomUUID();
+    const first = await postOrder(app, sessionId, key);
+    expect(first.status).toBe(200);
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+    expect(await auditCount(tenantId, "trade.order.submitted")).toBe(0);
+
+    failSubmittedAudit = false;
+    const replay = await postOrder(app, sessionId, key);
+    expect(replay.status).toBe(200);
+    expect(replay.headers.get("Idempotency-Replayed")).toBe("true");
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+    expect(await auditCount(tenantId, "trade.order.submitted")).toBe(1);
+  });
+
   it("sets clamped isolated leverage before signing builder-perp orders", async () => {
     const builderAsset = "xyz:SPCX";
     const { tenantId, agentId, sessionId } = await seedSession([builderAsset]);
@@ -360,6 +434,7 @@ describe("Hyperliquid venue-submit spend-fence (real /hyperliquid/order path)", 
       callOrder.push("submit");
       return {
         orderId: "hl-builder-ok-1",
+        kind: "accepted",
         status: "filled",
         filledQty: 1,
         avgPrice: 10,

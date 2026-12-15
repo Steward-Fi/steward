@@ -28,6 +28,7 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import type { LookupAddress, LookupAllOptions, LookupOneOptions, LookupOptions } from "node:dns";
 import { fileURLToPath } from "node:url";
 import { signAgentToken } from "@stwd/auth";
 import { agents, closeDb, eq, getDb, runPluginMigrations, tenants } from "@stwd/db";
@@ -122,6 +123,20 @@ function capRule(
   };
 }
 
+function publicLookupFixture(host: string, options: LookupAllOptions): Promise<LookupAddress[]>;
+function publicLookupFixture(
+  host: string,
+  options?: number | LookupOneOptions,
+): Promise<LookupAddress>;
+function publicLookupFixture(
+  host: string,
+  options: LookupOptions,
+): Promise<LookupAddress | LookupAddress[]>;
+async function publicLookupFixture(_host: string, options?: number | LookupOptions) {
+  const record = { address: "93.184.216.34", family: 4 };
+  return typeof options === "object" && options.all ? [record] : record;
+}
+
 beforeAll(async () => {
   for (const key of TEST_ENV_KEYS) originalEnv.set(key, process.env[key]);
   process.env.NODE_ENV = "test";
@@ -162,10 +177,10 @@ beforeAll(async () => {
   } = await import("@stwd/proxy/src/handlers/proxy"));
 
   // deterministic public ip so the DNS-level SSRF guard passes with no network.
-  setResolveProxyHostForTests(async () => [{ address: "93.184.216.34", family: 4 }]);
+  setResolveProxyHostForTests(publicLookupFixture);
   setCheckProxyRateLimitForTests(async () => {
     proxyRateLimitChecks += 1;
-    return { allowed: true, resetMs: 0 };
+    return { allowed: true, remaining: 1, resetMs: 0 };
   });
   // the stub broker: capture the forwarded request (to assert the injected token +
   // that the agent body reached the broker), return the seeded JSON body. The
@@ -191,8 +206,9 @@ beforeAll(async () => {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url =
       typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    if (url.startsWith(PROXY_URL) && proxyApp) {
-      const path = url.slice(PROXY_URL.length) || "/";
+    const parsedUrl = new URL(url);
+    if (parsedUrl.origin === PROXY_URL && proxyApp) {
+      const path = `${parsedUrl.pathname}${parsedUrl.search}`;
       lastProxyRequestHeaders = new Headers(init?.headers);
       lastProxyRequest = {
         path,
@@ -200,7 +216,7 @@ beforeAll(async () => {
         headers: new Headers(init?.headers),
         body: init?.body ?? null,
       };
-      return proxyApp.request(path, init as RequestInit);
+      return proxyApp.request(parsedUrl.href, init as RequestInit);
     }
     return realFetch(input as RequestInfo, init);
   }) as typeof fetch;
@@ -382,7 +398,7 @@ describe("session-broker e2e: full arc through the real proxy", () => {
     // broker 200 passed through verbatim.
     expect(res.status).toBe(200);
     expect(proxyRateLimitChecks).toBe(1);
-    expect(lastProxyRequestHeaders?.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+    expect(lastProxyRequestHeaders?.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
     expect(lastProxyRequestHeaders?.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
     const passthrough = await res.text();
     const parsed = JSON.parse(passthrough) as { ok: boolean; rendered: string };
@@ -505,7 +521,7 @@ describe("session-broker e2e: full arc through the real proxy", () => {
     });
 
     expect(res.status).toBe(403);
-    expect((await res.json()) as { error: string }).toEqual({
+    expect((await res.json()) as { ok: boolean; error: string }).toEqual({
       ok: false,
       error: "invalid capability route",
     });
@@ -556,8 +572,8 @@ describe("session-broker e2e: full arc through the real proxy", () => {
     // broker forwarder runs a second time.
     expect(lastProxyRequest).not.toBeNull();
     expect(lastProxyRequest?.headers.get("idempotency-key")).toMatch(/^[0-9a-f-]{36}$/);
-    expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
-    const replay = await proxyApp!.request(lastProxyRequest!.path, {
+    expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
+    const replay = await proxyApp!.request(PROXY_URL + lastProxyRequest!.path, {
       method: lastProxyRequest!.method,
       headers: new Headers(lastProxyRequest!.headers),
       body: lastProxyRequest!.body,

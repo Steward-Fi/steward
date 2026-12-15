@@ -9,11 +9,13 @@ import {
 } from "node:crypto";
 import {
   agents,
+  agentWallets,
   auditEvents,
   closeDb,
   encryptedChainKeys,
   encryptedKeys,
   getDb,
+  policies,
   tenantConfigs,
   tenants,
   users,
@@ -21,7 +23,7 @@ import {
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { deriveEvmKey, isValidMnemonic } from "@stwd/vault";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 const dispatchWebhookMock = mock(() => {});
@@ -90,6 +92,24 @@ function encryptedUserWalletImportPayload(input: {
   };
 }
 
+async function failCompletionAudit<T>(action: string, run: () => Promise<T>): Promise<T> {
+  const fn = sql.identifier(`fail_${action.replaceAll(".", "_")}_${randomSuffix()}`);
+  await getDb().execute(
+    sql`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''injected completion audit failure''; END'`,
+  );
+  await getDb().execute(sql`CREATE TRIGGER ${fn} BEFORE INSERT ON audit_events
+    FOR EACH ROW WHEN (NEW.action = ${sql.raw(`'${action}'`)}) EXECUTE FUNCTION ${fn}()`);
+  try {
+    return await run();
+  } finally {
+    await getDb().execute(sql`DROP TRIGGER IF EXISTS ${fn} ON audit_events`);
+    await getDb().execute(sql`DROP FUNCTION IF EXISTS ${fn}()`);
+  }
+}
+function randomSuffix(): string {
+  return crypto.randomUUID().replaceAll("-", "").slice(0, 12);
+}
+
 describe("user wallet recovery setup", () => {
   let createSessionToken: Awaited<typeof import("../routes/auth")>["createSessionToken"];
   let getImportSessionBackend: Awaited<typeof import("../routes/auth")>["getImportSessionBackend"];
@@ -111,41 +131,37 @@ describe("user wallet recovery setup", () => {
       await client.close();
     });
 
-    await getDb().insert(users).values({
-      id: USER_ID,
-      walletAddress: USER_ADDRESS,
-      walletChain: "ethereum",
-    });
-    await getDb().insert(users).values({
-      id: OTHER_USER_ID,
-      walletAddress: OTHER_USER_ADDRESS,
-      walletChain: "ethereum",
-    });
-    await getDb()
-      .insert(tenants)
-      .values({
+    await getDb().transaction(async (tx) => {
+      await tx.insert(users).values({
+        id: USER_ID,
+        walletAddress: USER_ADDRESS,
+        walletChain: "ethereum",
+      });
+      await tx.insert(users).values({
+        id: OTHER_USER_ID,
+        walletAddress: OTHER_USER_ADDRESS,
+        walletChain: "ethereum",
+      });
+      await tx.insert(tenants).values({
         id: `personal-${OTHER_USER_ID}`,
         name: "Other Recoverable Wallet Tenant",
         apiKeyHash: `hash-personal-${OTHER_USER_ID}`,
       });
-    await getDb()
-      .insert(userTenants)
-      .values({
+      await tx.insert(userTenants).values({
         userId: OTHER_USER_ID,
         tenantId: `personal-${OTHER_USER_ID}`,
         role: "owner",
       });
-    await getDb()
-      .insert(tenants)
-      .values({
+      await tx.insert(tenants).values({
         id: PERSONAL_TENANT_ID,
         name: "Recoverable Wallet Tenant",
         apiKeyHash: `hash-${PERSONAL_TENANT_ID}`,
       });
-    await getDb().insert(userTenants).values({
-      userId: USER_ID,
-      tenantId: PERSONAL_TENANT_ID,
-      role: "owner",
+      await tx.insert(userTenants).values({
+        userId: USER_ID,
+        tenantId: PERSONAL_TENANT_ID,
+        role: "owner",
+      });
     });
 
     ({ createSessionToken, getImportSessionBackend } = await import("../routes/auth"));
@@ -413,6 +429,77 @@ describe("user wallet recovery setup", () => {
     expect(agent?.walletAddress.toLowerCase()).toBe(importedAddress.toLowerCase());
     expect(JSON.stringify(dispatchWebhookMock.mock.calls)).not.toContain(importedPrivateKey);
   }, 30_000);
+
+  it("user wallet import derives existing-or-absent from one observation: a wallet deleted after it is 409, never recreated (#966)", async () => {
+    const authToken = await token();
+    const headers = { Authorization: `Bearer ${authToken}`, "content-type": "application/json" };
+    const walletIndex = 4;
+    const agentId = `${USER_AGENT_ID}-${walletIndex}`;
+    const start = async (privateKey: string) => {
+      const initResponse = await userRoutes.request("/me/wallet/import/init", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ chain: "evm", walletIndex }),
+      });
+      expect(initResponse.status).toBe(200);
+      const init = (await initResponse.json()) as {
+        data: {
+          publicKey: string;
+          aad: Parameters<typeof encryptedUserWalletImportPayload>[0];
+        };
+      };
+      return () =>
+        userRoutes.request("/me/wallet/import/submit", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(
+            encryptedUserWalletImportPayload({
+              ...init.data.aad,
+              publicKey: init.data.publicKey,
+              privateKey,
+            }),
+          ),
+        });
+    };
+    // First import creates the wallet (expected-absent path).
+    const firstKey = generatePrivateKey();
+    expect((await (await start(firstKey))()).status).toBe(200);
+    const walletRows = () => getDb().select().from(agents).where(eq(agents.id, agentId));
+    expect(await walletRows()).toHaveLength(1);
+
+    const { Vault } = await import("@stwd/vault");
+    // The single observation: delete the wallet right after the route saw it.
+    const originalGetAgent = Vault.prototype.getAgent;
+    let observations = 0;
+    Vault.prototype.getAgent = async function (...args) {
+      const observed = await originalGetAgent.apply(this, args);
+      if (args[1] === agentId && observed && observations === 0) {
+        observations += 1;
+        await getDb().delete(agents).where(eq(agents.id, agentId));
+      }
+      return observed;
+    };
+    let response: Response;
+    try {
+      response = await (await start(generatePrivateKey()))();
+    } finally {
+      Vault.prototype.getAgent = originalGetAgent;
+    }
+    expect(observations).toBe(1);
+    // The observation saw a wallet; the locked row is gone: conflict.
+    expect(response.status).toBe(409);
+    expect(((await response.json()) as { error?: string }).error).toBe(
+      "Wallet changed concurrently; restart the import",
+    );
+    // Never recreated, and no key material written.
+    expect(await walletRows()).toHaveLength(0);
+    expect(
+      await getDb()
+        .select()
+        .from(encryptedChainKeys)
+        .where(eq(encryptedChainKeys.agentId, agentId)),
+    ).toEqual([]);
+  });
 
   it("rejects plaintext privateKey fields on encrypted user wallet import submit", async () => {
     const response = await userRoutes.request("/me/wallet/import/submit", {
@@ -688,6 +775,35 @@ describe("user wallet recovery setup", () => {
     });
   });
 
+  it("rolls back keys, wallets and default policies when the restore completion audit fails (#966)", async () => {
+    const snapshot = async () => ({
+      agent: await getDb().select().from(agents).where(eq(agents.id, USER_AGENT_ID)),
+      legacy: await getDb()
+        .select()
+        .from(encryptedKeys)
+        .where(eq(encryptedKeys.agentId, USER_AGENT_ID)),
+      chain: await getDb()
+        .select()
+        .from(encryptedChainKeys)
+        .where(eq(encryptedChainKeys.agentId, USER_AGENT_ID)),
+      wallets: await getDb()
+        .select()
+        .from(agentWallets)
+        .where(eq(agentWallets.agentId, USER_AGENT_ID)),
+      policies: await getDb().select().from(policies).where(eq(policies.agentId, USER_AGENT_ID)),
+    });
+    const before = await snapshot();
+    const response = await failCompletionAudit("user.wallet.recovered", async () =>
+      userRoutes.request("/me/wallet/recovery/restore", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${await token()}` },
+        body: JSON.stringify({ mnemonic: setupMnemonic }),
+      }),
+    );
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(await snapshot()).toEqual(before);
+  });
+
   it("restores an existing recoverable wallet from the matching mnemonic without returning the phrase", async () => {
     await getDb().delete(encryptedKeys).where(eq(encryptedKeys.agentId, USER_AGENT_ID));
     await getDb().delete(encryptedChainKeys).where(eq(encryptedChainKeys.agentId, USER_AGENT_ID));
@@ -764,17 +880,19 @@ describe("user wallet recovery setup", () => {
   it("requires recent MFA before mnemonic restore", async () => {
     const otherUserId = randomUUID();
     const otherTenantId = `personal-${otherUserId}`;
-    await getDb().insert(users).values({
-      id: otherUserId,
-      walletAddress: "0x00000000000000000000000000000000000000cc",
-      walletChain: "ethereum",
+    await getDb().transaction(async (tx) => {
+      await tx.insert(users).values({
+        id: otherUserId,
+        walletAddress: "0x00000000000000000000000000000000000000cc",
+        walletChain: "ethereum",
+      });
+      await tx
+        .insert(tenants)
+        .values({ id: otherTenantId, name: "Restore No MFA", apiKeyHash: `hash-${otherTenantId}` });
+      await tx
+        .insert(userTenants)
+        .values({ userId: otherUserId, tenantId: otherTenantId, role: "owner" });
     });
-    await getDb()
-      .insert(tenants)
-      .values({ id: otherTenantId, name: "Restore No MFA", apiKeyHash: `hash-${otherTenantId}` });
-    await getDb()
-      .insert(userTenants)
-      .values({ userId: otherUserId, tenantId: otherTenantId, role: "owner" });
     const noMfaToken = await createSessionToken(
       "0x00000000000000000000000000000000000000cc",
       otherTenantId,
@@ -799,21 +917,21 @@ describe("user wallet recovery setup", () => {
     const restoreUserId = randomUUID();
     const restoreTenantId = `personal-${restoreUserId}`;
     const restoreAddress = "0x00000000000000000000000000000000000000ce";
-    await getDb().insert(users).values({
-      id: restoreUserId,
-      walletAddress: restoreAddress,
-      walletChain: "ethereum",
-    });
-    await getDb()
-      .insert(tenants)
-      .values({
+    await getDb().transaction(async (tx) => {
+      await tx.insert(users).values({
+        id: restoreUserId,
+        walletAddress: restoreAddress,
+        walletChain: "ethereum",
+      });
+      await tx.insert(tenants).values({
         id: restoreTenantId,
         name: "Restore Missing",
         apiKeyHash: `hash-${restoreTenantId}`,
       });
-    await getDb()
-      .insert(userTenants)
-      .values({ userId: restoreUserId, tenantId: restoreTenantId, role: "owner" });
+      await tx
+        .insert(userTenants)
+        .values({ userId: restoreUserId, tenantId: restoreTenantId, role: "owner" });
+    });
 
     const mnemonic =
       "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -857,21 +975,21 @@ describe("user wallet recovery setup", () => {
     const otherUserId = randomUUID();
     const otherTenantId = `personal-${otherUserId}`;
     const otherAddress = "0x00000000000000000000000000000000000000dd";
-    await getDb().insert(users).values({
-      id: otherUserId,
-      walletAddress: otherAddress,
-      walletChain: "ethereum",
-    });
-    await getDb()
-      .insert(tenants)
-      .values({
+    await getDb().transaction(async (tx) => {
+      await tx.insert(users).values({
+        id: otherUserId,
+        walletAddress: otherAddress,
+        walletChain: "ethereum",
+      });
+      await tx.insert(tenants).values({
         id: otherTenantId,
         name: "Unrelated Restore",
         apiKeyHash: `hash-${otherTenantId}`,
       });
-    await getDb()
-      .insert(userTenants)
-      .values({ userId: otherUserId, tenantId: otherTenantId, role: "owner" });
+      await tx
+        .insert(userTenants)
+        .values({ userId: otherUserId, tenantId: otherTenantId, role: "owner" });
+    });
     await getDb()
       .insert(agents)
       .values({
@@ -919,17 +1037,19 @@ describe("user wallet recovery setup", () => {
   it("requires recent MFA before recovery phrase provisioning", async () => {
     const otherUserId = randomUUID();
     const otherTenantId = `personal-${otherUserId}`;
-    await getDb().insert(users).values({
-      id: otherUserId,
-      walletAddress: "0x00000000000000000000000000000000000000bb",
-      walletChain: "ethereum",
+    await getDb().transaction(async (tx) => {
+      await tx.insert(users).values({
+        id: otherUserId,
+        walletAddress: "0x00000000000000000000000000000000000000bb",
+        walletChain: "ethereum",
+      });
+      await tx
+        .insert(tenants)
+        .values({ id: otherTenantId, name: "No MFA", apiKeyHash: `hash-${otherTenantId}` });
+      await tx
+        .insert(userTenants)
+        .values({ userId: otherUserId, tenantId: otherTenantId, role: "owner" });
     });
-    await getDb()
-      .insert(tenants)
-      .values({ id: otherTenantId, name: "No MFA", apiKeyHash: `hash-${otherTenantId}` });
-    await getDb()
-      .insert(userTenants)
-      .values({ userId: otherUserId, tenantId: otherTenantId, role: "owner" });
     const noMfaToken = await createSessionToken(
       "0x00000000000000000000000000000000000000bb",
       otherTenantId,
@@ -944,8 +1064,7 @@ describe("user wallet recovery setup", () => {
     const body = (await response.json()) as { error: string };
     expect(body.error).toContain("recent MFA");
 
-    await getDb().delete(userTenants).where(eq(userTenants.userId, otherUserId));
-    await getDb().delete(users).where(eq(users.id, otherUserId));
     await getDb().delete(tenants).where(eq(tenants.id, otherTenantId));
+    await getDb().delete(users).where(eq(users.id, otherUserId));
   });
 });

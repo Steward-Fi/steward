@@ -13,6 +13,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Keypair } from "@solana/web3.js";
 import {
+  agents,
   agentWallets,
   and,
   encryptedChainKeys,
@@ -29,7 +30,7 @@ import type {
   ExternalKeyHandleImportRequest,
   ExternalKeyHandleRegistration,
 } from "../external-key-custody";
-import { Vault } from "../vault";
+import { AgentChangedError, ProtectedAgentCustodyError, Vault } from "../vault";
 
 setDefaultTimeout(30000);
 
@@ -343,6 +344,164 @@ describe("Vault.importKey custody hardening", () => {
     expect(provider.registrationCalls).toBe(0);
   });
 
+  test("existing-only import authorizes the CURRENT row: a replacement with identical exposed fields is not mistaken for the original (#966)", async () => {
+    const agentId = "identical-replacement-agent";
+    const key = generatePrivateKey();
+    const original = await vault.importKey(TENANT_ID, agentId, key, "evm");
+    const [before] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+    // Replace the agent with a row that reproduces every exposed field: the
+    // same supplied key material (same address), the same createdAt
+    // millisecond and the same platform binding. Only its owner differs.
+    await getDb().delete(agents).where(eq(agents.id, agentId));
+    const replacement = await vault.importKey(TENANT_ID, agentId, key, "evm");
+    const replacementOwner = "00000000-0000-4000-8000-0000000000aa";
+    await getDb()
+      .update(agents)
+      .set({ createdAt: before.createdAt, ownerUserId: replacementOwner })
+      .where(eq(agents.id, agentId));
+    const [current] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+    expect(replacement.walletAddress).toBe(original.walletAddress);
+    expect(current.createdAt.getTime()).toBe(before.createdAt.getTime());
+    expect(current.walletAddress).toBe(before.walletAddress);
+    expect(current.platformId).toBe(before.platformId);
+    const keysBefore = await getDb()
+      .select()
+      .from(encryptedChainKeys)
+      .where(eq(encryptedChainKeys.agentId, agentId));
+
+    // The caller authorized an import into an agent with no owner. That is
+    // decided on the row locked now, so the identical-looking replacement is
+    // refused and nothing is written.
+    const seen: Array<string | null> = [];
+    await expect(
+      vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
+        expectedGeneration: {
+          kind: "existing",
+          authorize: (locked) => {
+            seen.push(locked.ownerUserId);
+            if (locked.ownerUserId !== null) throw new Error("not the authorized agent");
+          },
+        },
+      }),
+    ).rejects.toThrow("not the authorized agent");
+    expect(seen).toEqual([replacementOwner]);
+    expect(
+      await getDb()
+        .select()
+        .from(encryptedChainKeys)
+        .where(eq(encryptedChainKeys.agentId, agentId)),
+    ).toEqual(keysBefore);
+    expect((await getDb().select().from(agents).where(eq(agents.id, agentId)))[0]).toEqual(current);
+
+    // A missing row is a conflict, never a create; an authorized current row
+    // is written.
+    await expect(
+      vault.importKey(TENANT_ID, "identical-replacement-missing", generatePrivateKey(), "evm", {
+        expectedGeneration: { kind: "existing", authorize: () => {} },
+      }),
+    ).rejects.toThrow("Agent changed concurrently");
+
+    // Generation binding: the generation recorded from the ORIGINAL row
+    // never matches the identical-looking replacement, with no field compared.
+    const recorded = await vault.getAgentGeneration(TENANT_ID, agentId);
+    expect(recorded).not.toBeNull();
+    const [snapshot] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+    await getDb().delete(agents).where(eq(agents.id, agentId));
+    // The old generation is supplied in the INSERT; the database overrides it.
+    await getDb().insert(agents).values(snapshot);
+    const [recreatedRow] = await getDb().select().from(agents).where(eq(agents.id, agentId));
+    expect({ ...recreatedRow, generation: 0 }).toEqual({ ...snapshot, generation: 0 });
+    expect(recreatedRow.generation).toBeGreaterThan(recorded as number);
+    // Precedence: with a session generation the stale binding is reported
+    // even when the row has become protected; without one, posture decides.
+    await getDb()
+      .update(agents)
+      .set({
+        isProtected: true,
+        protectedConfig: {
+          version: 1,
+          pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+          officerUserIds: ["00000000-0000-4000-8000-0000000000ac"],
+          requiredApprovals: 1,
+          reviewDigestPolicy: "required",
+        },
+      })
+      .where(eq(agents.id, agentId));
+    await expect(
+      vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
+        expectedGeneration: { kind: "existing", authorize: () => {}, sessionGeneration: recorded },
+      }),
+    ).rejects.toBeInstanceOf(AgentChangedError);
+    await expect(
+      vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
+        expectedGeneration: { kind: "existing", authorize: () => {} },
+      }),
+    ).rejects.toBeInstanceOf(ProtectedAgentCustodyError);
+    await getDb()
+      .update(agents)
+      .set({ isProtected: false, protectedConfig: null })
+      .where(eq(agents.id, agentId));
+    for (const sessionGeneration of [recorded, null]) {
+      await expect(
+        vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
+          expectedGeneration: { kind: "existing", authorize: () => {}, sessionGeneration },
+        }),
+      ).rejects.toBeInstanceOf(AgentChangedError);
+    }
+    await getDb()
+      .update(agents)
+      .set({ ownerUserId: replacementOwner })
+      .where(eq(agents.id, agentId));
+    const accepted = await vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
+      expectedGeneration: {
+        kind: "existing",
+        authorize: (locked) => {
+          if (locked.ownerUserId !== replacementOwner) throw new Error("not the authorized agent");
+        },
+      },
+    });
+    expect(accepted.walletAddress).not.toBe(original.walletAddress);
+  });
+
+  test("no row version (xmin) is read anywhere; the generation is compared only when a session supplies one (#966)", async () => {
+    const source = readFileSync(join(import.meta.dir, "..", "vault.ts"), "utf8");
+    expect(source).not.toContain("xmin");
+    expect(source).not.toContain("RowVersion");
+    const helper = source.slice(
+      source.indexOf("async function lockTenantAgentForCustody("),
+      source.indexOf("export function linkedTransactionsLockKey("),
+    );
+    const compare = helper.indexOf("locked.generation !== recorded");
+    expect(compare).toBeGreaterThan(0);
+    expect(
+      helper.lastIndexOf("expectedGeneration.sessionGeneration !== undefined", compare),
+    ).toBeGreaterThan(0);
+    // The generation compare precedes the protected refusal.
+    expect(helper.indexOf("throw new ProtectedAgentCustodyError()")).toBeGreaterThan(compare);
+
+    // A single-request existing-only import is authorized on the locked row
+    // and binds no generation.
+    const agentId = "no-generation-binding-agent";
+    await vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm");
+    const authorized: string[] = [];
+    await vault.importKey(TENANT_ID, agentId, generatePrivateKey(), "evm", {
+      expectedGeneration: {
+        kind: "existing",
+        authorize: (locked) => {
+          authorized.push(locked.id);
+        },
+      },
+    });
+    expect(authorized).toEqual([agentId]);
+  });
+
+  test("non-EVM addresses are never case-folded when authorizing a restore (#966)", () => {
+    const source = readFileSync(join(import.meta.dir, "..", "vault.ts"), "utf8");
+    expect(source).not.toContain("sameAgentIncarnation");
+    expect(source).not.toContain("solanaAddress.toLowerCase()");
+    expect(source).toContain("solanaWallet.address !== material.solanaAddress");
+  });
+
   // Structural guard (PGlite serializes transactions, so the lock itself is
   // exercised but cannot interleave here): both custody transitions must take
   // the advisory lock INSIDE their transaction, before any custody check or
@@ -354,21 +513,42 @@ describe("Vault.importKey custody hardening", () => {
       source.indexOf("async importKey("),
       source.indexOf("async importExternalKeyHandle("),
     );
-    const ikTx = importKeyBody.indexOf("await db.transaction(");
-    const ikLock = importKeyBody.indexOf("pg_advisory_xact_lock");
+    const ikTx = importKeyBody.indexOf("await custodyTransaction(db,");
+    // Canonical order (#966): one shared helper takes tenant parent,
+    // authority, sorted custody and the agent row with its protected posture;
+    // the custody guard and the branch then use that locked row.
+    const helper = source.slice(
+      source.indexOf("async function lockTenantAgentForCustody("),
+      source.indexOf("export function linkedTransactionsLockKey("),
+    );
+    const hParent = helper.indexOf('.for("key share")');
+    const hAuthority = helper.indexOf("lockAgentAuthorities(");
+    const hCustody = helper.indexOf("lockCustodyTuples(");
+    const hRow = helper.indexOf('.for("update")');
+    const hProtected = helper.indexOf("locked?.isProtected");
+    const hGeneration = helper.indexOf("expectedGeneration.authorize(locked)");
+    expect(hParent).toBeGreaterThan(0);
+    expect(hAuthority).toBeGreaterThan(hParent);
+    expect(hCustody).toBeGreaterThan(hAuthority);
+    expect(hRow).toBeGreaterThan(hCustody);
+    expect(hProtected).toBeGreaterThan(hRow);
+    expect(hGeneration).toBeGreaterThan(hRow);
+
+    const ikHelper = importKeyBody.indexOf("lockTenantAgentForCustody(");
     const ikGuard = importKeyBody.indexOf("isExternalKeyWalletMetadata(externalWallet.metadata)");
+    const ikBranch = importKeyBody.indexOf("if (lockedAgent) {");
     expect(ikTx).toBeGreaterThanOrEqual(0);
-    expect(ikLock).toBeGreaterThan(ikTx);
-    expect(ikGuard).toBeGreaterThan(ikLock);
-    expect(importKeyBody).toContain("custodyTransitionLockKey(tenantId, agentId, chainType, null)");
-    expect(importKeyBody).toContain("hashtextextended");
+    expect(ikHelper).toBeGreaterThan(ikTx);
+    expect(ikGuard).toBeGreaterThan(ikHelper);
+    expect(ikBranch).toBeGreaterThan(ikGuard);
+    expect(importKeyBody).toContain("unit.expectedGeneration");
 
     const importExternalBody = source.slice(
       source.indexOf("async importExternalKeyHandle("),
       source.indexOf("async registerExternalKeyHandle("),
     );
-    const ieTx = importExternalBody.indexOf("await db.transaction(");
-    const ieLock = importExternalBody.indexOf("pg_advisory_xact_lock");
+    const ieTx = importExternalBody.indexOf("await custodyTransaction(db,");
+    const ieLock = importExternalBody.indexOf("lockTenantAgentForCustody(");
     const ieGuard = importExternalBody.indexOf("over a server-managed signing key", ieLock);
     const ieWrite = importExternalBody.indexOf(".insert(agentWallets)");
     const ieProvider = importExternalBody.indexOf("registerKeyHandle(request)");
@@ -378,6 +558,6 @@ describe("Vault.importKey custody hardening", () => {
     expect(ieWrite).toBeGreaterThan(ieLock);
     expect(ieProvider).toBeGreaterThanOrEqual(0);
     expect(ieProvider).toBeLessThan(ieTx);
-    expect(importExternalBody).toContain("hashtextextended");
+    expect(source).toContain("lockCustodyTuples(tx, tenantId, agentId, tuples)");
   });
 });

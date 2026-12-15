@@ -60,7 +60,7 @@ The current `steward doctor` and Compose production roots are:
 | `STEWARD_AUDIT_SIGNING_KEY` | Existing checkpoint rows and exported bundles remain verifiable with their embedded public keys, but the restored instance cannot create continuity checkpoints with the old identity. Loss is not ciphertext loss, but key continuity is unrecoverable. Configure the same PKCS#8 PEM or 64-hex-character Ed25519 seed. |
 | `STEWARD_JWT_SECRET` | Existing user/agent/session JWTs cannot be verified. Restoring a different value forces reauthentication/token reissue; never substitute `STEWARD_MASTER_PASSWORD` in production. |
 | `STEWARD_EMAIL_CODE_SECRET` | Pending email login codes and magic-link challenges cannot be verified after restoring a different value. Restore the exact strong secret or deliberately invalidate all pending email login state before reopening. |
-| `POSTGRES_PASSWORD` and the credentials represented by `DATABASE_URL` | Required to access the database service. They may be reset by a database administrator without changing encrypted application data, but must be restored consistently to Compose/application configuration. Do not put the password in command history. |
+| `POSTGRES_PASSWORD` and the four credentials represented by `STEWARD_ADMIN_DATABASE_URL`, `MIGRATION_DATABASE_URL`, `DATABASE_URL`, and `STEWARD_PLATFORM_DATABASE_URL` | Restore the distinct database administrator, restricted migrator, tenant application, and platform authority logins. Never reuse one URL/role for another authority. Passwords may be reset by a database administrator without changing encrypted application data, but all four URLs must be restored consistently to Compose/CLI configuration. Do not put passwords in command history. |
 
 Also escrow every enabled deployment-specific credential that is needed after a
 restore, including `STEWARD_PLATFORM_KEYS`, tenant API keys returned only once,
@@ -189,10 +189,14 @@ first. A PGLite directory archive is not a portable `pg_restore` archive.
    Set files to `0600`. Do not print values in logs or shell tracing.
 6. **Resolve migration compatibility.** First run the recorded release against
    the restored schema. Compare the migration ledger to the checked-out
-   `packages/db/drizzle/` files. Then upgrade one tested release step at a time;
-   normal startup applies forward migrations. Never set `SKIP_MIGRATIONS` unless
-   a separately observed migration job has completed successfully. Never run an
-   older release against a schema already migrated by a newer release.
+   `packages/db/drizzle/` files. Then upgrade one tested release step at a time.
+   Run `DATABASE_URL="$STEWARD_MIGRATION_DATABASE_URL" bun run --cwd packages/api migrate`
+   with the restored plugin selection, reconcile ownership using
+   `rls-bootstrap.sql` through the provider-superuser-equivalent operator, and
+   activate through the direct migration login. Keep both privileged URLs out
+   of the API, set `SKIP_MIGRATIONS=true`, and start it only after all three
+   steps succeed. Never run an older release against a schema already migrated
+   by a newer release.
 7. **Restore or conservatively reset Redis.** Restore the matched snapshot, or
    enforce the documented cold-start hold for spend windows. Redis recovery must
    not delay inspection of durable PostgreSQL state.

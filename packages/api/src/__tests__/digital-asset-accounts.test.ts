@@ -4,9 +4,11 @@ import {
   agentSigners,
   agents,
   agentWallets,
+  auditEvents,
   closeDb,
   digitalAssetAccountAggregations,
   digitalAssetAccounts,
+  digitalAssetAccountWalletLifecycles,
   digitalAssetAccountWallets,
   getDb,
   policies,
@@ -15,7 +17,8 @@ import {
   userTenants,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
-import { and, eq } from "drizzle-orm";
+import { Vault } from "@stwd/vault";
+import { and, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import type { AppVariables } from "../services/context";
 
@@ -375,11 +378,10 @@ describe("digital asset account resources", () => {
 
     const get = await app.request("/accounts/acct_existing_wallets");
     expect(get.status).toBe(200);
-    const context = await import("../services/context");
-    const originalGetBalance = context.vault.getBalance.bind(context.vault);
-    const originalGetTokenBalances = context.vault.getTokenBalances.bind(context.vault);
-    const originalGetSplTokenBalances = context.vault.getSplTokenBalances.bind(context.vault);
-    context.vault.getBalance = async (_tenantId: string, agentId: string, chainId?: number) => ({
+    const originalGetBalance = Vault.prototype.getBalance;
+    const originalGetTokenBalances = Vault.prototype.getTokenBalances;
+    const originalGetSplTokenBalances = Vault.prototype.getSplTokenBalances;
+    Vault.prototype.getBalance = async (_tenantId: string, agentId: string, chainId?: number) => ({
       native: agentId === WALLET_B && chainId === 101 ? 2_000_000_000n : 1_000_000_000n,
       nativeFormatted: agentId === WALLET_B && chainId === 101 ? "2" : "1",
       chainId: chainId ?? 84532,
@@ -389,7 +391,7 @@ describe("digital asset account resources", () => {
           ? "8cV5Y7R3UKPqJb1x4yQzq8oZsVbGZ3h5m3NkQW2kUZmx"
           : "0x2222222222222222222222222222222222222222",
     });
-    context.vault.getTokenBalances = async (
+    Vault.prototype.getTokenBalances = async (
       _tenantId: string,
       _agentId: string,
       chainId?: number,
@@ -404,7 +406,7 @@ describe("digital asset account resources", () => {
         chainId,
       } as never,
     ];
-    context.vault.getSplTokenBalances = async () => [
+    Vault.prototype.getSplTokenBalances = async () => [
       {
         mint: "So11111111111111111111111111111111111111112",
         token: "So11111111111111111111111111111111111111112",
@@ -530,9 +532,9 @@ describe("digital asset account resources", () => {
         },
       ]);
     } finally {
-      context.vault.getBalance = originalGetBalance;
-      context.vault.getTokenBalances = originalGetTokenBalances;
-      context.vault.getSplTokenBalances = originalGetSplTokenBalances;
+      Vault.prototype.getBalance = originalGetBalance;
+      Vault.prototype.getTokenBalances = originalGetTokenBalances;
+      Vault.prototype.getSplTokenBalances = originalGetSplTokenBalances;
     }
 
     const deleted = await app.request("/accounts/acct_existing_wallets", { method: "DELETE" });
@@ -1097,6 +1099,136 @@ describe("digital asset account resources", () => {
     expect(rows).toHaveLength(0);
   });
 
+  it("provisions several configured wallets given in descending id order under the request-scope checker (#966)", async () => {
+    // The accounts router models each request as one transaction for the lock
+    // order assertion. Wallet ids arrive unsorted; provisioning sorts them and
+    // commits one ordered unit per wallet, then adopts in one ordered unit.
+    const response = await app.request("/accounts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "acct_ordered_wallets",
+        wallets_configuration: [
+          { chain_type: "ethereum", wallet_id: "acct_ordered_z" },
+          { chain_type: "solana", wallet_id: "acct_ordered_m" },
+          { chain_type: "ethereum", wallet_id: "acct_ordered_a" },
+        ],
+      }),
+    });
+    const body = await response.clone().json();
+    expect(response.status, JSON.stringify(body)).toBe(201);
+    const lifecycles = await getDb()
+      .select({
+        walletAgentId: digitalAssetAccountWalletLifecycles.walletAgentId,
+        state: digitalAssetAccountWalletLifecycles.state,
+      })
+      .from(digitalAssetAccountWalletLifecycles)
+      .where(eq(digitalAssetAccountWalletLifecycles.accountId, "acct_ordered_wallets"));
+    expect(lifecycles.map((row) => `${row.walletAgentId}:${row.state}`).sort()).toEqual([
+      "acct_ordered_a:adopted",
+      "acct_ordered_m:adopted",
+      "acct_ordered_z:adopted",
+    ]);
+    const adopted = await getDb()
+      .select({ id: agents.id, platformId: agents.platformId })
+      .from(agents)
+      .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.platformId, "acct_ordered_wallets")));
+    expect(adopted.map((row) => row.id).sort()).toEqual([
+      "acct_ordered_a",
+      "acct_ordered_m",
+      "acct_ordered_z",
+    ]);
+    const audits = await getDb()
+      .select({ action: auditEvents.action })
+      .from(auditEvents)
+      .where(
+        and(
+          eq(auditEvents.tenantId, TENANT_ID),
+          eq(auditEvents.resourceId, "acct_ordered_wallets"),
+        ),
+      );
+    expect(audits.map((row) => row.action)).toEqual(["account.create"]);
+  });
+
+  it("rejects reserved and uuid-shaped configured wallet ids before creating any wallet", async () => {
+    const fresh = `acct_reserved_fresh_${Date.now()}`;
+    const target = `acct_reserved_target_${Date.now()}`;
+    await getDb()
+      .insert(digitalAssetAccounts)
+      .values({ id: target, tenantId: TENANT_ID, displayName: "Reserved target", metadata: {} });
+    const reservedIds = ["api-key", "SYSTEM", "platform", "user", crypto.randomUUID()];
+    const attempts: Array<{ path: string; method: string; body: Record<string, unknown> }> = [];
+    for (const [index, reserved] of reservedIds.entries()) {
+      // Mixed configuration: a valid new wallet next to the reserved one.
+      attempts.push({
+        path: "/accounts",
+        method: "POST",
+        body: {
+          id: `acct_reserved_create_${index}`,
+          wallets_configuration: [
+            { chain_type: "ethereum", wallet_id: fresh },
+            { chain_type: "ethereum", wallet_id: reserved },
+          ],
+        },
+      });
+      // camelCase aliases on the update path.
+      attempts.push({
+        path: `/accounts/${target}`,
+        method: "PATCH",
+        body: {
+          walletsConfiguration: [
+            { chainType: "ethereum", walletId: fresh },
+            { chainType: "ethereum", walletId: reserved },
+          ],
+        },
+      });
+    }
+    for (const attempt of attempts) {
+      const response = await app.request(attempt.path, {
+        method: attempt.method,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(attempt.body),
+      });
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { ok: boolean; error: string };
+      expect(body.ok).toBe(false);
+      expect(body.error).toMatch(/wallet_id: Agent id ".+" is (reserved|uuid-shaped)/);
+    }
+    const created = await getDb()
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(eq(agents.tenantId, TENANT_ID), inArray(agents.id, [fresh, ...reservedIds])));
+    expect(created).toEqual([]);
+    const lifecycles = await getDb()
+      .select({ id: digitalAssetAccountWalletLifecycles.id })
+      .from(digitalAssetAccountWalletLifecycles)
+      .where(
+        and(
+          eq(digitalAssetAccountWalletLifecycles.tenantId, TENANT_ID),
+          inArray(digitalAssetAccountWalletLifecycles.walletAgentId, [fresh, ...reservedIds]),
+        ),
+      );
+    expect(lifecycles).toEqual([]);
+  });
+
+  it("still attaches an existing wallet whose id would not be assignable today", async () => {
+    const legacyId = crypto.randomUUID();
+    await getDb().insert(agents).values({
+      id: legacyId,
+      tenantId: TENANT_ID,
+      name: "Legacy uuid wallet",
+      walletAddress: "0x8888888888888888888888888888888888888888",
+    });
+    const response = await app.request("/accounts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: `acct_legacy_uuid_${Date.now()}`, wallet_ids: [legacyId] }),
+    });
+    expect(response.status).toBe(201);
+    const body = (await response.json()) as { data: { wallet_ids: string[] } };
+    expect(body.data.wallet_ids).toEqual([legacyId]);
+  });
+
   it("cleans up configured wallet agents when account creation fails", async () => {
     await getDb().insert(digitalAssetAccounts).values({
       id: "acct_cleanup_duplicate",
@@ -1126,5 +1258,40 @@ describe("digital asset account resources", () => {
       .from(agents)
       .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.id, "acct_cleanup_orphan_candidate")));
     expect(orphaned).toHaveLength(0);
+    const [lifecycle] = await getDb()
+      .select({ state: digitalAssetAccountWalletLifecycles.state })
+      .from(digitalAssetAccountWalletLifecycles)
+      .where(
+        and(
+          eq(digitalAssetAccountWalletLifecycles.tenantId, TENANT_ID),
+          eq(digitalAssetAccountWalletLifecycles.walletAgentId, "acct_cleanup_orphan_candidate"),
+        ),
+      );
+    expect(lifecycle?.state).toBe("retired");
+  });
+
+  it("never retires a pre-existing authority when configured provisioning loses the id race", async () => {
+    const existingId = "acct_existing_authority_race";
+    await getDb().insert(agents).values({
+      id: existingId,
+      tenantId: TENANT_ID,
+      name: "Pre-existing authority",
+      walletAddress: "0x9999999999999999999999999999999999999999",
+      platformId: "unrelated-owner",
+    });
+    const response = await app.request("/accounts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "acct_existing_authority_target",
+        wallets_configuration: [{ chain_type: "ethereum", wallet_id: existingId }],
+      }),
+    });
+    expect(response.status).toBe(400);
+    const [preserved] = await getDb()
+      .select({ platformId: agents.platformId })
+      .from(agents)
+      .where(and(eq(agents.tenantId, TENANT_ID), eq(agents.id, existingId)));
+    expect(preserved?.platformId).toBe("unrelated-owner");
   });
 });

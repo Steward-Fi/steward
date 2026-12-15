@@ -1,20 +1,107 @@
 import { expect, spyOn, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import * as databaseModule from "@stwd/db";
 import {
   __resetAuditHmacKeyCacheForTests,
   getDb,
+  getMigrationExpectation,
+  getPluginMigrationLedgerExpectation,
   tenants,
   waitUntilRequestDatabaseTask,
+  withIndependentDatabase,
+  withTenantTransactionDatabase,
 } from "@stwd/db";
-import { createPGLiteDb } from "@stwd/db/pglite";
+import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { withRuntimeEnvironment } from "@stwd/shared/runtime-env";
+import * as redisMiddleware from "../middleware/redis";
 import {
+  __resetWorkerRlsReadinessForTests,
+  __setWorkerInitForTests,
+  assertWorkerMigrationReadiness,
+  ensureWorkerRlsReady,
   hydrateProcessEnv,
   runWorkerGoogleCredentialLifecycleSweep,
+  runWorkerProviderActionRecoverySweep,
+  runWorkerRlsGuardedTask,
   runWorkerUpstreamCredentialLeaseSweep,
   runWorkerXCredentialLifecycleSweep,
   withWorkerRequestDatabase,
   default as worker,
 } from "../worker";
+
+test("Worker RLS readiness is authority-keyed, retryable, and gates work", async () => {
+  __resetWorkerRlsReadinessForTests();
+  const requestDb = { marker: "rls-readiness" } as unknown as ReturnType<typeof getDb>;
+  const baseEnv = {
+    DATABASE_URL: "postgresql://worker.invalid/steward-a",
+    DATABASE_DRIVER: "neon-websocket",
+    NODE_ENV: "production",
+    STEWARD_APP_DATABASE_ROLE: "steward_app",
+    STEWARD_BOOTSTRAP_DATABASE_ROLE: "steward_bootstrap_owner",
+    STEWARD_MIGRATION_DATABASE_ROLE: "steward_migrator",
+    STEWARD_PLATFORM_DATABASE_ROLE: "steward_platform",
+  };
+  let assertions = 0;
+  let work = 0;
+  let rejectOnce = true;
+  const assertReady = async (
+    db: ReturnType<typeof getDb>,
+    options: { expectedRole: string; expectedPlatformRole: string },
+  ) => {
+    assertions += 1;
+    expect((db as unknown as { marker: string }).marker).toBe("rls-readiness");
+    expect(options).toEqual({
+      expectedRole: "steward_app",
+      expectedPlatformRole: "steward_platform",
+      expectedBootstrapRole: "steward_bootstrap_owner",
+      expectedMigrationRole: "steward_migrator",
+    });
+    if (rejectOnce) {
+      rejectOnce = false;
+      throw new Error("unsafe role");
+    }
+  };
+  const createHandle = () => ({
+    driver: "neon-websocket" as const,
+    db: requestDb as never,
+    async close() {},
+  });
+
+  await expect(
+    withWorkerRequestDatabase(
+      baseEnv,
+      () => runWorkerRlsGuardedTask(baseEnv, async () => void (work += 1), assertReady as never),
+      { createHandle },
+    ),
+  ).rejects.toThrow("unsafe role");
+  expect(work).toBe(0);
+
+  await withWorkerRequestDatabase(
+    baseEnv,
+    () => runWorkerRlsGuardedTask(baseEnv, async () => void (work += 1), assertReady as never),
+    { createHandle },
+  );
+  await withWorkerRequestDatabase(
+    baseEnv,
+    () => ensureWorkerRlsReady(baseEnv, assertReady as never),
+    {
+      createHandle,
+    },
+  );
+  expect(assertions).toBe(2);
+  expect(work).toBe(1);
+
+  const rotatedEnv = { ...baseEnv, DATABASE_URL: "postgresql://worker.invalid/steward-b" };
+  await withWorkerRequestDatabase(
+    rotatedEnv,
+    () => ensureWorkerRlsReady(rotatedEnv, assertReady as never),
+    { createHandle },
+  );
+  expect(assertions).toBe(3);
+  __resetWorkerRlsReadinessForTests();
+});
 
 test("Worker hydration cannot be overridden by a STEWARD_RUNTIME binding", () => {
   const previous = process.env.STEWARD_RUNTIME;
@@ -41,7 +128,7 @@ test("Worker request database is exact, request-owned, and always closed", async
     },
   });
   const env = {
-    DATABASE_URL: "postgresql://worker.invalid/steward",
+    DATABASE_URL: "postgresql://worker.invalid/steward?sslmode=verify-full",
     DATABASE_DRIVER: "neon-websocket",
   };
 
@@ -70,6 +157,69 @@ test("Worker request database is exact, request-owned, and always closed", async
     ),
   ).rejects.toThrow("handler failed");
   expect(closes).toBe(2);
+});
+
+test("Worker keeps its request driver alive across outer and autonomous transactions", async () => {
+  let activeTransactions = 0;
+  let peakTransactions = 0;
+  let closes = 0;
+  let transactionNumber = 0;
+  const requestDb = {
+    async transaction<T>(callback: (tx: { marker: string }) => Promise<T>): Promise<T> {
+      activeTransactions += 1;
+      peakTransactions = Math.max(peakTransactions, activeTransactions);
+      const tx = { marker: `worker-transaction-${++transactionNumber}` };
+      try {
+        return await callback(tx);
+      } finally {
+        activeTransactions -= 1;
+      }
+    },
+  } as unknown as ReturnType<typeof getDb>;
+
+  const result = await withWorkerRequestDatabase(
+    {
+      DATABASE_URL: "postgresql://worker.invalid/steward",
+      DATABASE_DRIVER: "neon-websocket",
+    },
+    () =>
+      getDb().transaction((outer) =>
+        withTenantTransactionDatabase(
+          outer as never,
+          { tenantId: "worker-autonomous-tenant" },
+          () =>
+            withIndependentDatabase((independent) =>
+              independent.transaction((autonomous) =>
+                withTenantTransactionDatabase(
+                  autonomous as never,
+                  { tenantId: "worker-autonomous-tenant" },
+                  async () => {
+                    expect((getDb() as unknown as { marker: string }).marker).toBe(
+                      (autonomous as unknown as { marker: string }).marker,
+                    );
+                    expect(activeTransactions).toBe(2);
+                    return "committed";
+                  },
+                ),
+              ),
+            ),
+        ),
+      ),
+    {
+      createHandle: () => ({
+        driver: "neon-websocket" as const,
+        db: requestDb as never,
+        async close() {
+          expect(activeTransactions).toBe(0);
+          closes += 1;
+        },
+      }),
+    },
+  );
+
+  expect(result).toBe("committed");
+  expect(peakTransactions).toBe(2);
+  expect(closes).toBe(1);
 });
 
 test("Worker HTTP mode binds an exact request database without a persistent handle", async () => {
@@ -117,6 +267,50 @@ test("Worker request membrane preserves real Drizzle query execution", async () 
   }
 });
 
+test("Worker boot rejects missing and stale enabled-plugin journals on its request database", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "steward-worker-plugin-ledger-"));
+  const source = { id: "worker-proof", migrationsFolder: folder };
+  try {
+    await mkdir(join(folder, "meta"));
+    await writeFile(
+      join(folder, "meta/_journal.json"),
+      JSON.stringify({ entries: [{ tag: "0000_worker", when: 1_750_000_000_000 }] }),
+    );
+    await writeFile(join(folder, "0000_worker.sql"), "SELECT 1;\n");
+    const core = getMigrationExpectation();
+    const plugin = getPluginMigrationLedgerExpectation(source);
+    let pluginRows: Array<{ hash: string; created_at: number }> = [];
+    let queryIndex = 0;
+    const requestDb = {
+      async execute() {
+        queryIndex += 1;
+        if (queryIndex % 2 === 1) {
+          return [{ database_time_ms: Date.now(), migration_created_at: core.createdAt }];
+        }
+        return pluginRows;
+      },
+    } as unknown as ReturnType<typeof getDb>;
+    const prove = () =>
+      withWorkerRequestDatabase(
+        {
+          DATABASE_URL: "postgresql://worker.invalid/steward",
+          DATABASE_DRIVER: "neon-http",
+          NODE_ENV: "test",
+        },
+        () => assertWorkerMigrationReadiness([{ pluginName: "worker-proof", source }]),
+        { createHttpDb: () => requestDb },
+      );
+
+    await expect(prove()).rejects.toThrow("WORKER_MIGRATION_READINESS_FAILED");
+    pluginRows = [{ hash: "stale", created_at: plugin.entries[0]!.createdAt }];
+    await expect(prove()).rejects.toThrow("WORKER_MIGRATION_READINESS_FAILED");
+    pluginRows = [{ hash: plugin.entries[0]!.hash, created_at: plugin.entries[0]!.createdAt }];
+    await expect(prove()).resolves.toBeUndefined();
+  } finally {
+    await rm(folder, { recursive: true });
+  }
+});
+
 test("Worker database selection rejects missing or unsupported drivers", async () => {
   for (const DATABASE_DRIVER of [undefined, "", "postgres-js", "bogus"]) {
     await expect(
@@ -144,15 +338,92 @@ test("Worker HTTP mode fails closed unless non-production is explicit", async ()
   }
 });
 
+test("cold Worker cron rejects a hostile database role before starting sweeps", async () => {
+  const hostileDb = {
+    async execute() {
+      return [
+        {
+          current_user: "hostile_owner",
+          session_user: "hostile_owner",
+          rolsuper: true,
+          rolbypassrls: true,
+          owns_rls_relation: true,
+        },
+      ];
+    },
+  } as unknown as ReturnType<typeof getDb>;
+  let databases = 0;
+  let closes = 0;
+  const createDbSpy = spyOn(databaseModule, "createNeonTransactionDbForRequest").mockImplementation(
+    () => {
+      databases += 1;
+      return {
+        driver: "neon-websocket",
+        db: hostileDb as never,
+        async close() {
+          closes += 1;
+        },
+      };
+    },
+  );
+  const initRedisSpy = spyOn(redisMiddleware, "initRedis").mockResolvedValue(true);
+  let scheduledWork!: Promise<unknown>;
+  const env = {
+    DATABASE_URL: "postgresql://worker.invalid/steward?sslmode=verify-full",
+    DATABASE_DRIVER: "neon-websocket",
+    NODE_ENV: "production",
+    STEWARD_APP_DATABASE_ROLE: "steward_app",
+    STEWARD_BOOTSTRAP_DATABASE_ROLE: "steward_bootstrap_owner",
+    STEWARD_MIGRATION_DATABASE_ROLE: "steward_migrator",
+    STEWARD_PLATFORM_DATABASE_ROLE: "steward_platform",
+    STEWARD_JWT_SECRET: "worker-hostile-role-secret-at-least-32-chars",
+  };
+  const previousEnv = new Map(Object.keys(env).map((key) => [key, process.env[key]] as const));
+  __setWorkerInitForTests(null);
+  __resetWorkerRlsReadinessForTests();
+  try {
+    await worker.scheduled({}, env, {
+      waitUntil(promise) {
+        scheduledWork = promise;
+      },
+    });
+    await expect(scheduledWork).rejects.toThrow("RLS_DEPLOYMENT_ROLE_UNSAFE");
+    expect(databases).toBe(1);
+    expect(closes).toBe(1);
+  } finally {
+    __setWorkerInitForTests(null);
+    __resetWorkerRlsReadinessForTests();
+    initRedisSpy.mockRestore();
+    createDbSpy.mockRestore();
+    for (const [key, value] of previousEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test("Worker cron gives every autonomous sweep its own request database", async () => {
+  const providerActionScheduler = await import(
+    "../services/provider-reservation-reconciliation-scheduler"
+  );
   const upstreamScheduler = await import("../services/upstream-credential-lease-scheduler");
   const googleScheduler = await import("../services/provider-google-lifecycle-scheduler");
   const xScheduler = await import("../services/provider-x-lifecycle-scheduler");
+  const tenantDeletionScheduler = await import("../services/tenant-deletion-revocation-scheduler");
   const seen: string[] = [];
   let databaseCount = 0;
   const createDbSpy = spyOn(databaseModule, "createDbForRequest").mockImplementation(() => {
     databaseCount += 1;
     return { marker: `cron-db-${databaseCount}` } as unknown as ReturnType<typeof getDb>;
+  });
+  const initRedisSpy = spyOn(redisMiddleware, "initRedis").mockResolvedValue(true);
+  const providerActionSpy = spyOn(
+    providerActionScheduler,
+    "runProviderActionRecoverySweep",
+  ).mockImplementation(async () => {
+    await Promise.resolve();
+    seen.push((getDb() as unknown as { marker: string }).marker);
+    return { auditsDelivered: 1, reservationsReconciled: 1, failures: [] };
   });
   const upstreamSpy = spyOn(
     upstreamScheduler,
@@ -177,6 +448,14 @@ test("Worker cron gives every autonomous sweep its own request database", async 
       return {} as never;
     },
   );
+  const tenantDeletionSpy = spyOn(
+    tenantDeletionScheduler,
+    "runTenantDeletionRevocationSweep",
+  ).mockImplementation(async () => {
+    await Promise.resolve();
+    seen.push((getDb() as unknown as { marker: string }).marker);
+    return [];
+  });
   let scheduledWork!: Promise<unknown>;
   const env = {
     DATABASE_URL: "postgresql://worker.invalid/steward",
@@ -193,6 +472,7 @@ test("Worker cron gives every autonomous sweep its own request database", async 
   const previousEnv = new Map(Object.keys(env).map((key) => [key, process.env[key]] as const));
 
   try {
+    __setWorkerInitForTests(Promise.resolve());
     await worker.scheduled({}, env, {
       waitUntil(promise) {
         scheduledWork = promise;
@@ -200,18 +480,22 @@ test("Worker cron gives every autonomous sweep its own request database", async 
     });
     await scheduledWork;
   } finally {
+    __setWorkerInitForTests(null);
+    initRedisSpy.mockRestore();
     createDbSpy.mockRestore();
+    providerActionSpy.mockRestore();
     upstreamSpy.mockRestore();
     googleSpy.mockRestore();
     xSpy.mockRestore();
+    tenantDeletionSpy.mockRestore();
     for (const [key, value] of previousEnv) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
   }
 
-  expect(databaseCount).toBe(3);
-  expect(seen.sort()).toEqual(["cron-db-1", "cron-db-2", "cron-db-3"]);
+  expect(databaseCount).toBe(6);
+  expect(seen.sort()).toEqual(["cron-db-2", "cron-db-3", "cron-db-4", "cron-db-5", "cron-db-6"]);
 });
 
 test("configured webhook work retains its request database until Worker cleanup", async () => {
@@ -219,6 +503,8 @@ test("configured webhook work retains its request database until Worker cleanup"
   const previousDatabaseUrl = process.env.DATABASE_URL;
   process.env.STEWARD_MASTER_PASSWORD = "worker-webhook-test-master-password";
   process.env.DATABASE_URL = "postgresql://worker.invalid/steward";
+  const { db: importDb, client: importClient } = await createPGLiteDb("memory://");
+  setPGLiteOverride(importDb, async () => importClient.close());
   let dispatchWebhook: typeof import("../services/webhook-dispatch").dispatchWebhook;
   let encryptedSecret: string;
   let WebhookDispatcher: typeof import("@stwd/webhooks").WebhookDispatcher;
@@ -226,8 +512,16 @@ test("configured webhook work retains its request database until Worker cleanup"
     ({ dispatchWebhook } = await import("../services/webhook-dispatch"));
     const webhooks = await import("@stwd/webhooks");
     WebhookDispatcher = webhooks.WebhookDispatcher;
-    encryptedSecret = webhooks.encryptWebhookSecret("worker-webhook-signing-secret");
+    encryptedSecret = withRuntimeEnvironment(
+      {
+        NODE_ENV: "test",
+        STEWARD_MASTER_PASSWORD: "worker-webhook-test-master-password",
+        STEWARD_WEBHOOK_SECRET_KDF_SALT: "ab".repeat(32),
+      },
+      () => webhooks.encryptWebhookSecret("worker-webhook-signing-secret"),
+    );
   } catch (error) {
+    await databaseModule.closeDb();
     if (previousMasterPassword === undefined) delete process.env.STEWARD_MASTER_PASSWORD;
     else process.env.STEWARD_MASTER_PASSWORD = previousMasterPassword;
     throw error;
@@ -276,28 +570,34 @@ test("configured webhook work retains its request database until Worker cleanup"
       return { success: true, attempts: 1, deliveredAt: new Date() };
     },
   );
-  const owner = withWorkerRequestDatabase(
-    {
-      DATABASE_URL: "postgresql://worker.invalid/steward",
-      DATABASE_DRIVER: "neon-websocket",
-    },
-    async () => {
-      dispatchWebhook("tenant-worker-webhook", "agent-worker-webhook", "tx_signed", {});
-      return new Response("accepted");
-    },
-    {
-      createHandle: () => ({
-        driver: "neon-websocket" as const,
-        db: requestDb as never,
-        async close() {
-          expect(deliveryFinished).toBe(true);
-          closes += 1;
-        },
-      }),
-      waitUntil(promise) {
-        deferredCleanup = promise;
+  const webhookEnv = {
+    DATABASE_URL: "postgresql://worker.invalid/steward",
+    DATABASE_DRIVER: "neon-websocket",
+    NODE_ENV: "test",
+    STEWARD_MASTER_PASSWORD: "worker-webhook-test-master-password",
+    STEWARD_WEBHOOK_SECRET_KDF_SALT: "ab".repeat(32),
+  };
+  const owner = withRuntimeEnvironment(webhookEnv, () =>
+    withWorkerRequestDatabase(
+      webhookEnv,
+      async () => {
+        dispatchWebhook("tenant-worker-webhook", "agent-worker-webhook", "tx_signed", {});
+        return new Response("accepted");
       },
-    },
+      {
+        createHandle: () => ({
+          driver: "neon-websocket" as const,
+          db: requestDb as never,
+          async close() {
+            expect(deliveryFinished).toBe(true);
+            closes += 1;
+          },
+        }),
+        waitUntil(promise) {
+          deferredCleanup = promise;
+        },
+      },
+    ),
   );
 
   try {
@@ -310,6 +610,7 @@ test("configured webhook work retains its request database until Worker cleanup"
     expect(closes).toBe(1);
   } finally {
     dispatchSpy.mockRestore();
+    await databaseModule.closeDb();
     if (previousMasterPassword === undefined) delete process.env.STEWARD_MASTER_PASSWORD;
     else process.env.STEWARD_MASTER_PASSWORD = previousMasterPassword;
   }
@@ -517,6 +818,50 @@ test("Worker scheduled recovery processes pre-existing leases when capabilities 
   );
   expect(calls).toBe(1);
   expect(result).toEqual({ unknown: 1, revoked: 2, attention: 0, expired: 3 });
+});
+
+test("Worker cron invokes provider required-audit and reservation recovery", async () => {
+  let calls = 0;
+  const result = await runWorkerProviderActionRecoverySweep(
+    { DATABASE_URL: "postgresql://worker.invalid/steward" },
+    {
+      sweep: async () => {
+        calls += 1;
+        return { auditsDelivered: 2, reservationsReconciled: 1, failures: [] };
+      },
+    },
+  );
+  expect(calls).toBe(1);
+  expect(result).toEqual({ auditsDelivered: 2, reservationsReconciled: 1, failures: [] });
+});
+
+test("Worker provider recovery uses the current binding after sweeper flag removal", async () => {
+  let calls = 0;
+  const sweep = async () => {
+    calls += 1;
+    return { auditsDelivered: 1, reservationsReconciled: 0, failures: [] };
+  };
+  const disabled = await withRuntimeEnvironment(
+    { STEWARD_RUNTIME: "workers", STEWARD_PROVIDER_RESERVATION_SWEEPER: "false" },
+    () =>
+      runWorkerProviderActionRecoverySweep(
+        {
+          DATABASE_URL: "postgresql://worker.invalid/steward",
+          STEWARD_PROVIDER_RESERVATION_SWEEPER: "false",
+        },
+        { sweep },
+      ),
+  );
+  const enabled = await withRuntimeEnvironment({ STEWARD_RUNTIME: "workers" }, () =>
+    runWorkerProviderActionRecoverySweep(
+      { DATABASE_URL: "postgresql://worker.invalid/steward" },
+      { sweep },
+    ),
+  );
+
+  expect(disabled).toBeNull();
+  expect(enabled).toEqual({ auditsDelivered: 1, reservationsReconciled: 0, failures: [] });
+  expect(calls).toBe(1);
 });
 
 test("Worker scheduled recovery is inert without the capabilities plugin", async () => {

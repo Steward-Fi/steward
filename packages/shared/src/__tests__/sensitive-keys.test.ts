@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { containsSensitiveCredentialKey, isSensitiveCredentialKey } from "../sensitive-keys";
+import { containsSensitiveCredentialKey, isSensitiveCredentialKey } from "../sensitive-keys.js";
 
 describe("sensitive credential keys", () => {
   test("recognizes normalized exact and suffix credential fields", () => {

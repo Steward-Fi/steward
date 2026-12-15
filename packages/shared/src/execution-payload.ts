@@ -1,5 +1,5 @@
 import { CHAIN_PROVIDERS_BY_NUMERIC } from "./chains/index.js";
-import type { SignRequest } from "./index.js";
+import type { SignRequest, SignTypedDataRequest } from "./index.js";
 
 /**
  * Canonical normalization + digest for the primary EVM `wallet.sign_transaction`
@@ -100,6 +100,101 @@ export function normalizeEvmExecutionPayload(request: SignRequest): NormalizedEv
       venue: request.venue ?? null,
       walletAddress: request.walletAddress ?? null,
     },
+  };
+}
+
+export interface NormalizedTypedDataExecutionPayload {
+  agentId: string;
+  tenantId: string;
+  capability: "wallet.sign_typed_data";
+  typedData: {
+    domain: {
+      name: string | null;
+      version: string | null;
+      chainId: number | null;
+      verifyingContract: string | null;
+      salt: string | null;
+    };
+    types: Record<string, Array<{ name: string; type: string }>>;
+    primaryType: string;
+    value: Record<string, unknown>;
+    venue: string | null;
+    expectedWalletAddress: string | null;
+  };
+}
+
+export interface NormalizedMessageExecutionPayload {
+  agentId: string;
+  tenantId: string;
+  capability: "wallet.sign_message";
+  message: string;
+  venue: string | null;
+}
+
+/**
+ * Produce the canonical normalized intent payload for an EIP-712 typed-data
+ * signing request. Shared by API authorization minting and GovernedVault
+ * verification so both sides digest byte-identical payloads.
+ */
+export function normalizeEvmTypedDataExecutionPayload(
+  request: SignTypedDataRequest,
+): NormalizedTypedDataExecutionPayload {
+  const domainChainId =
+    request.domain.chainId === undefined || request.domain.chainId === null
+      ? null
+      : normalizeSafeNonNegativeInteger(request.domain.chainId, "domain.chainId");
+  const normalizedTypes: Record<string, Array<{ name: string; type: string }>> = {};
+  for (const typeName of Object.keys(request.types).sort()) {
+    const fields = request.types[typeName];
+    if (!Array.isArray(fields)) {
+      throw new ExecutionPayloadNormalizationError(
+        `types.${typeName} must be an array`,
+        `types.${typeName}`,
+      );
+    }
+    normalizedTypes[typeName] = fields.map((f) => ({ name: f.name, type: f.type }));
+  }
+  return {
+    agentId: request.agentId,
+    tenantId: request.tenantId,
+    capability: "wallet.sign_typed_data",
+    typedData: {
+      domain: {
+        name: request.domain.name ?? null,
+        version: request.domain.version ?? null,
+        chainId: domainChainId,
+        verifyingContract: request.domain.verifyingContract
+          ? request.domain.verifyingContract.toLowerCase()
+          : null,
+        salt: request.domain.salt ?? null,
+      },
+      types: normalizedTypes,
+      primaryType: request.primaryType,
+      value: request.value,
+      venue: request.venue ?? null,
+      expectedWalletAddress: request.expectedWalletAddress
+        ? request.expectedWalletAddress.toLowerCase()
+        : null,
+    },
+  };
+}
+
+/**
+ * Produce the canonical normalized intent payload for an EIP-191 / Solana
+ * message signing request.
+ */
+export function normalizeMessageExecutionPayload(input: {
+  tenantId: string;
+  agentId: string;
+  message: string;
+  venue?: string | null;
+}): NormalizedMessageExecutionPayload {
+  return {
+    agentId: input.agentId,
+    tenantId: input.tenantId,
+    capability: "wallet.sign_message",
+    message: input.message,
+    venue: input.venue ?? null,
   };
 }
 

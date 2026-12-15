@@ -50,7 +50,7 @@ const child = React.createElement("div", { "data-testid": "protected" }, "secret
 describe("<StewardAuthGuard /> branch coverage", () => {
   test("loading branch renders the default spinner", () => {
     const html = renderToString(
-      wrap(ctx({ isLoading: true }), React.createElement(StewardAuthGuard, {}, child)),
+      wrap(ctx({ isLoading: true }), <StewardAuthGuard>{child}</StewardAuthGuard>),
     );
     expect(html).toContain("stwd-auth-guard__loading");
     expect(html).toContain("Loading");
@@ -61,11 +61,9 @@ describe("<StewardAuthGuard /> branch coverage", () => {
     const html = renderToString(
       wrap(
         ctx({ isLoading: true }),
-        React.createElement(
-          StewardAuthGuard,
-          { loadingFallback: React.createElement("p", {}, "please wait") },
-          child,
-        ),
+        <StewardAuthGuard loadingFallback={React.createElement("p", {}, "please wait")}>
+          {child}
+        </StewardAuthGuard>,
       ),
     );
     expect(html).toContain("please wait");
@@ -76,11 +74,9 @@ describe("<StewardAuthGuard /> branch coverage", () => {
     const html = renderToString(
       wrap(
         ctx({ isAuthenticated: false, isLoading: false }),
-        React.createElement(
-          StewardAuthGuard,
-          { fallback: React.createElement("p", {}, "log in please") },
-          child,
-        ),
+        <StewardAuthGuard fallback={React.createElement("p", {}, "log in please")}>
+          {child}
+        </StewardAuthGuard>,
       ),
     );
     expect(html).toContain("stwd-auth-guard");
@@ -92,7 +88,7 @@ describe("<StewardAuthGuard /> branch coverage", () => {
     const html = renderToString(
       wrap(
         ctx({ isAuthenticated: true, isLoading: false }),
-        React.createElement(StewardAuthGuard, {}, child),
+        <StewardAuthGuard>{child}</StewardAuthGuard>,
       ),
     );
     expect(html).toContain("secret");

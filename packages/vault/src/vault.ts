@@ -2,12 +2,30 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   agents,
   agentWallets,
+  createDb,
+  custodyLockKey,
   encryptedChainKeys,
   encryptedKeys,
+  getDatabaseDriver,
   getDb,
+  hasPGLiteOverride,
+  hasTenantTransactionDatabase,
+  highestHeldLockClass,
+  LockClass,
+  lockAgentAuthorities,
+  lockCustodyTuples,
+  markLockOrderSavepoint,
+  noteRowLock,
   policies,
+  rowLockKey,
+  tenantContextForInternalJob,
+  tenantContextFromAuthenticatedPrincipal,
+  tenants,
   toAgentIdentity,
   transactions,
+  withIndependentDatabase,
+  withTenantRlsTransaction,
+  withTenantTransactionDatabase,
 } from "@stwd/db";
 import type {
   AgentIdentity,
@@ -18,6 +36,7 @@ import type {
   PolicyResult,
   RpcRequest,
   RpcResponse,
+  SignedArtifactEvidence,
   SignRequest,
   SignSolanaTransactionRequest,
   SignTypedDataRequest,
@@ -26,13 +45,17 @@ import type {
 } from "@stwd/shared";
 import { canonicalJsonStringify, toCaip2 } from "@stwd/shared";
 import bs58 from "bs58";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   type Chain,
   createPublicClient,
   createWalletClient,
   formatEther,
+  type Hex,
   http,
+  keccak256,
+  parseTransaction,
+  recoverTransactionAddress,
   type TransactionSerializable,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -53,9 +76,15 @@ import {
   parseBitcoinPsbtSigningMetadata,
   signBitcoinPsbt,
 } from "./bitcoin-psbt";
+import {
+  assertChainRpcReady,
+  type RequiredExplicitRpcChains,
+  redactRpcError,
+  resolveEvmRpcUrl,
+} from "./chain-rpc";
 import { allocateEvmNonce, confirmEvmNonce, markEvmNonceDropped } from "./evm-nonce-manager";
 import {
-  assertExternalKeyCustodyProviderV1,
+  assertExternalKeyCustodyProvider,
   assertNoExternalPrivateKeyMaterial,
   ExternalBroadcastOutcomeUnknownError,
   type ExternalKeyCustodyProvider,
@@ -63,11 +92,17 @@ import {
   type ExternalKeyHandleRegistration,
   type ExternalKeySigningAvailability,
   externalKeyCustodyUnavailableError,
+  externalKeyMessageSigningUnavailableError,
   externalKeyPrivateExportUnavailableError,
   externalKeySigningUnavailableError,
+  externalKeyTypedDataSigningUnavailableError,
   normalizeExternalKeyHandleRegistration,
   SolanaBroadcastNotSubmittedError,
 } from "./external-key-custody";
+import {
+  assertGovernedParsedSolanaSigningGrant,
+  type GovernedParsedSolanaSigningGrant,
+} from "./governed-solana-signing";
 import { deriveBitcoinKey, deriveEvmKey, deriveSolanaKey, generateMnemonic } from "./hd-wallet";
 import { type EncryptedKey, KeyStore } from "./keystore";
 import { backendFromKeyStore, type KeystoreBackend } from "./keystore-backend";
@@ -78,6 +113,7 @@ import {
   type MoneroBalanceResult,
   type MoneroKeyPayloadV1,
   MoneroNotConfiguredError,
+  type MoneroTransactionStatus,
   type MoneroWalletBackend,
   moneroPublicMetadataFromPayload,
   moneroWalletScope,
@@ -86,6 +122,17 @@ import {
   parsePiconeroAmount,
   serializeMoneroKeyPayload,
 } from "./monero";
+import {
+  beginProtectedDispatch,
+  type ClaimBinding,
+  liveClaimForSnapshot,
+  ProtectedPreDispatchRefusal,
+  recordProtectedOutcome,
+  takeRawHandoff,
+  withClaimSnapshot,
+} from "./protected-claim";
+import { custodySnapshotAuthorized } from "./protected-claim-core";
+import { computeProtectedReviewDigest } from "./protected-signer";
 import { assertVaultSigningActive } from "./signing-freeze";
 import {
   assertSolanaTransferTransactionMatches,
@@ -103,6 +150,7 @@ import {
 import {
   assertParsedSolanaTransferMatches,
   assertSolanaPriorityFeeWithinCap,
+  extractSolanaLifetimeEvidence,
   isVersionedTransactionBytes,
   parseSolanaTransaction,
 } from "./solana-instructions";
@@ -116,8 +164,29 @@ import {
 
 export interface VaultConfig {
   masterPassword: string;
+  /** Explicit deployment KDF salt; request-scoped runtimes must never read it globally. */
+  masterSalt?: string;
+  /** Immutable compatibility decision captured with the custody authority. */
+  allowLegacyKeystoreDecryptFallback?: boolean;
+  /** Immutable runtime classification captured with the custody authority. */
+  nodeEnvironment?: string;
   rpcUrl?: string;
   chainId?: number;
+  /**
+   * Explicit per-chain EVM endpoints keyed by chain id (STEWARD_EVM_RPC_URL_<id>).
+   * Values usually carry a provider key: never log them.
+   */
+  chainRpcUrls?: Readonly<Record<number, string | undefined>>;
+  /**
+   * Chains that must use an explicit https endpoint from `chainRpcUrls`
+   * (STEWARD_REQUIRE_EXPLICIT_RPC_CHAIN_IDS). No public or RPC_URL fallback
+   * for these chains; signing fails closed before any key is decrypted.
+   */
+  requireExplicitRpcChainIds?: RequiredExplicitRpcChains;
+  /** Immutable request-local priority-fee gate; undefined preserves legacy env lookup. */
+  solanaPriorityFees?: boolean;
+  /** Immutable request-local RPC allowlist; null selects the built-in default. */
+  rpcPassthroughAllowlist?: string | null;
   keystoreBackend?: KeystoreBackend;
   externalKeyCustodyProvider?: ExternalKeyCustodyProvider;
   /**
@@ -240,6 +309,7 @@ export interface RelayMoneroTransferRequest {
   agentId: string;
   walletScope: string;
   txMetadata: string;
+  expectedTxHash: string;
 }
 
 const CHAINS: Record<number, Chain> = {
@@ -252,6 +322,11 @@ const CHAINS: Record<number, Chain> = {
   42161: arbitrum, // Arbitrum
   84532: baseSepolia, // Base Sepolia
 };
+
+/** EVM chain ids the vault can sign for (keys of the viem chain table). */
+export const SUPPORTED_EVM_CHAIN_IDS: readonly number[] = Object.freeze(
+  Object.keys(CHAINS).map(Number),
+);
 
 // Default public RPC URLs per EVM chain (override with env / VaultConfig.rpcUrl for the active chain)
 const CHAIN_RPCS: Record<number, string> = {
@@ -395,6 +470,36 @@ async function readBoundedRpcResponse(response: Response): Promise<RpcResponse> 
   return parsed as RpcResponse;
 }
 
+/**
+ * Venues whose typed-data signatures authorize venue-side trading as the
+ * agent. Their route layer approves a session against one specific wallet, so
+ * the vault refuses to sign for them unless the caller asserts that wallet and
+ * it still matches the scoped wallet row and key under the custody lock.
+ */
+const TYPED_DATA_WALLET_ASSERTION_VENUES: Readonly<Record<string, string>> = Object.freeze({
+  hyperliquid: "Hyperliquid",
+  polymarket: "Polymarket",
+});
+
+/**
+ * Normalize an optional authorized-wallet assertion. Absent stays absent;
+ * a present value must be a string with non-whitespace content, and the
+ * trimmed form is what callers compare against. A blank assertion throws
+ * instead of being treated as "not supplied", so a caller that lost its
+ * session wallet can never silently downgrade to an unbound signature.
+ */
+export function normalizeExpectedWalletAddress(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw new Error("Typed-data wallet assertion must be a string address");
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    throw new Error("Typed-data wallet assertion must not be empty or whitespace");
+  }
+  return trimmed;
+}
+
 export function resolveSignVenueSelector(request: Pick<SignRequest, "venue">): string | null {
   return request.venue ?? null;
 }
@@ -459,6 +564,87 @@ export interface SignTransactionOptions {
    */
   expectedBackend?: "local-vault" | "external-custody";
   expectedBackendIdentityDigest?: string;
+  onSolanaBroadcastPrepared?: (checkpoint: {
+    signature: string;
+    recentBlockhash: string;
+    blockhashKind: "recent" | "durable_nonce" | "unknown";
+    lastValidBlockHeight?: number;
+    durableNonceAccount?: string;
+    durableNonceAuthority?: string;
+  }) => Promise<void>;
+  /**
+   * Ownership token for a gateway-staged Solana recovery anchor. When set,
+   * the post-broadcast write is an exact outcome_unknown+signature+token CAS
+   * instead of an upsert, so a stale signer cannot overwrite reconciliation.
+   */
+  solanaRecoveryExecutionToken?: string;
+}
+
+export class SolanaRecoveryOwnershipLostError extends Error {
+  constructor() {
+    super("Solana recovery execution ownership changed");
+    this.name = "SolanaRecoveryOwnershipLostError";
+  }
+}
+
+function signedArtifactEvidenceDigest(evidence: SignedArtifactEvidence): string {
+  return createHash("sha256").update(canonicalJsonStringify(evidence)).digest("hex");
+}
+
+async function deriveEvmSignedArtifactEvidence(
+  serialized: string,
+  request: SignRequest,
+  chainId: number,
+  expectedSigner?: string,
+): Promise<Extract<SignedArtifactEvidence, { chainFamily: "evm" }>> {
+  if (!/^0x[0-9a-fA-F]+$/.test(serialized)) {
+    throw new Error("Offline EVM signer did not return a serialized transaction");
+  }
+  const parsed = parseTransaction(serialized as Hex);
+  if (parsed.nonce === undefined) throw new Error("Signed EVM artifact is missing its nonce");
+  const normalizedData = parsed.data ?? "0x";
+  if (
+    parsed.chainId !== chainId ||
+    parsed.to?.toLowerCase() !== request.to.toLowerCase() ||
+    (parsed.value ?? 0n) !== BigInt(request.value) ||
+    normalizedData.toLowerCase() !== (request.data ?? "0x").toLowerCase() ||
+    (request.nonce !== undefined && parsed.nonce !== request.nonce) ||
+    (request.gasLimit !== undefined && parsed.gas !== BigInt(request.gasLimit))
+  ) {
+    throw new Error("Signed EVM artifact does not match the authorized request");
+  }
+  const signer = await recoverTransactionAddress({
+    serializedTransaction: serialized as Parameters<
+      typeof recoverTransactionAddress
+    >[0]["serializedTransaction"],
+  });
+  if (expectedSigner && signer.toLowerCase() !== expectedSigner.toLowerCase()) {
+    throw new Error("Signed EVM artifact signer does not match the authorized wallet");
+  }
+  return {
+    version: 1,
+    chainFamily: "evm",
+    artifactHash: keccak256(serialized as Hex),
+    signer,
+    nonce: parsed.nonce.toString(),
+    rawIntentDigest: createHash("sha256")
+      .update(
+        canonicalJsonStringify({
+          type: parsed.type,
+          chainId: parsed.chainId,
+          to: parsed.to?.toLowerCase() ?? null,
+          value: (parsed.value ?? 0n).toString(),
+          data: normalizedData.toLowerCase(),
+          nonce: parsed.nonce.toString(),
+          gas: parsed.gas?.toString() ?? null,
+          gasPrice: parsed.gasPrice?.toString() ?? null,
+          maxFeePerGas: parsed.maxFeePerGas?.toString() ?? null,
+          maxPriorityFeePerGas: parsed.maxPriorityFeePerGas?.toString() ?? null,
+          accessList: parsed.accessList ?? null,
+        }),
+      )
+      .digest("hex"),
+  };
 }
 
 export interface ResolvedExecutionTarget {
@@ -518,16 +704,15 @@ export class BackendBindingMismatchError extends Error {
  * one (agent, chain family, venue) tuple. importKey always operates on the
  * venue-less scope, matching the legacy/unscoped key rows it writes.
  */
-function custodyTransitionLockKey(
+export function custodyTransitionLockKey(
   tenantId: string,
   agentId: string,
   chainFamily: string,
   venue: string | null,
 ): string {
   // JSON array encoding preserves tuple boundaries even when operator-defined
-  // ids/venues contain colons. Include tenant identity explicitly rather than
-  // relying on the current globally-unique agent-id schema forever.
-  return JSON.stringify(["vault-custody-v1", tenantId, agentId, chainFamily, venue]);
+  // ids/venues contain colons. The shared lock-order module owns the encoding.
+  return custodyLockKey(tenantId, agentId, chainFamily, venue);
 }
 
 /**
@@ -537,7 +722,293 @@ function custodyTransitionLockKey(
  * transitions across replicas/connections cannot interleave check-then-act.
  */
 function usesCustodyAdvisoryLock(): boolean {
-  return process.env.STEWARD_DB_MODE !== "pglite" && process.env.STEWARD_PGLITE_MEMORY !== "true";
+  return (
+    !hasPGLiteOverride() &&
+    process.env.STEWARD_DB_MODE !== "pglite" &&
+    process.env.STEWARD_PGLITE_MEMORY !== "true"
+  );
+}
+
+const MAX_CUSTODY_SIGNING_CONNECTIONS = 4;
+let availableCustodySigningConnections = MAX_CUSTODY_SIGNING_CONNECTIONS;
+const custodySigningConnectionWaiters: Array<() => void> = [];
+
+async function acquireCustodySigningConnectionSlot(failFast = false): Promise<() => void> {
+  if (availableCustodySigningConnections > 0) {
+    availableCustodySigningConnections -= 1;
+  } else {
+    if (failFast) throw new ProtectedPreDispatchRefusal();
+    await new Promise<void>((resolve) => custodySigningConnectionWaiters.push(resolve));
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = custodySigningConnectionWaiters.shift();
+    if (next) next();
+    else availableCustodySigningConnections += 1;
+  };
+}
+
+/**
+ * Hold a session advisory lock on a bounded, single-connection client and bind
+ * every nested vault DB operation to that same client. Unlike an outer SQL
+ * transaction, autocommit checkpoints remain durable before broadcast; unlike
+ * borrowing a connection from the shared pool, queued custody rotations cannot
+ * exhaust the connections the signer needs to finish and release its lock.
+ */
+function assertNotProtectedAgent(
+  agentRow: { isProtected?: boolean | null } | undefined,
+  operation: string,
+): void {
+  if (agentRow?.isProtected) {
+    throw new Error(
+      `${operation} is forbidden for protected signer agents (PROTECTED_AGENT_IMMUTABLE)`,
+    );
+  }
+}
+
+type VaultDb = ReturnType<typeof getDb>;
+
+/** The current agent row, read FOR UPDATE inside the custody unit. */
+export type LockedCustodyAgent = typeof agents.$inferSelect;
+
+/**
+ * Agent generation (migration 0131): assigned by the database from one
+ * sequence on every INSERT and every UPDATE of an agent row, so it is unique
+ * per row version and never reused. A row deleted and recreated under the
+ * same id, or modified in any way, shows a different value. Callers read it
+ * and compare it; they cannot set it.
+ */
+export type AgentGeneration = number;
+
+/** Thrown when an existing-only write finds its target missing or, for a
+ * generation-bound caller, not the generation it recorded; and when an
+ * expected-absent write finds a row. Routes map it to 409 or 404. */
+export class AgentChangedError extends Error {
+  constructor(message = "Agent changed concurrently; retry the operation") {
+    super(message);
+    this.name = "AgentChangedError";
+  }
+}
+
+/** Thrown when the row locked by a custody unit is a protected agent. No key
+ * material is written. Routes map it to their protected-agent 403. */
+export class ProtectedAgentCustodyError extends Error {
+  constructor() {
+    super("Protected agent custody cannot be changed");
+    this.name = "ProtectedAgentCustodyError";
+  }
+}
+
+/**
+ * What the caller authorized. The decision is made on the CURRENT row, read
+ * under the row lock that is then retained without interruption until the
+ * unit commits (locked-first):
+ *  - `existing`: the row must exist now and must not be protected, and the
+ *    MANDATORY `authorize` runs against that locked row before any write and
+ *    throws to refuse. Everything the caller needs to be true of the agent it
+ *    writes to is checked there. A missing row is a conflict, never a create.
+ *  - `absent`: the caller authorized a creation; if a row exists now the
+ *    write is refused instead of overwriting it.
+ * Omitting the expectation is the unrestricted upsert of internal callers.
+ */
+export type ExpectedAgentGeneration =
+  | {
+      kind: "existing";
+      authorize: (current: LockedCustodyAgent) => void | Promise<void>;
+      /** Two-request encrypted import: the generation the init request
+       * recorded in its session (null when the session carries none). When
+       * this property is present the locked row must show exactly that
+       * generation; otherwise the write is refused with AgentChangedError.
+       * A session without a generation is always refused. */
+      sessionGeneration?: AgentGeneration | null;
+    }
+  | { kind: "absent" };
+
+/**
+ * Authorization for a single-request existing-only write whose target is
+ * named by the caller's own authority (the route's tenant and agent id) and
+ * has no earlier incarnation to preserve: the locked row is the authority.
+ * Existence and the protected refusal are enforced by the unit on that row;
+ * nothing read before the lock is compared.
+ */
+export function lockedRowIsAuthoritative(): (current: LockedCustodyAgent) => void {
+  return () => {};
+}
+
+/** Transaction handle of a vault custody unit (a drizzle transaction). */
+export type CustodyUnitTx = Parameters<Parameters<VaultDb["transaction"]>[0]>[0];
+
+/** What the unit's key mutation did, handed to `withinUnit` so completion
+ * evidence records the result, not the request. */
+export interface CustodyUnitOutcome {
+  walletAddress: string;
+  /** True when the unit inserted the agent row. */
+  created: boolean;
+  /** Mnemonic restore only: an existing wallet was restored in place. */
+  restoredExisting?: boolean;
+}
+
+/** Hooks a caller runs inside the vault's ordered custody unit. */
+export interface CustodyUnitOptions {
+  /** See `ExpectedAgentGeneration`. */
+  expectedGeneration?: ExpectedAgentGeneration;
+  /** Further venue-less families this caller will write later in the same
+   * outer transaction; their custody tuples are locked now, in sorted order. */
+  alsoLockFamilies?: Array<"evm" | "solana">;
+  /** Other agent rows this outer transaction will change later; locked FOR
+   * UPDATE together with the target row, the complete set in ascending id
+   * order (class 7), before any child row. */
+  alsoLockAgents?: Array<{ tenantId: string; agentId: string }>;
+  /** Runs after the key mutation on the same transaction, before commit, so
+   * defaults and completion evidence share one rollback boundary. */
+  withinUnit?: (tx: CustodyUnitTx, outcome: CustodyUnitOutcome) => Promise<void>;
+}
+
+/**
+ * Canonical custody order (#966): tenant parent (key share, before any FK
+ * insert), agent authority, sorted custody tuples, then the agent rows FOR
+ * UPDATE in ascending id order, the target carrying the immutable protected
+ * posture. Returns the locked target row or undefined when absent. Protected
+ * rows and expectation mismatches throw.
+ */
+async function lockTenantAgentForCustody(
+  tx: CustodyUnitTx,
+  tenantId: string,
+  agentId: string,
+  tuples: Array<{ chainFamily: string; venue: string | null }>,
+  expectedGeneration?: ExpectedAgentGeneration,
+  alsoLockAgents: Array<{ tenantId: string; agentId: string }> = [],
+) {
+  noteRowLock(tx, LockClass.tenantParent, rowLockKey.tenantParent(tenantId), tenantId);
+  const [parent] = await tx
+    .select({ id: tenants.id })
+    .from(tenants)
+    .where(eq(tenants.id, tenantId))
+    .for("key share");
+  if (!parent) throw new Error("Tenant not found");
+  await lockAgentAuthorities(tx, tenantId, [agentId]);
+  await lockCustodyTuples(tx, tenantId, agentId, tuples);
+  // The complete agent set, target included, in ascending primary-key order.
+  const rowSet = [
+    { tenantId, agentId, target: true },
+    ...alsoLockAgents
+      .filter((other) => !(other.tenantId === tenantId && other.agentId === agentId))
+      .map((other) => ({ ...other, target: false })),
+  ].sort((left, right) =>
+    left.agentId < right.agentId ? -1 : left.agentId > right.agentId ? 1 : 0,
+  );
+  let locked: typeof agents.$inferSelect | undefined;
+  for (const row of rowSet) {
+    noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(row.tenantId, row.agentId), row.agentId);
+    const [current] = await tx
+      .select()
+      .from(agents)
+      .where(and(eq(agents.id, row.agentId), eq(agents.tenantId, row.tenantId)))
+      .for("update");
+    if (row.target) locked = current;
+  }
+  // The additional agents are rows this outer transaction will retire; their
+  // deletion cascades to their linked transactions (class 8), so those are
+  // locked here, in id order, before any child row of this unit.
+  for (const row of rowSet) {
+    if (row.target) continue;
+    noteRowLock(tx, LockClass.linkedTransaction, linkedTransactionsLockKey(row.agentId));
+    await tx
+      .select({ id: transactions.id })
+      .from(transactions)
+      .where(eq(transactions.agentId, row.agentId))
+      .orderBy(transactions.id)
+      .for("update");
+  }
+  // Two-request import: a valid session's generation is compared FIRST, on
+  // the row locked FOR UPDATE (no writer can change it until this unit
+  // commits, and the lock itself does not advance it). An agent that was
+  // modified or replaced after the session was issued is a generation
+  // conflict whatever it has become, including protected: protecting an
+  // agent is itself a write that advances the generation.
+  if (
+    expectedGeneration?.kind === "existing" &&
+    expectedGeneration.sessionGeneration !== undefined
+  ) {
+    const recorded = expectedGeneration.sessionGeneration;
+    if (!locked || recorded === null || locked.generation !== recorded) {
+      throw new AgentChangedError();
+    }
+  }
+  // Single-request callers supply no generation: posture decides.
+  if (locked?.isProtected) {
+    throw new ProtectedAgentCustodyError();
+  }
+  if (expectedGeneration?.kind === "absent" && locked) {
+    throw new AgentChangedError();
+  }
+  if (expectedGeneration?.kind === "existing") {
+    if (!locked) throw new AgentChangedError();
+    // Authorization against the current row, under the row lock this
+    // transaction keeps until it commits.
+    await expectedGeneration.authorize(locked);
+  }
+  return locked;
+}
+
+/** Checker key for "the linked transactions of this agent are locked". */
+export function linkedTransactionsLockKey(agentId: string): string {
+  return `linked-transactions:${agentId}`;
+}
+
+/** One vault custody unit. When it is a savepoint of a request transaction
+ * and rolls back, PostgreSQL releases the locks it took, so the lock-order
+ * observations are unwound with it. */
+async function custodyTransaction<T>(
+  db: VaultDb,
+  unit: (tx: CustodyUnitTx) => Promise<T>,
+): Promise<T> {
+  const unwind = markLockOrderSavepoint(db);
+  try {
+    return await db.transaction(unit);
+  } catch (error) {
+    unwind();
+    throw error;
+  }
+}
+
+async function withCustodySigningLock<T>(
+  lockKey: string,
+  use: (db: VaultDb) => Promise<T>,
+  protectedAttempt = false,
+): Promise<T> {
+  if (getDatabaseDriver() !== "postgres-js") {
+    throw new Error("Custody-fenced transaction signing requires a PostgreSQL session transport");
+  }
+
+  const releaseSlot = await acquireCustodySigningConnectionSlot(protectedAttempt);
+  let connection: ReturnType<typeof createDb> | undefined;
+  let locked = false;
+  try {
+    connection = createDb(undefined, {
+      max: 1,
+      connectTimeoutSeconds: 10,
+      ...(protectedAttempt ? { lockTimeoutMs: 5000 } : {}),
+    });
+    const { client, db } = connection;
+    await client`select pg_advisory_lock(hashtextextended(${lockKey}, 0))`;
+    locked = true;
+    return await use(db);
+  } catch (error) {
+    if (protectedAttempt && !locked) throw new ProtectedPreDispatchRefusal();
+    throw error;
+  } finally {
+    if (locked && connection) {
+      await connection.client`
+        select pg_advisory_unlock(hashtextextended(${lockKey}, 0))
+      `.catch(() => {});
+    }
+    await connection?.client.end({ timeout: 0 }).catch(() => {});
+    releaseSlot();
+  }
 }
 
 interface MnemonicWalletMaterial {
@@ -637,7 +1108,7 @@ export class Vault {
 
   constructor(config: VaultConfig) {
     if (config.externalKeyCustodyProvider) {
-      assertExternalKeyCustodyProviderV1(config.externalKeyCustodyProvider);
+      assertExternalKeyCustodyProvider(config.externalKeyCustodyProvider);
     }
     this.config = config;
     this.externalKeyCustodyProvider = config.externalKeyCustodyProvider;
@@ -646,7 +1117,38 @@ export class Vault {
     // stays decryptable; the SecretVault uses a distinct domain-separated root, so
     // the two roots are cryptographically independent despite sharing masterPassword.
     this.keyStore =
-      config.keystoreBackend ?? backendFromKeyStore(new KeyStore(config.masterPassword));
+      config.keystoreBackend ??
+      backendFromKeyStore(
+        new KeyStore(config.masterPassword, config.masterSalt, undefined, {
+          nodeEnvironment: config.nodeEnvironment,
+          allowLegacyDecryptFallback: config.allowLegacyKeystoreDecryptFallback,
+        }),
+      );
+  }
+
+  /**
+   * Resolve the EVM endpoint for `chainId`: explicit per-chain config first,
+   * then (only for chains not required to be explicit) the built-in public
+   * default and the tenant-wide `rpcUrl`.
+   */
+  private resolveEvmRpc(chainId: number): string | undefined {
+    return resolveEvmRpcUrl(chainId, this.config, CHAIN_RPCS);
+  }
+
+  /** Every endpoint this vault may hand to a transport (for redaction only). */
+  configuredRpcUrls(): string[] {
+    const urls: string[] = [];
+    if (this.config.rpcUrl) urls.push(this.config.rpcUrl);
+    for (const value of Object.values(this.config.chainRpcUrls ?? {})) {
+      if (typeof value === "string" && value.trim().length > 0) urls.push(value);
+    }
+    for (const value of Object.values(CHAIN_RPCS)) urls.push(value);
+    return urls;
+  }
+
+  /** RPC readiness preflight; see `assertChainRpcReady` in chain-rpc.ts. */
+  assertChainRpcReady(chainId: number): void {
+    assertChainRpcReady(chainId, this.config);
   }
 
   /** Resolve the Monero backend, or fail closed when Monero is unconfigured. */
@@ -676,46 +1178,62 @@ export class Vault {
     tenantId: string;
     agentId: string;
     walletScope: string;
+    /**
+     * Set ONLY by the non-moving entry points (balance read, discarding a
+     * denied prepared transfer). Every other caller fails closed for protected
+     * signer agents.
+     */
+    allowProtectedNonSigning?: boolean;
   }): Promise<{ payload: MoneroKeyPayloadV1; walletAddress: string }> {
     const { tenantId, agentId, walletScope } = args;
     parseMoneroWalletScope(walletScope);
-    const db = getDb();
-
-    const [agentRow] = await db
-      .select({ id: agents.id })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-    if (!agentRow) {
-      throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    }
-
-    const [wallet] = await db
-      .select({ address: agentWallets.address })
-      .from(agentWallets)
-      .where(
-        and(
-          eq(agentWallets.agentId, agentId),
-          eq(agentWallets.chainFamily, "monero"),
-          eq(agentWallets.venue, walletScope),
-        ),
-      );
-    if (!wallet) {
-      throw missingSigningKeyError(agentId, "monero", walletScope);
-    }
-
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, "monero"),
-          eq(encryptedChainKeys.venue, walletScope),
-        ),
-      );
-    if (!chainKey) {
-      throw missingSigningKeyError(agentId, "monero", walletScope);
-    }
+    // Posture, the scoped wallet, and its encrypted key are read from ONE
+    // FOR SHARE locked agent generation.
+    const { wallet, chainKey } = await getDb().transaction(async (rawTx) => {
+      const tx = rawTx as unknown as VaultDb;
+      const [agentRow] = await tx
+        .select({ id: agents.id, isProtected: agents.isProtected })
+        .from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+        .for("share");
+      if (!agentRow) {
+        throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
+      }
+      // Common resolver for every Monero custody entry point. Fail-closed by
+      // default: the spend key payload is never decrypted for a protected
+      // signer agent, so a transfer can be neither prepared (signed) nor
+      // relayed. Only the balance read and denied-transfer discard opt out.
+      if (args.allowProtectedNonSigning !== true) {
+        assertNotProtectedAgent(agentRow, "Monero transfer");
+      }
+      const [walletRow] = await tx
+        .select({ address: agentWallets.address })
+        .from(agentWallets)
+        .where(
+          and(
+            eq(agentWallets.agentId, agentId),
+            eq(agentWallets.chainFamily, "monero"),
+            eq(agentWallets.venue, walletScope),
+          ),
+        );
+      if (!walletRow) {
+        throw missingSigningKeyError(agentId, "monero", walletScope);
+      }
+      const [keyRow] = await tx
+        .select()
+        .from(encryptedChainKeys)
+        .where(
+          and(
+            eq(encryptedChainKeys.agentId, agentId),
+            eq(encryptedChainKeys.chainFamily, "monero"),
+            eq(encryptedChainKeys.venue, walletScope),
+          ),
+        );
+      if (!keyRow) {
+        throw missingSigningKeyError(agentId, "monero", walletScope);
+      }
+      return { wallet: walletRow, chainKey: keyRow };
+    });
 
     const serialized = await this.keyStore.decrypt(
       {
@@ -735,19 +1253,21 @@ export class Vault {
     return { payload, walletAddress: wallet.address };
   }
 
-  private async getExternalKeyWallet(args: {
-    agentId: string;
-    chainFamily: WalletChainFamily;
-    venue?: string | null;
-  }): Promise<
+  private async getExternalKeyWallet(
+    args: {
+      agentId: string;
+      chainFamily: WalletChainFamily;
+      venue?: string | null;
+    },
+    queryDb: Pick<VaultDb, "select"> = getDb(),
+  ): Promise<
     | {
         address: string;
         metadata: ExternalKeyWalletMetadata;
       }
     | undefined
   > {
-    const db = getDb();
-    const [wallet] = await db
+    const [wallet] = await queryDb
       .select({ address: agentWallets.address, metadata: agentWallets.metadata })
       .from(agentWallets)
       .where(
@@ -774,14 +1294,16 @@ export class Vault {
    * bound to "local-vault" must never authorize third-party custody, so callers
    * resolve this target before minting or consuming authorization.
    */
-  async resolveExecutionTarget(request: {
-    tenantId: string;
-    agentId: string;
-    chainId?: number;
-    venue?: string | null;
-    walletAddress?: string;
-  }): Promise<ResolvedExecutionTarget> {
-    const db = getDb();
+  async resolveExecutionTarget(
+    request: {
+      tenantId: string;
+      agentId: string;
+      chainId?: number;
+      venue?: string | null;
+      walletAddress?: string;
+    },
+    db: Pick<VaultDb, "select"> = getDb(),
+  ): Promise<ResolvedExecutionTarget> {
     const chainId = request.chainId || this.config.chainId || 8453;
     const isSolana = chainId === 101 || chainId === 102;
     const chainFamilyToUse: WalletChainFamily = isSolana ? "solana" : "evm";
@@ -803,11 +1325,14 @@ export class Vault {
     // 2. No local chain key: an third-party-custody wallet takes precedence in
     //    signTransaction's resolution, so the request would route to the
     //    third-party provider.
-    const resolvedWallet = await this.getExternalKeyWallet({
-      agentId: request.agentId,
-      chainFamily: chainFamilyToUse,
-      venue,
-    });
+    const resolvedWallet = await this.getExternalKeyWallet(
+      {
+        agentId: request.agentId,
+        chainFamily: chainFamilyToUse,
+        venue,
+      },
+      db,
+    );
     if (resolvedWallet) {
       return {
         backend: "external-custody",
@@ -827,14 +1352,80 @@ export class Vault {
     return { backend: "local-vault" };
   }
 
+  /** Called by the voting unit while it already holds the tenant agent FOR
+   * SHARE. Fingerprint sealed material, never decrypt to authorize a vote. */
+  async resolveProtectedExecutionTarget(
+    request: SignRequest,
+    tx: Pick<VaultDb, "select" | "transaction">,
+  ) {
+    const venue = resolveSignVenueSelector(request);
+    const snapshot = await this.readAgentSigningSnapshot(tx as VaultDb, {
+      tenantId: request.tenantId,
+      agentId: request.agentId,
+      chainFamily: () => "evm",
+      venue,
+      evmIdentity: true,
+      onAgent: async (row) => {
+        if (!row.isProtected) throw new ProtectedPreDispatchRefusal();
+      },
+    });
+    return this.protectedSnapshotIdentity(snapshot, request.walletAddress);
+  }
+  private protectedSnapshotIdentity(
+    snapshot: Awaited<ReturnType<Vault["readAgentSigningSnapshot"]>>,
+    assertion?: string,
+  ) {
+    const address = snapshot.expectedAddress?.toLowerCase();
+    if (
+      !address ||
+      !/^0x[0-9a-f]{40}$/.test(address) ||
+      (assertion && assertion.toLowerCase() !== address)
+    )
+      throw new ProtectedPreDispatchRefusal();
+    const wallet = snapshot.externalWallet;
+    if (wallet) {
+      if (
+        wallet.address.toLowerCase() !== address ||
+        wallet.metadata.externalKey.signingAvailability !== "provider-signing" ||
+        !this.externalKeyCustodyProvider?.signTransaction
+      )
+        throw new ProtectedPreDispatchRefusal();
+      const digest = externalCustodyIdentityDigest({ ...wallet.metadata.externalKey, address });
+      return {
+        backend: "external-custody" as const,
+        backendIdentityDigest: digest,
+        custodyFingerprint: digest,
+      };
+    }
+    const sealed = snapshot.chainKey ?? snapshot.legacyKey;
+    if (!sealed) throw new ProtectedPreDispatchRefusal();
+    const { ciphertext, iv, tag, salt } = sealed;
+    return {
+      backend: "local-vault" as const,
+      custodyFingerprint: createHash("sha256")
+        .update(
+          canonicalJsonStringify({
+            address,
+            keyRow: snapshot.chainKey?.id ?? "legacy",
+            ciphertext,
+            iv,
+            tag,
+            salt,
+          }),
+        )
+        .digest("hex"),
+    };
+  }
   async resolveExecutionBackend(
     request: Parameters<Vault["resolveExecutionTarget"]>[0],
   ): Promise<"local-vault" | "external-custody"> {
     return (await this.resolveExecutionTarget(request)).backend;
   }
 
-  private async assertNoExternalKeyWalletsForExport(agentId: string): Promise<void> {
-    const db = getDb();
+  private async assertNoExternalKeyWalletsForExport(
+    agentId: string,
+    db: Pick<VaultDb, "select"> = getDb(),
+  ): Promise<void> {
     const wallets = await db
       .select({ metadata: agentWallets.metadata })
       .from(agentWallets)
@@ -857,20 +1448,149 @@ export class Vault {
     }
   }
 
+  /** Authorize posture and copy the material under the same tenant agent row lock. */
+  private async readAgentSigningSnapshot(
+    db: VaultDb,
+    args: {
+      tenantId: string;
+      agentId: string;
+      chainFamily: (agentRow: { walletAddress: string }) => WalletChainFamily;
+      venue: string | null;
+      custodyFamily?: WalletChainFamily;
+      evmIdentity?: boolean;
+      onAgent: (
+        agentRow: { id: string; walletAddress: string; isProtected: boolean; generation: number },
+        tx: VaultDb,
+      ) => Promise<void>;
+    },
+  ): Promise<{
+    agentRow: { id: string; walletAddress: string; isProtected: boolean; generation: number };
+    chainFamily: WalletChainFamily;
+    expectedAddress?: string;
+    chainKey: typeof encryptedChainKeys.$inferSelect | undefined;
+    externalWallet: { address: string; metadata: ExternalKeyWalletMetadata } | undefined;
+    legacyKey: typeof encryptedKeys.$inferSelect | undefined;
+  }> {
+    return db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as VaultDb;
+      if (args.custodyFamily) {
+        await lockCustodyTuples(tx, args.tenantId, args.agentId, [
+          { chainFamily: args.custodyFamily, venue: args.venue },
+        ]);
+        noteRowLock(
+          tx,
+          LockClass.agentRow,
+          rowLockKey.agent(args.tenantId, args.agentId),
+          args.agentId,
+        );
+      }
+      const [agentRow] = await tx
+        .select({
+          id: agents.id,
+          walletAddress: agents.walletAddress,
+          isProtected: agents.isProtected,
+          generation: agents.generation,
+        })
+        .from(agents)
+        .where(and(eq(agents.id, args.agentId), eq(agents.tenantId, args.tenantId)))
+        // Legacy direct callers can arrive after a request-owned audit. Do
+        // not wait behind a writer that needs that same chain to finish.
+        .for("share", highestHeldLockClass(tx) > LockClass.agentRow ? { noWait: true } : undefined);
+      if (!agentRow) {
+        throw new Error(`Agent ${args.agentId} not found for tenant ${args.tenantId}`);
+      }
+      await args.onAgent(agentRow, tx);
+      const chainFamily = args.chainFamily(agentRow);
+      const [chainKey] = await tx
+        .select()
+        .from(encryptedChainKeys)
+        .where(
+          and(
+            eq(encryptedChainKeys.agentId, args.agentId),
+            eq(encryptedChainKeys.chainFamily, chainFamily),
+            args.venue
+              ? eq(encryptedChainKeys.venue, args.venue)
+              : isNull(encryptedChainKeys.venue),
+          ),
+        );
+      const externalWallet = chainKey
+        ? undefined
+        : await this.getExternalKeyWallet(
+            { agentId: args.agentId, chainFamily, venue: args.venue },
+            tx,
+          );
+      let legacyKey: typeof encryptedKeys.$inferSelect | undefined;
+      if (!chainKey && !externalWallet && !args.venue) {
+        [legacyKey] = await tx
+          .select()
+          .from(encryptedKeys)
+          .where(eq(encryptedKeys.agentId, args.agentId));
+      }
+      let expectedAddress: string | undefined;
+      if (args.evmIdentity) {
+        const [wallet] = await tx
+          .select({ address: agentWallets.address, metadata: agentWallets.metadata })
+          .from(agentWallets)
+          .where(
+            and(
+              eq(agentWallets.agentId, args.agentId),
+              eq(agentWallets.chainFamily, chainFamily),
+              args.venue ? eq(agentWallets.venue, args.venue) : isNull(agentWallets.venue),
+            ),
+          );
+        if (chainKey && isExternalKeyWalletMetadata(wallet?.metadata))
+          throw new ProtectedPreDispatchRefusal();
+        expectedAddress = wallet?.address ?? (args.venue ? undefined : agentRow.walletAddress);
+      }
+      return { agentRow, chainFamily, chainKey, externalWallet, legacyKey, expectedAddress };
+    });
+  }
+
   private async recordSignedTransaction(
     request: SignRequest,
     chainId: number,
     shouldBroadcast: boolean,
     hash: string,
     options: SignTransactionOptions,
+    signedArtifactEvidence?: SignedArtifactEvidence,
+    queryDb: VaultDb = getDb(),
   ): Promise<void> {
-    const db = getDb();
+    const db = queryDb;
     const txId = options.txId ?? crypto.randomUUID();
     const signedAt = new Date();
+    if (shouldBroadcast && options.solanaRecoveryExecutionToken) {
+      const recordedTransactions = await db
+        .update(transactions)
+        .set({
+          status: options.status ?? "broadcast",
+          toAddress: request.to,
+          value: request.value,
+          data: request.data,
+          chainId,
+          txHash: hash,
+          executionBackend: options.expectedBackend,
+          executionBackendIdentityDigest: options.expectedBackendIdentityDigest,
+          policyResults: options.policyResults ?? [],
+          signedAt,
+        })
+        .where(
+          and(
+            eq(transactions.id, txId),
+            eq(transactions.agentId, request.agentId),
+            eq(transactions.status, "outcome_unknown"),
+            eq(transactions.txHash, hash),
+            sql`${transactions.actionPayload}->>'executionToken' = ${options.solanaRecoveryExecutionToken}`,
+          ),
+        )
+        .returning({ id: transactions.id });
+      if (recordedTransactions.length !== 1) throw new SolanaRecoveryOwnershipLostError();
+      return;
+    }
     const recordedTransactions = await db
       .insert(transactions)
       .values({
         id: txId,
+        executionRef: request.executionRef,
         agentId: request.agentId,
         status: shouldBroadcast ? (options.status ?? "signed") : "signed",
         toAddress: request.to,
@@ -882,6 +1602,10 @@ export class Vault {
         executionBackendIdentityDigest: options.expectedBackendIdentityDigest,
         policyResults: options.policyResults ?? [],
         signedAt,
+        signedArtifactEvidence,
+        signedArtifactEvidenceDigest: signedArtifactEvidence
+          ? signedArtifactEvidenceDigest(signedArtifactEvidence)
+          : undefined,
         createdAt: signedAt,
       })
       .onConflictDoUpdate({
@@ -897,6 +1621,10 @@ export class Vault {
           executionBackendIdentityDigest: options.expectedBackendIdentityDigest,
           policyResults: options.policyResults ?? [],
           signedAt,
+          signedArtifactEvidence,
+          signedArtifactEvidenceDigest: signedArtifactEvidence
+            ? signedArtifactEvidenceDigest(signedArtifactEvidence)
+            : undefined,
         },
         setWhere: eq(transactions.agentId, request.agentId),
       })
@@ -921,6 +1649,7 @@ export class Vault {
     name: string,
     platformId?: string,
     _chainType?: "evm" | "solana",
+    unit: Pick<CustodyUnitOptions, "withinUnit"> = {},
   ): Promise<AgentIdentity> {
     const db = getDb();
     const [existingAgent] = await db
@@ -958,7 +1687,15 @@ export class Vault {
     const createdAt = new Date();
 
     // ── Persist all rows atomically - roll back everything on any failure ─
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
+      // Absent agent (#966): take the tenant parent key share the insert's
+      // FK needs, then the shared authority key, before creating the row, so
+      // creation serializes with import, restore and deletion of this id.
+      const existing = await lockTenantAgentForCustody(tx, tenantId, agentId, [
+        { chainFamily: "evm", venue: null },
+        { chainFamily: "solana", venue: null },
+      ]);
+      if (existing) throw new Error(`Agent ${agentId} already exists for tenant ${tenantId}`);
       // ── Persist agent row (walletAddress = EVM for backward compat) ────
       await tx.insert(agents).values({
         id: agentId,
@@ -1020,6 +1757,7 @@ export class Vault {
           createdAt,
         },
       ]);
+      await unit.withinUnit?.(tx, { walletAddress: evmAddress, created: true });
     });
 
     return {
@@ -1052,6 +1790,7 @@ export class Vault {
       evmIndex?: number;
       solanaAccount?: number;
     } = {},
+    unit: Pick<CustodyUnitOptions, "withinUnit"> = {},
   ): Promise<AgentIdentity> {
     const db = getDb();
     const [existingAgent] = await db
@@ -1083,7 +1822,15 @@ export class Vault {
     });
     const createdAt = new Date();
 
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
+      // Absent agent (#966): take the tenant parent key share the insert's
+      // FK needs, then the shared authority key, before creating the row, so
+      // creation serializes with import, restore and deletion of this id.
+      const existing = await lockTenantAgentForCustody(tx, tenantId, agentId, [
+        { chainFamily: "evm", venue: null },
+        { chainFamily: "solana", venue: null },
+      ]);
+      if (existing) throw new Error(`Agent ${agentId} already exists for tenant ${tenantId}`);
       await tx.insert(agents).values({
         id: agentId,
         tenantId,
@@ -1142,6 +1889,11 @@ export class Vault {
           createdAt,
         },
       ]);
+      await unit.withinUnit?.(tx, {
+        walletAddress: material.evmAddress,
+        created: true,
+        restoredExisting: false,
+      });
     });
 
     return {
@@ -1201,6 +1953,7 @@ export class Vault {
       evmIndex?: number;
       solanaAccount?: number;
     } = {},
+    unit: Pick<CustodyUnitOptions, "withinUnit"> = {},
   ): Promise<RestoreAgentFromMnemonicResult> {
     const db = getDb();
     const [existingAgent] = await db
@@ -1208,6 +1961,9 @@ export class Vault {
       .from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
 
+    // This single read only selects the create or restore branch. Nothing it
+    // returned is trusted for the write: the restore branch authorizes the
+    // row it locks, and the create branch refuses if a row has appeared.
     if (!existingAgent) {
       const created = await this.createAgentFromMnemonic(
         tenantId,
@@ -1215,6 +1971,7 @@ export class Vault {
         name,
         mnemonic,
         options,
+        unit,
       );
       return { ...created, restoredExisting: false };
     }
@@ -1272,20 +2029,52 @@ export class Vault {
     });
     const now = new Date();
 
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
       // Restore writes both venue-less key families. Join the same
       // custody-transition fence as importKey/importExternalKeyHandle in a
       // deterministic order, then repeat the guard under the locks so a
       // concurrent handle import cannot commit between the check and writes.
-      if (usesCustodyAdvisoryLock()) {
-        for (const family of ["evm", "solana"] as const) {
-          await tx.execute(
-            sql`select pg_advisory_xact_lock(hashtextextended(${custodyTransitionLockKey(tenantId, agentId, family, null)}, 0))`,
-          );
-        }
-      }
+      // Canonical order (#966): agent authority, sorted custody tuples, then
+      // the tenant agent row. Revalidate the preflight identity under the row
+      // lock; a replaced, protected or retyped generation is refused.
+      const lockedAgent = await lockTenantAgentForCustody(
+        tx,
+        tenantId,
+        agentId,
+        [
+          { chainFamily: "evm", venue: null },
+          { chainFamily: "solana", venue: null },
+        ],
+        {
+          kind: "existing",
+          // The locked read is authoritative: recoverable type, the EVM
+          // identity this mnemonic derives, and the platform binding the
+          // caller asserted are all checked on the row locked here. Nothing
+          // is compared with, or bound to, the read before the lock.
+          authorize: (current) => {
+            if ((current.walletType ?? "agent") !== expectedType) {
+              throw new Error(
+                "Existing wallet is not mnemonic-recoverable; refusing unsafe restore",
+              );
+            }
+            // EVM addresses are case-insensitive hex; this is the EVM identity.
+            if (current.walletAddress.toLowerCase() !== material.evmAddress.toLowerCase()) {
+              throw new Error("Mnemonic does not match the existing wallet identity");
+            }
+            if (options.platformId !== undefined && current.platformId !== options.platformId) {
+              throw new Error("Agent changed concurrently; retry the restore");
+            }
+          },
+        },
+      );
+      if (!lockedAgent) throw new Error("Agent changed concurrently; retry the restore");
+      noteRowLock(tx, LockClass.childRows);
       const lockedWallets = await tx
-        .select({ metadata: agentWallets.metadata })
+        .select({
+          chainFamily: agentWallets.chainFamily,
+          address: agentWallets.address,
+          metadata: agentWallets.metadata,
+        })
         .from(agentWallets)
         .where(
           and(
@@ -1297,12 +2086,25 @@ export class Vault {
       if (lockedWallets.some((wallet) => isExternalKeyWalletMetadata(wallet.metadata))) {
         throw new Error("Cannot restore local mnemonic keys over an external-custody wallet");
       }
+      for (const wallet of lockedWallets) {
+        const expected =
+          wallet.chainFamily === "evm" ? material.evmAddress : material.solanaAddress;
+        const matches =
+          wallet.chainFamily === "evm"
+            ? wallet.address.toLowerCase() === expected.toLowerCase()
+            : wallet.address === expected;
+        if (!matches) throw new Error("Mnemonic does not match the existing wallet identity");
+      }
 
       await tx
         .update(agents)
+        // Every written value comes from the request (the mnemonic-derived
+        // address, the caller's platform binding) and was authorized against
+        // the locked row above. Nothing is copied from the pre-lock read: an
+        // omitted platformId leaves the row's current binding untouched.
         .set({
           walletAddress: material.evmAddress,
-          platformId: options.platformId ?? existingAgent.platformId,
+          ...(options.platformId !== undefined ? { platformId: options.platformId } : {}),
           updatedAt: now,
         })
         .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
@@ -1379,6 +2181,11 @@ export class Vault {
           },
         ])
         .onConflictDoNothing();
+      await unit.withinUnit?.(tx, {
+        walletAddress: material.evmAddress,
+        created: false,
+        restoredExisting: true,
+      });
     });
 
     const restored = await this.getAgent(tenantId, agentId);
@@ -1392,6 +2199,18 @@ export class Vault {
    * Get an agent's public identity, including `walletAddresses` for agents
    * created with multi-wallet support.
    */
+  /**
+   * Current generation of a tenant agent, or null when absent. The encrypted
+   * import records it at init and binds the submit to it.
+   */
+  async getAgentGeneration(tenantId: string, agentId: string): Promise<AgentGeneration | null> {
+    const [row] = await getDb()
+      .select({ generation: agents.generation })
+      .from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
+    return row?.generation ?? null;
+  }
+
   async getAgent(tenantId: string, agentId: string): Promise<AgentIdentity | undefined> {
     const db = getDb();
     const [agent] = await db
@@ -1433,6 +2252,7 @@ export class Vault {
       .select()
       .from(agents)
       .where(eq(agents.tenantId, tenantId))
+      .orderBy(asc(agents.id))
       .limit(limit)
       .offset(offset);
     if (rows.length === 0) return [];
@@ -1525,47 +2345,209 @@ export class Vault {
     request: SignRequest,
     options: SignTransactionOptions = {},
   ): Promise<string> {
-    const db = getDb();
-
-    // Verify agent exists for this tenant
-    const [agentRow] = await db
-      .select({ id: agents.id, walletAddress: agents.walletAddress })
-      .from(agents)
-      .where(and(eq(agents.id, request.agentId), eq(agents.tenantId, request.tenantId)));
-
-    if (!agentRow) {
-      throw new Error(`Agent ${request.agentId} not found for tenant ${request.tenantId}`);
+    const claim = takeRawHandoff(options);
+    request = Object.freeze({ ...request });
+    options = Object.freeze({ ...options });
+    const chainId = request.chainId || this.config.chainId || 8453;
+    // RPC readiness preflight BEFORE any key lookup or decrypt. A chain that
+    // requires an explicit endpoint and has none throws here, deterministically,
+    // with no network call, no decrypt and no row write.
+    this.assertChainRpcReady(chainId);
+    const venue = resolveSignVenueSelector(request);
+    if (venue === "hyperliquid" && !request.walletAddress) {
+      throw new Error("Hyperliquid transaction signing requires an authorized wallet assertion");
     }
 
+    const isSolana = chainId === 101 || chainId === 102;
+    const family = isSolana ? "solana" : "evm";
+    const snapshot = (db: VaultDb) =>
+      this.readAgentSigningSnapshot(db, {
+        tenantId: request.tenantId,
+        agentId: request.agentId,
+        chainFamily: () => family,
+        custodyFamily: claim ? family : undefined,
+        evmIdentity: Boolean(claim),
+        venue,
+        onAgent: async (row, tx) => {
+          if (!custodySnapshotAuthorized(row.isProtected, row.generation, claim?.generation)) {
+            if (claim) throw new ProtectedPreDispatchRefusal();
+            assertNotProtectedAgent(row, "Transaction signing");
+          }
+          if (claim) {
+            if (
+              isSolana ||
+              claim.reviewDigest !==
+                computeProtectedReviewDigest({ ...request, data: request.data ?? "0x" }) ||
+              !(await liveClaimForSnapshot(tx, claim))
+            )
+              throw new ProtectedPreDispatchRefusal();
+            const [pending] = await tx
+              .select()
+              .from(transactions)
+              .where(
+                and(
+                  eq(transactions.id, claim.txId),
+                  eq(transactions.agentId, claim.agentId),
+                  eq(transactions.status, "pending"),
+                  eq(transactions.executionPayloadDigest, claim.payloadDigest),
+                ),
+              );
+            const payload = pending?.actionPayload;
+            if (
+              !pending ||
+              !payload ||
+              payload.type !== "transaction" ||
+              (pending.actionType !== null && pending.actionType !== "transaction") ||
+              pending.executionPolicyRevisionHash !== claim.policyRevisionHash ||
+              pending.executionBackend !== claim.backend ||
+              pending.executionBackendIdentityDigest !== (claim.backendIdentityDigest ?? null) ||
+              pending.toAddress !== request.to ||
+              pending.value !== request.value ||
+              (pending.data ?? "0x") !== (request.data ?? "0x") ||
+              pending.chainId !== request.chainId ||
+              payload.broadcast !== request.broadcast ||
+              payload.nonce !== request.nonce ||
+              payload.gasLimit !== request.gasLimit ||
+              payload.venue !== request.venue ||
+              payload.walletAddress !== request.walletAddress
+            )
+              throw new ProtectedPreDispatchRefusal();
+          }
+          await assertVaultSigningActive({ ...request, chainFamily: family, venue, db: tx });
+          if (!isSolana && venue && request.walletAddress) {
+            const [wallet] = await tx
+              .select({ address: agentWallets.address })
+              .from(agentWallets)
+              .where(
+                and(
+                  eq(agentWallets.agentId, request.agentId),
+                  eq(agentWallets.chainFamily, family),
+                  eq(agentWallets.venue, venue),
+                ),
+              );
+            if (!wallet || wallet.address.toLowerCase() !== request.walletAddress.toLowerCase())
+              throw new Error("Transaction signer no longer matches the authorized wallet");
+          }
+        },
+      });
+    const resolveAndSign = async (db: VaultDb, session: boolean) => {
+      let captured: Awaited<ReturnType<typeof snapshot>>;
+      try {
+        // S owns a separate socket. Prove the authenticated request agrees
+        // with the selector before leaving R's ambient capability; then bind
+        // the transaction on S, not another checkout from R's pool.
+        // Called only for its throw-on-mismatch check; the boolean is unused.
+        if (session)
+          void hasTenantTransactionDatabase({ tenantId: request.tenantId, userId: claim?.userId });
+        captured = session
+          ? await withIndependentDatabase(() =>
+              withTenantRlsTransaction(
+                db as never,
+                "postgres-js",
+                claim
+                  ? tenantContextFromAuthenticatedPrincipal({
+                      tenantId: claim.tenantId,
+                      userId: claim.userId,
+                      subject: claim.userId,
+                      method: "session-jwt",
+                    })
+                  : tenantContextForInternalJob({
+                      tenantId: request.tenantId,
+                      job: "venue-signing-snapshot",
+                    }),
+                async (tx) =>
+                  withTenantTransactionDatabase(
+                    tx as never,
+                    { tenantId: request.tenantId, userId: claim?.userId },
+                    () => snapshot(tx as unknown as VaultDb),
+                  ),
+              ),
+            )
+          : claim
+            ? await withClaimSnapshot(claim, (tx) => snapshot(tx as unknown as VaultDb))
+            : await snapshot(db);
+        if (claim) {
+          const identity = this.protectedSnapshotIdentity(captured, request.walletAddress);
+          if (
+            identity.backend !== claim.backend ||
+            identity.backendIdentityDigest !== claim.backendIdentityDigest ||
+            identity.custodyFingerprint !== claim.custodyFingerprint
+          )
+            throw new ProtectedPreDispatchRefusal();
+        }
+      } catch (error) {
+        if (claim) throw new ProtectedPreDispatchRefusal();
+        throw error;
+      }
+      let dispatchStarted = false;
+      try {
+        return await this.signTransactionWithResolvedCustody(
+          request,
+          options,
+          claim ? getDb() : db,
+          captured,
+          claim,
+          () => {
+            if (claim) beginProtectedDispatch(claim);
+            dispatchStarted = true;
+          },
+        );
+      } catch (error) {
+        if (claim) {
+          if (!dispatchStarted) throw new ProtectedPreDispatchRefusal();
+          // Never trust a provider's exception class as evidence it did not sign.
+          if (error instanceof ProtectedPreDispatchRefusal)
+            throw new Error("Protected signer outcome unconfirmed");
+        }
+        throw error;
+      }
+    };
+    if (!isSolana && venue && request.walletAddress && usesCustodyAdvisoryLock())
+      return withCustodySigningLock(
+        custodyTransitionLockKey(request.tenantId, request.agentId, "evm", venue),
+        (db) => resolveAndSign(db, true),
+        Boolean(claim),
+      );
+    return resolveAndSign(getDb(), false);
+  }
+
+  private async signTransactionWithResolvedCustody(
+    request: SignRequest,
+    options: SignTransactionOptions,
+    db: VaultDb,
+    snapshot: Awaited<ReturnType<Vault["readAgentSigningSnapshot"]>>,
+    claim: Readonly<ClaimBinding> | undefined,
+    startDispatch: () => void,
+  ): Promise<string> {
     const chainId = request.chainId || this.config.chainId || 8453;
-    // Determine chain family from chainId (101/102 = Solana)
     const isSolana = chainId === 101 || chainId === 102;
     const chainFamilyToUse = isSolana ? "solana" : "evm";
     const shouldBroadcast = request.broadcast !== false;
     const venue = resolveSignVenueSelector(request);
-    await assertVaultSigningActive({
-      tenantId: request.tenantId,
-      agentId: request.agentId,
-      chainFamily: chainFamilyToUse,
-      venue,
-      walletAddress: request.walletAddress,
-    });
-
-    // ── Resolve the correct signing key ─────────────────────────────────
-    // 1. Try the multi-chain key table (new agents)
-    // 2. Fall back to legacy single-key table (old EVM-only agents)
-    let secretKey: string;
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, request.agentId),
-          eq(encryptedChainKeys.chainFamily, chainFamilyToUse),
-          venue ? eq(encryptedChainKeys.venue, venue) : isNull(encryptedChainKeys.venue),
-        ),
+    const { agentRow, chainKey } = snapshot;
+    const record = async (...args: Parameters<Vault["recordSignedTransaction"]>) => {
+      if (!claim) return this.recordSignedTransaction(...args);
+      const [, , broadcast, hash, opts, evidence] = args;
+      const next =
+        opts.status === "outcome_unknown" ? "prepared" : broadcast ? "broadcast" : "signed";
+      const status = await recordProtectedOutcome(claim, next, {
+        hash: broadcast ? hash : undefined,
+        evidence,
+        policyResults: opts.policyResults,
+      });
+      if (status !== (next === "prepared" ? "pending" : next))
+        throw new Error("Protected result no longer pending");
+    };
+    const dbUnit = <T>(op: (unitDb: VaultDb) => Promise<T>) =>
+      claim ? withClaimSnapshot(claim, (tx) => op(tx as unknown as VaultDb)) : op(db);
+    const allocate = async (args: Parameters<typeof allocateEvmNonce>[0]) => {
+      if (!claim) return allocateEvmNonce(args);
+      const pending = await args.getPendingNonce(args.walletAddress);
+      return dbUnit((unitDb) =>
+        allocateEvmNonce({ ...args, db: unitDb, getPendingNonce: async () => pending }),
       );
-
+    };
+    let secretKey: string;
     if (chainKey) {
       if (options.expectedBackend === "external-custody") {
         throw new BackendBindingMismatchError("external-custody", "local-vault");
@@ -1588,11 +2570,7 @@ export class Vault {
         },
       );
     } else {
-      const externalWallet = await this.getExternalKeyWallet({
-        agentId: request.agentId,
-        chainFamily: chainFamilyToUse,
-        venue,
-      });
+      const externalWallet = snapshot.externalWallet;
       if (externalWallet) {
         if (options.expectedBackend !== "external-custody") {
           throw new BackendBindingMismatchError(
@@ -1631,12 +2609,25 @@ export class Vault {
         ) {
           throw externalKeySigningUnavailableError();
         }
+        if (isSolana && !shouldBroadcast) {
+          // The current external-custody contract returns only the provider's
+          // opaque result. It does not return the exact signed message,
+          // last-valid block height, or durable-nonce account/authority needed
+          // to prove that an offline Solana artifact can no longer land. Never
+          // hand client-held signed bytes back without durable retirement
+          // evidence; providers must use the dedicated serialized-Solana path
+          // once that evidence is part of the custody contract.
+          throw new Error(
+            "External custody Solana offline signing requires durable artifact evidence support",
+          );
+        }
         const rpcUrl = isSolana
           ? (this.config.rpcUrl ?? resolveSolanaRpc(chainId))
-          : (CHAIN_RPCS[chainId] ?? this.config.rpcUrl);
+          : this.resolveEvmRpc(chainId);
         let signed;
         let preparedBroadcastHash: string | undefined;
         try {
+          startDispatch();
           signed = await this.externalKeyCustodyProvider.signTransaction({
             tenantId: request.tenantId,
             agentId: request.agentId,
@@ -1668,10 +2659,18 @@ export class Vault {
                         "External custody signer changed the prepared transaction hash",
                       );
                     }
-                    await this.recordSignedTransaction(request, chainId, true, transactionHash, {
-                      ...options,
-                      status: "outcome_unknown",
-                    });
+                    await record(
+                      request,
+                      chainId,
+                      true,
+                      transactionHash,
+                      {
+                        ...options,
+                        status: "outcome_unknown",
+                      },
+                      undefined,
+                      db,
+                    );
                     preparedBroadcastHash = transactionHash;
                   },
                 }
@@ -1697,7 +2696,7 @@ export class Vault {
             // have a transaction row), so it can durably recover the exact
             // hash even when this first write fails.
             try {
-              await this.recordSignedTransaction(
+              await record(
                 request,
                 chainId,
                 true,
@@ -1706,6 +2705,8 @@ export class Vault {
                   ...options,
                   status: "outcome_unknown",
                 },
+                undefined,
+                db,
               );
             } catch {
               // Deliberately preserve the typed error and its hash. Do not log
@@ -1731,12 +2732,23 @@ export class Vault {
               cause: new Error("External custody signer returned a mismatched transaction hash"),
             });
           }
-          await this.recordSignedTransaction(
+          const offlineEvidence =
+            !shouldBroadcast && !isSolana
+              ? await deriveEvmSignedArtifactEvidence(
+                  signed.result,
+                  request,
+                  chainId,
+                  externalWallet.address,
+                )
+              : undefined;
+          await record(
             request,
             chainId,
             shouldBroadcast,
             signed.result,
             options,
+            offlineEvidence,
+            db,
           );
         } catch (error) {
           // Once the durable checkpoint has completed, every later failure is
@@ -1766,10 +2778,7 @@ export class Vault {
       if (options.expectedBackend === "external-custody") {
         throw new BackendBindingMismatchError("external-custody", "local-vault");
       }
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, request.agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) {
         throw missingSigningKeyError(request.agentId, chainFamilyToUse);
       }
@@ -1801,6 +2810,7 @@ export class Vault {
     }
 
     let hash: string;
+    let signedArtifactEvidence: SignedArtifactEvidence | undefined;
 
     if (isSolana) {
       if (request.walletAddress && _walletAddress) {
@@ -1811,16 +2821,35 @@ export class Vault {
         }
       }
       const rpcUrl = this.config.rpcUrl ?? resolveSolanaRpc(chainId);
-      hash = await signSolanaTransaction(secretKey, request.to, BigInt(request.value), rpcUrl, {
-        broadcast: shouldBroadcast,
-        // Attach adaptive priority fees (simulated CU limit + recent-fee-derived
-        // price, bounded by COMPUTE_BUDGET_BOUNDS). Estimation never throws and
-        // falls back to safe defaults on RPC error. Set STEWARD_SOLANA_PRIORITY_FEES=0
-        // to revert to the legacy no-compute-budget transfer.
-        computeBudget: process.env.STEWARD_SOLANA_PRIORITY_FEES === "0" ? false : {},
-      });
+      const signed = await signSolanaTransaction(
+        secretKey,
+        request.to,
+        BigInt(request.value),
+        rpcUrl,
+        {
+          broadcast: shouldBroadcast,
+          onBroadcastPrepared: options.onSolanaBroadcastPrepared,
+          // Attach adaptive priority fees (simulated CU limit + recent-fee-derived
+          // price, bounded by COMPUTE_BUDGET_BOUNDS). Estimation never throws and
+          // falls back to safe defaults on RPC error. Set STEWARD_SOLANA_PRIORITY_FEES=0
+          // to revert to the legacy no-compute-budget transfer.
+          computeBudget:
+            (this.config.solanaPriorityFees ?? process.env.STEWARD_SOLANA_PRIORITY_FEES !== "0")
+              ? {}
+              : false,
+        },
+      );
+      hash = signed.result;
+      signedArtifactEvidence = {
+        version: 1,
+        chainFamily: "solana",
+        ...signed.evidence,
+      };
     } else {
-      assertEvmWalletAddressMatches(secretKey, request.walletAddress);
+      assertEvmWalletAddressMatches(
+        secretKey,
+        claim ? snapshot.expectedAddress : request.walletAddress,
+      );
       const account = privateKeyToAccount(secretKey as `0x${string}`);
       const chain = CHAINS[chainId];
       if (!chain) {
@@ -1833,7 +2862,7 @@ export class Vault {
         // the target chain (e.g. Steward config pointed at Base but
         // the tx is for BSC), causing RPC-side balance checks to fail
         // with 'total cost exceeds balance' (wrong chain's balance).
-        const rpcUrl = CHAIN_RPCS[chainId] ?? this.config.rpcUrl;
+        const rpcUrl = this.resolveEvmRpc(chainId);
         const client = createWalletClient({
           account,
           chain,
@@ -1850,12 +2879,13 @@ export class Vault {
         // caller-supplied `request.nonce` is the caller's responsibility.
         const allocatedNonce =
           request.nonce === undefined
-            ? await allocateEvmNonce({
+            ? await allocate({
                 tenantId: request.tenantId,
                 walletAddress: account.address,
                 chainId,
                 getPendingNonce: (address) =>
                   publicClient.getTransactionCount({ address, blockTag: "pending" }),
+                db,
               })
             : undefined;
         const nonce = request.nonce ?? (allocatedNonce as number);
@@ -1876,13 +2906,22 @@ export class Vault {
               gas: request.gasLimit ? BigInt(request.gasLimit) : undefined,
               nonce,
             });
+            startDispatch();
             return client.signTransaction(prepared);
           },
           checkpoint: (transactionHash) =>
-            this.recordSignedTransaction(request, chainId, true, transactionHash, {
-              ...localRecordOptions,
-              status: "outcome_unknown",
-            }),
+            record(
+              request,
+              chainId,
+              true,
+              transactionHash,
+              {
+                ...localRecordOptions,
+                status: "outcome_unknown",
+              },
+              undefined,
+              db,
+            ),
           broadcast: (serializedTransaction) =>
             publicClient.sendRawTransaction({ serializedTransaction }),
           reconcile: async (transactionHash) => {
@@ -1894,46 +2933,59 @@ export class Vault {
             }
           },
           releaseBeforeBroadcast: async () => {
-            if (allocatedNonce === undefined) return;
+            if (allocatedNonce === undefined || claim) return;
             await markEvmNonceDropped({
               tenantId: request.tenantId,
               walletAddress: account.address,
               chainId,
               nonce: allocatedNonce,
+              db,
             });
           },
           finalizeAccepted: async (transactionHash) => {
             if (allocatedNonce !== undefined) {
               // Best-effort: allocator bookkeeping cannot invalidate an
               // accepted, deterministically identified transaction.
-              await confirmEvmNonce({
-                tenantId: request.tenantId,
-                walletAddress: account.address,
-                chainId,
-                nonce: allocatedNonce,
-              }).catch(() => {});
+              await dbUnit((unitDb) =>
+                confirmEvmNonce({
+                  tenantId: request.tenantId,
+                  walletAddress: account.address,
+                  chainId,
+                  nonce: allocatedNonce,
+                  db: unitDb,
+                }),
+              ).catch(() => {});
             }
-            await this.recordSignedTransaction(request, chainId, true, transactionHash, {
-              ...localRecordOptions,
-              status: localRecordOptions.status ?? "broadcast",
-            });
+            await record(
+              request,
+              chainId,
+              true,
+              transactionHash,
+              {
+                ...localRecordOptions,
+                status: localRecordOptions.status ?? "broadcast",
+              },
+              undefined,
+              db,
+            );
           },
         });
       } else {
         // Sign without broadcasting - return the serialized signed transaction
-        const rpcUrl = CHAIN_RPCS[chainId] ?? this.config.rpcUrl;
+        const rpcUrl = this.resolveEvmRpc(chainId);
         const publicClient = createPublicClient({
           chain,
           transport: http(rpcUrl),
         });
         const nonce =
           request.nonce ??
-          (await allocateEvmNonce({
+          (await allocate({
             tenantId: request.tenantId,
             walletAddress: account.address,
             chainId,
             getPendingNonce: (address) =>
               publicClient.getTransactionCount({ address, blockTag: "pending" }),
+            db,
           }));
         const gasPrice = await publicClient.getGasPrice();
 
@@ -1947,11 +2999,30 @@ export class Vault {
           chainId,
         };
 
+        startDispatch();
         hash = await account.signTransaction(txRequest);
       }
     }
 
-    await this.recordSignedTransaction(request, chainId, shouldBroadcast, hash, options);
+    if (!shouldBroadcast && !isSolana) {
+      const serialized = hash as Hex;
+      signedArtifactEvidence = await deriveEvmSignedArtifactEvidence(
+        serialized,
+        request,
+        chainId,
+        privateKeyToAccount(secretKey as `0x${string}`).address,
+      );
+    }
+
+    await record(
+      request,
+      chainId,
+      shouldBroadcast,
+      hash,
+      options,
+      shouldBroadcast ? undefined : signedArtifactEvidence,
+      db,
+    );
 
     return hash;
   }
@@ -2007,11 +3078,16 @@ export class Vault {
     }
 
     const evmAddress = agent.walletAddresses?.evm ?? agent.walletAddress;
-    const rpcUrl = CHAIN_RPCS[resolvedChainId] ?? this.config.rpcUrl;
+    const rpcUrl = this.resolveEvmRpc(resolvedChainId);
     const publicClient = createPublicClient({ chain, transport: http(rpcUrl) });
-    const native = await publicClient.getBalance({
-      address: evmAddress as `0x${string}`,
-    });
+    let native: bigint;
+    try {
+      native = await publicClient.getBalance({
+        address: evmAddress as `0x${string}`,
+      });
+    } catch (error) {
+      throw redactRpcError(error, this.configuredRpcUrls());
+    }
 
     return {
       native,
@@ -2044,9 +3120,13 @@ export class Vault {
 
     const resolvedChainId = chainId ?? this.config.chainId ?? 8453;
     const evmAddress = agent.walletAddresses?.evm ?? agent.walletAddress;
-    const rpcUrl = CHAIN_RPCS[resolvedChainId] ?? this.config.rpcUrl;
+    const rpcUrl = this.resolveEvmRpc(resolvedChainId);
 
-    return fetchTokenBalances(evmAddress, resolvedChainId, tokens, rpcUrl);
+    try {
+      return await fetchTokenBalances(evmAddress, resolvedChainId, tokens, rpcUrl);
+    } catch (error) {
+      throw redactRpcError(error, this.configuredRpcUrls());
+    }
   }
 
   /**
@@ -2132,6 +3212,7 @@ export class Vault {
     agentId: string,
     privateKey: string,
     chainType: "evm" | "solana",
+    unit: CustodyUnitOptions = {},
   ): Promise<{ walletAddress: string }> {
     const db = getDb();
 
@@ -2160,14 +3241,8 @@ export class Vault {
     });
     const now = new Date();
 
-    // Check if agent already exists
-    const [existingAgent] = await db
-      .select()
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-
     // Wrap all writes atomically - roll back on any failure
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
       // The SEC-024 custody guard below runs inside this transaction after the
       // per-scope advisory lock. A concurrent
       // importExternalKeyHandle for the same (agent, chain family) could
@@ -2176,11 +3251,22 @@ export class Vault {
       // custody transitions per scope and run the guard INSIDE the lock so
       // the interleave fails closed. Skipped on single-connection PGlite,
       // where transactions already serialize.
-      if (usesCustodyAdvisoryLock()) {
-        await tx.execute(
-          sql`select pg_advisory_xact_lock(hashtextextended(${custodyTransitionLockKey(tenantId, agentId, chainType, null)}, 0))`,
-        );
-      }
+      // Canonical order (#966): agent authority, custody tuple, then the
+      // tenant agent row. The locked row, not the earlier read, selects the
+      // update or create branch and carries the immutable protected posture.
+      // Existing-only callers pass the generation they authorized; only an
+      // explicit create-if-absent caller may reach the insert branch.
+      const lockedAgent = await lockTenantAgentForCustody(
+        tx,
+        tenantId,
+        agentId,
+        [chainType, ...(unit.alsoLockFamilies ?? [])].map((chainFamily) => ({
+          chainFamily,
+          venue: null,
+        })),
+        unit.expectedGeneration,
+        unit.alsoLockAgents,
+      );
 
       // SEC-024: refuse to silently convert an external-custody wallet back to
       // server custody — the reverse guard of importExternalKeyHandle. A local
@@ -2202,7 +3288,7 @@ export class Vault {
         );
       }
 
-      if (existingAgent) {
+      if (lockedAgent) {
         // Update wallet address and replace encrypted key
         await tx
           .update(agents)
@@ -2287,6 +3373,8 @@ export class Vault {
           targetWhere: sql`${agentWallets.venue} IS NULL`,
           set: { address: walletAddress },
         });
+      noteRowLock(tx, LockClass.childRows);
+      await unit.withinUnit?.(tx, { walletAddress, created: !lockedAgent });
     });
 
     return { walletAddress };
@@ -2385,7 +3473,7 @@ export class Vault {
     const metadata = toExternalKeyWalletMetadata(registration) as Record<string, unknown>;
     const now = new Date();
 
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
       // The custody guards below run under DB serialization — a concurrent
       // importKey (or a second handle import)
       // for the same (agent, chain family, venue) scope could interleave
@@ -2394,11 +3482,12 @@ export class Vault {
       // custody transitions per scope and run every guard INSIDE the lock so
       // the interleave fails closed. Skipped on single-connection PGlite,
       // where transactions already serialize.
-      if (usesCustodyAdvisoryLock()) {
-        await tx.execute(
-          sql`select pg_advisory_xact_lock(hashtextextended(${custodyTransitionLockKey(request.tenantId, request.agentId, request.chainFamily, venue)}, 0))`,
-        );
-      }
+      // Canonical order (#966): revalidate the current tenant agent and its
+      // immutable protected posture under the ordered locks before writing.
+      const custodyAgent = await lockTenantAgentForCustody(tx, request.tenantId, request.agentId, [
+        { chainFamily: request.chainFamily, venue },
+      ]);
+      if (!custodyAgent) throw new Error("Agent not found");
 
       if (!venue && request.chainFamily === "evm") {
         const [legacyKey] = await tx
@@ -2470,41 +3559,96 @@ export class Vault {
   }
 
   /**
-   * Sign an arbitrary message. Routes to Solana Ed25519 or EVM ECDSA
-   * based on the agent's wallet address format.
+   * Sign an arbitrary message. Routes to Solana Ed25519, local EVM ECDSA,
+   * or an authorized external custody provider (v2) based on the wallet's
+   * custody backend.
    */
-  async signMessage(tenantId: string, agentId: string, message: string): Promise<string> {
+  async signMessage(
+    tenantId: string,
+    agentId: string,
+    message: string,
+    options?: {
+      expectedBackend?: "local-vault" | "external-custody";
+      expectedBackendIdentityDigest?: string;
+    },
+  ): Promise<string> {
     const db = getDb();
 
-    // Verify agent exists for this tenant
-    const [agentRow] = await db
-      .select({ walletAddress: agents.walletAddress })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-
-    if (!agentRow) {
-      throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    }
-
-    const isSolana = detectChainType(agentRow.walletAddress) === "solana";
+    // Posture and signing material come from ONE locked agent generation, so
+    // a concurrent re-creation of this id as a protected signer can never have
+    // its key read after this call's unprotected posture check.
+    const snapshot = await this.readAgentSigningSnapshot(db, {
+      tenantId,
+      agentId,
+      chainFamily: (row) => (detectChainType(row.walletAddress) === "solana" ? "solana" : "evm"),
+      // Legacy lookup, NULL-venue only.
+      venue: null,
+      onAgent: async (row) => assertNotProtectedAgent(row, "Message signing"),
+    });
+    const isSolana = snapshot.chainFamily === "solana";
     const chainFamilyToUse = isSolana ? "solana" : "evm";
     await assertVaultSigningActive({ tenantId, agentId, chainFamily: chainFamilyToUse });
-    await this.assertLocalSigningScopeIsNotExternal(agentId, chainFamilyToUse);
 
-    // Resolve signing key: prefer encryptedChainKeys (multi-wallet), fall back to legacy encryptedKeys
+    // Resolve signing key: prefer encryptedChainKeys (multi-wallet), then
+    // authorized external custody (v2), then fall back to legacy encryptedKeys.
+    const chainKey = snapshot.chainKey;
+
+    if (!chainKey) {
+      const externalWallet = snapshot.externalWallet;
+      if (externalWallet) {
+        if (
+          externalWallet.metadata.externalKey.signingAvailability !== "provider-signing" ||
+          !this.externalKeyCustodyProvider?.signMessage
+        ) {
+          throw new Error(
+            "This wallet uses external custody; this signing operation is not supported for external keys",
+          );
+        }
+        if (options?.expectedBackend !== "external-custody") {
+          throw new BackendBindingMismatchError(
+            options?.expectedBackend ?? "local-vault",
+            "external-custody",
+          );
+        }
+        const resolvedIdentityDigest = externalCustodyIdentityDigest({
+          providerId: externalWallet.metadata.externalKey.providerId,
+          keyId: externalWallet.metadata.externalKey.keyId,
+          version: externalWallet.metadata.externalKey.version,
+          region: externalWallet.metadata.externalKey.region,
+          address: externalWallet.address,
+        });
+        if (options.expectedBackendIdentityDigest !== resolvedIdentityDigest) {
+          throw new BackendBindingMismatchError("external-custody", "external-custody", true);
+        }
+        if (
+          externalWallet.metadata.externalKey.signingAvailability !== "provider-signing" ||
+          !this.externalKeyCustodyProvider?.signMessage
+        ) {
+          throw externalKeyMessageSigningUnavailableError();
+        }
+        const signed = await this.externalKeyCustodyProvider.signMessage({
+          tenantId,
+          agentId,
+          chainFamily: chainFamilyToUse,
+          address: externalWallet.address,
+          handle: {
+            providerId: externalWallet.metadata.externalKey.providerId,
+            keyId: externalWallet.metadata.externalKey.keyId,
+            version: externalWallet.metadata.externalKey.version,
+            region: externalWallet.metadata.externalKey.region,
+          },
+          venue: null,
+          message,
+        });
+        return signed.signature;
+      }
+    }
+
+    if (options?.expectedBackend === "external-custody") {
+      throw new BackendBindingMismatchError("external-custody", "local-vault");
+    }
+
     let secretKey: string;
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, chainFamilyToUse),
-          // Legacy lookup, NULL-venue only.
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
-
     if (chainKey) {
       secretKey = await this.keyStore.decrypt(
         {
@@ -2517,10 +3661,7 @@ export class Vault {
       );
     } else {
       // Fallback: legacy encrypted_keys table
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) {
         throw new Error(`No signing key found for agent ${agentId}`);
       }
@@ -2555,32 +3696,23 @@ export class Vault {
       throw new Error("hash must be a 32-byte hex string");
     }
 
-    const db = getDb();
-    const [agentRow] = await db
-      .select({ walletAddress: agents.walletAddress })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-
-    if (!agentRow) {
-      throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    }
-    if (detectChainType(agentRow.walletAddress) !== "evm") {
-      throw new Error("Raw secp256k1 signing requires an EVM agent");
-    }
+    const snapshot = await this.readAgentSigningSnapshot(getDb(), {
+      tenantId,
+      agentId,
+      chainFamily: () => "evm",
+      venue: null,
+      onAgent: async (row) => {
+        assertNotProtectedAgent(row, "Raw hash signing");
+        if (detectChainType(row.walletAddress) !== "evm") {
+          throw new Error("Raw secp256k1 signing requires an EVM agent");
+        }
+      },
+    });
     await assertVaultSigningActive({ tenantId, agentId, chainFamily: "evm" });
     await this.assertLocalSigningScopeIsNotExternal(agentId, "evm");
 
     let secretKey: string;
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, "evm"),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
+    const chainKey = snapshot.chainKey;
 
     if (chainKey) {
       secretKey = await this.keyStore.decrypt(
@@ -2593,10 +3725,7 @@ export class Vault {
         { tenantId, agentId, chainFamily: "evm", venue: null },
       );
     } else {
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) {
         throw new Error(`No EVM signing key for agent ${agentId}`);
       }
@@ -2656,35 +3785,24 @@ export class Vault {
     }
     const payloadHex0x = `0x${normalized.toLowerCase()}` as `0x${string}`;
 
-    const db = getDb();
-    const [agentRow] = await db
-      .select({ id: agents.id })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-    if (!agentRow) {
-      throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    }
-
     // Curve selects which key family signs: secp256k1 → the agent's EVM key,
     // ed25519 → the agent's Solana key. An agent provisioned via createAgent
     // owns both, so we resolve the requested family directly rather than gating
-    // on the agent's "primary" wallet address. The tenant scoping above is the
+    // on the agent's "primary" wallet address. The tenant scoping below is the
     // authorization boundary (the encrypted-key tables are keyed by agentId).
     const chainFamily = curve === "secp256k1" ? "evm" : "solana";
+    const snapshot = await this.readAgentSigningSnapshot(getDb(), {
+      tenantId,
+      agentId,
+      chainFamily: () => chainFamily,
+      venue: null,
+      onAgent: async (row) => assertNotProtectedAgent(row, "Raw digest signing"),
+    });
     await assertVaultSigningActive({ tenantId, agentId, chainFamily });
     await this.assertLocalSigningScopeIsNotExternal(agentId, chainFamily);
 
     let secretKey: string;
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, chainFamily),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
+    const chainKey = snapshot.chainKey;
     if (chainKey) {
       secretKey = await this.keyStore.decrypt(
         {
@@ -2699,10 +3817,7 @@ export class Vault {
       // Legacy encrypted_keys holds the EVM key only — a safe fallback for
       // secp256k1. NEVER fall back here for ed25519: it would decrypt the EVM
       // key under a Solana chainFamily context and produce a bogus signer.
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) {
         throw new Error(`No evm signing key for agent ${agentId}`);
       }
@@ -2768,29 +3883,23 @@ export class Vault {
       throw new Error("nonce must be a non-negative integer");
     }
 
-    const db = getDb();
-    const [agentRow] = await db
-      .select({ walletAddress: agents.walletAddress })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-    if (!agentRow) throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    if (detectChainType(agentRow.walletAddress) !== "evm") {
-      throw new Error("signAuthorization requires an EVM agent");
-    }
+    const snapshot = await this.readAgentSigningSnapshot(getDb(), {
+      tenantId,
+      agentId,
+      chainFamily: () => "evm",
+      venue: null,
+      onAgent: async (row) => {
+        assertNotProtectedAgent(row, "EIP-7702 authorization signing");
+        if (detectChainType(row.walletAddress) !== "evm") {
+          throw new Error("signAuthorization requires an EVM agent");
+        }
+      },
+    });
     await assertVaultSigningActive({ tenantId, agentId, chainFamily: "evm" });
     await this.assertLocalSigningScopeIsNotExternal(agentId, "evm");
 
     let secretKey: string;
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, "evm"),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
+    const chainKey = snapshot.chainKey;
     if (chainKey) {
       secretKey = await this.keyStore.decrypt(
         {
@@ -2802,10 +3911,7 @@ export class Vault {
         { tenantId, agentId, chainFamily: "evm", venue: null },
       );
     } else {
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) throw new Error(`No EVM signing key for agent ${agentId}`);
       secretKey = await this.keyStore.decrypt(legacyKey as EncryptedKey, {
         tenantId,
@@ -2833,102 +3939,223 @@ export class Vault {
 
   /**
    * Sign EIP-712 typed data (`eth_signTypedData_v4`).
-   * Used for DEX approvals, ERC-20 permits, and structured data signatures.
+   * Used for Safe transactions, DEX approvals, ERC-20 permits, and structured
+   * data signatures. Routes external-custody wallets to the configured v2
+   * provider when bound with an exact `expectedBackend` + identity digest.
    */
-  async signTypedData(request: SignTypedDataRequest): Promise<string> {
+  async signTypedData(
+    request: SignTypedDataRequest,
+    options?: {
+      expectedBackend?: "local-vault" | "external-custody";
+      expectedBackendIdentityDigest?: string;
+    },
+  ): Promise<string> {
     const db = getDb();
 
-    // Verify agent exists for this tenant
-    const [agentRow] = await db
-      .select({ walletAddress: agents.walletAddress })
-      .from(agents)
-      .where(and(eq(agents.id, request.agentId), eq(agents.tenantId, request.tenantId)));
-
-    if (!agentRow) {
-      throw new Error(`Agent ${request.agentId} not found for tenant ${request.tenantId}`);
+    // Normalize the authorized-wallet assertion once, before any store access.
+    // A supplied-but-blank assertion is a caller bug that must never degrade
+    // into "no assertion": it fails closed here for every venue, and only the
+    // trimmed address is used by the locked comparisons below.
+    const expectedWalletAddress = normalizeExpectedWalletAddress(request.expectedWalletAddress);
+    const assertionVenueLabel =
+      request.venue && Object.hasOwn(TYPED_DATA_WALLET_ASSERTION_VENUES, request.venue)
+        ? TYPED_DATA_WALLET_ASSERTION_VENUES[request.venue]
+        : undefined;
+    if (assertionVenueLabel && !expectedWalletAddress) {
+      throw new Error(
+        `${assertionVenueLabel} typed-data signing requires an authorized wallet assertion`,
+      );
     }
 
-    if (detectChainType(agentRow.walletAddress) === "solana") {
-      throw new Error("EIP-712 typed data signing is not supported for Solana wallets");
-    }
+    // These guards use their established stores/connections. Run them before
+    // opening the custody-lock transaction so single-connection PGlite cannot
+    // self-deadlock; the locked key/address revalidation below remains the
+    // authoritative protection against a concurrent local wallet rotation.
     await assertVaultSigningActive({
       tenantId: request.tenantId,
       agentId: request.agentId,
       chainFamily: "evm",
       venue: request.venue ?? null,
     });
-    await this.assertLocalSigningScopeIsNotExternal(request.agentId, "evm", request.venue ?? null);
 
-    // Resolve signing key: prefer encryptedChainKeys (multi-wallet), scoped by
-    // venue when requested, then fall back to legacy encryptedKeys only for
-    // legacy NULL-venue requests.
-    let secretKey: string;
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, request.agentId),
-          eq(encryptedChainKeys.chainFamily, "evm"),
-          request.venue
-            ? eq(encryptedChainKeys.venue, request.venue)
-            : isNull(encryptedChainKeys.venue),
-        ),
-      );
+    const signWithCurrentKey = async (queryDb: Pick<typeof db, "select">): Promise<string> => {
+      // Re-check tenant ownership after taking the custody lock. A request that
+      // raced an agent/custody transition must use the post-lock state.
+      // FOR SHARE: the posture check and the key/wallet reads below run in
+      // the custody-lock transaction, so a concurrent re-creation of this id
+      // as a protected signer cannot commit between them.
+      const [agentRow] = await queryDb
+        .select({ walletAddress: agents.walletAddress, isProtected: agents.isProtected })
+        .from(agents)
+        .where(and(eq(agents.id, request.agentId), eq(agents.tenantId, request.tenantId)))
+        .for("share");
 
-    if (chainKey) {
-      secretKey = await this.keyStore.decrypt(
-        {
-          ciphertext: chainKey.ciphertext,
-          iv: chainKey.iv,
-          tag: chainKey.tag,
-          salt: chainKey.salt,
-        },
-        {
+      if (!agentRow) {
+        throw new Error(`Agent ${request.agentId} not found for tenant ${request.tenantId}`);
+      }
+      assertNotProtectedAgent(agentRow, "Typed data signing");
+      if (detectChainType(agentRow.walletAddress) === "solana") {
+        throw new Error("EIP-712 typed data signing is not supported for Solana wallets");
+      }
+      const venue = request.venue ?? null;
+      const [walletRow] = await queryDb
+        .select({ address: agentWallets.address, metadata: agentWallets.metadata })
+        .from(agentWallets)
+        .where(
+          and(
+            eq(agentWallets.agentId, request.agentId),
+            eq(agentWallets.chainFamily, "evm"),
+            venue ? eq(agentWallets.venue, venue) : isNull(agentWallets.venue),
+          ),
+        );
+      // Resolve signing key: prefer encryptedChainKeys (multi-wallet), scoped by
+      // venue when requested, then authorized external custody (v2), then fall
+      // back to legacy encryptedKeys only for legacy NULL-venue requests.
+      const [chainKey] = await queryDb
+        .select()
+        .from(encryptedChainKeys)
+        .where(
+          and(
+            eq(encryptedChainKeys.agentId, request.agentId),
+            eq(encryptedChainKeys.chainFamily, "evm"),
+            request.venue
+              ? eq(encryptedChainKeys.venue, request.venue)
+              : isNull(encryptedChainKeys.venue),
+          ),
+        );
+
+      if (!chainKey && walletRow && isExternalKeyWalletMetadata(walletRow.metadata)) {
+        if (
+          walletRow.metadata.externalKey.signingAvailability !== "provider-signing" ||
+          !this.externalKeyCustodyProvider?.signTypedData
+        ) {
+          throw new Error(
+            "This wallet uses external custody; this signing operation is not supported for external keys",
+          );
+        }
+        if (options?.expectedBackend !== "external-custody") {
+          throw new BackendBindingMismatchError(
+            options?.expectedBackend ?? "local-vault",
+            "external-custody",
+          );
+        }
+        const resolvedIdentityDigest = externalCustodyIdentityDigest({
+          providerId: walletRow.metadata.externalKey.providerId,
+          keyId: walletRow.metadata.externalKey.keyId,
+          version: walletRow.metadata.externalKey.version,
+          region: walletRow.metadata.externalKey.region,
+          address: walletRow.address,
+        });
+        if (options.expectedBackendIdentityDigest !== resolvedIdentityDigest) {
+          throw new BackendBindingMismatchError("external-custody", "external-custody", true);
+        }
+        if (
+          expectedWalletAddress &&
+          walletRow.address.toLowerCase() !== expectedWalletAddress.toLowerCase()
+        ) {
+          throw new Error("Typed-data signer no longer matches the authorized wallet");
+        }
+        if (
+          walletRow.metadata.externalKey.signingAvailability !== "provider-signing" ||
+          !this.externalKeyCustodyProvider?.signTypedData
+        ) {
+          throw externalKeyTypedDataSigningUnavailableError();
+        }
+        const signed = await this.externalKeyCustodyProvider.signTypedData({
           tenantId: request.tenantId,
           agentId: request.agentId,
           chainFamily: "evm",
-          venue: request.venue ?? null,
+          address: walletRow.address,
+          handle: {
+            providerId: walletRow.metadata.externalKey.providerId,
+            keyId: walletRow.metadata.externalKey.keyId,
+            version: walletRow.metadata.externalKey.version,
+            region: walletRow.metadata.externalKey.region,
+          },
+          venue,
+          domain: request.domain,
+          types: request.types,
+          primaryType: request.primaryType,
+          value: request.value,
+        });
+        return signed.signature;
+      }
+
+      if (options?.expectedBackend === "external-custody") {
+        throw new BackendBindingMismatchError("external-custody", "local-vault");
+      }
+
+      let secretKey: string;
+      if (chainKey) {
+        secretKey = await this.keyStore.decrypt(
+          {
+            ciphertext: chainKey.ciphertext,
+            iv: chainKey.iv,
+            tag: chainKey.tag,
+            salt: chainKey.salt,
+          },
+          {
+            tenantId: request.tenantId,
+            agentId: request.agentId,
+            chainFamily: "evm",
+            venue: request.venue ?? null,
+          },
+        );
+      } else {
+        if (request.venue) {
+          throw new Error(
+            `No signing key found for agent ${request.agentId} on venue ${request.venue}`,
+          );
+        }
+        const [legacyKey] = await queryDb
+          .select()
+          .from(encryptedKeys)
+          .where(eq(encryptedKeys.agentId, request.agentId));
+        if (!legacyKey) {
+          throw new Error(`No signing key found for agent ${request.agentId}`);
+        }
+        secretKey = await this.keyStore.decrypt(legacyKey as EncryptedKey, {
+          tenantId: request.tenantId,
+          agentId: request.agentId,
+          chainFamily: "evm",
+          venue: null,
+        });
+      }
+
+      const account = privateKeyToAccount(secretKey as `0x${string}`);
+      if (
+        expectedWalletAddress &&
+        (walletRow?.address.toLowerCase() !== expectedWalletAddress.toLowerCase() ||
+          account.address.toLowerCase() !== expectedWalletAddress.toLowerCase())
+      ) {
+        throw new Error("Typed-data signer no longer matches the authorized wallet");
+      }
+
+      return account.signTypedData({
+        domain: {
+          name: request.domain.name,
+          version: request.domain.version,
+          chainId: request.domain.chainId,
+          verifyingContract: request.domain.verifyingContract as `0x${string}` | undefined,
+          salt: request.domain.salt as `0x${string}` | undefined,
         },
-      );
-    } else {
-      if (request.venue) {
-        throw new Error(
-          `No signing key found for agent ${request.agentId} on venue ${request.venue}`,
+        types: request.types as Record<string, Array<{ name: string; type: string }>>,
+        primaryType: request.primaryType,
+        message: request.value,
+      });
+    };
+
+    // Always one transaction, so the FOR SHARE agent lock spans the posture
+    // check and every key/wallet read on both drivers; only the custody
+    // advisory lock is driver-conditional.
+    return db.transaction(async (tx) => {
+      if (usesCustodyAdvisoryLock()) {
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtextextended(${custodyTransitionLockKey(request.tenantId, request.agentId, "evm", request.venue ?? null)}, 0))`,
         );
       }
-      // Fallback: legacy encrypted_keys table
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, request.agentId));
-      if (!legacyKey) {
-        throw new Error(`No signing key found for agent ${request.agentId}`);
-      }
-      secretKey = await this.keyStore.decrypt(legacyKey as EncryptedKey, {
-        tenantId: request.tenantId,
-        agentId: request.agentId,
-        chainFamily: "evm",
-        venue: null,
-      });
-    }
-
-    const account = privateKeyToAccount(secretKey as `0x${string}`);
-
-    const signature = await account.signTypedData({
-      domain: {
-        name: request.domain.name,
-        version: request.domain.version,
-        chainId: request.domain.chainId,
-        verifyingContract: request.domain.verifyingContract as `0x${string}` | undefined,
-        salt: request.domain.salt as `0x${string}` | undefined,
-      },
-      types: request.types as Record<string, Array<{ name: string; type: string }>>,
-      primaryType: request.primaryType,
-      message: request.value,
+      return signWithCurrentKey(tx);
     });
-
-    return signature;
   }
 
   /**
@@ -2947,20 +4174,18 @@ export class Vault {
     entryPoint: string;
     chainId: number;
   }> {
-    const db = getDb();
-
-    const [agentRow] = await db
-      .select({ walletAddress: agents.walletAddress })
-      .from(agents)
-      .where(and(eq(agents.id, request.agentId), eq(agents.tenantId, request.tenantId)));
-
-    if (!agentRow) {
-      throw new Error(`Agent ${request.agentId} not found for tenant ${request.tenantId}`);
-    }
-
-    if (detectChainType(agentRow.walletAddress) === "solana") {
-      throw new Error("ERC-4337 user operation signing is not supported for Solana wallets");
-    }
+    const snapshot = await this.readAgentSigningSnapshot(getDb(), {
+      tenantId: request.tenantId,
+      agentId: request.agentId,
+      chainFamily: () => "evm",
+      venue: null,
+      onAgent: async (row) => {
+        assertNotProtectedAgent(row, "User operation signing");
+        if (detectChainType(row.walletAddress) === "solana") {
+          throw new Error("ERC-4337 user operation signing is not supported for Solana wallets");
+        }
+      },
+    });
     await this.assertLocalSigningScopeIsNotExternal(request.agentId, "evm");
 
     await assertVaultSigningActive({
@@ -2970,16 +4195,7 @@ export class Vault {
       venue: null,
     });
 
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, request.agentId),
-          eq(encryptedChainKeys.chainFamily, "evm"),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
+    const chainKey = snapshot.chainKey;
 
     let secretKey: string;
     if (chainKey) {
@@ -2993,10 +4209,7 @@ export class Vault {
         { tenantId: request.tenantId, agentId: request.agentId, chainFamily: "evm", venue: null },
       );
     } else {
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, request.agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) {
         throw new Error(`No signing key found for agent ${request.agentId}`);
       }
@@ -3029,23 +4242,38 @@ export class Vault {
    *
    * Works for both multi-wallet agents (new) and legacy Solana-only agents.
    */
-  async signSolanaTransaction(request: SignSolanaTransactionRequest): Promise<{
+  async signSolanaTransaction(
+    request: SignSolanaTransactionRequest & {
+      governedParsedSign?: GovernedParsedSolanaSigningGrant;
+    },
+  ): Promise<{
     signature: string;
     broadcast: boolean;
     chainId: number;
     caip2?: string;
+    /** Public deterministic signature of the exact signed artifact. */
+    artifactSignature?: string;
+    /** Blockhash embedded in the exact signed artifact. */
+    recentBlockhash?: string;
+    /** Byte-derived lifetime contract for the embedded blockhash. */
+    blockhashKind?: "recent" | "durable_nonce" | "unknown";
+    lastValidBlockHeight?: number;
+    durableNonceAccount?: string;
+    durableNonceAuthority?: string;
+    signer?: string;
+    rawIntentDigest?: string;
   }> {
     const db = getDb();
 
-    // Verify agent exists
-    const [agentRow] = await db
-      .select({ walletAddress: agents.walletAddress })
-      .from(agents)
-      .where(and(eq(agents.id, request.agentId), eq(agents.tenantId, request.tenantId)));
-
-    if (!agentRow) {
-      throw new Error(`Agent ${request.agentId} not found for tenant ${request.tenantId}`);
-    }
+    // Verify agent exists; posture and key material share one locked generation.
+    const snapshot = await this.readAgentSigningSnapshot(db, {
+      tenantId: request.tenantId,
+      agentId: request.agentId,
+      chainFamily: () => "solana",
+      venue: null,
+      onAgent: async (row) => assertNotProtectedAgent(row, "Solana direct signing"),
+    });
+    const agentRow = snapshot.agentRow;
     await this.assertLocalSigningScopeIsNotExternal(request.agentId, "solana");
 
     await assertVaultSigningActive({
@@ -3060,31 +4288,24 @@ export class Vault {
     // so the caller must explicitly attest that its own edge policy evaluation
     // approved the transaction. Checked after the signing freeze (a freeze
     // must still report as a freeze) and before any key material is touched.
+    if ((request.expectedTo === undefined) !== (request.expectedValue === undefined)) {
+      throw new Error("Solana transaction policy envelope requires expectedTo and expectedValue");
+    }
     if (request.expectedTo === undefined && request.expectedValue === undefined) {
       if (request.allowBlindSign !== true) {
-        throw new Error(
-          "Solana transaction signing without a policy envelope requires allowBlindSign: true " +
-            "(caller attestation that edge policy approved the transaction)",
+        assertGovernedParsedSolanaSigningGrant(request.governedParsedSign, request);
+      }
+      if (request.allowBlindSign === true) {
+        console.warn(
+          `[Vault] BLIND Solana sign (no policy envelope, caller-attested): tenant=${request.tenantId} agent=${request.agentId} chainId=${request.chainId ?? 101} broadcast=${request.broadcast !== false}`,
         );
       }
-      console.warn(
-        `[Vault] BLIND Solana sign (no policy envelope, caller-attested): tenant=${request.tenantId} agent=${request.agentId} chainId=${request.chainId ?? 101} broadcast=${request.broadcast !== false}`,
-      );
     }
 
     // Resolve Solana key: prefer encryptedChainKeys (multi-wallet), fall back to
     // legacy encryptedKeys when the agent has a Solana walletAddress.
     let secretKey: string;
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, request.agentId),
-          eq(encryptedChainKeys.chainFamily, "solana"),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
+    const chainKey = snapshot.chainKey;
 
     if (chainKey) {
       secretKey = await this.keyStore.decrypt(
@@ -3108,10 +4329,7 @@ export class Vault {
           "Solana transaction signing requires a Solana wallet. This agent only has an EVM wallet.",
         );
       }
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, request.agentId));
+      const legacyKey = snapshot.legacyKey;
       if (!legacyKey) {
         throw new Error(`No Solana signing key found for agent ${request.agentId}`);
       }
@@ -3141,6 +4359,11 @@ export class Vault {
       SendTransactionError,
     } = await import("@solana/web3.js");
     const txBytes = Uint8Array.from(atob(request.transaction), (c) => c.charCodeAt(0));
+    const lifetime = extractSolanaLifetimeEvidence(request.transaction);
+    const blockhashKind = lifetime.blockhashKind;
+    if (blockhashKind === "unknown") {
+      throw new Error("Solana transaction lifetime could not be determined");
+    }
 
     const requireEnvelope = (): { from: string; to: string; lamports: bigint } | null => {
       if (request.expectedTo === undefined && request.expectedValue === undefined) return null;
@@ -3197,10 +4420,48 @@ export class Vault {
       recentBlockhash = tx.recentBlockhash;
     }
 
+    let lastValidBlockHeight: number | undefined;
+    if (blockhashKind === "recent") {
+      if (
+        !Number.isSafeInteger(request.lastValidBlockHeight) ||
+        (request.lastValidBlockHeight ?? -1) < 0
+      ) {
+        throw new Error("Recent-blockhash Solana signing requires lastValidBlockHeight evidence");
+      }
+      lastValidBlockHeight = request.lastValidBlockHeight;
+    } else {
+      const { NonceAccount, PublicKey } = await import("@solana/web3.js");
+      const connection = new Connection(rpcUrl, "confirmed");
+      const nonceInfo = await connection.getAccountInfo(
+        new PublicKey(lifetime.durableNonceAccount),
+        { commitment: "finalized" },
+      );
+      if (!nonceInfo) throw new Error("Durable nonce account is unavailable");
+      const nonceAccount = NonceAccount.fromAccountData(nonceInfo.data);
+      if (
+        nonceAccount.nonce !== recentBlockhash ||
+        nonceAccount.authorizedPubkey.toBase58() !== lifetime.durableNonceAuthority
+      ) {
+        throw new Error("Durable nonce account does not match the signed message lifetime");
+      }
+    }
+    const rawIntentDigest = createHash("sha256").update(request.transaction).digest("hex");
+
     if (shouldBroadcast) {
       // Persist the deterministic signature before the first external write.
       // A checkpoint failure aborts safely before sendRawTransaction.
-      await request.onBroadcastPrepared?.({ signature: preparedSignature, recentBlockhash });
+      await request.onBroadcastPrepared?.({
+        signature: preparedSignature,
+        recentBlockhash,
+        blockhashKind,
+        lastValidBlockHeight,
+        ...(lifetime.blockhashKind === "durable_nonce"
+          ? {
+              durableNonceAccount: lifetime.durableNonceAccount,
+              durableNonceAuthority: lifetime.durableNonceAuthority,
+            }
+          : {}),
+      });
       const connection = new Connection(rpcUrl, "confirmed");
       try {
         const sig = await connection.sendRawTransaction(signedBytes, {
@@ -3231,6 +4492,9 @@ export class Vault {
         broadcast: true,
         chainId,
         caip2: toCaip2(chainId),
+        artifactSignature: preparedSignature,
+        recentBlockhash,
+        blockhashKind,
       };
     }
 
@@ -3241,7 +4505,238 @@ export class Vault {
       broadcast: false,
       chainId,
       caip2: toCaip2(chainId),
+      artifactSignature: preparedSignature,
+      recentBlockhash,
+      blockhashKind,
+      lastValidBlockHeight,
+      ...(lifetime.blockhashKind === "durable_nonce"
+        ? {
+            durableNonceAccount: lifetime.durableNonceAccount,
+            durableNonceAuthority: lifetime.durableNonceAuthority,
+          }
+        : {}),
+      signer: keypair.publicKey.toBase58(),
+      rawIntentDigest,
     };
+  }
+
+  async inspectSolanaSignedArtifact(input: {
+    signature: string;
+    recentBlockhash: string;
+    chainId?: number;
+    blockhashKind?: "recent" | "durable_nonce";
+    lastValidBlockHeight?: number;
+    durableNonceAccount?: string;
+    durableNonceAuthority?: string;
+  }): Promise<
+    | { result: "landed_confirmed" | "landed_broadcast" | "landed_failed" }
+    | { result: "absent_live" | "absent_expired" }
+  > {
+    const { Connection } = await import("@solana/web3.js");
+    const rpcUrl = this.config.rpcUrl ?? resolveSolanaRpc(input.chainId ?? 101);
+    const connection = new Connection(rpcUrl, "confirmed");
+    const call = async (method: string, params: unknown[]): Promise<unknown> => {
+      const response = await fetch(rpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      if (!response.ok) throw new Error("Solana RPC request failed");
+      const json: unknown = await response.json();
+      if (!json || typeof json !== "object" || Array.isArray(json)) {
+        throw new Error("Malformed Solana RPC response");
+      }
+      const record = json as Record<string, unknown>;
+      if (
+        record.jsonrpc !== "2.0" ||
+        record.id !== 1 ||
+        "error" in record ||
+        !("result" in record)
+      ) {
+        throw new Error("Malformed Solana RPC response");
+      }
+      return record.result;
+    };
+    const response = await connection.getSignatureStatuses([input.signature], {
+      searchTransactionHistory: true,
+    });
+    if (
+      !response ||
+      !response.context ||
+      !Number.isSafeInteger(response.context.slot) ||
+      response.context.slot < 0 ||
+      !Array.isArray(response.value) ||
+      response.value.length !== 1
+    ) {
+      throw new Error("Malformed Solana signature-status response");
+    }
+    const status = response.value[0];
+    if (status) {
+      if (
+        typeof status !== "object" ||
+        Array.isArray(status) ||
+        !("err" in status) ||
+        !("confirmationStatus" in status) ||
+        !Number.isSafeInteger(status.slot) ||
+        status.slot < 0 ||
+        (status.confirmations !== null &&
+          (!Number.isSafeInteger(status.confirmations) || status.confirmations < 0)) ||
+        (status.err !== null &&
+          typeof status.err !== "string" &&
+          (typeof status.err !== "object" ||
+            Array.isArray(status.err) ||
+            Object.keys(status.err).length === 0))
+      ) {
+        throw new Error("Malformed Solana signature status");
+      }
+      if (status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized") {
+        return { result: status.err === null ? "landed_confirmed" : "landed_failed" };
+      }
+      if (status.confirmationStatus === "processed" || status.confirmationStatus === null) {
+        return { result: "landed_broadcast" };
+      }
+      throw new Error("Malformed Solana confirmation status");
+    }
+    if (input.blockhashKind === "durable_nonce") {
+      if (!input.durableNonceAccount || !input.durableNonceAuthority) {
+        throw new Error("Durable-nonce evidence is incomplete");
+      }
+      const { NonceAccount, PublicKey } = await import("@solana/web3.js");
+      const account = await connection.getAccountInfo(new PublicKey(input.durableNonceAccount), {
+        commitment: "finalized",
+      });
+      if (!account) throw new Error("Durable nonce account status is unavailable");
+      const nonce = NonceAccount.fromAccountData(account.data);
+      if (nonce.authorizedPubkey.toBase58() !== input.durableNonceAuthority) {
+        throw new Error("Durable nonce authority changed; retirement evidence is ambiguous");
+      }
+      return nonce.nonce === input.recentBlockhash
+        ? { result: "absent_live" }
+        : { result: "absent_expired" };
+    }
+    if (input.lastValidBlockHeight !== undefined) {
+      if (!Number.isSafeInteger(input.lastValidBlockHeight) || input.lastValidBlockHeight < 0) {
+        throw new Error("Malformed Solana last-valid block height");
+      }
+      const height = await call("getBlockHeight", [{ commitment: "finalized" }]);
+      if (typeof height !== "number" || !Number.isSafeInteger(height) || height < 0) {
+        throw new Error("Malformed Solana block-height response");
+      }
+      if (height <= input.lastValidBlockHeight) return { result: "absent_live" };
+      const validity = await call("isBlockhashValid", [
+        input.recentBlockhash,
+        { commitment: "finalized" },
+      ]);
+      if (!validity || typeof validity !== "object" || Array.isArray(validity)) {
+        throw new Error("Malformed Solana blockhash-validity response");
+      }
+      const validityRecord = validity as Record<string, unknown>;
+      if (
+        !validityRecord.context ||
+        typeof validityRecord.context !== "object" ||
+        typeof validityRecord.value !== "boolean"
+      ) {
+        throw new Error("Malformed Solana blockhash-validity response");
+      }
+      return { result: validityRecord.value ? "absent_live" : "absent_expired" };
+    }
+    const validity = await call("isBlockhashValid", [
+      input.recentBlockhash,
+      { commitment: "confirmed" },
+    ]);
+    if (!validity || typeof validity !== "object" || Array.isArray(validity)) {
+      throw new Error("Malformed Solana blockhash-validity response");
+    }
+    const validityRecord = validity as Record<string, unknown>;
+    if (
+      !validityRecord.context ||
+      typeof validityRecord.context !== "object" ||
+      typeof validityRecord.value !== "boolean"
+    ) {
+      throw new Error("Malformed Solana blockhash-validity response");
+    }
+    return { result: validityRecord.value ? "absent_live" : "absent_expired" };
+  }
+
+  async inspectEvmSignedArtifact(input: {
+    artifactHash: string;
+    signer: string;
+    nonce: string;
+    chainId: number;
+  }): Promise<
+    | { result: "landed_confirmed" | "landed_broadcast" | "landed_failed" }
+    | { result: "absent_live" | "absent_nonce_consumed" }
+  > {
+    if (!/^0x[0-9a-fA-F]{64}$/.test(input.artifactHash)) {
+      throw new Error("Malformed EVM artifact hash");
+    }
+    if (!/^0x[0-9a-fA-F]{40}$/.test(input.signer) || !/^\d+$/.test(input.nonce)) {
+      throw new Error("Malformed EVM signed-artifact evidence");
+    }
+    const rpcUrl = this.resolveEvmRpc(input.chainId);
+    if (!rpcUrl) throw new Error("No RPC configured for EVM artifact inspection");
+    const call = async (method: string, params: unknown[]): Promise<unknown> => {
+      const response = await fetch(rpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      if (!response.ok) throw new Error("EVM RPC request failed");
+      const json: unknown = await response.json();
+      if (!json || typeof json !== "object" || Array.isArray(json)) {
+        throw new Error("Malformed EVM RPC response");
+      }
+      const record = json as Record<string, unknown>;
+      if (
+        record.jsonrpc !== "2.0" ||
+        record.id !== 1 ||
+        "error" in record ||
+        !("result" in record)
+      ) {
+        throw new Error("Malformed EVM RPC response");
+      }
+      return record.result;
+    };
+    const receipt = await call("eth_getTransactionReceipt", [input.artifactHash]);
+    if (receipt !== null) {
+      if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
+        throw new Error("Malformed EVM receipt response");
+      }
+      const value = receipt as Record<string, unknown>;
+      if (
+        typeof value.transactionHash !== "string" ||
+        value.transactionHash.toLowerCase() !== input.artifactHash.toLowerCase() ||
+        !/^0x[0-9a-fA-F]+$/.test(String(value.blockNumber)) ||
+        (value.status !== "0x0" && value.status !== "0x1")
+      ) {
+        throw new Error("Malformed EVM receipt response");
+      }
+      const finalizedBlock = await call("eth_getBlockByNumber", ["finalized", false]);
+      if (!finalizedBlock || typeof finalizedBlock !== "object" || Array.isArray(finalizedBlock)) {
+        throw new Error("Malformed finalized EVM block response");
+      }
+      const finalizedNumber = (finalizedBlock as Record<string, unknown>).number;
+      if (
+        typeof finalizedNumber !== "string" ||
+        !/^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)$/.test(finalizedNumber)
+      ) {
+        throw new Error("Malformed finalized EVM block response");
+      }
+      if (BigInt(String(value.blockNumber)) > BigInt(finalizedNumber)) {
+        return { result: "landed_broadcast" };
+      }
+      return { result: value.status === "0x1" ? "landed_confirmed" : "landed_failed" };
+    }
+    const finalizedNonce = await call("eth_getTransactionCount", [input.signer, "finalized"]);
+    if (
+      typeof finalizedNonce !== "string" ||
+      !/^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)$/.test(finalizedNonce)
+    ) {
+      throw new Error("Malformed finalized EVM nonce response");
+    }
+    return BigInt(finalizedNonce) > BigInt(input.nonce)
+      ? { result: "absent_nonce_consumed" }
+      : { result: "absent_live" };
   }
 
   async reconcileSolanaBroadcast(input: {
@@ -3249,24 +4744,18 @@ export class Vault {
     recentBlockhash: string;
     chainId?: number;
   }): Promise<"confirmed" | "broadcast" | "failed" | "outcome_unknown"> {
-    const { Connection } = await import("@solana/web3.js");
-    const rpcUrl = this.config.rpcUrl ?? resolveSolanaRpc(input.chainId ?? 101);
-    const connection = new Connection(rpcUrl, "confirmed");
-    const response = await connection.getSignatureStatuses([input.signature], {
-      searchTransactionHistory: true,
-    });
-    const status = response.value[0];
-    if (status) {
-      if (status.err !== null) return "failed";
-      if (status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized") {
+    const inspection = await this.inspectSolanaSignedArtifact(input);
+    switch (inspection.result) {
+      case "landed_confirmed":
         return "confirmed";
-      }
-      return "broadcast";
+      case "landed_broadcast":
+        return "broadcast";
+      case "landed_failed":
+      case "absent_expired":
+        return "failed";
+      case "absent_live":
+        return "outcome_unknown";
     }
-    const validity = await connection.isBlockhashValid(input.recentBlockhash, {
-      commitment: "confirmed",
-    });
-    return validity.value ? "outcome_unknown" : "failed";
   }
 
   /**
@@ -3291,223 +4780,236 @@ export class Vault {
       `[Vault] BREAK-GLASS private key export: tenant=${tenantId} agent=${agentId} actor=${authorization.actorId} reason=${authorization.reason ?? "unspecified"}`,
     );
 
-    const db = getDb();
+    // The protected-posture check and every encrypted key read share ONE
+    // transaction holding the agent row lock, so the posture that authorized
+    // the export is the posture in force while key material is read.
+    return getDb().transaction(async (tx) => {
+      const db = tx as unknown as VaultDb;
 
-    // Verify agent belongs to this tenant
-    const [agentRow] = await db
-      .select({ id: agents.id, tenantId: agents.tenantId })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
+      // Verify agent belongs to this tenant
+      const [agentRow] = await db
+        .select({ id: agents.id, tenantId: agents.tenantId, isProtected: agents.isProtected })
+        .from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+        .for("update");
 
-    if (!agentRow) {
-      throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    }
-    await this.assertNoExternalKeyWalletsForExport(agentId);
+      if (!agentRow) {
+        throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
+      }
+      assertNotProtectedAgent(agentRow, "Private key export");
+      await this.assertNoExternalKeyWalletsForExport(agentId, db);
 
-    const result: ExportPrivateKeyResult = {};
+      const result: ExportPrivateKeyResult = {};
 
-    // ── Get EVM key (prefer multi-chain table, fall back to legacy) ──────
-    const [evmChainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, "evm"),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
-
-    if (evmChainKey) {
-      const pk = await this.keyStore.decrypt(
-        {
-          ciphertext: evmChainKey.ciphertext,
-          iv: evmChainKey.iv,
-          tag: evmChainKey.tag,
-          salt: evmChainKey.salt,
-        },
-        { tenantId, agentId, chainFamily: "evm", venue: null },
-      );
-      const [evmWallet] = await db
-        .select({ address: agentWallets.address })
-        .from(agentWallets)
+      // ── Get EVM key (prefer multi-chain table, fall back to legacy) ──────
+      const [evmChainKey] = await db
+        .select()
+        .from(encryptedChainKeys)
         .where(
           and(
-            eq(agentWallets.agentId, agentId),
-            eq(agentWallets.chainFamily, "evm"),
-            isNull(agentWallets.venue),
+            eq(encryptedChainKeys.agentId, agentId),
+            eq(encryptedChainKeys.chainFamily, "evm"),
+            isNull(encryptedChainKeys.venue),
           ),
         );
-      result.evm = {
-        privateKey: pk,
-        address: evmWallet?.address ?? privateKeyToAccount(pk as `0x${string}`).address,
-      };
-    } else {
-      // Legacy: encrypted_keys table (EVM only)
-      const [legacyKey] = await db
-        .select()
-        .from(encryptedKeys)
-        .where(eq(encryptedKeys.agentId, agentId));
-      if (legacyKey) {
-        const pk = await this.keyStore.decrypt(legacyKey as EncryptedKey, {
-          tenantId,
-          agentId,
-          chainFamily: "evm",
-          venue: null,
-        });
+
+      if (evmChainKey) {
+        const pk = await this.keyStore.decrypt(
+          {
+            ciphertext: evmChainKey.ciphertext,
+            iv: evmChainKey.iv,
+            tag: evmChainKey.tag,
+            salt: evmChainKey.salt,
+          },
+          { tenantId, agentId, chainFamily: "evm", venue: null },
+        );
+        const [evmWallet] = await db
+          .select({ address: agentWallets.address })
+          .from(agentWallets)
+          .where(
+            and(
+              eq(agentWallets.agentId, agentId),
+              eq(agentWallets.chainFamily, "evm"),
+              isNull(agentWallets.venue),
+            ),
+          );
         result.evm = {
           privateKey: pk,
-          address: privateKeyToAccount(pk as `0x${string}`).address,
+          address: evmWallet?.address ?? privateKeyToAccount(pk as `0x${string}`).address,
         };
+      } else {
+        // Legacy: encrypted_keys table (EVM only)
+        const [legacyKey] = await db
+          .select()
+          .from(encryptedKeys)
+          .where(eq(encryptedKeys.agentId, agentId));
+        if (legacyKey) {
+          const pk = await this.keyStore.decrypt(legacyKey as EncryptedKey, {
+            tenantId,
+            agentId,
+            chainFamily: "evm",
+            venue: null,
+          });
+          result.evm = {
+            privateKey: pk,
+            address: privateKeyToAccount(pk as `0x${string}`).address,
+          };
+        }
       }
-    }
 
-    // ── Get Solana key ───────────────────────────────────────────────────
-    const [solChainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, "solana"),
-          isNull(encryptedChainKeys.venue),
-        ),
-      );
-
-    if (solChainKey) {
-      const pk = await this.keyStore.decrypt(
-        {
-          ciphertext: solChainKey.ciphertext,
-          iv: solChainKey.iv,
-          tag: solChainKey.tag,
-          salt: solChainKey.salt,
-        },
-        { tenantId, agentId, chainFamily: "solana", venue: null },
-      );
-      const [solWallet] = await db
-        .select({ address: agentWallets.address })
-        .from(agentWallets)
+      // ── Get Solana key ───────────────────────────────────────────────────
+      const [solChainKey] = await db
+        .select()
+        .from(encryptedChainKeys)
         .where(
           and(
-            eq(agentWallets.agentId, agentId),
-            eq(agentWallets.chainFamily, "solana"),
-            isNull(agentWallets.venue),
+            eq(encryptedChainKeys.agentId, agentId),
+            eq(encryptedChainKeys.chainFamily, "solana"),
+            isNull(encryptedChainKeys.venue),
           ),
         );
-      result.solana = { privateKey: pk, address: solWallet?.address ?? "" };
-    }
 
-    // ── Get Bitcoin scoped keys ──────────────────────────────────────────
-    // Bitcoin wallets are always stored as scoped rows because their address
-    // metadata includes network/script/path. Return every Bitcoin key under
-    // this agent through the same audited break-glass gate.
-    const bitcoinChainKeys = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(eq(encryptedChainKeys.agentId, agentId), eq(encryptedChainKeys.chainFamily, "bitcoin")),
-      );
-
-    if (bitcoinChainKeys.length > 0) {
-      const bitcoinWalletRows = await db
-        .select({
-          address: agentWallets.address,
-          venue: agentWallets.venue,
-          purpose: agentWallets.purpose,
-          metadata: agentWallets.metadata,
-        })
-        .from(agentWallets)
-        .where(and(eq(agentWallets.agentId, agentId), eq(agentWallets.chainFamily, "bitcoin")));
-      const walletByVenue = new Map(
-        bitcoinWalletRows.map((wallet) => [wallet.venue ?? "", wallet]),
-      );
-
-      result.bitcoin = await Promise.all(
-        bitcoinChainKeys.map(async (chainKey) => {
-          const pk = await this.keyStore.decrypt(
-            {
-              ciphertext: chainKey.ciphertext,
-              iv: chainKey.iv,
-              tag: chainKey.tag,
-              salt: chainKey.salt,
-            },
-            {
-              tenantId,
-              agentId,
-              chainFamily: "bitcoin",
-              venue: chainKey.venue ?? null,
-            },
+      if (solChainKey) {
+        const pk = await this.keyStore.decrypt(
+          {
+            ciphertext: solChainKey.ciphertext,
+            iv: solChainKey.iv,
+            tag: solChainKey.tag,
+            salt: solChainKey.salt,
+          },
+          { tenantId, agentId, chainFamily: "solana", venue: null },
+        );
+        const [solWallet] = await db
+          .select({ address: agentWallets.address })
+          .from(agentWallets)
+          .where(
+            and(
+              eq(agentWallets.agentId, agentId),
+              eq(agentWallets.chainFamily, "solana"),
+              isNull(agentWallets.venue),
+            ),
           );
-          const wallet = walletByVenue.get(chainKey.venue ?? "");
-          return {
-            privateKey: pk,
-            address: wallet?.address ?? "",
-            venue: chainKey.venue ?? null,
-            purpose: chainKey.purpose ?? wallet?.purpose ?? null,
-            metadata: (wallet?.metadata ?? {}) as WalletAddressMetadata,
-          };
-        }),
-      );
-    }
+        result.solana = { privateKey: pk, address: solWallet?.address ?? "" };
+      }
 
-    // ── Get Monero scoped keys ───────────────────────────────────────────
-    // Monero wallets are always scoped rows (venue = monero:<network>:<account>).
-    // The exported spend key alone is sufficient to restore the wallet in any
-    // Monero wallet software ("restore from keys"); the view key and restore
-    // height make the restore instant instead of a full rescan.
-    const moneroChainKeys = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(eq(encryptedChainKeys.agentId, agentId), eq(encryptedChainKeys.chainFamily, "monero")),
-      );
+      // ── Get Bitcoin scoped keys ──────────────────────────────────────────
+      // Bitcoin wallets are always stored as scoped rows because their address
+      // metadata includes network/script/path. Return every Bitcoin key under
+      // this agent through the same audited break-glass gate.
+      const bitcoinChainKeys = await db
+        .select()
+        .from(encryptedChainKeys)
+        .where(
+          and(
+            eq(encryptedChainKeys.agentId, agentId),
+            eq(encryptedChainKeys.chainFamily, "bitcoin"),
+          ),
+        );
 
-    if (moneroChainKeys.length > 0) {
-      const moneroWalletRows = await db
-        .select({
-          address: agentWallets.address,
-          venue: agentWallets.venue,
-          purpose: agentWallets.purpose,
-          metadata: agentWallets.metadata,
-        })
-        .from(agentWallets)
-        .where(and(eq(agentWallets.agentId, agentId), eq(agentWallets.chainFamily, "monero")));
-      const moneroWalletByVenue = new Map(
-        moneroWalletRows.map((wallet) => [wallet.venue ?? "", wallet]),
-      );
+      if (bitcoinChainKeys.length > 0) {
+        const bitcoinWalletRows = await db
+          .select({
+            address: agentWallets.address,
+            venue: agentWallets.venue,
+            purpose: agentWallets.purpose,
+            metadata: agentWallets.metadata,
+          })
+          .from(agentWallets)
+          .where(and(eq(agentWallets.agentId, agentId), eq(agentWallets.chainFamily, "bitcoin")));
+        const walletByVenue = new Map(
+          bitcoinWalletRows.map((wallet) => [wallet.venue ?? "", wallet]),
+        );
 
-      result.monero = await Promise.all(
-        moneroChainKeys.map(async (chainKey) => {
-          const serialized = await this.keyStore.decrypt(
-            {
-              ciphertext: chainKey.ciphertext,
-              iv: chainKey.iv,
-              tag: chainKey.tag,
-              salt: chainKey.salt,
-            },
-            {
-              tenantId,
-              agentId,
-              chainFamily: "monero",
+        result.bitcoin = await Promise.all(
+          bitcoinChainKeys.map(async (chainKey) => {
+            const pk = await this.keyStore.decrypt(
+              {
+                ciphertext: chainKey.ciphertext,
+                iv: chainKey.iv,
+                tag: chainKey.tag,
+                salt: chainKey.salt,
+              },
+              {
+                tenantId,
+                agentId,
+                chainFamily: "bitcoin",
+                venue: chainKey.venue ?? null,
+              },
+            );
+            const wallet = walletByVenue.get(chainKey.venue ?? "");
+            return {
+              privateKey: pk,
+              address: wallet?.address ?? "",
               venue: chainKey.venue ?? null,
-            },
-          );
-          const payload = parseMoneroKeyPayload(serialized);
-          const wallet = moneroWalletByVenue.get(chainKey.venue ?? "");
-          return {
-            spendKey: payload.spendKey,
-            viewKey: payload.viewKey,
-            address: payload.address,
-            restoreHeight: payload.restoreHeight,
-            venue: chainKey.venue ?? null,
-            purpose: chainKey.purpose ?? wallet?.purpose ?? null,
-            metadata: (wallet?.metadata ?? {}) as WalletAddressMetadata,
-          };
-        }),
-      );
-    }
+              purpose: chainKey.purpose ?? wallet?.purpose ?? null,
+              metadata: (wallet?.metadata ?? {}) as WalletAddressMetadata,
+            };
+          }),
+        );
+      }
 
-    return result;
+      // ── Get Monero scoped keys ───────────────────────────────────────────
+      // Monero wallets are always scoped rows (venue = monero:<network>:<account>).
+      // The exported spend key alone is sufficient to restore the wallet in any
+      // Monero wallet software ("restore from keys"); the view key and restore
+      // height make the restore instant instead of a full rescan.
+      const moneroChainKeys = await db
+        .select()
+        .from(encryptedChainKeys)
+        .where(
+          and(
+            eq(encryptedChainKeys.agentId, agentId),
+            eq(encryptedChainKeys.chainFamily, "monero"),
+          ),
+        );
+
+      if (moneroChainKeys.length > 0) {
+        const moneroWalletRows = await db
+          .select({
+            address: agentWallets.address,
+            venue: agentWallets.venue,
+            purpose: agentWallets.purpose,
+            metadata: agentWallets.metadata,
+          })
+          .from(agentWallets)
+          .where(and(eq(agentWallets.agentId, agentId), eq(agentWallets.chainFamily, "monero")));
+        const moneroWalletByVenue = new Map(
+          moneroWalletRows.map((wallet) => [wallet.venue ?? "", wallet]),
+        );
+
+        result.monero = await Promise.all(
+          moneroChainKeys.map(async (chainKey) => {
+            const serialized = await this.keyStore.decrypt(
+              {
+                ciphertext: chainKey.ciphertext,
+                iv: chainKey.iv,
+                tag: chainKey.tag,
+                salt: chainKey.salt,
+              },
+              {
+                tenantId,
+                agentId,
+                chainFamily: "monero",
+                venue: chainKey.venue ?? null,
+              },
+            );
+            const payload = parseMoneroKeyPayload(serialized);
+            const wallet = moneroWalletByVenue.get(chainKey.venue ?? "");
+            return {
+              spendKey: payload.spendKey,
+              viewKey: payload.viewKey,
+              address: payload.address,
+              restoreHeight: payload.restoreHeight,
+              venue: chainKey.venue ?? null,
+              purpose: chainKey.purpose ?? wallet?.purpose ?? null,
+              metadata: (wallet?.metadata ?? {}) as WalletAddressMetadata,
+            };
+          }),
+        );
+      }
+
+      return result;
+    });
   }
 
   async inspectBitcoinPsbt(request: SignBitcoinPsbtRequest): Promise<InspectBitcoinPsbtResult> {
@@ -3581,13 +5083,6 @@ export class Vault {
     }
     const db = getDb();
 
-    const [agentRow] = await db
-      .select({ id: agents.id, tenantId: agents.tenantId })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-    if (!agentRow) {
-      throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
-    }
     await assertVaultSigningActive({
       tenantId,
       agentId,
@@ -3607,37 +5102,51 @@ export class Vault {
       );
     }
 
-    const [wallet] = await db
-      .select({
-        address: agentWallets.address,
-        venue: agentWallets.venue,
-        metadata: agentWallets.metadata,
-      })
-      .from(agentWallets)
-      .where(
-        and(
-          eq(agentWallets.agentId, agentId),
-          eq(agentWallets.chainFamily, "bitcoin"),
-          eq(agentWallets.venue, walletScope),
-        ),
-      );
-    if (!wallet) {
-      throw missingSigningKeyError(agentId, "bitcoin", walletScope);
-    }
-
-    const [chainKey] = await db
-      .select()
-      .from(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, "bitcoin"),
-          eq(encryptedChainKeys.venue, walletScope),
-        ),
-      );
-    if (!chainKey) {
-      throw missingSigningKeyError(agentId, "bitcoin", walletScope);
-    }
+    // Posture, the scoped wallet, and its encrypted key are read from ONE
+    // FOR SHARE locked agent generation.
+    const { wallet, chainKey } = await db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as VaultDb;
+      const [agentRow] = await tx
+        .select({ id: agents.id, tenantId: agents.tenantId, isProtected: agents.isProtected })
+        .from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+        .for("share");
+      if (!agentRow) {
+        throw new Error(`Agent ${agentId} not found for tenant ${tenantId}`);
+      }
+      assertNotProtectedAgent(agentRow, "Bitcoin PSBT signing");
+      const [walletRow] = await tx
+        .select({
+          address: agentWallets.address,
+          venue: agentWallets.venue,
+          metadata: agentWallets.metadata,
+        })
+        .from(agentWallets)
+        .where(
+          and(
+            eq(agentWallets.agentId, agentId),
+            eq(agentWallets.chainFamily, "bitcoin"),
+            eq(agentWallets.venue, walletScope),
+          ),
+        );
+      if (!walletRow) {
+        throw missingSigningKeyError(agentId, "bitcoin", walletScope);
+      }
+      const [keyRow] = await tx
+        .select()
+        .from(encryptedChainKeys)
+        .where(
+          and(
+            eq(encryptedChainKeys.agentId, agentId),
+            eq(encryptedChainKeys.chainFamily, "bitcoin"),
+            eq(encryptedChainKeys.venue, walletScope),
+          ),
+        );
+      if (!keyRow) {
+        throw missingSigningKeyError(agentId, "bitcoin", walletScope);
+      }
+      return { wallet: walletRow, chainKey: keyRow };
+    });
 
     const privateKey = await this.keyStore.decrypt(
       {
@@ -3674,6 +5183,7 @@ export class Vault {
       tenantId,
       agentId,
       walletScope,
+      allowProtectedNonSigning: true,
     });
     const balance = await backend.getBalance(payload, {
       cacheId: this.moneroCacheId(tenantId, agentId, walletScope),
@@ -3738,7 +5248,7 @@ export class Vault {
    * stops the funds from moving.
    */
   async relayMoneroTransfer(request: RelayMoneroTransferRequest): Promise<{ txHash: string }> {
-    const { tenantId, agentId, walletScope, txMetadata } = request;
+    const { tenantId, agentId, walletScope, txMetadata, expectedTxHash } = request;
     const backend = this.getMoneroBackend();
     await assertVaultSigningActive({
       tenantId,
@@ -3754,7 +5264,20 @@ export class Vault {
       payload,
       { cacheId: this.moneroCacheId(tenantId, agentId, walletScope) },
       txMetadata,
+      expectedTxHash,
     );
+  }
+
+  /** Reconcile an anchored relay by public hash only; no secret wallet material is required. */
+  async reconcileMoneroTransfer(
+    txHash: string,
+    network: "mainnet" | "stagenet",
+  ): Promise<MoneroTransactionStatus> {
+    const backend = this.getMoneroBackend();
+    if (backend.network !== network) {
+      throw new Error("Configured Monero daemon network does not match the recovery anchor");
+    }
+    return backend.getTransactionStatus(txHash);
   }
 
   /**
@@ -3765,7 +5288,12 @@ export class Vault {
   async discardMoneroTransfer(request: GetMoneroBalanceRequest): Promise<void> {
     const { tenantId, agentId, walletScope } = request;
     const backend = this.getMoneroBackend();
-    const { payload } = await this.resolveMoneroWallet({ tenantId, agentId, walletScope });
+    const { payload } = await this.resolveMoneroWallet({
+      tenantId,
+      agentId,
+      walletScope,
+      allowProtectedNonSigning: true,
+    });
     await backend.discardPreparedTransfer(payload, {
       cacheId: this.moneroCacheId(tenantId, agentId, walletScope),
     });
@@ -3793,14 +5321,17 @@ export class Vault {
     if (isSolana) {
       rpcUrl = SOLANA_RPCS[chainId] ?? SOLANA_RPCS[101];
     } else {
-      rpcUrl = CHAIN_RPCS[chainId] ?? this.config.rpcUrl ?? "";
+      rpcUrl = this.resolveEvmRpc(chainId) ?? "";
     }
 
     if (!rpcUrl) {
       throw new Error(`No RPC URL configured for chainId ${chainId}`);
     }
 
-    const configured = process.env.STEWARD_VAULT_RPC_ALLOWLIST;
+    const configured =
+      this.config.rpcPassthroughAllowlist === undefined
+        ? process.env.STEWARD_VAULT_RPC_ALLOWLIST
+        : (this.config.rpcPassthroughAllowlist ?? undefined);
     const configuredMethods = configured
       ?.split(",")
       .map((method) => method.trim())
@@ -3817,18 +5348,24 @@ export class Vault {
       );
     }
 
-    const response = await fetch(rpcUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: request.method,
-        params: request.params ?? [],
-      }),
-      redirect: "error",
-      signal: AbortSignal.timeout(RPC_PASSTHROUGH_TIMEOUT_MS),
-    });
+    let response: Response;
+    try {
+      response = await fetch(rpcUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: request.method,
+          params: request.params ?? [],
+        }),
+        redirect: "error",
+        signal: AbortSignal.timeout(RPC_PASSTHROUGH_TIMEOUT_MS),
+      });
+    } catch (error) {
+      // Transport errors can name the endpoint; redact before rethrow.
+      throw redactRpcError(error, [...this.configuredRpcUrls(), ...Object.values(SOLANA_RPCS)]);
+    }
     return readBoundedRpcResponse(response);
   }
 
@@ -4007,7 +5544,13 @@ export class Vault {
       },
     ];
 
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
+      // Canonical order (#966): revalidate the current tenant agent and its
+      // immutable protected posture under the ordered locks before writing.
+      const custodyAgent = await lockTenantAgentForCustody(tx, tenantId, agentId, [
+        { chainFamily, venue },
+      ]);
+      if (!custodyAgent) throw new Error("Agent not found");
       await tx.insert(encryptedChainKeys).values({
         agentId,
         chainFamily,
@@ -4068,6 +5611,9 @@ export class Vault {
     purpose?: string;
     bitcoin?: BitcoinCreateOptions;
     monero?: MoneroCreateOptions;
+    /** Runs after the wallet rows are written, on the same transaction and
+     * before commit, so completion evidence shares the rollback boundary. */
+    withinUnit?: (tx: CustodyUnitTx, wallet: WalletRowResult) => Promise<void>;
   }): Promise<WalletRowResult> {
     const { agentId, chainType, purpose } = args;
     if (
@@ -4197,7 +5743,13 @@ export class Vault {
     });
     const createdAt = new Date();
 
-    await db.transaction(async (tx) => {
+    await custodyTransaction(db, async (tx) => {
+      // Canonical order (#966): revalidate the current tenant agent and its
+      // immutable protected posture under the ordered locks before writing.
+      const custodyAgent = await lockTenantAgentForCustody(tx, agentRow.tenantId, agentId, [
+        { chainFamily: chainType, venue },
+      ]);
+      if (!custodyAgent) throw new Error("Agent not found");
       await tx.insert(encryptedChainKeys).values({
         agentId,
         chainFamily: chainType,
@@ -4218,6 +5770,15 @@ export class Vault {
         metadata,
         createdAt,
       });
+      noteRowLock(tx, LockClass.childRows);
+      await args.withinUnit?.(tx, {
+        agentId,
+        chainFamily: chainType,
+        venue,
+        purpose: purpose ?? null,
+        address,
+        metadata,
+      });
     });
 
     return {
@@ -4232,7 +5793,7 @@ export class Vault {
 
   /**
    * List every wallet an agent owns, across venues and chain families.
-   * Used by the agent dashboard and by Worker A's trade-sessions package
+   * Used by the agent dashboard and the trade-sessions package
    * to enumerate available trading surfaces.
    *
    * Legacy NULL-venue rows are included. Order: legacy first, then

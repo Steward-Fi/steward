@@ -1,6 +1,8 @@
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { redactedThrownDiagnostics } from "@stwd/shared";
+import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 
+import { emailCallbackConfigError, resolveEmailCallbackUrl } from "./callback-url";
 import { hashSha256Hex } from "./crypto";
 import type { EmailDeliveryReceipt, EmailProvider } from "./email-provider";
 import {
@@ -39,6 +41,13 @@ export interface EmailAuthConfig {
   deliveryTimeoutMs?: number;
   /** Path that receives the magic-link callback. Default: "/auth/callback/email" */
   callbackPath?: string;
+  /**
+   * Hold `baseUrl` to an https origin. Set for tenant-supplied link config.
+   * When false (default) an operator-supplied `http:` origin is accepted.
+   * Either way the link must resolve to a canonical path on `baseUrl`'s origin
+   * or magic links and invitations are refused.
+   */
+  requireHttpsCallbackOrigin?: boolean;
   /**
    * Optional external TokenStore to use for magic-link tokens.
    * Defaults to a fresh TokenStore backed by in-memory storage.
@@ -116,9 +125,10 @@ function buildMagicLink(
   callbackPath: string,
   token: string,
   email: string,
-  tenantId?: string,
+  tenantId: string | undefined,
+  allowHttp: boolean,
 ): string {
-  const url = new URL(callbackPath, baseUrl);
+  const url = resolveEmailCallbackUrl(baseUrl, callbackPath, { allowHttp });
   url.searchParams.set("token", token);
   url.searchParams.set("email", email);
   // Carry the tenant so GET /auth/callback/email resolves the SAME tenant the
@@ -136,8 +146,9 @@ function buildInvitationLink(
   token: string,
   tenantId: string,
   email: string,
+  allowHttp: boolean,
 ): string {
-  const url = new URL(acceptPath, baseUrl);
+  const url = resolveEmailCallbackUrl(baseUrl, acceptPath, { allowHttp });
   url.searchParams.set("tenantId", tenantId);
   url.searchParams.set("token", token);
   url.searchParams.set("email", email);
@@ -172,12 +183,24 @@ type EmailLoginChallengeRecord = {
 type EmailLoginStatusRecord = {
   status: "delivery_pending" | "pending" | "consumed" | "locked";
   challengeId: string;
+  tenantId?: string;
   pollSecretHash: string;
   expiresAt: string;
 };
 
 export type EmailLoginVerifyResult =
   | { valid: true; email: string; tenantId?: string; challengeId: string }
+  | { valid: false; email: ""; reason?: "invalid" | "locked" };
+
+export type EmailLoginCodeClaimResult =
+  | {
+      valid: true;
+      email: string;
+      tenantId?: string;
+      challengeId: string;
+      commit: () => Promise<void>;
+      rollback: () => Promise<boolean>;
+    }
   | { valid: false; email: ""; reason?: "invalid" | "locked" };
 
 export type EmailLoginChallengeStatus =
@@ -435,6 +458,7 @@ export class EmailAuth {
   private tokenStore: TokenStore;
   private baseUrl: string;
   private callbackPath: string;
+  private allowHttpCallbackOrigin: boolean;
   private tokenTtlMs: number;
   private deliveryTimeoutMs: number;
   private from: string;
@@ -456,6 +480,7 @@ export class EmailAuth {
     this.from = config.from;
     this.baseUrl = config.baseUrl.replace(/\/$/, ""); // strip trailing slash
     this.callbackPath = config.callbackPath ?? DEFAULT_CALLBACK;
+    this.allowHttpCallbackOrigin = config.requireHttpsCallbackOrigin !== true;
     this.tokenTtlMs = config.tokenTtlMs ?? DEFAULT_TTL_MS;
     this.deliveryTimeoutMs = config.deliveryTimeoutMs ?? DEFAULT_DELIVERY_TIMEOUT_MS;
     if (
@@ -470,25 +495,34 @@ export class EmailAuth {
     this.provider = config.provider ?? new ConsoleProvider();
     // Console delivery is forbidden in production. Reject before storing a
     // challenge so the API cannot report success for an undeliverable login.
+    const nodeEnvironment = runtimeEnvironmentValue("NODE_ENV");
     this.deliveryNotConfigured =
-      process.env.NODE_ENV === "production" && this.provider instanceof ConsoleProvider;
+      nodeEnvironment === "production" && this.provider instanceof ConsoleProvider;
     this.tokenStore = config.tokenStore ?? new TokenStore();
     this.replyTo = config.replyTo;
     this.templateId = config.templateId;
     this.brandName = config.brandName?.trim() || undefined;
     this.subjectOverride = config.subjectOverride;
     const configuredCodeSecret =
-      config.codeVerifierSecret?.trim() || process.env.STEWARD_EMAIL_CODE_SECRET?.trim() || "";
+      config.codeVerifierSecret?.trim() ||
+      runtimeEnvironmentValue("STEWARD_EMAIL_CODE_SECRET")?.trim() ||
+      "";
     if (!configuredCodeSecret) {
       // Tests intentionally use an isolated deterministic fallback. Every
       // runnable non-test environment must explicitly opt in to that fallback,
       // matching the repository-wide dev-secret policy.
-      if (process.env.NODE_ENV !== "test" && !isDevSecretAllowed()) {
+      if (
+        nodeEnvironment !== "test" &&
+        !isDevSecretAllowed(nodeEnvironment, {
+          STEWARD_ALLOW_DEV_SECRETS: runtimeEnvironmentValue("STEWARD_ALLOW_DEV_SECRETS"),
+          STEWARD_ALLOW_DEV_SECRET: runtimeEnvironmentValue("STEWARD_ALLOW_DEV_SECRET"),
+        })
+      ) {
         throw new Error(
           "STEWARD_EMAIL_CODE_SECRET is required. For local development only, set STEWARD_ALLOW_DEV_SECRETS=true to use the insecure dev secret.",
         );
       }
-    } else if (process.env.NODE_ENV === "production" && configuredCodeSecret.length < 32) {
+    } else if (nodeEnvironment === "production" && configuredCodeSecret.length < 32) {
       throw new Error("STEWARD_EMAIL_CODE_SECRET must be at least 32 characters in production");
     }
     this.codeVerifierSecret = configuredCodeSecret || "steward-development-email-login-secret";
@@ -517,6 +551,20 @@ export class EmailAuth {
   private assertDeliveryConfigured(): void {
     if (this.deliveryNotConfigured) {
       throw new EmailDeliveryNotConfiguredError();
+    }
+  }
+
+  /**
+   * Refuse to issue a link credential when the configured link would not land
+   * on the configured origin. Checked before any challenge is stored.
+   */
+  private assertLinkConfigured(path: string): void {
+    const error = emailCallbackConfigError(this.baseUrl, path, {
+      allowHttp: this.allowHttpCallbackOrigin,
+    });
+    if (error) {
+      console.error(`[steward:email] refusing to send link email: ${error}`);
+      throw new EmailDeliveryNotConfiguredError("Email link callback is misconfigured");
     }
   }
 
@@ -652,6 +700,7 @@ export class EmailAuth {
     context: { tenantId?: string } = {},
   ): Promise<{ tokenHash: string; expiresAt: Date; challengeId: string; pollSecret: string }> {
     this.assertDeliveryConfigured();
+    this.assertLinkConfigured(this.callbackPath);
     email = email.toLowerCase().trim();
     const token = generateToken();
     const tokenHash = hashToken(token);
@@ -683,6 +732,7 @@ export class EmailAuth {
     const stagedStatus: EmailLoginStatusRecord = {
       status: "delivery_pending",
       challengeId,
+      tenantId: context.tenantId,
       pollSecretHash: challenge.pollSecretHash,
       expiresAt: challenge.expiresAt,
     };
@@ -705,6 +755,7 @@ export class EmailAuth {
       token,
       email,
       context.tenantId,
+      this.allowHttpCallbackOrigin,
     );
     const rendered = this.templateRenderer(this.templateId, {
       magicLink,
@@ -1002,12 +1053,15 @@ export class EmailAuth {
 
   async sendTenantInvitation(email: string, context: TenantInvitationEmailContext): Promise<void> {
     this.assertDeliveryConfigured();
+    const acceptPath = context.acceptPath ?? "/accept-invitation";
+    this.assertLinkConfigured(acceptPath);
     const acceptLink = buildInvitationLink(
       this.baseUrl,
-      context.acceptPath ?? "/accept-invitation",
+      acceptPath,
       context.token,
       context.tenantId,
       email,
+      this.allowHttpCallbackOrigin,
     );
     const expiresAt = context.expiresAt.toISOString();
     const tenantLabel = context.tenantName || context.tenantId;
@@ -1112,6 +1166,27 @@ export class EmailAuth {
     code: string,
     tenantId?: string,
   ): Promise<EmailLoginVerifyResult> {
+    const claim = await this.claimEmailLoginCode(email, code, tenantId);
+    if (!claim.valid) return claim;
+    await claim.commit();
+    return {
+      valid: true,
+      email: claim.email,
+      tenantId: claim.tenantId,
+      challengeId: claim.challengeId,
+    };
+  }
+
+  /**
+   * Atomically claim a login code while its downstream authentication work runs.
+   * Commit makes the credential single-use; rollback restores the same challenge
+   * only while its email, tenant, and code aliases still identify this claim.
+   */
+  async claimEmailLoginCode(
+    email: string,
+    code: string,
+    tenantId?: string,
+  ): Promise<EmailLoginCodeClaimResult> {
     email = email.toLowerCase().trim();
     if (!/^\d{6}$/.test(code)) {
       const reason = await this.recordEmailLoginCodeFailure(email, tenantId);
@@ -1141,11 +1216,51 @@ export class EmailAuth {
       await this.tokenStore.consume(emailLoginChallengeKey(challengeId)),
     );
     if (!consumed || consumed.status !== "active") return { email: "", valid: false };
-    await Promise.allSettled([
-      this.tokenStore.delete(emailLoginCodeAliasKey(verifier)),
-      this.markEmailLoginConsumed(challengeId),
-    ]);
-    return { email, tenantId: payload.tenantId, valid: true, challengeId };
+    let settled = false;
+    return {
+      email,
+      tenantId: payload.tenantId,
+      valid: true,
+      challengeId,
+      commit: async () => {
+        if (settled) return;
+        settled = true;
+        await Promise.allSettled([
+          this.tokenStore.delete(emailLoginCodeAliasKey(verifier)),
+          this.markEmailLoginConsumed(challengeId),
+        ]);
+      },
+      rollback: async () => {
+        if (settled) return false;
+        const expiresAt = new Date(consumed.expiresAt).getTime();
+        if (expiresAt <= Date.now()) {
+          settled = true;
+          return false;
+        }
+        const restored = await this.publishChallenge([
+          {
+            key: emailLoginChallengeKey(challengeId),
+            value: JSON.stringify(consumed),
+            expiresAt,
+            expected: null,
+          },
+          {
+            key: emailLoginCodeAliasKey(verifier),
+            value: challengeId,
+            expiresAt,
+            expected: challengeId,
+          },
+          {
+            key: emailLoginTargetKey(email, tenantId),
+            value: challengeId,
+            expiresAt,
+            expected: challengeId,
+          },
+        ]);
+        settled = true;
+        return restored;
+      },
+    };
   }
 
   /**
@@ -1190,6 +1305,7 @@ export class EmailAuth {
             JSON.stringify({
               status: "locked",
               challengeId,
+              tenantId: challenge.tenantId,
               pollSecretHash: challenge.pollSecretHash,
               expiresAt: challenge.expiresAt,
             } satisfies EmailLoginStatusRecord),
@@ -1206,12 +1322,16 @@ export class EmailAuth {
   async getEmailLoginStatus(
     challengeId: string,
     pollSecret: string,
+    tenantId?: string,
   ): Promise<EmailLoginChallengeStatus> {
     const current = parseStatusRecord(
       await this.tokenStore.verify(emailLoginStatusKey(challengeId)),
     );
     if (!current) return { status: "expired" };
     if (!this.pollSecretMatches(challengeId, pollSecret, current.pollSecretHash)) {
+      return { status: "invalid" };
+    }
+    if (tenantId !== undefined && current.tenantId !== tenantId) {
       return { status: "invalid" };
     }
     return current.status === "pending"
@@ -1222,9 +1342,17 @@ export class EmailAuth {
   }
 
   /**
-   * Clean up background timers.  Call in tests after each suite.
+   * Retire credential-bearing provider state without touching a shared token store.
+   */
+  disposeProvider(): void {
+    this.provider.destroy?.();
+  }
+
+  /**
+   * Clean up background timers and provider state. Call in tests after each suite.
    */
   destroy(): void {
+    this.disposeProvider();
     this.tokenStore.destroy();
   }
 }

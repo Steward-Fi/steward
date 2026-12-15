@@ -42,6 +42,11 @@ export interface WalletLoginProps {
   evmSignLabel?: (walletName: string | undefined) => string;
   /** Override the Solana sign button label. Default: "sign in with {wallet}". */
   solanaSignLabel?: (walletName: string | undefined) => string;
+  /**
+   * Fires when a panel chunk fails to load. The failed column is removed
+   * instead of leaving its loading placeholder up.
+   */
+  onPanelLoadError?: (error: Error, kind: "evm" | "solana") => void;
 }
 
 export interface WalletLoginPanelProps {
@@ -62,23 +67,39 @@ export function cx(...parts: Array<string | undefined | false>): string {
 // client and server.
 type PanelComponent = React.ComponentType<WalletLoginPanelProps>;
 
+type PanelState = PanelComponent | null | "failed";
+
 function useDynamicPanel(
   enabled: boolean,
   loader: () => Promise<{ default: PanelComponent }>,
-): PanelComponent | null {
-  const [Panel, setPanel] = useState<PanelComponent | null>(null);
+  onError: (error: Error) => void,
+): PanelState {
+  const [Panel, setPanel] = useState<PanelState>(null);
+  const onErrorRef = React.useRef(onError);
+  onErrorRef.current = onError;
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
-    loader().then((mod) => {
-      if (!cancelled) setPanel(() => mod.default);
-    });
+    loader().then(
+      (mod) => {
+        if (!cancelled) setPanel(() => mod.default);
+      },
+      (err: unknown) => {
+        if (cancelled) return;
+        setPanel("failed");
+        onErrorRef.current(err instanceof Error ? err : new Error(String(err)));
+      },
+    );
     return () => {
       cancelled = true;
     };
   }, [enabled, loader]);
   return Panel;
 }
+
+const loadEvmPanel = () => import("./WalletLogin.EVM.js") as Promise<{ default: PanelComponent }>;
+const loadSolanaPanel = () =>
+  import("./WalletLogin.Solana.js") as Promise<{ default: PanelComponent }>;
 
 /**
  * WalletLogin: first-class Steward wallet sign-in.
@@ -103,6 +124,7 @@ export function WalletLogin({
   solanaLabel = "solana",
   evmSignLabel,
   solanaSignLabel,
+  onPanelLoadError,
 }: WalletLoginProps) {
   const layoutClass = useMemo(() => {
     if (chains === "both") return "stwd-wallet-root stwd-wallet-root-two";
@@ -112,18 +134,15 @@ export function WalletLogin({
   const wantEvm = chains === "evm" || chains === "both";
   const wantSolana = chains === "solana" || chains === "both";
 
-  const EVMPanel = useDynamicPanel(
-    wantEvm,
-    () => import("./WalletLogin.EVM.js") as Promise<{ default: PanelComponent }>,
-  );
-  const SolanaPanel = useDynamicPanel(
-    wantSolana,
-    () => import("./WalletLogin.Solana.js") as Promise<{ default: PanelComponent }>,
+  const EVMPanel = useDynamicPanel(wantEvm, loadEvmPanel, (err) => onPanelLoadError?.(err, "evm"));
+  const SolanaPanel = useDynamicPanel(wantSolana, loadSolanaPanel, (err) =>
+    onPanelLoadError?.(err, "solana"),
   );
 
   return (
     <div className={cx(layoutClass, classes?.root, className)}>
       {wantEvm &&
+        EVMPanel !== "failed" &&
         (EVMPanel ? (
           <EVMPanel
             classes={classes}
@@ -138,6 +157,7 @@ export function WalletLogin({
           </div>
         ))}
       {wantSolana &&
+        SolanaPanel !== "failed" &&
         (SolanaPanel ? (
           <SolanaPanel
             classes={classes}

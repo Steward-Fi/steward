@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import {
+  agentAuthorityLockKey,
   agentWallets,
   and,
   closeDb,
+  createDb,
   createPostgresClient,
   encryptedChainKeys,
   encryptedKeys,
@@ -10,13 +12,15 @@ import {
   getDb,
   isNull,
   tenants,
+  withRequestDatabase,
 } from "@stwd/db";
-import { generatePrivateKey } from "viem/accounts";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import type {
   ExternalKeyCustodyProvider,
   ExternalKeyHandleImportRequest,
   ExternalKeyHandleRegistration,
 } from "../external-key-custody";
+import { KeyStore } from "../keystore";
 import { Vault } from "../vault";
 
 setDefaultTimeout(120_000);
@@ -35,6 +39,9 @@ const agentId = `custody-race-agent-${suffix}`;
 const restoreFirstAgentId = `custody-race-restore-first-${suffix}`;
 const externalBeforeImportAgentId = `race-external-first-${suffix}`;
 const importBeforeExternalAgentId = `race-local-first-${suffix}`;
+const typedDataRotationAgentId = `typed-data-rotation-${suffix}`;
+const transactionRotationAgentId = `transaction-rotation-${suffix}`;
+const constrainedPoolAgentId = `constrained-pool-${suffix}`;
 const blocker = databaseUrl ? createPostgresClient(databaseUrl) : null;
 const inspector = databaseUrl ? createPostgresClient(databaseUrl) : null;
 
@@ -96,7 +103,12 @@ async function holdCustodyLock(lockedAgentId: string): Promise<{
   done: Promise<void>;
 }> {
   if (!blocker) throw new Error("real PostgreSQL blocker is unavailable");
-  const lockKey = JSON.stringify(["vault-custody-v1", tenantId, lockedAgentId, "evm", null]);
+  // Custody writers take the agent authority key before the custody tuple
+  // (canonical order, #966). Holding the authority key queues both contenders
+  // on the same advisory key in arrival order, so the waiter count observes
+  // the first and the second operation; holding only the custody tuple lets
+  // the second contender queue on the authority key the first one owns.
+  const lockKey = agentAuthorityLockKey(tenantId, lockedAgentId);
   let releaseBlocker!: () => void;
   const release = new Promise<void>((resolve) => {
     releaseBlocker = resolve;
@@ -427,5 +439,247 @@ suite("custody transitions across real PostgreSQL connections", () => {
         (wallet) => (wallet.metadata as Record<string, unknown> | null)?.custody === "external",
       ),
     ).toBe(false);
+  });
+
+  test("a queued typed-data signature revalidates the venue wallet after a concurrent rotation", async () => {
+    if (!blocker || !inspector) throw new Error("real PostgreSQL clients are unavailable");
+    const venue = "hyperliquid";
+    const vault = new Vault({ masterPassword: MASTER_PASSWORD });
+    await vault.createAgent(tenantId, typedDataRotationAgentId, "Typed Data Rotation Agent");
+    const original = await vault.provisionVenueWallet({
+      tenantId,
+      agentId: typedDataRotationAgentId,
+      venue,
+      chainFamily: "evm",
+      approvedAddresses: [],
+    });
+
+    const replacementPrivateKey = generatePrivateKey();
+    const replacementAddress = privateKeyToAccount(replacementPrivateKey).address;
+    const replacement = new KeyStore(MASTER_PASSWORD).encrypt(replacementPrivateKey, {
+      tenantId,
+      agentId: typedDataRotationAgentId,
+      chainFamily: "evm",
+      venue,
+    });
+    const lockKey = JSON.stringify([
+      "vault-custody-v1",
+      tenantId,
+      typedDataRotationAgentId,
+      "evm",
+      venue,
+    ]);
+    let signingResult!: Promise<
+      { status: "fulfilled"; value: string } | { status: "rejected"; reason: unknown }
+    >;
+
+    await blocker.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+      signingResult = vault
+        .signTypedData({
+          tenantId,
+          agentId: typedDataRotationAgentId,
+          venue,
+          expectedWalletAddress: original.address,
+          domain: { name: "Steward wallet rotation", version: "1", chainId: 8453 },
+          types: { Rotation: [{ name: "session", type: "string" }] },
+          primaryType: "Rotation",
+          value: { session: "authorized-before-rotation" },
+        })
+        .then(
+          (value) => ({ status: "fulfilled" as const, value }),
+          (reason: unknown) => ({ status: "rejected" as const, reason }),
+        );
+      await waitForBlockedAdvisoryConnections(lockKey, 1);
+      await tx`
+        update encrypted_chain_keys
+        set ciphertext = ${replacement.ciphertext}, iv = ${replacement.iv},
+            tag = ${replacement.tag}, salt = ${replacement.salt}
+        where agent_id = ${typedDataRotationAgentId}
+          and chain_family = 'evm'
+          and venue = ${venue}
+      `;
+      await tx`
+        update agent_wallets
+        set address = ${replacementAddress}
+        where agent_id = ${typedDataRotationAgentId}
+          and chain_family = 'evm'
+          and venue = ${venue}
+      `;
+    });
+
+    const result = await signingResult;
+    expect(result.status).toBe("rejected");
+    if (result.status === "rejected") {
+      expect(String(result.reason)).toContain(
+        "Typed-data signer no longer matches the authorized wallet",
+      );
+    }
+  });
+
+  test("venue rotation waits until an authorized transaction finishes RPC signing", async () => {
+    if (!blocker || !inspector) throw new Error("real PostgreSQL clients are unavailable");
+    const venue = "hyperliquid";
+    const vault = new Vault({ masterPassword: MASTER_PASSWORD });
+    await vault.createAgent(tenantId, transactionRotationAgentId, "Transaction Rotation Agent");
+    const original = await vault.provisionVenueWallet({
+      tenantId,
+      agentId: transactionRotationAgentId,
+      venue,
+      chainFamily: "evm",
+      approvedAddresses: [],
+    });
+    const replacementPrivateKey = generatePrivateKey();
+    const replacementAddress = privateKeyToAccount(replacementPrivateKey).address;
+    const replacement = new KeyStore(MASTER_PASSWORD).encrypt(replacementPrivateKey, {
+      tenantId,
+      agentId: transactionRotationAgentId,
+      chainFamily: "evm",
+      venue,
+    });
+    const lockKey = JSON.stringify([
+      "vault-custody-v1",
+      tenantId,
+      transactionRotationAgentId,
+      "evm",
+      venue,
+    ]);
+
+    let releaseRpc!: () => void;
+    const rpcRelease = new Promise<void>((resolve) => {
+      releaseRpc = resolve;
+    });
+    let rpcReached!: () => void;
+    const rpcPaused = new Promise<void>((resolve) => {
+      rpcReached = resolve;
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { id: number; method: string };
+      if (body.method === "eth_chainId") {
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: "0x2105" });
+      }
+      if (body.method === "eth_gasPrice") {
+        rpcReached();
+        await rpcRelease;
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: "0x3b9aca00" });
+      }
+      throw new Error(`Unexpected JSON-RPC method: ${body.method}`);
+    }) as typeof fetch;
+
+    let rotationFinished = false;
+    try {
+      const signing = vault.signTransaction({
+        tenantId,
+        agentId: transactionRotationAgentId,
+        venue,
+        walletAddress: original.address,
+        to: "0x1111111111111111111111111111111111111111",
+        value: "1",
+        chainId: 8453,
+        nonce: 0,
+        gasLimit: "21000",
+        broadcast: false,
+      });
+      await rpcPaused;
+
+      const rotation = blocker
+        .begin(async (tx) => {
+          await tx`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+          await tx`
+            update encrypted_chain_keys
+            set ciphertext = ${replacement.ciphertext}, iv = ${replacement.iv},
+                tag = ${replacement.tag}, salt = ${replacement.salt}
+            where agent_id = ${transactionRotationAgentId}
+              and chain_family = 'evm'
+              and venue = ${venue}
+          `;
+          await tx`
+            update agent_wallets
+            set address = ${replacementAddress}
+            where agent_id = ${transactionRotationAgentId}
+              and chain_family = 'evm'
+              and venue = ${venue}
+          `;
+        })
+        .then(() => {
+          rotationFinished = true;
+        });
+
+      await waitForBlockedAdvisoryConnections(lockKey, 1);
+      expect(rotationFinished).toBe(false);
+      releaseRpc();
+
+      const signed = await signing;
+      expect(signed).toMatch(/^0x[0-9a-f]+$/i);
+      await rotation;
+      expect(rotationFinished).toBe(true);
+      const [wallet] = await getDb()
+        .select({ address: agentWallets.address })
+        .from(agentWallets)
+        .where(
+          and(
+            eq(agentWallets.agentId, transactionRotationAgentId),
+            eq(agentWallets.chainFamily, "evm"),
+            eq(agentWallets.venue, venue),
+          ),
+        );
+      expect(wallet?.address.toLowerCase()).toBe(replacementAddress.toLowerCase());
+    } finally {
+      releaseRpc();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("custody-fenced signing does not borrow a second caller-pool connection", async () => {
+    if (!databaseUrl) throw new Error("real PostgreSQL URL is unavailable");
+    const venue = "hyperliquid";
+    const vault = new Vault({ masterPassword: MASTER_PASSWORD });
+    await vault.createAgent(tenantId, constrainedPoolAgentId, "Constrained Pool Agent");
+    const wallet = await vault.provisionVenueWallet({
+      tenantId,
+      agentId: constrainedPoolAgentId,
+      venue,
+      chainFamily: "evm",
+      approvedAddresses: [],
+    });
+    const constrained = createDb(databaseUrl, { max: 1 });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { id: number; method: string };
+      if (body.method === "eth_chainId") {
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: "0x2105" });
+      }
+      if (body.method === "eth_gasPrice") {
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: "0x3b9aca00" });
+      }
+      throw new Error(`Unexpected JSON-RPC method: ${body.method}`);
+    }) as typeof fetch;
+
+    try {
+      const signed = await Promise.race([
+        withRequestDatabase(constrained.db, () =>
+          vault.signTransaction({
+            tenantId,
+            agentId: constrainedPoolAgentId,
+            venue,
+            walletAddress: wallet.address,
+            to: "0x1111111111111111111111111111111111111111",
+            value: "1",
+            chainId: 8453,
+            nonce: 0,
+            gasLimit: "21000",
+            broadcast: false,
+          }),
+        ),
+        Bun.sleep(5_000).then(() => {
+          throw new Error("custody-fenced signing exhausted its caller DB pool");
+        }),
+      ]);
+      expect(signed).toMatch(/^0x[0-9a-f]+$/i);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await constrained.client.end({ timeout: 0 });
+    }
   });
 });

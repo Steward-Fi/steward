@@ -110,6 +110,33 @@ URL is set without a callback path, the path defaults to
 `/auth/email/verify`. Always verify that a generated link lands on the tenant
 application before promoting the configuration.
 
+`magicLinkBaseUrl` must be a bare HTTP(S) origin (a single trailing slash is
+accepted and stripped): embedded credentials, paths, query strings, and
+fragments are rejected. `magicLinkCallbackPath` must be a root-relative path
+that stays on that origin. It is resolved against a probe origin and rejected
+unless the origin survives, so protocol-relative (`//host`), backslash
+(`/\host`, `\\host`), absolute-URL, whitespace, and control-character values
+all return 400.
+
+### Multiple application origins
+
+A tenant that serves the same Steward tenant from several web origins can let
+`POST /auth/email/send` build the link against the origin the user started
+from. Steward uses the request `Origin` instead of the stored base only when
+all of the following hold:
+
+- the tenant has a stored `magicLinkBaseUrl` (tenants on Steward's built-in
+  callback are never redirected to an application origin),
+- the `Origin` header is an `https:` bare origin in canonical form,
+- it equals an entry in the tenant's `allowedOrigins` (entries are compared
+  after trimming; `*` never matches and `http:` origins never qualify).
+
+Otherwise, including when the tenant config cannot be read, the stored
+`magicLinkBaseUrl` is used. The tenant's `magicLinkCallbackPath` applies to
+every origin. Updating `allowedOrigins` (`PUT /tenants/:id/config`,
+`/tenants/:id/app-origins`) or the email config evicts cached email
+authorities for that tenant, so a removed origin stops receiving links.
+
 Hosted deployments can also set a durable environment fallback for shared
 email delivery:
 

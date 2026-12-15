@@ -296,6 +296,12 @@ type SimpleWebAuthnBrowser = Pick<
   "startAuthentication" | "startRegistration"
 >;
 
+function verificationError(res: Extract<AuthApiResult<never>, { ok: false }>) {
+  // Surface only the public discriminator, not the whole authentication payload.
+  const code = typeof res.data.code === "string" ? res.data.code : undefined;
+  return new StewardApiError(res.error, res.status, undefined, code);
+}
+
 async function authRequest<T>(
   baseUrl: string,
   path: string,
@@ -1197,7 +1203,7 @@ export class StewardAuth {
     });
 
     if (!res.ok) {
-      throw new StewardApiError(res.error, res.status);
+      throw verificationError(res);
     }
 
     return await this.storeExchangeResponse(res.data);
@@ -1240,7 +1246,7 @@ export class StewardAuth {
     );
 
     if (!res.ok) {
-      throw new StewardApiError(res.error, res.status);
+      throw verificationError(res);
     }
 
     return await this.storeExchangeResponse(res.data);
@@ -1482,7 +1488,7 @@ export class StewardAuth {
       },
     );
     if (!res.ok) {
-      throw new StewardApiError(res.error, res.status);
+      throw verificationError(res);
     }
 
     return await this.storeAndReturn(
@@ -1506,7 +1512,7 @@ export class StewardAuth {
       },
     );
     if (!res.ok) {
-      throw new StewardApiError(res.error, res.status);
+      throw verificationError(res);
     }
 
     return await this.storeAndReturn(
@@ -1531,7 +1537,7 @@ export class StewardAuth {
       token,
     );
     if (!res.ok) {
-      throw new StewardApiError(res.error, res.status);
+      throw verificationError(res);
     }
 
     return await this.storeAndReturn(
@@ -1556,7 +1562,7 @@ export class StewardAuth {
       token,
     );
     if (!res.ok) {
-      throw new StewardApiError(res.error, res.status);
+      throw verificationError(res);
     }
 
     return await this.storeAndReturn(
@@ -1594,7 +1600,7 @@ export class StewardAuth {
       token,
     );
     if (!res.ok) {
-      throw new StewardApiError(res.error, res.status);
+      throw verificationError(res);
     }
     return res.data;
   }
@@ -1610,7 +1616,7 @@ export class StewardAuth {
       token,
     );
     if (!res.ok) {
-      throw new StewardApiError(res.error, res.status);
+      throw verificationError(res);
     }
     return res.data;
   }
@@ -1660,7 +1666,7 @@ export class StewardAuth {
       token,
     );
     if (!res.ok) {
-      throw new StewardApiError(res.error, res.status);
+      throw verificationError(res);
     }
     return res.data;
   }
@@ -1691,7 +1697,7 @@ export class StewardAuth {
       },
     );
     if (!res.ok) {
-      throw new StewardApiError(res.error, res.status);
+      throw verificationError(res);
     }
 
     return await this.storeAndReturn(
@@ -1716,7 +1722,7 @@ export class StewardAuth {
       token,
     );
     if (!res.ok) {
-      throw new StewardApiError(res.error, res.status);
+      throw verificationError(res);
     }
 
     return await this.storeAndReturn(
@@ -1806,7 +1812,7 @@ export class StewardAuth {
       token,
     );
     if (!res.ok) {
-      throw new StewardApiError(res.error, res.status);
+      throw verificationError(res);
     }
     return res.data;
   }
@@ -2653,7 +2659,10 @@ async function generateCodeVerifier(): Promise<string> {
  */
 async function generateCodeChallenge(verifier: string): Promise<string> {
   const encoder = new TextEncoder();
-  const data = encoder.encode(verifier);
+  // `slice()` materializes an ArrayBuffer-backed view. Some runtimes type
+  // TextEncoder output as Uint8Array<ArrayBufferLike>, while WebCrypto only
+  // accepts non-shared BufferSource inputs.
+  const data = encoder.encode(verifier).slice();
   const digest = await globalThis.crypto.subtle.digest("SHA-256", data);
   return base64urlEncode(new Uint8Array(digest));
 }

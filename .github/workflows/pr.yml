@@ -32,11 +32,26 @@ jobs:
       - name: Check CI unit-test inventory
         run: bun scripts/check-ci-test-inventory.ts
 
+      - name: Check OpenAPI documents and SDK types for drift
+        working-directory: packages/api
+        run: bun run openapi:check
+
       - name: Lint
         run: bun run lint
 
       - name: Typecheck
         run: bun run typecheck
+
+      # Test files are excluded from package builds, so type-check them
+      # separately against a per-file error baseline that may only go down.
+      # Runs after Typecheck so workspace dist types are already built.
+      # --base also rejects a baseline that raises any budget relative to the
+      # immutable PR base commit (present via fetch-depth: 0), so --update
+      # cannot be used to absorb new errors.
+      - name: Typecheck test files (ratchet)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bun scripts/check-test-types.ts --base "$BASE_SHA"
 
       # Supply-chain audit (SOC2 CC7.1 / CC8.1).
       # Backlog driven to zero — both CRITICAL and HIGH are now blocking.
@@ -44,20 +59,28 @@ jobs:
       # explicitly accepted in docs/security/threat-model.mdx#known-accepted-cves
       # before the PR can land.
       # image-size (CVE-2025-71329/71330 via react-native peer tree) has NO
-      # patched release (advisory range <= 2.0.2, latest is 2.0.2). Accepted in
-      # docs/security/threat-model.mdx#known-accepted-cves; drop the ignores the
-      # moment upstream publishes a fixed version.
+      # patched release (advisory range <= 2.0.2, latest is 2.0.2).
+      # zod@3.x (CVE-2023-54404 / GHSA-mrhx-c7xc-m3w5 via synpress/reown/cdp)
+      # has NO patched 3.x release (3.25.76 is final EOL); all Zod v4 workspace
+      # dependencies are upgraded to >=4.6.7, while forcing Zod v4 into Zod-v3-
+      # only packages breaks their v3 API. Both accepted in
+      # docs/security/threat-model.mdx#known-accepted-cves; drop ignores once
+      # upstream fixes or narrows the advisory.
+      - name: Limit Zod exceptions to documented v3 consumers
+        run: bun scripts/check-zod-audit-exceptions.ts
       - name: Audit dependencies (critical)
         run: >-
           bun audit --audit-level=critical
           --ignore CVE-2025-71329 --ignore GHSA-5p2g-fcmc-qvqq
           --ignore CVE-2025-71330 --ignore GHSA-w3rx-r6r6-pgpr
+          --ignore CVE-2023-54404 --ignore GHSA-mrhx-c7xc-m3w5
       - name: Audit dependencies (high)
         if: always()
         run: >-
           bun audit --audit-level=high
           --ignore CVE-2025-71329 --ignore GHSA-5p2g-fcmc-qvqq
           --ignore CVE-2025-71330 --ignore GHSA-w3rx-r6r6-pgpr
+          --ignore CVE-2023-54404 --ignore GHSA-mrhx-c7xc-m3w5
 
       - name: Check public package version bumps
         env:
@@ -75,6 +98,20 @@ jobs:
           # package check.
           bun test scripts/__tests__/check-public-package-metadata.test.ts
           bun scripts/check-public-package-metadata.ts "$BASE_SHA" "$HEAD_SHA"
+
+      - name: Check formal spec drift in this PR
+        # Pre-merge form of the formal-vacuity drift check: a PR that changes a
+        # spec's covered_files must touch that spec (re-verify and bump
+        # last_checked_sha, or remodel). BASE_SHA is the immutable event base;
+        # MERGE_SHA is the checked-out pull_request merge commit (fetch-depth: 0
+        # above), so the diff is exactly what would land. An empty or unknown
+        # SHA exits non-zero: the guard fails closed and never skips.
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          bun scripts/check-formal-vacuity.ts --pr-range "${BASE_SHA}..${MERGE_SHA}"
 
       - name: Check PR title
         # PR title is attacker-controlled. Pass it through env (never inline into
@@ -163,7 +200,11 @@ jobs:
 
       - name: Install Chromium
         working-directory: web
-        run: bunx playwright install --with-deps chromium
+        run: bun run playwright install --with-deps chromium
+
+      - name: Verify Chromium launch
+        working-directory: web
+        run: bun -e 'import { chromium } from "@playwright/test"; const browser = await chromium.launch(); await browser.close();'
 
       - name: Axe scan and keyboard-only approval flows
         working-directory: web
@@ -172,7 +213,7 @@ jobs:
   unit:
     name: Unit Tests (${{ matrix.package }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -209,6 +250,7 @@ jobs:
           - packages/seed
           - packages/venue-hyperliquid
           - packages/venue-polymarket
+          - packages/invariants
           - scripts/__tests__
           # packages/eliza-plugin is intentionally absent: its test script is
           # `vitest run`, not `bun test` — see the unit-eliza-plugin job.
@@ -238,6 +280,12 @@ jobs:
             PKG_NAME="@stwd/$(basename ${{ matrix.package }})"
             bunx turbo run build --filter="${PKG_NAME}..."
           fi
+          # plugin-trading tests reach API source that imports newly added
+          # @stwd/redis exports. Rebuild the emitted package entry explicitly
+          # so a stale dist artifact cannot survive workspace orchestration.
+          if [ "${{ matrix.package }}" = "packages/plugin-trading" ]; then
+            bun run --cwd packages/redis build
+          fi
 
       - name: Test ${{ matrix.package }}
         # --isolate gives each test file a fresh global object so module
@@ -258,6 +306,16 @@ jobs:
             # PGLite migrations can exceed Bun's 5s default on hosted runners.
             # Keep file isolation while honoring the package's 30s test budget.
             bun test --isolate --timeout 30000 packages/trade-sessions
+          elif [ "${{ matrix.package }}" = "packages/vault" ]; then
+            # Vault's isolated PGLite suites include KMS/external-custody cases
+            # that can exceed Bun's 5s default on hosted runners under load.
+            # Keep file isolation while allowing the suite's existing work to
+            # complete instead of reporting a spurious hook timeout.
+            bun test --isolate --timeout 300000 packages/vault
+          elif [ "${{ matrix.package }}" = "scripts/__tests__" ]; then
+            # Railway release tests exercise bounded child-process cleanup and
+            # can cross Bun's 5s per-test default on loaded hosted runners.
+            bun test --isolate --timeout 30000 scripts/__tests__
           else
             bun test --isolate ${{ matrix.package }}
           fi
@@ -449,8 +507,8 @@ jobs:
         run: bun run test
 
   unit-flutter:
-    # The Bun validator checks repository shape and required strings; only the
-    # Dart toolchain can prove the SDK and its security contract tests compile.
+    # The Bun validator checks artifact presence only; the Dart toolchain
+    # executes the SDK wire and security contracts.
     name: Unit Tests (packages/flutter)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -497,18 +555,27 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Install Chromium
+        working-directory: web
+        run: bun run playwright install --with-deps chromium
+
+      - name: Verify Chromium launch
+        working-directory: web
+        run: bun -e 'import { chromium } from "@playwright/test"; const browser = await chromium.launch(); await browser.close();'
+
       - name: Build workspace dependencies
         run: bunx turbo run build --filter=@stwd/react --filter=@stwd/sdk --filter=@stwd/shared
 
       - name: Test web/src
         working-directory: web
-        run: bun test src e2e/wallets/wallet-e2e-contract.test.ts
+        run: bun test --isolate src e2e/wallets/wallet-e2e-contract.test.ts
 
   unit-redis:
     name: Unit Tests (packages/redis)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
+      NODE_ENV: "test"
       REDIS_URL: "redis://localhost:6379"
       STEWARD_REDIS_TESTS: "1"
 
@@ -539,8 +606,9 @@ jobs:
     name: Integration Tests (Postgres)
     runs-on: ubuntu-latest
     # The serial isolated runner below keeps migration-heavy files from starving
-    # each other. Give the complete API suite enough bounded wall-clock headroom.
-    timeout-minutes: 25
+    # each other. Give the complete API suite enough bounded wall-clock headroom
+    # (334 files serially is ~25 min of test time on hosted runners, plus ~4 min setup).
+    timeout-minutes: 40
     env:
       REDIS_URL: "redis://localhost:6379"
 
@@ -557,7 +625,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U steward"
+          --health-cmd "pg_isready -U steward -d steward_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -604,21 +672,174 @@ jobs:
         env:
           DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"
 
-      - name: Auth store race proofs (real Postgres)
-        run: >-
-          bun test
-          ./packages/auth/src/__tests__/email-postgres-publish.integration.test.ts
-          ./packages/auth/src/__tests__/store-backends-postgres-compare-delete.integration.test.ts
-        env:
-          DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"
-
-      - name: Email challenge publication deadline proof (real Redis)
-        run: bun test ./packages/auth/src/__tests__/email-redis-publish.integration.test.ts
-
       - name: Vault custody transition race proof (real Postgres)
-        run: bun test ./packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts ./packages/vault/src/__tests__/transaction-id-race.real-pg.test.ts
+        env: &race_postgres_env
+          DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/vault-custody-race.log"
+          grep -Eq '^[[:space:]]*7 pass$' "$RUNNER_TEMP/vault-custody-race.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/vault-custody-race.log"
+
+      - name: Vault transaction id race proof (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/vault/src/__tests__/transaction-id-race.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/vault-txid-race.log"
+          grep -Eq '^[[:space:]]*1 pass$' "$RUNNER_TEMP/vault-txid-race.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/vault-txid-race.log"
+
+      - name: Email challenge publication race proof (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/auth/src/__tests__/email-publish.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/auth-email-pg.log"
+          grep -Eq '^[[:space:]]*7 pass$' "$RUNNER_TEMP/auth-email-pg.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/auth-email-pg.log"
+
+      - name: Auth store compare-delete proof (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/auth/src/__tests__/store-backends-compare-delete.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/auth-compare-delete.log"
+          grep -Eq '^[[:space:]]*1 pass$' "$RUNNER_TEMP/auth-compare-delete.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/auth-compare-delete.log"
+
+      - name: Auth store atomic increment proof (memory, real Postgres and Redis)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/auth/src/__tests__/store-backends-increment.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/auth-increment.log"
+          grep -Eq '^[[:space:]]*3 pass$' "$RUNNER_TEMP/auth-increment.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/auth-increment.log"
+
+      # Redis-only: use the job REDIS_URL and the same guards without the REAL_PG_PROOFS database anchor.
+      - name: Email challenge publication deadline proof (real Redis)
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/auth/src/__tests__/email-redis-publish.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/auth-email-redis.log"
+          grep -Eq '^[[:space:]]*2 pass$' "$RUNNER_TEMP/auth-email-redis.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/auth-email-redis.log"
+
+      - name: Delegation chain race proof (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/api/src/__tests__/delegation-chains-race.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/delegation-race.log"
+          grep -Eq '^[[:space:]]*8 pass$' "$RUNNER_TEMP/delegation-race.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/delegation-race.log"
+
+      - name: Trade reconciliation CAS and venue lease (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 NODE_ENV=test bun test ./packages/plugin-trading/src/__tests__/trade-reconcile-cas.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/trade-cas.log"
+          grep -Eq '^[[:space:]]*7 pass$' "$RUNNER_TEMP/trade-cas.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/trade-cas.log"
+
+      - name: Polymarket reconcile CAS and venue lease (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 NODE_ENV=test bun test ./packages/plugin-trading/src/__tests__/trade-polymarket-loser.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/trade-pm-cas.log"
+          grep -Eq '^[[:space:]]*7 pass$' "$RUNNER_TEMP/trade-pm-cas.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/trade-pm-cas.log"
+
+      - name: Tenant RLS operator repair and lifecycle (restricted Postgres roles)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/db/src/__tests__/tenant-rls-operator-postgres.test.ts 2>&1 | tee "$RUNNER_TEMP/tenant-rls-operator.log"
+          grep -Eq '^[[:space:]]*2 pass$' "$RUNNER_TEMP/tenant-rls-operator.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/tenant-rls-operator.log"
+
+      - name: Pre-auth discovery and tenant CORS (restricted Postgres roles)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/api/src/__tests__/discovery-cors.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/discovery-cors.log"
+          grep -Eq '^[[:space:]]*4 pass$' "$RUNNER_TEMP/discovery-cors.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/discovery-cors.log"
+
+      - name: Protected agent personal tenant deletion guard (restricted Postgres roles)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/api/src/__tests__/protected-agent-deletion-guard.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/deletion-guard.log"
+          grep -Eq '^[[:space:]]*[1-9][0-9]* pass$' "$RUNNER_TEMP/deletion-guard.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/deletion-guard.log"
+
+      - name: Protected agent canonical lock order (restricted Postgres roles)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/api/src/__tests__/protected-agent-lock-order.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/lock-order.log"
+          grep -Eq '^[[:space:]]*[1-9][0-9]* pass$' "$RUNNER_TEMP/lock-order.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/lock-order.log"
+
+      - name: Protected deciding vote and single dispatch (restricted Postgres roles)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/api/src/__tests__/protected-agent-quorum-claim.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/quorum-claim.log"
+          grep -Eq '^[[:space:]]*43 pass$' "$RUNNER_TEMP/quorum-claim.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/quorum-claim.log"
+
+      - name: RLS bootstrap re-run skips already-owned objects (restricted Postgres roles)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/api/src/__tests__/rls-bootstrap-rerun.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/rls-bootstrap-rerun.log"
+          grep -Eq '^[[:space:]]*5 pass$' "$RUNNER_TEMP/rls-bootstrap-rerun.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/rls-bootstrap-rerun.log"
+
+      - name: Webhook audit atomicity (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/api/src/__tests__/webhook-audit-atomicity-postgres.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/webhook-audit.log"
+          grep -Eq '^[[:space:]]*8 pass$' "$RUNNER_TEMP/webhook-audit.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/webhook-audit.log"
+
+      - name: Operator deposit wallet race (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 NODE_ENV=test bun test ./packages/plugin-trading/src/__tests__/operator-deposit-wallet-race.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/operator-deposit-wallet.log"
+          grep -Eq '^[[:space:]]*1 pass$' "$RUNNER_TEMP/operator-deposit-wallet.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/operator-deposit-wallet.log"
+
+      # Rotation commits database-wide changes. Never run it on the shared fixtures.
+      - name: Prepare isolated master password rotation database
         env:
           DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"
+        run: |
+          bun -e 'const db = new Bun.SQL(process.env.DATABASE_URL); await db.unsafe("CREATE DATABASE steward_rotation"); await db.close()'
+          DATABASE_URL="${DATABASE_URL%/*}/steward_rotation" bun packages/db/src/migrate.ts
+
+      - name: Master password rotation (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 STEWARD_ROTATION_REAL_PG_URL="${DATABASE_URL:+${DATABASE_URL%/*}/steward_rotation}" bun test ./packages/vault/src/__tests__/rotate-master-password.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/master-password-rotation.log"
+          grep -Eq '^[[:space:]]*2 pass$' "$RUNNER_TEMP/master-password-rotation.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/master-password-rotation.log"
+
+      - name: Operator transfer replay (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/plugin-trading/src/__tests__/operator-transfer-real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/operator-transfer.log"
+          grep -Eq '^[[:space:]]*5 pass$' "$RUNNER_TEMP/operator-transfer.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/operator-transfer.log"
+
+      - name: Persistent webhook queue (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/webhooks/src/__tests__/persistent-queue-real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/persistent-queue.log"
+          grep -Eq '^[[:space:]]*8 pass$' "$RUNNER_TEMP/persistent-queue.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/persistent-queue.log"
 
       - name: X disable and recovery lineage concurrency (real Postgres)
         run: >-
@@ -633,6 +854,9 @@ jobs:
       - name: Start API test server
         env:
           DATABASE_URL: "postgres://steward:steward_ci@localhost:5432/steward_test"
+          # This smoke server uses the unactivated owner fixture intentionally.
+          # The Compose E2E separately exercises split roles and RLS activation.
+          NODE_ENV: "test"
           PORT: "3299"
           SKIP_MIGRATIONS: "1"
           STEWARD_BIND_HOST: "127.0.0.1"
@@ -652,6 +876,17 @@ jobs:
           # The whole api suite drives this one server from a single IP; the
           # default 100-req/60s per-IP gate 429s the sharded test flood.
           STEWARD_RATE_LIMIT_MAX_REQUESTS: "1000000"
+          # This server shares steward_test with the Integration tests (API)
+          # step. Its background workers sweep every tenant in that database,
+          # so they would claim, deliver and sign rows that the integration
+          # tests own (for example the provider audit outbox). The smoke
+          # server only needs to serve HTTP, so keep every worker off.
+          STEWARD_PROVIDER_RESERVATION_SWEEPER: "false"
+          STEWARD_WEBHOOK_RETRY_WORKER: "false"
+          STEWARD_ACCOUNT_WALLET_LIFECYCLE_SWEEPER: "false"
+          STEWARD_TRANSACTION_RECEIPT_POLLER: "false"
+          STEWARD_TENANT_DELETION_REVOCATION_SWEEPER: "false"
+          STEWARD_RETENTION_DISABLED: "true"
         run: |
           bun run packages/api/src/index.ts > /tmp/steward-api-integration.log 2>&1 &
           echo $! > /tmp/steward-api-integration.pid
@@ -693,6 +928,9 @@ jobs:
           STEWARD_EXECUTION_AUTH_SECRET: "v2-ci-1:ci-execution-auth-secret-must-be-at-least-32-bytes-long"
           STEWARD_AUDIT_HMAC_KEY: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
           STEWARD_REDIS_TESTS: "1"
+          # Isolated files share the real Redis service and one coarse fallback
+          # subject. Focused limiter suites override this via runtime snapshots.
+          STEWARD_RATE_LIMIT_MAX_REQUESTS: "1000000"
           # Isolated files share one Redis service and reuse deterministic
           # agent/host fixtures, so retain enforcement with a high bounded
           # ceiling for this test-only flood. The dev flag permits in-process
@@ -808,6 +1046,16 @@ jobs:
           POSTGRES_DB: "steward_test"
           POSTGRES_USER: "steward"
           POSTGRES_PASSWORD: "steward_ci"
+          STEWARD_ADMIN_DATABASE_URL: "postgres://steward:steward_ci@postgres:5432/steward_test"
+          MIGRATION_DATABASE_URL: "postgres://steward_migrator:ci-migration-database-password-32@postgres:5432/steward_test"
+          DATABASE_URL: "postgres://steward_app:ci-app-database-password-32@postgres:5432/steward_test"
+          STEWARD_PLATFORM_DATABASE_URL: "postgres://steward_platform:ci-platform-database-password-32@postgres:5432/steward_test"
+          STEWARD_APP_DATABASE_ROLE: "steward_app"
+          STEWARD_PLATFORM_DATABASE_ROLE: "steward_platform"
+          STEWARD_DB_APP_PASSWORD: "ci-app-database-password-32"
+          STEWARD_DB_MIGRATION_PASSWORD: "ci-migration-database-password-32"
+          STEWARD_DB_PLATFORM_PASSWORD: "ci-platform-database-password-32"
+          STEWARD_BOOTSTRAP_SET_ROLE_PASSWORDS: "true"
           STEWARD_MASTER_PASSWORD: "ci-test-secret"
           STEWARD_PLATFORM_KEY: "ci-platform-key"
           STEWARD_PLATFORM_KEYS: "ci-platform-key"
@@ -872,6 +1120,16 @@ jobs:
           POSTGRES_DB: "steward_test"
           POSTGRES_USER: "steward"
           POSTGRES_PASSWORD: "steward_ci"
+          STEWARD_ADMIN_DATABASE_URL: "postgres://steward:steward_ci@postgres:5432/steward_test"
+          MIGRATION_DATABASE_URL: "postgres://steward_migrator:ci-migration-database-password-32@postgres:5432/steward_test"
+          DATABASE_URL: "postgres://steward_app:ci-app-database-password-32@postgres:5432/steward_test"
+          STEWARD_PLATFORM_DATABASE_URL: "postgres://steward_platform:ci-platform-database-password-32@postgres:5432/steward_test"
+          STEWARD_APP_DATABASE_ROLE: "steward_app"
+          STEWARD_PLATFORM_DATABASE_ROLE: "steward_platform"
+          STEWARD_DB_APP_PASSWORD: "ci-app-database-password-32"
+          STEWARD_DB_MIGRATION_PASSWORD: "ci-migration-database-password-32"
+          STEWARD_DB_PLATFORM_PASSWORD: "ci-platform-database-password-32"
+          STEWARD_BOOTSTRAP_SET_ROLE_PASSWORDS: "true"
         run: |
-          docker compose logs steward-api steward-proxy redis postgres || true
+          docker compose logs steward-core-migrate steward-rls-bootstrap steward-rls-prepare-0113 steward-core-migrate-0113 steward-rls-upgrade-pre steward-core-migrate-final steward-rls-bootstrap-final steward-rls-upgrade-final steward-plugin-migrate steward-rls-activate steward-api steward-proxy redis postgres || true
           docker compose down -v

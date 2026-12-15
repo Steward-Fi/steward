@@ -15,7 +15,7 @@
  * a grant is: agent X may use capability Y (optionally until expiresAt). the
  * grant carries the id of its paired secret_route (per-GRANT pairing - the proxy
  * matches secret_routes by exact agentId, and capabilities are tenant-wide with
- * per-agent grants, so a route materializes once per grant; see PR / index.ts).
+ * per-agent grants, so a route materializes once per grant; see index.ts).
  */
 
 import { relations, sql } from "drizzle-orm";
@@ -96,7 +96,7 @@ export const capabilityGrants = pgTable(
 
 /**
  * capability_invocations - the append-only audit + rate-limit source for the
- * agent invoke path (W-1c). EVERY invoke attempt records exactly one row with its
+ * agent invoke path. EVERY invoke attempt records exactly one row with its
  * terminal decision (allow / deny / approval / error), regardless of outcome:
  *   - it is the audit trail (who invoked what, and how it was decided),
  *   - it is the source of the trailing-hour invoke count the `capability-intent`
@@ -123,8 +123,8 @@ export const capabilityInvocations = pgTable(
   },
   (table) => ({
     decisionCheck: check(
-      "capability_invocations_decision_check",
-      sql`${table.decision} IN ('allow','deny','approval','error')`,
+      "capability_invocations_reservation_decision_check",
+      sql`${table.decision} IN ('reserved','allow','deny','approval','error','dispatch_error')`,
     ),
     // the rate-limit + audit read path: this agent's rows for a capability in a
     // time window. (agent_id, capability_id, created_at) covers the count query.
@@ -134,6 +134,38 @@ export const capabilityInvocations = pgTable(
       table.createdAt,
     ),
     tenantIdx: index("capability_invocations_tenant_idx").on(table.tenantId),
+  }),
+);
+
+/**
+ * Durable, bounded sliding-window reservations for the agent-facing capability
+ * throttles. One row exists per tenant/agent/surface and carries at most the
+ * configured limit's live timestamps. Writers lock the row before pruning and
+ * appending, so separate API processes share one authoritative boundary.
+ */
+export const capabilityRateLimitBuckets = pgTable(
+  "capability_rate_limit_buckets",
+  {
+    tenantId: text("tenant_id").notNull(),
+    agentId: varchar("agent_id", { length: 64 }).notNull(),
+    surface: text("surface").notNull(),
+    reservations: timestamp("reservations", { withTimezone: true })
+      .array()
+      .notNull()
+      .default(sql`ARRAY[]::timestamptz[]`),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    surfaceCheck: check(
+      "capability_rate_limit_buckets_surface_check",
+      sql`${table.surface} IN ('invoke','issue')`,
+    ),
+    tenantAgentSurfaceUniq: uniqueIndex("capability_rate_limit_buckets_identity_uniq").on(
+      table.tenantId,
+      table.agentId,
+      table.surface,
+    ),
+    updatedIdx: index("capability_rate_limit_buckets_updated_idx").on(table.updatedAt),
   }),
 );
 
@@ -154,6 +186,8 @@ export type CapabilityGrant = typeof capabilityGrants.$inferSelect;
 export type NewCapabilityGrant = typeof capabilityGrants.$inferInsert;
 export type CapabilityInvocation = typeof capabilityInvocations.$inferSelect;
 export type NewCapabilityInvocation = typeof capabilityInvocations.$inferInsert;
+export type CapabilityRateLimitBucket = typeof capabilityRateLimitBuckets.$inferSelect;
+export type NewCapabilityRateLimitBucket = typeof capabilityRateLimitBuckets.$inferInsert;
 
 /** the terminal decision recorded for an invoke attempt. */
 export type InvocationDecision = "allow" | "deny" | "approval" | "error";

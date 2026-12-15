@@ -104,12 +104,18 @@ describe("audit and policy route hardening", () => {
     const assignRoute = policiesSource.slice(
       policiesSource.indexOf('policiesStandaloneRoutes.post("/:id/assign"'),
     );
-    expect(assignRoute.indexOf('action: "policy.template.assign.authorized"')).toBeLessThan(
-      assignRoute.indexOf("await db.transaction"),
-    );
-    expect(assignRoute.indexOf("await db.transaction")).toBeLessThan(
-      assignRoute.indexOf('action: "policy.template.assign"'),
-    );
+    // #966: assignment is one ordered mutation. The authorization event is
+    // queued inside it and appended after the policy writes, followed by the
+    // completion event; a failed append rolls the assignment back.
+    const orderedUnit = assignRoute.indexOf("withOrderedMutation(");
+    const authorized = assignRoute.indexOf('action: "policy.template.assign.authorized"');
+    const policyWrite = assignRoute.indexOf("tx.delete(policies)");
+    const completion = assignRoute.indexOf('action: "policy.template.assign"');
+    expect(orderedUnit).toBeGreaterThanOrEqual(0);
+    expect(authorized).toBeGreaterThan(orderedUnit);
+    expect(policyWrite).toBeGreaterThan(authorized);
+    expect(completion).toBeGreaterThan(policyWrite);
+    expect(assignRoute).not.toContain("withTenantAuditedTransaction(");
   });
 
   it("writes condition set final audit events only after mutations succeed", () => {
@@ -117,25 +123,28 @@ describe("audit and policy route hardening", () => {
       conditionSetsSource.indexOf('conditionSetRoutes.patch("/:id"'),
     );
     expect(updateRoute.indexOf('action: "condition_set.update.authorized"')).toBeLessThan(
-      updateRoute.indexOf(".update(conditionSets)"),
+      updateRoute.indexOf("withTenantAuditedTransaction"),
     );
-    expect(updateRoute.indexOf(".returning()")).toBeLessThan(
-      updateRoute.indexOf("if (!row) return c.json<ApiResponse>"),
-    );
-    expect(updateRoute.indexOf("if (!row) return c.json<ApiResponse>")).toBeLessThan(
+    expect(updateRoute).toContain("readLockedConditionSet");
+    expect(updateRoute.indexOf(".update(conditionSets)")).toBeLessThan(
       updateRoute.indexOf('action: "condition_set.update"'),
+    );
+    expect(updateRoute.indexOf('action: "condition_set.update"')).toBeLessThan(
+      updateRoute.indexOf("return updated"),
     );
 
     const replaceRoute = conditionSetsSource.slice(
       conditionSetsSource.indexOf('conditionSetRoutes.put("/:id/items"'),
     );
     expect(replaceRoute.indexOf('action: "condition_set.items.replace.authorized"')).toBeLessThan(
-      replaceRoute.indexOf("await db.transaction"),
+      replaceRoute.indexOf("withTenantAuditedTransaction"),
     );
-    expect(replaceRoute).toContain("const [currentSet] = await tx");
-    expect(replaceRoute).toContain("if (!currentSet) return null");
-    expect(replaceRoute.indexOf("if (!rows) return c.json<ApiResponse>")).toBeLessThan(
+    expect(replaceRoute).toContain("readLockedConditionSet");
+    expect(replaceRoute.indexOf(".delete(conditionSetItems)")).toBeLessThan(
       replaceRoute.indexOf('action: "condition_set.items.replace"'),
+    );
+    expect(replaceRoute.indexOf('action: "condition_set.items.replace"')).toBeLessThan(
+      replaceRoute.indexOf("return replaced"),
     );
   });
 

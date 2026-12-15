@@ -1,7 +1,18 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import app from "../app";
+
+process.env.NODE_ENV = "test";
+process.env.STEWARD_PGLITE_MEMORY = "true";
+const { createPGLiteDb, setPGLiteOverride } = await import("@stwd/db/pglite");
+const { closeDb } = await import("@stwd/db");
+const { db: pgliteDb, client: pgliteClient } = await createPGLiteDb("memory://");
+setPGLiteOverride(pgliteDb, async () => pgliteClient.close());
+const { default: app } = await import("../app");
+
+afterAll(async () => {
+  await closeDb();
+});
 
 const apiRoot = join(import.meta.dir, "..");
 const idempotencySource = readFileSync(join(apiRoot, "middleware", "idempotency.ts"), "utf8");
@@ -22,6 +33,7 @@ const globalRateLimitSource = readFileSync(
 const appSource = readFileSync(join(apiRoot, "app.ts"), "utf8");
 const contextSource = readFileSync(join(apiRoot, "services", "context.ts"), "utf8");
 const indexSource = readFileSync(join(apiRoot, "index.ts"), "utf8");
+const readinessSource = readFileSync(join(apiRoot, "readiness.ts"), "utf8");
 const webRoot = join(import.meta.dir, "..", "..", "..", "..", "web", "src");
 const webMiddlewareSource = readFileSync(join(webRoot, "middleware.ts"), "utf8");
 // The dashboard CSP is constructed in web/src/lib/csp.ts (extracted from
@@ -58,12 +70,23 @@ describe("middleware security hardening", () => {
     expect(tenantCorsSource).toContain('env === "development" || env === "test"');
     expect(tenantCorsSource).toContain("return c.newResponse(null, 403)");
     expect(tenantCorsSource).toContain("TENANT_ID_RE.test(tenantId)");
-    expect(tenantCorsSource).toContain("MAX_CORS_CACHE_ENTRIES");
-    // Bogus/unknown tenant headers are negative-cached briefly (SEC-067).
-    expect(tenantCorsSource).toContain("NEGATIVE_CACHE_TTL_MS");
-    expect(tenantCorsSource).toContain("if (!row && clientRows.length === 0) {");
-    expect(tenantCorsSource).toContain("if (origins.includes(origin))");
-    expect(tenantCorsSource).not.toContain('origins.includes("*")');
+    // Unknown hints never allocate entries or select a tenant capability.
+    expect(tenantCorsSource).toContain("for (const tenantId of await internalJobTenantIds())");
+    expect(tenantCorsSource).toContain("runInternalJobForTenant(tenantId, CORS_JOB");
+    expect(tenantCorsSource).toContain("eq(tenantAppClientsTable.enabled, true)");
+    expect(tenantCorsSource).toContain("snapshot.byTenant.get(tenantId)?.has(origin)");
+    expect(tenantCorsSource).toContain("snapshot.all.has(origin)");
+    expect(tenantCorsSource).not.toMatch(/\.(?:has|includes)\(["']\*["']\)/);
+    expect(tenantCorsSource).toContain('origin === "*"');
+    expect(tenantCorsSource).toContain('allowDevelopmentWildcard ? "*" : ""');
+    expect(tenantCorsSource).toContain("const key = getDatabaseIdentity()");
+    expect(tenantCorsSource).toContain("workerSnapshots.size >= MAX_WORKER_AUTHORITIES");
+    expect(tenantCorsSource).toContain("workerSnapshots.delete(oldest)");
+    expect(tenantCorsSource).toContain("entry.expiresAt <= Date.now()");
+    expect(tenantCorsSource).toContain("MAX_LOOKUP_ATTEMPTS = 2");
+    expect(tenantCorsSource).toContain("attempt < MAX_LOOKUP_ATTEMPTS");
+    expect(tenantCorsSource).toContain("cache !== snapshots || cache.get(key) !== entry");
+    expect(tenantCorsSource).toContain("if (cache.get(key) === entry) cache.delete(key)");
     // ACAO depends on both Origin and the tenant header (SEC-067).
     expect(tenantCorsSource).toContain('"Origin, X-Steward-Tenant"');
     // Vary is established before DB lookups/early 403s so denied responses
@@ -71,43 +94,45 @@ describe("middleware security hardening", () => {
     const tenantCorsBody = tenantCorsSource.slice(
       tenantCorsSource.indexOf("export async function tenantCors"),
     );
-    expect(tenantCorsBody.indexOf('c.header("Vary"')).toBeLessThan(
-      tenantCorsBody.indexOf("await getAllAllowedOrigins()"),
-    );
+    const vary = tenantCorsBody.indexOf('c.header("Vary", "Origin, X-Steward-Tenant")');
+    expect(vary).toBeGreaterThanOrEqual(0);
+    expect(tenantCorsBody.indexOf("await allowsOrigin(")).toBeGreaterThan(vary);
+    expect(tenantCorsBody.indexOf("return c.newResponse(null, 403)")).toBeGreaterThan(vary);
     expect(tenantCorsSource).toContain("X-Steward-Request-Timestamp");
     expect(tenantCorsSource).toContain("X-Steward-Request-Expires-At");
     expect(contextSource).toContain("headerTenant && headerTenant !== payload.tenantId");
     expect(contextSource).toContain('"Tenant header does not match token"');
   });
 
-  it("applies Bun runtime gates before Hono route dispatch", () => {
-    expect(indexSource).toContain(
-      "function runtimeGate(request: Request, peerAddress: string | null)",
-    );
+  it("applies the Bun shutdown gate before Hono route dispatch", () => {
+    expect(indexSource).toContain("function runtimeGate()");
     expect(indexSource).toContain("const peerAddress = server.requestIP(request)?.address ?? null");
-    expect(indexSource).toContain("runtimeGate(request, peerAddress)");
+    expect(indexSource).toContain("runtimeGate()");
     // The runtime gate must run before Hono route dispatch.
-    const gateAt = indexSource.indexOf("runtimeGate(request, peerAddress)");
+    const gateAt = indexSource.indexOf("runtimeGate()");
     const fetchAt = indexSource.indexOf("app.fetch(request,");
     expect(gateAt).toBeGreaterThanOrEqual(0);
     expect(fetchAt).toBeGreaterThan(gateAt);
     expect(indexSource).not.toContain('app.use("*", async (c, next) => {');
   });
 
-  it("mounts the shared Redis-backed global limiter on the Workers runtime (SEC-068)", () => {
-    expect(appSource).toContain("if (isWorkersRuntime) {");
-    expect(appSource).toContain('app.use("*", workersGlobalRateLimit)');
+  it("mounts the production-durable global limiter on every runtime (SEC-068)", () => {
+    expect(appSource).toContain('app.use("*", globalRateLimit)');
     expect(globalRateLimitSource).toContain("checkAuthRateLimit(");
     expect(globalRateLimitSource).toContain('c.req.path === "/health"');
+    expect(globalRateLimitSource).toContain('c.req.path === "/ready"');
+    expect(globalRateLimitSource).toContain("strictDurable: true");
     expect(globalRateLimitSource).toContain('"Rate limit exceeded"');
   });
 
   it("trims /ready fingerprint detail unless a probe token is presented (SEC-071)", () => {
-    expect(indexSource).toContain("function readyProbeAuthorized(");
+    expect(readinessSource).toContain("function probeAuthorized(");
     expect(indexSource).toContain("STEWARD_READY_PROBE_TOKEN");
-    expect(indexSource).toContain("timingSafeEqual");
-    expect(indexSource).toContain('"x-steward-probe-token"');
-    expect(indexSource).toContain("checks: verbose ? checks : publicChecks");
+    expect(readinessSource).toContain("timingSafeEqual");
+    expect(readinessSource).toContain('"x-steward-probe-token"');
+    expect(readinessSource).toContain("checks: verbose ? checks : publicChecks");
+    expect(indexSource).toContain("globalRateLimitRequiresRedis()");
+    expect(indexSource).toContain("Redis is required for durable production rate limiting");
   });
 
   it("documents production security headers and dashboard CSP checks in source", () => {

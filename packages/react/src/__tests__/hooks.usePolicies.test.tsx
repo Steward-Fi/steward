@@ -85,7 +85,9 @@ describe("usePolicies()", () => {
 
   test("setPolicies forwards the policies to client.setPolicies", async () => {
     const api = captureHook();
-    const next: PolicyRule[] = [{ type: "spend_limit", config: { daily: "1000" } }];
+    const next: Parameters<typeof api.setPolicies>[0] = [
+      { id: "p1", enabled: true, type: "spending-limit", config: { daily: "1000" } },
+    ];
     await api.setPolicies(next);
     expect(setPoliciesMock).toHaveBeenCalledTimes(1);
     expect(setPoliciesMock.mock.calls[0]).toEqual(["agent-1", next]);

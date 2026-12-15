@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { isAddress, isHex, type TypedDataDomain } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   actionHash,
@@ -28,12 +29,22 @@ import {
   toUpdateIsolatedMarginAction,
   toUsdSendAction,
   toWithdrawAction,
+  type VaultSignTypedDataInput,
   validateBuilderFeeEnv,
-} from "./index";
+} from "./index.js";
 
 const PRIVATE_KEY = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" as const;
 const WALLET = privateKeyToAccount(PRIVATE_KEY).address;
 const NONCE = 1_700_000_000_000;
+
+function viemDomain(domain: VaultSignTypedDataInput["domain"]): TypedDataDomain {
+  const { salt, verifyingContract } = domain;
+  if (salt !== undefined && !isHex(salt)) throw new Error("Invalid domain salt");
+  if (verifyingContract !== undefined && !isAddress(verifyingContract)) {
+    throw new Error("Invalid domain verifying contract");
+  }
+  return { ...domain, salt, verifyingContract };
+}
 
 const xyzSpcxTransport = (extra?: {
   onBody?: (body: Record<string, unknown>) => void;
@@ -267,7 +278,7 @@ describe("Hyperliquid L1 signing", () => {
       {
         async signTypedData(input) {
           return account.signTypedData({
-            domain: input.domain,
+            domain: viemDomain(input.domain),
             types: input.types,
             primaryType: input.primaryType,
             message: input.value,
@@ -416,7 +427,7 @@ describe("Hyperliquid isolated margin updates", () => {
       {
         signTypedData(input) {
           return account.signTypedData({
-            domain: input.domain,
+            domain: viemDomain(input.domain),
             types: input.types,
             primaryType: input.primaryType,
             message: input.value,
@@ -589,7 +600,7 @@ describe("Hyperliquid HIP-3 collateral sendAsset", () => {
             value: input.value,
           });
           return account.signTypedData({
-            domain: input.domain,
+            domain: viemDomain(input.domain),
             types: input.types,
             primaryType: input.primaryType,
             message: input.value,
@@ -910,7 +921,7 @@ describe("Hyperliquid withdraw (user-signed action)", () => {
         async signTypedData(i) {
           signedDomain = i.domain;
           return account.signTypedData({
-            domain: i.domain,
+            domain: viemDomain(i.domain),
             types: i.types,
             primaryType: i.primaryType,
             message: i.value,
@@ -943,7 +954,7 @@ describe("Hyperliquid withdraw (user-signed action)", () => {
       {
         async signTypedData(i) {
           return account.signTypedData({
-            domain: i.domain,
+            domain: viemDomain(i.domain),
             types: i.types,
             primaryType: i.primaryType,
             message: i.value,
@@ -993,7 +1004,7 @@ describe("Hyperliquid withdraw (user-signed action)", () => {
       {
         async signTypedData(i) {
           return account.signTypedData({
-            domain: i.domain,
+            domain: viemDomain(i.domain),
             types: i.types,
             primaryType: i.primaryType,
             message: i.value,
@@ -1061,7 +1072,7 @@ describe("Hyperliquid close-all", () => {
       {
         async signTypedData(i) {
           return account.signTypedData({
-            domain: i.domain,
+            domain: viemDomain(i.domain),
             types: i.types,
             primaryType: i.primaryType,
             message: i.value,

@@ -12,12 +12,27 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it, mock, setDefaultTimeout } from "bun:test";
-import { agents, agentWallets, closeDb, getDb, policies as policiesTable, tenants } from "@stwd/db";
+import { createHash } from "node:crypto";
+import {
+  agents,
+  agentWallets,
+  auditEvents,
+  closeDb,
+  getDb,
+  policies as policiesTable,
+  tenants,
+  writeAuditEvent,
+} from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import type { IoredisLike } from "@stwd/redis";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
+import { verifyAuditChain } from "../../../api/src/services/audit";
+import type { StewardAppContext } from "../context";
 
 const PLATFORM_KEY = "stw_platform_test_operator_key";
+const PLATFORM_KEY_ACTOR = `platform-key:${createHash("sha256").update(PLATFORM_KEY).digest("hex")}`;
 setDefaultTimeout(30_000);
 
 // ── Mock the Hyperliquid adapter (no signing / no network) ─────────────────────
@@ -28,14 +43,31 @@ const updateLeverageCalls: Array<{ coin: string; leverage: number; isCross?: boo
 const addIsolatedMarginCalls: Array<{ coin: string; amountUsdc: string | number }> = [];
 const approveBuilderFeeCalls: Array<{ builder: string; maxFeeRate: string }> = [];
 const usdSendCalls: Array<{ destination: string; amount: string }> = [];
+const signSendAssetCalls: Array<{
+  destination: string;
+  sourceDex: string;
+  destinationDex: string;
+  token?: string;
+  amount: string | number;
+}> = [];
+const submitSendAssetCalls: unknown[] = [];
+let signSendAssetError: Error | undefined;
+let submitSendAssetError: Error | undefined;
 let closeAllPause: Promise<void> | null = null;
+const adapterVaultClients: Array<{
+  signTypedData: (input: Record<string, unknown>) => Promise<string>;
+}> = [];
 
 class MockHyperliquidAdapter {
   constructor(
     public vault: unknown,
     public agentId: string,
     public walletAddress: string,
-  ) {}
+  ) {
+    adapterVaultClients.push(
+      vault as { signTypedData: (input: Record<string, unknown>) => Promise<string> },
+    );
+  }
 
   async closeAllPositions() {
     closeAllCalls.push(Date.now());
@@ -83,6 +115,34 @@ class MockHyperliquidAdapter {
     usdSendCalls.push(params);
     return { status: "ok", raw: { response: { type: "default" } } };
   }
+
+  async signSendAsset(params: {
+    destination: string;
+    sourceDex: string;
+    destinationDex: string;
+    token?: string;
+    amount: string | number;
+  }) {
+    signSendAssetCalls.push(params);
+    if (signSendAssetError) throw signSendAssetError;
+    return {
+      action: {
+        type: "sendAsset",
+        destination: params.destination,
+        sourceDex: params.sourceDex,
+        destinationDex: params.destinationDex,
+        amount: params.amount,
+      },
+      nonce: 1,
+      signature: { r: "0x1", s: "0x2", v: 27 },
+    };
+  }
+
+  async submitSendAsset(signed: unknown) {
+    submitSendAssetCalls.push(signed);
+    if (submitSendAssetError) throw submitSendAssetError;
+    return { status: "ok", response: { type: "default" } };
+  }
 }
 
 mock.module("@stwd/venue-hyperliquid", () => ({
@@ -93,6 +153,7 @@ mock.module("@stwd/venue-hyperliquid", () => ({
   ]),
   isBuilderPerpSymbol: (coin: string) => /^[a-z0-9]+:[A-Z0-9]+$/.test(coin),
   getMarketableLimitPx: async () => "1",
+  validateBuilderFeeEnv: () => undefined,
 }));
 
 beforeAll(async () => {
@@ -161,7 +222,7 @@ async function seedAgent(opts: {
  * plus the unauthenticated/wrong-key rejections, which is what production
  * operator recovery uses).
  */
-async function buildApp() {
+async function buildApp(ctxOverrides: Partial<StewardAppContext> = {}) {
   const { isValidPlatformKey } = await import("@stwd/auth");
   const { createOperatorRecoveryRoutes } = await import("../routes/operator-recovery");
   const { testCtx } = await import("./_ctx");
@@ -177,10 +238,186 @@ async function buildApp() {
     const tenantId = c.req.header("X-Steward-Tenant") || "default";
     c.set("tenantId", tenantId);
     c.set("authType", "platform");
+    c.set("platformKeyHash", createHash("sha256").update(PLATFORM_KEY).digest("hex"));
     return next();
   });
-  app.route("/v1/trade", createOperatorRecoveryRoutes(testCtx()));
+  app.route("/v1/trade", createOperatorRecoveryRoutes({ ...testCtx(), ...ctxOverrides }));
   return app;
+}
+
+async function buildTransferApp(failAuditAction?: string, redisClient?: IoredisLike) {
+  const { tradingPlugin } = await import("../index");
+  const baseWriteAuditEvent = writeAuditEvent;
+  const app = new Hono();
+  const ctx = {
+    db: getDb(),
+    vault: {
+      getWallet: async () => ({
+        address: "0x00000000000000000000000000000000000000bb",
+      }),
+    },
+    ensureAgentForTenant: async (tenantId: string, agentId: string) => ({
+      id: agentId,
+      tenantId,
+    }),
+    getPolicySet: async () => [],
+    isValidAnyAddress: () => true,
+    policyEngine: { evaluate: async () => ({ approved: true, results: [] }) },
+    priceOracle: {
+      getNativeUsdPrice: async () => 1,
+      weiToUsd: async () => 0,
+      usdToWei: async () => "0",
+    },
+    safeJsonParse: async (c: { req: { json: () => Promise<unknown> } }) => c.req.json(),
+    writeAuditEvent: async (event) => {
+      if (event.action === failAuditAction) throw new Error("forced completion audit failure");
+      await baseWriteAuditEvent(event);
+    },
+    verifyAuditChain,
+    getRedisClient: () => redisClient ?? null,
+    requireAgentJwt: async (_c: unknown, next: () => Promise<void>) => next(),
+    tenantAuth: async (_c: unknown, next: () => Promise<void>) => next(),
+    operatorAuth: async (
+      c: {
+        req: { header: (name: string) => string | undefined };
+        set: (key: string, value: unknown) => void;
+        json: (body: unknown, status: number) => Response;
+      },
+      next: () => Promise<void>,
+    ) => {
+      c.set("tenantId", c.req.header("X-Steward-Tenant") || "default");
+      if (c.req.header("X-Steward-Platform-Key") === PLATFORM_KEY) {
+        c.set("authType", "platform");
+        c.set("platformKeyHash", createHash("sha256").update(PLATFORM_KEY).digest("hex"));
+        return next();
+      }
+      if (c.req.header("X-Steward-Key")) c.set("authType", "api-key");
+      else if (c.req.header("Authorization") === "Bearer owner-session") {
+        c.set("authType", "session-jwt");
+        c.set("userId", "owner-user");
+      } else if (c.req.header("Authorization") === "Bearer agent-session") {
+        c.set("authType", "agent-token");
+        c.set("agentScope", "agent-scope");
+      } else {
+        return c.json({ ok: false, error: "Operator credentials required" }, 401);
+      }
+      return next();
+    },
+  } as never;
+  tradingPlugin.register(app as never, ctx);
+  return app;
+}
+
+function createTransferRedisDouble(): {
+  client: IoredisLike;
+  seedCompleted: (scope: string, key: string, body: unknown, record: unknown) => void;
+} {
+  const data = new Map<string, string>();
+  const client = {
+    get: async (key: string) => data.get(key) ?? null,
+    set: async (...args: unknown[]) => {
+      const [key, value, mode, , condition] = args as [string, string, string?, number?, string?];
+      if (mode === "PX" && condition === "NX" && data.has(key)) return null;
+      data.set(key, value);
+      return "OK";
+    },
+    eval: async (
+      script: string,
+      _numKeys: number,
+      key: string,
+      claimToken: string,
+      ...args: unknown[]
+    ) => {
+      const raw = data.get(key);
+      if (!raw) return 0;
+      const current = JSON.parse(raw) as { state?: string; claimToken?: string };
+      if (current.state !== "pending" || current.claimToken !== claimToken) return 0;
+      if (script.includes('redis.call("DEL"')) data.delete(key);
+      else data.set(key, args[0] as string);
+      return 1;
+    },
+  } as unknown as IoredisLike;
+  return {
+    client,
+    seedCompleted(scope, key, body, record) {
+      const storageKey = createHash("sha256")
+        .update(`${scope.length}:${scope}${key.length}:${key}`, "utf8")
+        .digest("hex");
+      // DurableIdempotencyStore names this field bodyHash for compatibility,
+      // but its current wire contract stores the canonical JSON commitment.
+      const bodyHash = JSON.stringify(body);
+      data.set(
+        `idempotency:trade:operator:${storageKey}`,
+        JSON.stringify({ state: "completed", bodyHash, record }),
+      );
+    },
+  };
+}
+
+function resetSendAssetMock(): void {
+  signSendAssetCalls.length = 0;
+  submitSendAssetCalls.length = 0;
+  signSendAssetError = undefined;
+  submitSendAssetError = undefined;
+}
+
+function transferRequest(
+  app: Hono,
+  tenantId: string,
+  agentId: string,
+  options: {
+    idempotencyKey: string;
+    sourceDex?: string;
+    destinationDex?: string;
+    token?: string;
+    credential?: "platform" | "api-key" | "session-jwt" | "agent-token";
+  },
+) {
+  const credentialHeaders =
+    options.credential === "api-key"
+      ? { "X-Steward-Key": "tenant-admin-key" }
+      : options.credential === "session-jwt"
+        ? { Authorization: "Bearer owner-session" }
+        : options.credential === "agent-token"
+          ? { Authorization: "Bearer agent-session" }
+          : { "X-Steward-Platform-Key": PLATFORM_KEY };
+  return app.request("/v1/trade/hyperliquid/transfer", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Steward-Tenant": tenantId,
+      "Idempotency-Key": options.idempotencyKey,
+      ...credentialHeaders,
+    },
+    body: JSON.stringify({
+      agentId,
+      sourceDex: options.sourceDex ?? "xyz",
+      destinationDex: options.destinationDex ?? "",
+      amountUsdc: "12.5",
+      token: options.token,
+    }),
+  });
+}
+
+async function transferAudits(tenantId: string, agentId: string) {
+  const rows = await getDb()
+    .select({
+      action: auditEvents.action,
+      actorType: auditEvents.actorType,
+      actorId: auditEvents.actorId,
+      resourceType: auditEvents.resourceType,
+      resourceId: auditEvents.resourceId,
+      metadata: auditEvents.metadata,
+    })
+    .from(auditEvents)
+    .where(and(eq(auditEvents.tenantId, tenantId), eq(auditEvents.resourceId, agentId)))
+    .orderBy(asc(auditEvents.seq));
+  return rows.filter(({ action }) => action.includes("recovery.transfer"));
+}
+
+async function transferAuditActions(tenantId: string, agentId: string): Promise<string[]> {
+  const rows = await transferAudits(tenantId, agentId);
+  return rows.map(({ action }) => action).filter((action) => action.includes("recovery.transfer"));
 }
 
 describe("operator recovery auth", () => {
@@ -205,6 +442,353 @@ describe("operator recovery auth", () => {
       body: JSON.stringify({ agentId: "agent-x" }),
     });
     expect(res.status).toBe(403);
+  });
+});
+
+describe("mounted HIP-3 collateral transfer", () => {
+  it.each([
+    "api-key",
+    "session-jwt",
+    "agent-token",
+  ] as const)("rejects %s authority before adapter calls", async (authType) => {
+    resetSendAssetMock();
+    const app = await buildTransferApp();
+    const response = await transferRequest(app, "tenant-denied", "agent-denied", {
+      idempotencyKey: `denied-${authType}`,
+      credential: authType,
+    });
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({
+      ok: false,
+      error: "Platform key required for collateral transfer",
+    });
+    expect(signSendAssetCalls).toHaveLength(0);
+    expect(submitSendAssetCalls).toHaveLength(0);
+  });
+
+  it.each([
+    ["builder exit", "xyz", "", undefined],
+    ["core allocation", "", "xyz", "USDC"],
+  ] as const)("binds exact adapter inputs for %s", async (_name, sourceDex, destinationDex, token) => {
+    resetSendAssetMock();
+    const tenantId = `tenant-transfer-${Date.now()}-${sourceDex || "core"}`;
+    const agentId = `agent-transfer-${Date.now()}-${sourceDex || "core"}`;
+    await seedAgent({ tenantId, agentId });
+    const app = await buildTransferApp();
+
+    const response = await transferRequest(app, tenantId, agentId, {
+      idempotencyKey: `transfer-${sourceDex || "core"}-${destinationDex || "core"}`,
+      sourceDex,
+      destinationDex,
+      token,
+    });
+
+    expect(response.status).toBe(200);
+    expect(signSendAssetCalls).toEqual([
+      {
+        destination: "0x00000000000000000000000000000000000000bb",
+        sourceDex,
+        destinationDex,
+        token,
+        amount: "12.5",
+      },
+    ]);
+    expect(submitSendAssetCalls).toEqual([
+      {
+        action: {
+          type: "sendAsset",
+          destination: "0x00000000000000000000000000000000000000bb",
+          sourceDex,
+          destinationDex,
+          amount: "12.5",
+        },
+        nonce: 1,
+        signature: { r: "0x1", s: "0x2", v: 27 },
+      },
+    ]);
+    const replayApp = await buildTransferApp();
+    const replay = await transferRequest(replayApp, tenantId, agentId, {
+      idempotencyKey: `transfer-${sourceDex || "core"}-${destinationDex || "core"}`,
+      sourceDex,
+      destinationDex,
+      token,
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.headers.get("Idempotency-Replayed")).toBe("true");
+    expect(submitSendAssetCalls).toHaveLength(1);
+    expect(await transferAuditActions(tenantId, agentId)).toEqual([
+      "trade.recovery.transfer.requested",
+      "trade.recovery.transfer.submitted",
+    ]);
+    const audits = await transferAudits(tenantId, agentId);
+    expect(audits).toEqual([
+      expect.objectContaining({
+        action: "trade.recovery.transfer.requested",
+        actorType: "platform",
+        actorId: PLATFORM_KEY_ACTOR,
+        resourceType: "trade",
+        resourceId: agentId,
+        metadata: expect.objectContaining({
+          idempotencyKey: `transfer-${sourceDex || "core"}-${destinationDex || "core"}`,
+          requestFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
+          amountBaseUnits: "12500000",
+          outcome: "submission_pending",
+        }),
+      }),
+      expect.objectContaining({
+        action: "trade.recovery.transfer.submitted",
+        actorType: "platform",
+        actorId: PLATFORM_KEY_ACTOR,
+        resourceType: "trade",
+        resourceId: agentId,
+        metadata: expect.objectContaining({
+          amountBaseUnits: "12500000",
+          response: expect.objectContaining({ sourceDex, destinationDex, amountUsdc: "12.5" }),
+          action: expect.objectContaining({ type: "sendAsset" }),
+        }),
+      }),
+    ]);
+  });
+
+  it("releases a local signing failure for a safe retry and records failed audit state", async () => {
+    resetSendAssetMock();
+    const tenantId = `tenant-transfer-sign-${Date.now()}`;
+    const agentId = `agent-transfer-sign-${Date.now()}`;
+    await seedAgent({ tenantId, agentId });
+    signSendAssetError = new Error("signing secret marker");
+    const app = await buildTransferApp();
+    const request = () =>
+      transferRequest(app, tenantId, agentId, { idempotencyKey: "transfer-sign-failure" });
+
+    expect((await request()).status).toBe(502);
+    expect((await request()).status).toBe(502);
+    expect(signSendAssetCalls).toHaveLength(2);
+    expect(submitSendAssetCalls).toHaveLength(0);
+    expect(await transferAuditActions(tenantId, agentId)).toEqual([
+      "trade.recovery.transfer.requested",
+      "trade.recovery.transfer.failed",
+      "trade.recovery.transfer.requested",
+      "trade.recovery.transfer.failed",
+    ]);
+    expect(JSON.stringify(await transferAudits(tenantId, agentId))).not.toContain(
+      "signing secret marker",
+    );
+  });
+
+  it("releases a definite venue rejection but replays ambiguous transport loss", async () => {
+    resetSendAssetMock();
+    const rejectedTenant = `tenant-transfer-rejected-${Date.now()}`;
+    const rejectedAgent = `agent-transfer-rejected-${Date.now()}`;
+    await seedAgent({ tenantId: rejectedTenant, agentId: rejectedAgent });
+    const rejected = new Error("venue rejected");
+    rejected.name = "HyperliquidExchangeRejectedError";
+    submitSendAssetError = rejected;
+    const rejectedApp = await buildTransferApp();
+    const rejectedRequest = () =>
+      transferRequest(rejectedApp, rejectedTenant, rejectedAgent, {
+        idempotencyKey: "definite-rejection",
+      });
+
+    expect(await (await rejectedRequest()).json()).toEqual({
+      ok: false,
+      error: "Hyperliquid rejected collateral transfer",
+    });
+    expect((await rejectedRequest()).status).toBe(502);
+    expect(submitSendAssetCalls).toHaveLength(2);
+    const rejectedAudits = await transferAudits(rejectedTenant, rejectedAgent);
+    expect(rejectedAudits.at(-1)?.metadata).toEqual(
+      expect.objectContaining({
+        definiteRejection: true,
+        ambiguousOutcome: false,
+        phase: "submit",
+      }),
+    );
+    expect(JSON.stringify(rejectedAudits)).not.toContain("venue rejected");
+
+    resetSendAssetMock();
+    const ambiguousTenant = `tenant-transfer-ambiguous-${Date.now()}`;
+    const ambiguousAgent = `agent-transfer-ambiguous-${Date.now()}`;
+    await seedAgent({ tenantId: ambiguousTenant, agentId: ambiguousAgent });
+    submitSendAssetError = new Error("transport lost after write");
+    const ambiguousApp = await buildTransferApp();
+    const ambiguousRequest = () =>
+      transferRequest(ambiguousApp, ambiguousTenant, ambiguousAgent, {
+        idempotencyKey: "ambiguous-loss",
+      });
+
+    const first = await ambiguousRequest();
+    const durableReplayApp = await buildTransferApp();
+    const retry = await transferRequest(durableReplayApp, ambiguousTenant, ambiguousAgent, {
+      idempotencyKey: "ambiguous-loss",
+    });
+    expect(first.status).toBe(502);
+    expect(await first.json()).toEqual({
+      ok: false,
+      error: "Failed to submit collateral transfer",
+    });
+    expect(retry.status).toBe(502);
+    expect(await retry.json()).toEqual({
+      ok: false,
+      error: "Failed to submit collateral transfer",
+    });
+    expect(signSendAssetCalls).toHaveLength(1);
+    expect(submitSendAssetCalls).toHaveLength(1);
+    expect(await transferAuditActions(ambiguousTenant, ambiguousAgent)).toEqual([
+      "trade.recovery.transfer.requested",
+      "trade.recovery.transfer.failed",
+    ]);
+    const ambiguousAudits = await transferAudits(ambiguousTenant, ambiguousAgent);
+    expect(ambiguousAudits.at(-1)?.metadata).toEqual(
+      expect.objectContaining({
+        definiteRejection: false,
+        ambiguousOutcome: true,
+        phase: "submit",
+      }),
+    );
+    expect(JSON.stringify(ambiguousAudits)).not.toContain("transport lost after write");
+  });
+
+  it("lets durable ambiguity override stale Redis success after completion-audit failure", async () => {
+    resetSendAssetMock();
+    const tenantId = `tenant-transfer-audit-${Date.now()}`;
+    const agentId = `agent-transfer-audit-${Date.now()}`;
+    await seedAgent({ tenantId, agentId });
+    const redis = createTransferRedisDouble();
+    const app = await buildTransferApp("trade.recovery.transfer.submitted", redis.client);
+    const request = () =>
+      transferRequest(app, tenantId, agentId, { idempotencyKey: "completion-audit-failure" });
+
+    const first = await request();
+    const retry = await request();
+    expect(first.status).toBe(200);
+    expect(retry.status).toBe(409);
+    expect(retry.headers.get("Retry-After")).toBe("60");
+    expect(await retry.json()).toEqual({
+      ok: false,
+      error: "Collateral transfer outcome requires reconciliation",
+    });
+    expect(signSendAssetCalls).toHaveLength(1);
+    expect(submitSendAssetCalls).toHaveLength(1);
+    expect(await transferAuditActions(tenantId, agentId)).toEqual([
+      "trade.recovery.transfer.requested",
+    ]);
+    const coldReplayApp = await buildTransferApp("trade.recovery.transfer.submitted", redis.client);
+    const coldReplay = await transferRequest(coldReplayApp, tenantId, agentId, {
+      idempotencyKey: "completion-audit-failure",
+    });
+    expect(coldReplay.status).toBe(409);
+    expect(coldReplay.headers.get("Retry-After")).toBe("60");
+    expect(await coldReplay.json()).toEqual({
+      ok: false,
+      error: "Collateral transfer outcome requires reconciliation",
+    });
+    expect(submitSendAssetCalls).toHaveLength(1);
+  });
+
+  it("does not treat Redis success as authoritative when durable evidence is absent", async () => {
+    resetSendAssetMock();
+    const tenantId = `tenant-transfer-cache-only-${Date.now()}`;
+    const agentId = `agent-transfer-cache-only-${Date.now()}`;
+    await seedAgent({ tenantId, agentId });
+    const idempotencyKey = "cache-only-success";
+    const requestCommitment = {
+      agentId,
+      venue: "hyperliquid",
+      sourceDex: "xyz",
+      destinationDex: "",
+      amount: "12500000",
+      token: null,
+    };
+    const redis = createTransferRedisDouble();
+    redis.seedCompleted(`${tenantId}:transfer`, idempotencyKey, requestCommitment, {
+      status: 200,
+      body: { ok: true, data: { stale: true } },
+    });
+
+    const response = await transferRequest(
+      await buildTransferApp(undefined, redis.client),
+      tenantId,
+      agentId,
+      { idempotencyKey },
+    );
+    expect(response.status).toBe(409);
+    expect(response.headers.get("Retry-After")).toBe("60");
+    expect(await response.json()).toEqual({
+      ok: false,
+      error: "Collateral transfer replay evidence requires reconciliation",
+    });
+    expect(signSendAssetCalls).toHaveLength(0);
+    expect(submitSendAssetCalls).toHaveLength(0);
+  });
+
+  it("fails closed instead of replaying tampered durable audit evidence", async () => {
+    resetSendAssetMock();
+    const tenantId = `tenant-transfer-tamper-${Date.now()}`;
+    const agentId = `agent-transfer-tamper-${Date.now()}`;
+    await seedAgent({ tenantId, agentId });
+    const idempotencyKey = "tampered-replay";
+    const first = await transferRequest(await buildTransferApp(), tenantId, agentId, {
+      idempotencyKey,
+    });
+    expect(first.status).toBe(200);
+
+    const durableAudits = await transferAudits(tenantId, agentId);
+    const submitted = durableAudits.at(-1);
+    expect(submitted?.action).toBe("trade.recovery.transfer.submitted");
+    await getDb()
+      .update(auditEvents)
+      .set({
+        metadata: {
+          ...submitted?.metadata,
+          response: { forged: true },
+        },
+      })
+      .where(
+        and(
+          eq(auditEvents.tenantId, tenantId),
+          eq(auditEvents.action, "trade.recovery.transfer.submitted"),
+        ),
+      );
+
+    const replay = await transferRequest(await buildTransferApp(), tenantId, agentId, {
+      idempotencyKey,
+    });
+    expect(replay.status).toBe(503);
+    expect(await replay.json()).toEqual({
+      ok: false,
+      error: "Collateral transfer replay evidence is unavailable",
+    });
+    expect(submitSendAssetCalls).toHaveLength(1);
+  });
+
+  it("fails closed when all keyed replay rows were deleted from the audit chain", async () => {
+    resetSendAssetMock();
+    const tenantId = `tenant-transfer-deleted-${Date.now()}`;
+    const agentId = `agent-transfer-deleted-${Date.now()}`;
+    await seedAgent({ tenantId, agentId });
+    const idempotencyKey = "deleted-replay-evidence";
+    expect(
+      (await transferRequest(await buildTransferApp(), tenantId, agentId, { idempotencyKey }))
+        .status,
+    ).toBe(200);
+
+    await getDb()
+      .delete(auditEvents)
+      .where(
+        and(
+          eq(auditEvents.tenantId, tenantId),
+          inArray(auditEvents.action, [
+            "trade.recovery.transfer.requested",
+            "trade.recovery.transfer.submitted",
+          ]),
+        ),
+      );
+    const replay = await transferRequest(await buildTransferApp(), tenantId, agentId, {
+      idempotencyKey,
+    });
+    expect(replay.status).toBe(503);
+    expect(submitSendAssetCalls).toHaveLength(1);
   });
 });
 
@@ -246,6 +830,52 @@ describe("operator recovery leverage", () => {
     expect(body.data.leverage).toBe(3);
     expect(body.data.isCross).toBe(false);
     expect(updateLeverageCalls).toEqual([{ coin: "xyz:SPCX", leverage: 3, isCross: false }]);
+  });
+
+  it("binds operator-recovery signatures to the resolved venue wallet", async () => {
+    const tenantId = `tenant-lev-wallet-${Date.now()}`;
+    const agentId = `agent-lev-wallet-${Date.now()}`;
+    await seedAgent({ tenantId, agentId });
+    adapterVaultClients.length = 0;
+    const signedInputs: Array<Record<string, unknown>> = [];
+    const app = await buildApp({
+      vault: {
+        getWallet: async () => ({
+          address: "0x00000000000000000000000000000000000000bb",
+        }),
+        signTypedData: async (input: Record<string, unknown>) => {
+          signedInputs.push(input);
+          return `0x${"1".repeat(128)}1b`;
+        },
+      } as unknown as StewardAppContext["vault"],
+    });
+    const res = await app.request("/v1/trade/hyperliquid/leverage", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Steward-Platform-Key": PLATFORM_KEY,
+        "X-Steward-Tenant": tenantId,
+        "Idempotency-Key": crypto.randomUUID(),
+      },
+      body: JSON.stringify({ agentId, coin: "BTC", leverage: 2, isCross: false }),
+    });
+    expect(res.status).toBe(200);
+    expect(adapterVaultClients).toHaveLength(1);
+
+    await adapterVaultClients[0]!.signTypedData({
+      agentId,
+      domain: { name: "Hyperliquid", version: "1", chainId: 42161 },
+      types: { Action: [{ name: "nonce", type: "uint64" }] },
+      primaryType: "Action",
+      value: { nonce: 1 },
+    });
+    expect(signedInputs).toHaveLength(1);
+    expect(signedInputs[0]).toMatchObject({
+      agentId,
+      tenantId,
+      venue: "hyperliquid",
+      expectedWalletAddress: "0x00000000000000000000000000000000000000bb",
+    });
   });
 });
 
@@ -462,6 +1092,46 @@ describe("operator recovery add-margin", () => {
     expect(body.data.amountUsdc).toBe("25.5");
     expect(body.data.amountBaseUnits).toBe("25500000");
     expect(addIsolatedMarginCalls).toEqual([{ coin: "xyz:SPCX", amountUsdc: "25.5" }]);
+  });
+});
+
+describe("operator recovery deposit wallet binding", () => {
+  it("passes the resolved venue wallet assertion into transaction signing", async () => {
+    const tenantId = `tenant-deposit-wallet-${crypto.randomUUID()}`;
+    const agentId = `agent-deposit-wallet-${crypto.randomUUID()}`;
+    const walletAddress = "0x00000000000000000000000000000000000000bb";
+    await seedAgent({ tenantId, agentId });
+    const signedInputs: Array<Record<string, unknown>> = [];
+    const app = await buildApp({
+      vault: {
+        getWallet: async () => ({ address: walletAddress }),
+        signTransaction: async (input: Record<string, unknown>) => {
+          signedInputs.push(input);
+          return `0x${"1".repeat(64)}`;
+        },
+      } as unknown as StewardAppContext["vault"],
+    });
+
+    const response = await app.request("/v1/trade/hyperliquid/deposit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Steward-Platform-Key": PLATFORM_KEY,
+        "X-Steward-Tenant": tenantId,
+        "Idempotency-Key": crypto.randomUUID(),
+      },
+      body: JSON.stringify({ agentId, amount: "5" }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(signedInputs).toHaveLength(1);
+    expect(signedInputs[0]).toMatchObject({
+      tenantId,
+      agentId,
+      venue: "hyperliquid",
+      walletAddress,
+      broadcast: true,
+    });
   });
 });
 

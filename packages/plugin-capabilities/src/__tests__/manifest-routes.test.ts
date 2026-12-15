@@ -41,6 +41,12 @@ const GH_SPEC = {
 function buildCtx(db: unknown): StewardAppContext {
   return {
     db,
+    withCapabilityTenantDatabase<T>(
+      _tenantId: string,
+      callback: (tenantDb: StewardAppContext["db"]) => Promise<T>,
+    ): Promise<T> {
+      return callback(db as StewardAppContext["db"]);
+    },
     getRedisClient() {
       return null;
     },
@@ -128,6 +134,9 @@ describe("manifest routes", () => {
         return c.json({ ok: false, error: "operator tenant gate reached" }, 418);
       },
     } as StewardAppContext;
+    if (!capabilitiesPlugin.register) {
+      throw new Error("capabilities plugin must expose register()");
+    }
     capabilitiesPlugin.register(app, ctx);
 
     for (const prefix of ["", "/v1"]) {

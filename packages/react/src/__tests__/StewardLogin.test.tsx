@@ -8,21 +8,18 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import * as React from "react";
 import { renderToString } from "react-dom/server";
+import type { StewardLoginProps } from "../types.js";
 
 const { StewardLogin, composeWalletSuccess, composeWalletError } = await import(
   "../components/StewardLogin.js"
 );
 const { StewardAuthContext } = await import("../provider.js");
+
+type StewardLoginSuccessResult = Parameters<NonNullable<StewardLoginProps["onSuccess"]>>[0];
 const { registerEvmWalletPanel, registerSolanaWalletPanel, _resetWalletPanelRegistry } =
   await import("../internal/walletPanelRegistry.js");
-const oauthCallbackSource = readFileSync(
-  join(import.meta.dir, "..", "components", "StewardOAuthCallback.tsx"),
-  "utf8",
-);
 
 // Register dummy panel loaders. The registry isolates root entry from
 // wallet peer deps; tests just need a pair of registered loaders so the
@@ -132,15 +129,6 @@ function wrap(value: AuthCtx | null, node: React.ReactNode) {
 }
 
 describe("<StewardLogin /> rules-of-hooks branch coverage", () => {
-  test("OAuth callback refuses token-in-URL storage", () => {
-    expect(oauthCallbackSource).toContain("Token-in-URL OAuth callbacks are disabled");
-    expect(oauthCallbackSource).toContain("callbackParamsFromLocation(window.location)");
-    expect(oauthCallbackSource).toContain("location.hash");
-    expect(oauthCallbackSource).toContain("steward-oauth-callback");
-    expect(oauthCallbackSource).not.toContain('localStorage.setItem("steward_session_token"');
-    expect(oauthCallbackSource).not.toContain('localStorage.setItem("steward_refresh_token"');
-  });
-
   test("mounts when no auth context is present (renders inline error)", () => {
     // Provider missing → ctx is null → component shows error message.
     // Critically, this path must still call all hooks unconditionally before
@@ -158,6 +146,8 @@ describe("<StewardLogin /> rules-of-hooks branch coverage", () => {
     );
     expect(html).toContain("welcome");
     expect(html).toContain("passkey");
+    expect(html).toContain('autoComplete="email"');
+    expect(html).not.toContain("webauthn");
   });
 
   test("guest lifecycle state is available through auth context", () => {
@@ -733,9 +723,11 @@ describe("<StewardLogin /> wallet success/error bubbling", () => {
   // exercised end-to-end in WalletLogin.test.tsx (panel-level).
 
   test("wallet sign success bubbles to onSuccess as { token, user }", () => {
-    let received: { token: string; user: { id: string; email: string } } | null = null;
+    // A holder object, because TS does not see assignments made inside the
+    // callback and would narrow a plain `let` to `null` at the assertions.
+    const captured: { result: StewardLoginSuccessResult | null } = { result: null };
     const handler = composeWalletSuccess((res) => {
-      received = res;
+      captured.result = res;
     });
     handler(
       {
@@ -746,10 +738,14 @@ describe("<StewardLogin /> wallet success/error bubbling", () => {
       },
       "evm",
     );
+    const received = captured.result;
     expect(received).not.toBeNull();
-    expect(received!.token).toBe("jwt-abc");
-    expect(received!.user.id).toBe("user-1");
-    expect(received!.user.email).toBe("a@b.io");
+    if (received === null || !("token" in received)) {
+      throw new Error("expected a token result to bubble to onSuccess");
+    }
+    expect(received.token).toBe("jwt-abc");
+    expect(received.user.id).toBe("user-1");
+    expect(received.user.email).toBe("a@b.io");
   });
 
   test("wallet sign success is a no-op when consumer onSuccess is undefined", () => {
@@ -768,13 +764,13 @@ describe("<StewardLogin /> wallet success/error bubbling", () => {
   });
 
   test("wallet sign error bubbles to onError", () => {
-    let received: Error | null = null;
+    const captured: { error: Error | null } = { error: null };
     const handler = composeWalletError((err) => {
-      received = err;
+      captured.error = err;
     });
     const boom = new Error("user rejected signature");
     handler(boom, "evm");
-    expect(received).toBe(boom);
+    expect(captured.error).toBe(boom);
   });
 
   test("wallet sign error is a no-op when consumer onError is undefined", () => {

@@ -7,7 +7,7 @@
  * filter is extracted from the real script and exercised behaviorally.
  */
 import { describe, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,26 +15,40 @@ import { join } from "node:path";
 const SCRIPT = join(import.meta.dir, "..", "railway-deploy.sh");
 const source = readFileSync(SCRIPT, "utf8");
 
-function redact(input: string): string {
-  return execFileSync(
-    "bash",
-    ["-c", `eval "$(sed -n '/^redact_secrets()/,/^}/p' "$1")"; redact_secrets`, "bash", SCRIPT],
-    { input, encoding: "utf8" },
-  );
+function runBash(args: string[], env: NodeJS.ProcessEnv, input?: string) {
+  const result = spawnSync("/bin/bash", args, {
+    encoding: "utf8",
+    env,
+    input,
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    timeout: 20_000,
+    killSignal: "SIGKILL",
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.signal).toBeNull();
+  return result;
 }
 
-function dryRun(imageDigest: string, imageTag?: string) {
-  return spawnSync("bash", [SCRIPT, ...(imageTag ? [imageTag] : []), "--dry-run"], {
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      RAILWAY_TOKEN: "test-token",
-      RAILWAY_SERVICE_ID: "test-service",
-      RAILWAY_ENV_ID: "test-environment",
-      RAILWAY_IMAGE_DIGEST: imageDigest,
-      RAILWAY_HEALTH_URL: "https://example.test",
-      RAILWAY_REQUIRE_HEALTH: "true",
-    },
+function redact(input: string): string {
+  const result = runBash(
+    ["-c", `eval "$(sed -n '/^redact_secrets()/,/^}/p' "$1")"; redact_secrets`, "bash", SCRIPT],
+    { PATH: process.env.PATH },
+    input,
+  );
+  expect(result.status).toBe(0);
+  return result.stdout;
+}
+
+function dryRun(imageDigest: string, imageTag?: string, healthUrl = "https://example.test") {
+  return runBash([SCRIPT, ...(imageTag ? [imageTag] : []), "--dry-run"], {
+    // These selector tests need only shell builtins, never real deployment tools.
+    PATH: "/dev/null",
+    RAILWAY_TOKEN: "test-token",
+    RAILWAY_SERVICE_ID: "test-service",
+    RAILWAY_ENV_ID: "test-environment",
+    RAILWAY_IMAGE_DIGEST: imageDigest,
+    RAILWAY_HEALTH_URL: healthUrl,
+    RAILWAY_REQUIRE_HEALTH: "true",
   });
 }
 
@@ -82,8 +96,10 @@ function productionRun(
     'payload=""',
     'url=""',
     'ready_token_seen="false"',
+    'max_time="unset"',
     "while [[ $# -gt 0 ]]; do",
     '  case "$1" in',
+    '    --max-time) max_time="$2"; shift 2 ;;',
     '    -d) payload="$2"; shift 2 ;;',
     '    -H) [[ "$2" == "X-Steward-Probe-Token: $EXPECTED_READY_TOKEN" ]] && ready_token_seen="true"; shift 2 ;;',
     '    http*) url="$1"; shift ;;',
@@ -97,6 +113,7 @@ function productionRun(
     "  exit 0",
     "fi",
     'query=$(jq -r ".query // empty" <<<"$payload")',
+    'printf "gql --max-time %s %s\\n" "$max_time" "$query" >> "$FAKE_REQUEST_LOG"',
     'if [[ "$query" == *"serviceInstanceUpdate"* ]]; then',
     '  jq -e \'.variables.input.healthcheckPath == "/health" and .variables.input.overlapSeconds == 0\' <<<"$payload" >/dev/null',
     '  printf "%s\\n" "{\\"data\\":{\\"serviceInstanceUpdate\\":true}}"',
@@ -131,10 +148,8 @@ function productionRun(
   chmodSync(join(binDir, "sleep"), 0o755);
 
   const fullImage = `ghcr.io/steward-fi/steward@${productionDigest}`;
-  const result = spawnSync("bash", [SCRIPT], {
-    encoding: "utf8",
-    env: {
-      ...process.env,
+  try {
+    const result = runBash([SCRIPT], {
       PATH: `${binDir}:${process.env.PATH ?? ""}`,
       RAILWAY_TOKEN: "test-token",
       RAILWAY_SERVICE_ID: "test-service",
@@ -168,11 +183,11 @@ function productionRun(
       FAKE_READY_BODY:
         overrides.readyBody ??
         '{"status":"ready","checks":{"migrations":{"ok":true,"detail":{"mode":"steward-owned","expectedSchema":"steward"}},"coreRepair":{"ok":true,"detail":{"schema":"steward"}},"authSchema":{"ok":true,"detail":{"schema":"steward"}},"database":{"ok":true}}}',
-    },
-  });
-  const requests = readFileSync(requestLog, "utf8");
-  rmSync(tempRoot, { recursive: true, force: true });
-  return { ...result, requests };
+    });
+    return { ...result, requests: readFileSync(requestLog, "utf8") };
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 }
 
 describe("SEC-129 railway-deploy.sh fails closed by default", () => {
@@ -217,17 +232,7 @@ describe("immutable Railway image selection", () => {
   });
 
   test("production health enforcement fails before a deployment mutation", () => {
-    const result = spawnSync("bash", [SCRIPT, "main", "--dry-run"], {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        RAILWAY_TOKEN: "test-token",
-        RAILWAY_SERVICE_ID: "test-service",
-        RAILWAY_ENV_ID: "test-environment",
-        RAILWAY_HEALTH_URL: "",
-        RAILWAY_REQUIRE_HEALTH: "true",
-      },
-    });
+    const result = dryRun("", "main", "");
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("RAILWAY_HEALTH_URL is required");
     expect(result.stdout).not.toContain("Deploying");
@@ -235,13 +240,52 @@ describe("immutable Railway image selection", () => {
 });
 
 describe("production Railway deployment acceptance", () => {
+  test("requires timeout before inspecting provenance, including on readiness dry runs", () => {
+    const binDir = mkdtempSync(join(tmpdir(), "steward-no-timeout-"));
+    try {
+      const calls = join(binDir, "calls");
+      writeFileSync(calls, "");
+      for (const tool of ["docker", "curl"]) {
+        writeFileSync(join(binDir, tool), '#!/bin/bash\necho "$0" >> "$CALLS"\nexit 1\n', {
+          mode: 0o755,
+        });
+      }
+      for (const flags of [[], ["--dry-run"]]) {
+        const result = runBash([SCRIPT, ...flags], {
+          PATH: binDir,
+          CALLS: calls,
+          RAILWAY_SERVICE_ID: "test-service",
+          RAILWAY_ENV_ID: "test-environment",
+          RAILWAY_TOKEN: "test-token",
+          RAILWAY_REQUIRE_READY: "true",
+          RAILWAY_READY_PROBE_TOKEN: "test-probe-token",
+          RAILWAY_HEALTH_URL: "https://example.test",
+          RAILWAY_EXPECTED_REVISION: productionRevision,
+          RAILWAY_IMAGE_DIGEST: productionDigest,
+        });
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("timeout (GNU coreutils) is required");
+        expect(readFileSync(calls, "utf8")).toBe("");
+      }
+    } finally {
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
   test("bootstraps a legacy current image through the control plane and binds final candidate readiness", () => {
     const result = productionRun();
     expect(result.status).toBe(0);
     expect(result.stdout).toContain(`Triggered exact deployment ${triggerDeploymentId}`);
     expect(result.stdout).toContain("Railway platform health and image identity gates");
     expect(result.stdout).toContain("Authenticated deep readiness passed");
-    expect(result.requests).toContain("serviceInstanceUpdate");
+    const gqlCalls = result.requests.split("\n").filter((line) => line.startsWith("gql "));
+    const mutations = gqlCalls.filter((line) => line.includes(" mutation("));
+    expect(mutations).toHaveLength(2);
+    expect(mutations[0]).toMatch(/^gql --max-time 90 mutation\(.*serviceInstanceUpdate\(/);
+    expect(mutations[1]).toMatch(/^gql --max-time 90 mutation\(.*serviceInstanceDeployV2\(/);
+    const queries = gqlCalls.filter((line) => !mutations.includes(line));
+    expect(queries.length).toBeGreaterThan(0);
+    for (const query of queries) expect(query).toMatch(/^gql --max-time 30 query\b/);
     expect(result.requests).toMatch(/"healthcheckPath":\s*"\/health"/);
     expect(result.requests).toMatch(/"overlapSeconds":\s*0/);
     expect(result.requests).toContain(`deployment(id: $id)`);

@@ -22,6 +22,48 @@
       "when": 1783000000000,
       "tag": "0002_agent_grant_lifecycle",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1787203700000,
+      "tag": "0003_tenant_rls_policies",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1787250000000,
+      "tag": "0004_capability_rate_limit_buckets",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1787250000001,
+      "tag": "0005_activated_rls_inheritance",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1787439000001,
+      "tag": "0006_maintenance_policy_reconciliation",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796158800000,
+      "tag": "0007_hourly_reservation",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796158800001,
+      "tag": "0008_validate_hourly_reservation",
+      "breakpoints": true
     }
   ]
 }

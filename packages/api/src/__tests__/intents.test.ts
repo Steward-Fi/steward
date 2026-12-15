@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { readFileSync } from "node:fs";
 
 setDefaultTimeout(30000);
 
@@ -6,6 +7,7 @@ import {
   agentKeyQuorums,
   agentSigners,
   agents,
+  auditEvents,
   closeDb,
   getDb,
   intents,
@@ -14,6 +16,8 @@ import {
   transactions,
   users,
   userTenants,
+  webhookConfigs,
+  webhookDeliveries,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { eq } from "drizzle-orm";
@@ -603,6 +607,210 @@ describe("generic intents API", () => {
       body: "{}",
     });
     expect(executeCanceled.status).toBe(409);
+  });
+
+  it("refuses an authorized policy intent on a protected agent at execution under the row lock (#966)", async () => {
+    const protectedAgentId = `intents-protected-${Date.now()}`;
+    await getDb().insert(agents).values({
+      id: protectedAgentId,
+      tenantId: TENANT_ID,
+      name: "Protected intent target",
+      walletAddress: "0x00000000000000000000000000000000000000aa",
+    });
+    const created = await adminApp.request("/intents", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        intentType: "policy_update",
+        agentId: protectedAgentId,
+        payload: {
+          policies: [
+            {
+              id: "protected-intent-rule",
+              type: "spending-limit",
+              enabled: true,
+              config: { maxPerTx: "1000000000000000000" },
+            },
+          ],
+        },
+      }),
+    });
+    expect(created.status).toBe(201);
+    const intentId = ((await created.json()) as { data: { id: string } }).data.id;
+    expect(
+      (
+        await otherAdminApp.request(`/intents/${intentId}/authorize`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(200);
+    // Protection lands after authorization; the executor's locked-row check refuses.
+    await getDb()
+      .update(agents)
+      .set({
+        isProtected: true,
+        protectedConfig: {
+          version: 1,
+          pinnedAdminByChain: { "8453": "0x0000000000000000000000000000000000000002" },
+          officerUserIds: [crypto.randomUUID()],
+          requiredApprovals: 1,
+          reviewDigestPolicy: "required",
+        },
+      })
+      .where(eq(agents.id, protectedAgentId));
+    const executed = await otherAdminApp.request(`/intents/${intentId}/execute`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    // The payload is valid, so only the locked-row posture check can refuse.
+    expect(executed.status).toBe(403);
+    expect(
+      await getDb().select().from(policies).where(eq(policies.agentId, protectedAgentId)),
+    ).toEqual([]);
+    const [intent] = await getDb().select().from(intents).where(eq(intents.id, intentId));
+    expect(intent?.status).toBe("failed");
+    expect(
+      (
+        await getDb()
+          .select({ action: auditEvents.action })
+          .from(auditEvents)
+          .where(eq(auditEvents.resourceId, intentId))
+      ).map((row) => row.action),
+    ).not.toContain("intent.execution.checkpointed");
+  });
+
+  it("finalizes with a webhook subscription present: delivery enqueued before the final audit (#966)", async () => {
+    const [config] = await getDb()
+      .insert(webhookConfigs)
+      .values({
+        tenantId: TENANT_ID,
+        url: "https://hooks.example.test/intents",
+        secret: "intent-webhook-signing-secret-with-enough-entropy",
+        events: [],
+      })
+      .returning({ id: webhookConfigs.id });
+    try {
+      const created = await adminApp.request("/intents", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          intentType: "wallet_update",
+          agentId: AGENT_ID,
+          payload: { displayName: "Treasury With Webhook" },
+        }),
+      });
+      expect(created.status).toBe(201);
+      const intentId = ((await created.json()) as { data: { id: string } }).data.id;
+      const post = (app: typeof adminApp, action: string) =>
+        app.request(`/intents/${intentId}/${action}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        });
+      expect((await post(otherAdminApp, "authorize")).status).toBe(200);
+      // The request-scope checker is active on this router: a delivery row
+      // lock requested after the final append would fail the request.
+      expect((await post(otherAdminApp, "execute")).status).toBe(200);
+      const deliveries = await getDb()
+        .select({ eventType: webhookDeliveries.eventType })
+        .from(webhookDeliveries)
+        .where(eq(webhookDeliveries.webhookConfigId, config.id));
+      expect(deliveries.map((row) => row.eventType)).toContain("intent.executed");
+      const actions = (
+        await getDb()
+          .select({ action: auditEvents.action })
+          .from(auditEvents)
+          .where(eq(auditEvents.resourceId, intentId))
+      ).map((row) => row.action);
+      expect(actions).toContain("intent.executed");
+    } finally {
+      await getDb()
+        .delete(webhookDeliveries)
+        .where(eq(webhookDeliveries.webhookConfigId, config.id));
+      await getDb().delete(webhookConfigs).where(eq(webhookConfigs.id, config.id));
+    }
+    // Source order: enqueue, then the final append, inside the finalize unit;
+    // manual transitions run the guarded UPDATE before any lifecycle audit.
+    const source = readFileSync(new URL("../routes/intents.ts", import.meta.url), "utf8");
+    const finalize = source.slice(
+      source.lastIndexOf("await enqueueIntentSuccessWebhooksWithinTx("),
+    );
+    expect(finalize.indexOf('action: "intent.executed"')).toBeGreaterThan(0);
+    const manual = source.slice(source.indexOf("const lifecycleStatus = status as"));
+    const guardedUpdate = manual.indexOf(".update(intents)");
+    expect(guardedUpdate).toBeGreaterThan(0);
+    expect(
+      manual.indexOf("writeIntentAudit(c, `intent.${lifecycleStatus}.authorized`"),
+    ).toBeGreaterThan(guardedUpdate);
+  });
+
+  it("manual transition updates exactly the addressed intent, then records attempt and completion evidence (#966)", async () => {
+    const bystander = await createReviewIntent("manual-order-bystander");
+    const intentId = await createReviewIntent("manual-order");
+    const cancel = () =>
+      adminApp.request(`/intents/${intentId}/cancel`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reason: "ordered evidence" }),
+      });
+    const firstCancel = await cancel();
+    expect(firstCancel.status).toBe(200);
+    // The guarded transition touches exactly the addressed intent: a second
+    // pending intent with a future expiry is not swept along with it.
+    expect(((await firstCancel.json()) as { data: { id: string } }).data.id).toBe(intentId);
+    const [bystanderRow] = await getDb().select().from(intents).where(eq(intents.id, bystander));
+    expect(bystanderRow?.status).toBe("pending");
+    expect((await cancel()).status).toBe(409);
+    const actions = (
+      await getDb()
+        .select({ action: auditEvents.action, seq: auditEvents.seq })
+        .from(auditEvents)
+        .where(eq(auditEvents.resourceId, intentId))
+    )
+      .sort((left, right) => Number(left.seq) - Number(right.seq))
+      .map((row) => row.action)
+      .filter((action) => action.startsWith("intent.canceled"));
+    // Evidence follows the guarded UPDATE. The repeat is refused by the
+    // status precheck before any transition, so it adds nothing.
+    expect(actions).toEqual(["intent.canceled.authorized", "intent.canceled"]);
+  });
+
+  it("refuses to install execution barriers outside an explicit test runtime (#966)", async () => {
+    const { __setIntentAfterAuthorityLockForTests, __setIntentReservationAfterFenceForTests } =
+      await import("../routes/intents");
+    const { __setAgentTokenMintUnderLockForTests } = await import("../services/context");
+    const previous = process.env.NODE_ENV;
+    try {
+      for (const value of [undefined, "", "development", "staging", "production"]) {
+        if (value === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = value;
+        for (const install of [
+          __setIntentAfterAuthorityLockForTests,
+          __setIntentReservationAfterFenceForTests,
+          __setAgentTokenMintUnderLockForTests,
+        ]) {
+          expect(() => install(async () => {})).toThrow(
+            "Test barriers can only be installed when NODE_ENV is test",
+          );
+          // Clearing is always allowed.
+          install(null);
+        }
+      }
+    } finally {
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
+    process.env.NODE_ENV = "test";
+    try {
+      __setIntentAfterAuthorityLockForTests(async () => {});
+    } finally {
+      __setIntentAfterAuthorityLockForTests(null);
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
   });
 
   it("executes typed policy and quorum mutation intents", async () => {
@@ -1672,5 +1880,104 @@ describe("generic intents API", () => {
     };
     expect(body.data?.status).toBe("expired");
     expect(body.data?.expiredBy).toBe("system:manual");
+  });
+
+  async function insertBystanderIntent(
+    label: string,
+    tenantId: string,
+    status: "pending" | "authorized",
+  ): Promise<string> {
+    const id = crypto.randomUUID();
+    await getDb()
+      .insert(intents)
+      .values({
+        id,
+        tenantId,
+        agentId: tenantId === TENANT_ID ? AGENT_ID : null,
+        intentType: "wallet_action",
+        status,
+        resourceType: "wallet_action",
+        resourceId: `bystander-${label}`,
+        authorizedAt: status === "authorized" ? new Date() : null,
+        authorizedBy: status === "authorized" ? ADMIN_USER_ID : null,
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      });
+    return id;
+  }
+
+  async function readIntentStatus(id: string): Promise<string> {
+    const [stored] = await getDb().select().from(intents).where(eq(intents.id, id));
+    return stored.status;
+  }
+
+  it("manual lifecycle transitions only change the addressed unexpired intent", async () => {
+    for (const action of ["cancel", "reject", "fail"] as const) {
+      const targetId = await createReviewIntent(`scoped-${action}`);
+      const samePending = await insertBystanderIntent(`${action}-pending`, TENANT_ID, "pending");
+      const sameAuthorized = await insertBystanderIntent(
+        `${action}-authorized`,
+        TENANT_ID,
+        "authorized",
+      );
+      const otherTenant = await insertBystanderIntent(
+        `${action}-other`,
+        OTHER_TENANT_ID,
+        "pending",
+      );
+
+      const response = await otherAdminApp.request(`/intents/${targetId}/${action}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body:
+          action === "fail"
+            ? JSON.stringify({ reason: "scoped fail", executionResult: { ok: false } })
+            : JSON.stringify({ reason: `scoped ${action}` }),
+      });
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { data: { id: string; status: string } };
+      expect(body.data.id).toBe(targetId);
+      expect(body.data.status).toBe(
+        action === "cancel" ? "canceled" : action === "reject" ? "rejected" : "failed",
+      );
+
+      expect(await readIntentStatus(samePending)).toBe("pending");
+      expect(await readIntentStatus(sameAuthorized)).toBe("authorized");
+      // PGlite does not enforce RLS, so this also covers the cross-tenant blast
+      // radius on connections that bypass row-level security.
+      expect(await readIntentStatus(otherTenant)).toBe("pending");
+    }
+  });
+
+  it("execution reservation only claims the addressed unexpired intent", async () => {
+    const targetId = await createReviewIntent("scoped-execute");
+    const authorize = await otherAdminApp.request(`/intents/${targetId}/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(authorize.status).toBe(200);
+    const sameAuthorized = await insertBystanderIntent(
+      "execute-authorized",
+      TENANT_ID,
+      "authorized",
+    );
+    const otherAuthorized = await insertBystanderIntent(
+      "execute-other",
+      OTHER_TENANT_ID,
+      "authorized",
+    );
+
+    const execute = await otherAdminApp.request(`/intents/${targetId}/execute`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(execute.status).toBe(200);
+    const body = (await execute.json()) as { data: { id: string; status: string } };
+    expect(body.data.id).toBe(targetId);
+    expect(body.data.status).toBe("executed");
+
+    expect(await readIntentStatus(sameAuthorized)).toBe("authorized");
+    expect(await readIntentStatus(otherAuthorized)).toBe("authorized");
   });
 });

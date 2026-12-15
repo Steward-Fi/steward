@@ -28,7 +28,7 @@ export interface AgentClaims {
   scopes?: string[];
 }
 
-const SIGNATURE_PREFIX = "v1=";
+const SIGNATURE_PREFIX = "v2=";
 const MAX_SIGNATURE_AGE_MS = 5 * 60_000;
 const MAX_SIGNED_PROXY_BODY_BYTES = boundedPositiveIntegerEnv(
   "STEWARD_PROXY_SIGNED_BODY_BYTES",
@@ -134,7 +134,9 @@ async function hmacSha256Hex(secret: string, canonical: string): Promise<string>
 function extractSignature(header: string | undefined): string | null {
   if (!header) return null;
   const trimmed = header.trim();
-  if (!trimmed.startsWith(SIGNATURE_PREFIX)) return null;
+  const legacy =
+    trimmed.startsWith("v1=") && process.env.STEWARD_PROXY_ACCEPT_SIGNATURE_V1 === "true";
+  if (!trimmed.startsWith(SIGNATURE_PREFIX) && !legacy) return null;
   const signature = trimmed.slice(SIGNATURE_PREFIX.length).trim();
   return /^[0-9a-f]{64}$/i.test(signature) ? signature.toLowerCase() : null;
 }
@@ -161,6 +163,7 @@ async function canonicalProxyRequest(
   request: Request,
   tenantId: string,
   agentId: string,
+  legacy: boolean,
 ): Promise<{ ok: true; canonical: string } | { ok: false; status: number; error: string }> {
   const url = new URL(request.url);
   const body = await boundedRequestBodyBuffer(request);
@@ -169,7 +172,7 @@ async function canonicalProxyRequest(
   return {
     ok: true,
     canonical: [
-      "steward-proxy-request-signature-v1",
+      legacy ? "steward-proxy-request-signature-v1" : "steward-proxy-request-signature-v2",
       request.method.toUpperCase(),
       `${url.pathname}${url.search}`,
       tenantId,
@@ -178,6 +181,7 @@ async function canonicalProxyRequest(
       request.headers.get("x-steward-request-expires-at") ?? "",
       request.headers.get("idempotency-key") ?? "",
       bodyHash,
+      ...(legacy ? [] : [(request.headers.get("host") ?? url.host).toLowerCase()]),
     ].join("\n"),
   };
 }
@@ -206,7 +210,8 @@ async function verifyProxyRequestSignature(
     return { ok: false, status: 500, error: "Proxy request signing is not configured" };
   }
 
-  const canonical = await canonicalProxyRequest(request, tenantId, agentId);
+  const legacy = request.headers.get("x-steward-signature")?.trim().startsWith("v1=") === true;
+  const canonical = await canonicalProxyRequest(request, tenantId, agentId, legacy);
   if (!canonical.ok) return canonical;
   const expected = await Promise.all(
     secrets.map((secret) => hmacSha256Hex(secret, canonical.canonical)),
@@ -239,7 +244,7 @@ export async function createProxyAuthorizationSignature(
   const bodyHash = await sha256Hex(body);
   const url = new URL(input.url, "https://steward-proxy.local");
   const canonical = [
-    "steward-proxy-request-signature-v1",
+    "steward-proxy-request-signature-v2",
     input.method.toUpperCase(),
     `${url.pathname}${url.search}`,
     input.tenantId,
@@ -248,6 +253,7 @@ export async function createProxyAuthorizationSignature(
     input.expiresAt ?? "",
     input.idempotencyKey ?? "",
     bodyHash,
+    url.host.toLowerCase(),
   ].join("\n");
   return `${SIGNATURE_PREFIX}${await hmacSha256Hex(secret, canonical)}`;
 }

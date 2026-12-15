@@ -5,6 +5,9 @@ import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 const ORIGINAL_ENV = {
   NODE_ENV: process.env.NODE_ENV,
   STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL: process.env.STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL,
+  STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT:
+    process.env.STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT,
+  STEWARD_RATE_LIMIT_MAX_REQUESTS: process.env.STEWARD_RATE_LIMIT_MAX_REQUESTS,
   REDIS_URL: process.env.REDIS_URL,
   REDIS_DRIVER: process.env.REDIS_DRIVER,
   STEWARD_PGLITE_MEMORY: process.env.STEWARD_PGLITE_MEMORY,
@@ -23,6 +26,8 @@ describe("auth rate-limit headers", () => {
     await closeDb();
     restoreEnv("NODE_ENV");
     restoreEnv("STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL");
+    restoreEnv("STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT");
+    restoreEnv("STEWARD_RATE_LIMIT_MAX_REQUESTS");
     restoreEnv("REDIS_URL");
     restoreEnv("REDIS_DRIVER");
     restoreEnv("STEWARD_PGLITE_MEMORY");
@@ -33,6 +38,8 @@ describe("auth rate-limit headers", () => {
   it("emits standard and legacy headers on auth-specific 429 responses", async () => {
     process.env.NODE_ENV = "production";
     delete process.env.STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL;
+    process.env.STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT = "true";
+    delete process.env.STEWARD_RATE_LIMIT_MAX_REQUESTS;
     delete process.env.REDIS_URL;
     delete process.env.REDIS_DRIVER;
     process.env.STEWARD_PGLITE_MEMORY = "true";

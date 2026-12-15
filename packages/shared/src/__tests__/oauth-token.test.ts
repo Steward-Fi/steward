@@ -3,7 +3,7 @@ import {
   isValidOAuthBearerToken,
   isValidOAuthOpaqueToken,
   MAX_OAUTH_TOKEN_LENGTH,
-} from "../oauth-token";
+} from "../oauth-token.js";
 
 describe("OAuth token validation", () => {
   test("implements the RFC 6750 b64token grammar exactly", () => {

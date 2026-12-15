@@ -10,18 +10,30 @@ import {
   importP256PublicKey,
   revocationStore,
 } from "@stwd/auth";
-import { agentPolicies, toPersistedPolicyRule } from "@stwd/db";
+import {
+  agentPolicies,
+  appendRequiredAuditOnTransaction,
+  type OrderedLockPlan,
+  type OrderedLocks,
+  runInRequestLockOrderScope,
+  toPersistedPolicyRule,
+  withOrderedMutation,
+} from "@stwd/db";
 import { getSpend, getSpendByHost, invalidateCache, type SpendPeriod } from "@stwd/redis";
 import { redactedThrownDiagnostics } from "@stwd/shared";
+import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
+import { type ProtectedSignerConfig, validateProtectedSignerConfig } from "@stwd/vault";
 import { and, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
+import {
+  loadProtectedAgentPosture,
+  PROTECTED_AGENT_IMMUTABLE_CODE,
+  rejectIfProtectedAgent,
+} from "../middleware/protected-agent";
 import { isRedisAvailable } from "../middleware/redis";
 import { deleteAgentAuthority } from "../services/agent-deletion";
-import {
-  type AuditEventInput,
-  withTenantAuditedTransaction,
-  writeAuditEvent,
-} from "../services/audit";
+import { AGENT_ID_RESERVED_CODE, reservedAgentIdReason } from "../services/assignable-agent-id";
+import { type AuditEventInput, writeAuditEvent } from "../services/audit";
 import {
   type AgentIdentity,
   type ApiResponse,
@@ -30,17 +42,15 @@ import {
   agentSigners,
   agents,
   agentWallets,
-  approvalQueue,
   createAgentTokenForExistingAgent,
   db,
-  encryptedChainKeys,
-  encryptedKeys,
   ensureAgentForTenant,
   getConditionSetReferenceValidationError,
   getTransactionStats,
   isNonEmptyString,
   isValidAgentId,
   type PolicyRule,
+  ProtectedAgentTokenRefused,
   parseAgentTokenScopes,
   policies,
   priceOracle,
@@ -58,13 +68,19 @@ import {
   publicGasSponsorshipState,
   readTenantGasSponsorshipConfig,
 } from "../services/gas-sponsorship";
+import { commitPreflightAudit, runCommittedUnit } from "../services/ordered-audit";
 import { getPolicyRulesValidationError } from "../services/policy-validation";
+import { applyProtectedAgentPosture } from "../services/protected-agent-creation";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { createSignerCredentialHash } from "../services/signer-credentials";
 import { redactWalletMetadataSecrets } from "../services/wallet-metadata";
 import { dispatchWebhook } from "../services/webhook-dispatch";
 
 export const agentRoutes = new Hono<{ Variables: AppVariables }>();
+// Lock-order checker under request scope (#966): outside production every
+// request on this router is one transaction for the order assertion, so an
+// audit append followed by an earlier-class lock throws in mounted tests.
+agentRoutes.use("*", (_c, next) => runInRequestLockOrderScope(next));
 
 agentRoutes.use("*", async (c, next) => {
   setNoStoreHeaders(c);
@@ -119,8 +135,6 @@ type PortfolioAsset = {
   usdPriceText: string | null;
   usdValueText: string | null;
 };
-type AgentSignerRow = typeof agentSigners.$inferSelect;
-type AgentKeyQuorumRow = typeof agentKeyQuorums.$inferSelect;
 type PolicyRow = typeof policies.$inferSelect;
 type AgentWalletChainFamily = "evm" | "solana" | "bitcoin" | "monero";
 type BitcoinNetwork = "mainnet" | "testnet";
@@ -257,6 +271,39 @@ async function writeAgentAudit(
   await writeAuditEvent(agentAuditEvent(c, event));
 }
 
+function committedUnitPrincipal(c: Parameters<typeof requireTenantLevel>[0]) {
+  return { authType: c.get("authType"), userId: c.get("userId") };
+}
+
+/**
+ * Create-side ordered unit (#966). `work` calls the vault once; the vault's
+ * ordered creation takes tenant parent, authority, custody and the agent row,
+ * writes the keys, and then runs the `withinUnit` hook built by
+ * `completeAgentUnit` on that same transaction: child writes first, the
+ * completion audit (tenant chain) LAST. The unit commits independently of the
+ * request transaction, so nothing it locked is held across a later
+ * acquisition, and a failed append rolls the created rows back with it.
+ */
+function runCommittedAgentUnit<T>(
+  c: Parameters<typeof requireTenantLevel>[0],
+  tenantId: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  return runCommittedUnit(tenantId, committedUnitPrincipal(c), work);
+}
+
+function completeAgentUnit<R>(
+  c: Parameters<typeof requireTenantLevel>[0],
+  completion: (result: R) => Parameters<typeof agentAuditEvent>[1],
+  childWrites?: (tx: typeof db) => Promise<void>,
+) {
+  return async (txRaw: unknown, result: R) => {
+    const tx = txRaw as typeof db;
+    await childWrites?.(tx);
+    await appendRequiredAuditOnTransaction(tx, agentAuditEvent(c, completion(result)));
+  };
+}
+
 function parseDurationSeconds(value: string): number | null {
   const match = value.trim().match(/^(\d+)([smhd])$/i);
   if (!match) return null;
@@ -306,10 +353,12 @@ function requireTenantAdminOrApiKey(c: Parameters<typeof requireTenantLevel>[0])
  * machine automation can explicitly restore the legacy api-key path via
  * STEWARD_ALLOW_API_KEY_ADMIN_MUTATIONS=true (documented as fully-root).
  */
+export function apiKeyAdminMutationsEnabled(): boolean {
+  return runtimeEnvironmentValue("STEWARD_ALLOW_API_KEY_ADMIN_MUTATIONS") === "true";
+}
+
 function allowApiKeyAdminMutations(c: Parameters<typeof requireTenantLevel>[0]): boolean {
-  return (
-    c.get("authType") === "api-key" && process.env.STEWARD_ALLOW_API_KEY_ADMIN_MUTATIONS === "true"
-  );
+  return c.get("authType") === "api-key" && apiKeyAdminMutationsEnabled();
 }
 
 function requireSensitiveMutationPrincipal(c: Parameters<typeof requireTenantLevel>[0]): boolean {
@@ -383,82 +432,39 @@ function normalizePregeneratedClaimExpiry(value: unknown): Date | string {
   return new Date(Date.now() + ttlMs);
 }
 
-async function deleteAgentRows(agentId: string, tenantId: string): Promise<void> {
-  await db.transaction(async (tx) => {
-    await tx.delete(approvalQueue).where(eq(approvalQueue.agentId, agentId));
-    await tx.delete(transactions).where(eq(transactions.agentId, agentId));
-    await tx.delete(policies).where(eq(policies.agentId, agentId));
-    await tx.delete(encryptedChainKeys).where(eq(encryptedChainKeys.agentId, agentId));
-    await tx.delete(encryptedKeys).where(eq(encryptedKeys.agentId, agentId));
-    await tx.delete(agentWallets).where(eq(agentWallets.agentId, agentId));
-    await tx.delete(agents).where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-  });
-}
-
-async function deleteAgentWalletRows(
-  agentId: string,
-  chainFamily: AgentWalletChainFamily,
-  venue: string | null,
-): Promise<void> {
-  const venueCondition =
-    venue === null ? sql`${encryptedChainKeys.venue} is null` : eq(encryptedChainKeys.venue, venue);
-  const walletVenueCondition =
-    venue === null ? sql`${agentWallets.venue} is null` : eq(agentWallets.venue, venue);
-  await db.transaction(async (tx) => {
-    await tx
-      .delete(encryptedChainKeys)
-      .where(
-        and(
-          eq(encryptedChainKeys.agentId, agentId),
-          eq(encryptedChainKeys.chainFamily, chainFamily),
-          venueCondition,
-        ),
-      );
-    await tx
-      .delete(agentWallets)
-      .where(
-        and(
-          eq(agentWallets.agentId, agentId),
-          eq(agentWallets.chainFamily, chainFamily),
-          walletVenueCondition,
-        ),
-      );
-  });
-}
-
-async function deleteAgentSignerRow(signerId: string): Promise<void> {
-  await db.delete(agentSigners).where(eq(agentSigners.id, signerId));
-}
-
-async function restoreAgentSigner(row: AgentSignerRow): Promise<void> {
-  await db.transaction(async (tx) => {
-    await tx.delete(agentSigners).where(eq(agentSigners.id, row.id));
-    await tx.insert(agentSigners).values(row);
-  });
-}
-
-async function deleteAgentKeyQuorumRow(quorumId: string): Promise<void> {
-  await db.delete(agentKeyQuorums).where(eq(agentKeyQuorums.id, quorumId));
-}
-
-async function restoreAgentKeyQuorum(row: AgentKeyQuorumRow): Promise<void> {
-  await db.transaction(async (tx) => {
-    await tx.delete(agentKeyQuorums).where(eq(agentKeyQuorums.id, row.id));
-    await tx.insert(agentKeyQuorums).values(row);
-  });
-}
-
 async function snapshotAgentPolicies(agentId: string): Promise<PolicyRow[]> {
   return db.select().from(policies).where(eq(policies.agentId, agentId));
 }
 
-async function restoreAgentPolicies(agentId: string, snapshot: PolicyRow[]): Promise<void> {
-  await db.transaction(async (tx) => {
-    await tx.delete(policies).where(eq(policies.agentId, agentId));
-    if (snapshot.length > 0) {
-      await tx.insert(policies).values(snapshot);
-    }
-  });
+function authoritySnapshot(value: unknown): string {
+  return JSON.stringify(value, (_key, item) => (item instanceof Date ? item.toISOString() : item));
+}
+
+function policySetSnapshot(rows: PolicyRow[]): string {
+  return authoritySnapshot([...rows].sort((left, right) => left.id.localeCompare(right.id)));
+}
+
+/** Canonical authority plan (#966) for one agent's signer, quorum and policy
+ * writers: tenant parent key share (child inserts take it implicitly via
+ * their FK), the shared authority key, then the agent row FOR UPDATE. The
+ * child rows are locked by the mutation; the audit chain is taken last. */
+function agentAuthorityPlan(agentId: string): OrderedLockPlan {
+  return {
+    tenantParent: "key share",
+    authorities: [agentId],
+    agentRows: { ids: [agentId], mode: "update" },
+  };
+}
+
+/** Protected posture is read from the row the plan locked. */
+function agentAuthorityState(
+  locks: OrderedLocks,
+  agentId: string,
+): "present" | "missing" | "protected" {
+  if (!locks.tenantPresent) return "missing";
+  const agent = locks.agents.get(agentId);
+  if (!agent) return "missing";
+  return agent.isProtected ? "protected" : "present";
 }
 
 /**
@@ -565,9 +571,10 @@ function normalizeSignerPolicyIds(value: unknown): string[] {
 async function validateSignerPolicyIdsForAgent(
   agentId: string,
   policyIds: string[],
+  executor: typeof db = db,
 ): Promise<void> {
   if (policyIds.length === 0) return;
-  const rows = await db
+  const rows = await executor
     .select({ id: policies.id })
     .from(policies)
     .where(and(eq(policies.agentId, agentId), inArray(policies.id, policyIds)));
@@ -666,8 +673,9 @@ async function validateQuorumMembers(
   memberSignerIds: string[],
   memberQuorumIds: string[] = [],
   selfQuorumId?: string,
+  executor: typeof db = db,
 ): Promise<string | null> {
-  const rows = await db
+  const rows = await executor
     .select({ id: agentSigners.id, status: agentSigners.status })
     .from(agentSigners)
     .where(and(eq(agentSigners.tenantId, tenantId), eq(agentSigners.agentId, agentId)));
@@ -678,7 +686,7 @@ async function validateQuorumMembers(
     if (status !== "active") return `memberSignerIds contains inactive signer ${id}`;
   }
   if (memberQuorumIds.length > 0) {
-    const quorumRows = await db
+    const quorumRows = await executor
       .select({ id: agentKeyQuorums.id, status: agentKeyQuorums.status })
       .from(agentKeyQuorums)
       .where(and(eq(agentKeyQuorums.tenantId, tenantId), eq(agentKeyQuorums.agentId, agentId)));
@@ -999,10 +1007,19 @@ agentRoutes.post("/", async (c) => {
     id?: string;
     name: string;
     platformId?: string;
+    isProtected?: unknown;
+    protectedConfig?: unknown;
   }>(c);
 
   if (!body) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
+  }
+
+  if (body.isProtected !== undefined || body.protectedConfig !== undefined) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Use POST /agents/protected to create a protected signer" },
+      400,
+    );
   }
 
   if (body.id !== undefined && !isValidAgentId(body.id)) {
@@ -1024,39 +1041,221 @@ agentRoutes.post("/", async (c) => {
 
   try {
     const agentId = generateAgentId();
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.create.authorized",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: {
-        name: body.name,
-        requestedId: body.id ?? null,
-        platformId: body.platformId ?? null,
-      },
-    });
-    const identity = await vault.createAgent(tenantId, agentId, body.name, body.platformId);
-    try {
-      await writeAgentAudit(c, {
+    const createMetadata = {
+      name: body.name,
+      requestedId: body.id ?? null,
+      platformId: body.platformId ?? null,
+    };
+    await commitPreflightAudit(
+      agentAuditEvent(c, {
         tenantId,
-        action: "agent.create",
+        action: "agent.create.authorized",
         resourceType: "agent",
         resourceId: agentId,
-        metadata: {
-          name: body.name,
-          requestedId: body.id ?? null,
-          platformId: body.platformId ?? null,
-        },
-      });
-    } catch (error) {
-      await deleteAgentRows(agentId, tenantId);
-      throw error;
-    }
+        metadata: createMetadata,
+      }),
+      committedUnitPrincipal(c),
+    );
+    // One ordered unit (#966): the vault takes tenant parent, authority,
+    // custody and the agent row, writes the keys, and the completion audit
+    // takes the chain last. A failed append rolls the agent back with it.
+    const identity = await runCommittedAgentUnit(c, tenantId, () =>
+      vault.createAgent(tenantId, agentId, body.name, body.platformId, undefined, {
+        withinUnit: completeAgentUnit(c, () => ({
+          tenantId,
+          action: "agent.create",
+          resourceType: "agent",
+          resourceId: agentId,
+          metadata: createMetadata,
+        })),
+      }),
+    );
     return c.json<ApiResponse<AgentIdentity>>({ ok: true, data: identity });
   } catch (e: unknown) {
     // SEC-210: never return raw internal error text (DB constraint names, RPC
     // endpoint details); sanitizeErrorMessage passes through only known-safe
     // client-facing messages.
+    return c.json<ApiResponse>({ ok: false, error: sanitizeErrorMessage(e) }, 400);
+  }
+});
+
+// ─── Create protected signer agent ───────────────────────────────────────────
+
+agentRoutes.post("/protected", async (c) => {
+  if (!requireTenantAdminOrApiKey(c)) {
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error: "Protected agent creation requires owner or admin session",
+      },
+      403,
+    );
+  }
+  const mfaResponse = requireRecentAdminMfa(c, "Protected agent creation");
+  if (mfaResponse) return mfaResponse;
+
+  const tenantId = c.get("tenantId");
+  if (!tenantId) {
+    return c.json<ApiResponse>({ ok: false, error: "Tenant id required" }, 400);
+  }
+
+  const body = await safeJsonParse<Record<string, unknown>>(c);
+  if (!body) {
+    return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
+  }
+
+  if (body.id !== undefined && (typeof body.id !== "string" || !isValidAgentId(body.id))) {
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error: "Invalid agent id — must be 1-128 alphanumeric characters (plus _ - . :)",
+      },
+      400,
+    );
+  }
+  const reservedIdReason = typeof body.id === "string" ? reservedAgentIdReason(body.id) : null;
+  if (reservedIdReason) {
+    return c.json<ApiResponse & { code: typeof AGENT_ID_RESERVED_CODE }>(
+      { ok: false, code: AGENT_ID_RESERVED_CODE, error: reservedIdReason },
+      400,
+    );
+  }
+
+  if (typeof body.name !== "string" || !isNonEmptyString(body.name)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "name is required and must be a non-empty string" },
+      400,
+    );
+  }
+
+  if (body.platformId !== undefined && typeof body.platformId !== "string") {
+    return c.json<ApiResponse>({ ok: false, error: "platformId must be a string" }, 400);
+  }
+
+  const hasNestedConfig = body.protectedConfig !== undefined;
+  const hasTopLevelConfig =
+    body.pinnedAdminByChain !== undefined ||
+    body.officerUserIds !== undefined ||
+    body.requiredApprovals !== undefined ||
+    body.reviewDigestPolicy !== undefined ||
+    body.version !== undefined;
+  if (hasNestedConfig && hasTopLevelConfig) {
+    return c.json<ApiResponse & { code: string }>(
+      {
+        ok: false,
+        code: "PROTECTED_CONFIG_INVALID",
+        error: "Provide either protectedConfig or top-level protected signer fields, not both",
+      },
+      400,
+    );
+  }
+
+  const rawProtectedConfig = hasNestedConfig
+    ? body.protectedConfig
+    : {
+        ...(body.version !== undefined ? { version: body.version } : {}),
+        pinnedAdminByChain: body.pinnedAdminByChain,
+        officerUserIds: body.officerUserIds,
+        requiredApprovals: body.requiredApprovals,
+        ...(body.reviewDigestPolicy !== undefined
+          ? { reviewDigestPolicy: body.reviewDigestPolicy }
+          : {}),
+      };
+
+  const validated = validateProtectedSignerConfig(rawProtectedConfig);
+  if (!validated.ok) {
+    return c.json<ApiResponse & { code: string }>(
+      { ok: false, code: validated.code, error: validated.error },
+      400,
+    );
+  }
+
+  try {
+    const agentId = typeof body.id === "string" ? body.id : generateAgentId();
+    const platformId = typeof body.platformId === "string" ? body.platformId : undefined;
+
+    // Attempt evidence commits before any resource lock; on PostgreSQL its
+    // chain lock is released at that independent commit (#966).
+    await commitPreflightAudit(
+      agentAuditEvent(c, {
+        tenantId,
+        action: "agent.protected.create.authorized",
+        resourceType: "agent",
+        resourceId: agentId,
+        metadata: {
+          name: body.name,
+          pinnedChains: Object.keys(validated.config.pinnedAdminByChain),
+          requiredApprovals: validated.config.requiredApprovals,
+          officerCount: validated.config.officerUserIds.length,
+        },
+      }),
+      { authType: c.get("authType"), userId: c.get("userId") },
+    );
+
+    // One rollback boundary: the vault's ordered creation unit (tenant parent,
+    // authority, agent row, keys) also applies posture, baseline policies and
+    // the completion audit, which takes the chain lock last on that handle.
+    const identity = await vault.createAgent(tenantId, agentId, body.name, platformId, undefined, {
+      withinUnit: async (txRaw) => {
+        const tx = txRaw as unknown as typeof db;
+        await applyProtectedAgentPosture(
+          txRaw as Parameters<typeof applyProtectedAgentPosture>[0],
+          tenantId,
+          agentId,
+          validated.config,
+        );
+
+        const pinnedChains = Object.keys(validated.config.pinnedAdminByChain).map(
+          (chainId) => `eip155:${chainId}`,
+        );
+        await tx.insert(policies).values([
+          {
+            id: crypto.randomUUID(),
+            agentId,
+            type: "allowed-chains",
+            enabled: true,
+            config: { chains: pinnedChains },
+          },
+          {
+            id: crypto.randomUUID(),
+            agentId,
+            type: "auto-approve-threshold",
+            enabled: true,
+            config: { threshold: "0" },
+          },
+        ]);
+        await appendRequiredAuditOnTransaction(
+          tx,
+          agentAuditEvent(c, {
+            tenantId,
+            action: "agent.protected.create",
+            resourceType: "agent",
+            resourceId: agentId,
+            metadata: {
+              name: body.name,
+              pinnedChains: Object.keys(validated.config.pinnedAdminByChain),
+              requiredApprovals: validated.config.requiredApprovals,
+              officerCount: validated.config.officerUserIds.length,
+            },
+          }),
+        );
+      },
+    });
+
+    return c.json<
+      ApiResponse<AgentIdentity & { isProtected: true; protectedConfig: ProtectedSignerConfig }>
+    >(
+      {
+        ok: true,
+        data: {
+          ...identity,
+          isProtected: true,
+          protectedConfig: validated.config,
+        },
+      },
+      201,
+    );
+  } catch (e: unknown) {
     return c.json<ApiResponse>({ ok: false, error: sanitizeErrorMessage(e) }, 400);
   }
 });
@@ -1151,51 +1350,54 @@ agentRoutes.post("/pregenerated", async (c) => {
       const platformId = pregeneratedClaimPlatformId(claimTokenHash, claimExpiresAt);
       const name = count === 1 ? namePrefix : `${namePrefix} ${index + 1}`;
 
-      await writeAgentAudit(c, {
-        tenantId,
-        action: "agent.pregenerated_user_wallet.create.authorized",
-        resourceType: "agent",
-        resourceId: agentId,
-        metadata: { batch: count > 1, claimExpiresAt: claimExpiresAt.toISOString() },
-      });
-
-      const identity = await vault.createAgent(tenantId, agentId, name, platformId);
-
-      try {
-        await db.transaction(async (tx) => {
-          await tx
-            .update(agents)
-            .set({ walletType: PREGENERATED_USER_WALLET_TYPE, updatedAt: new Date() })
-            .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-
-          if (persistedPolicies && persistedPolicies.length > 0) {
-            await tx.insert(policies).values(
-              persistedPolicies.map((policy) => ({
-                id: crypto.randomUUID(),
-                agentId,
-                type: policy.type,
-                enabled: policy.enabled,
-                config: policy.config,
-              })),
-            );
-          }
-        });
-
-        await writeAgentAudit(c, {
+      await commitPreflightAudit(
+        agentAuditEvent(c, {
           tenantId,
-          action: "agent.pregenerated_user_wallet.create",
+          action: "agent.pregenerated_user_wallet.create.authorized",
           resourceType: "agent",
           resourceId: agentId,
-          metadata: {
-            batch: count > 1,
-            appliedPolicyCount: persistedPolicies?.length ?? 0,
-            claimExpiresAt: claimExpiresAt.toISOString(),
-          },
-        });
-      } catch (error) {
-        await deleteAgentRows(agentId, tenantId);
-        throw error;
-      }
+          metadata: { batch: count > 1, claimExpiresAt: claimExpiresAt.toISOString() },
+        }),
+        committedUnitPrincipal(c),
+      );
+
+      // Each wallet is its own committed ordered unit (#966): its locks and
+      // its chain append are released before the next wallet's locks.
+      const identity = await runCommittedAgentUnit(c, tenantId, () =>
+        vault.createAgent(tenantId, agentId, name, platformId, undefined, {
+          withinUnit: completeAgentUnit(
+            c,
+            () => ({
+              tenantId,
+              action: "agent.pregenerated_user_wallet.create",
+              resourceType: "agent",
+              resourceId: agentId,
+              metadata: {
+                batch: count > 1,
+                appliedPolicyCount: persistedPolicies?.length ?? 0,
+                claimExpiresAt: claimExpiresAt.toISOString(),
+              },
+            }),
+            async (tx) => {
+              await tx
+                .update(agents)
+                .set({ walletType: PREGENERATED_USER_WALLET_TYPE, updatedAt: new Date() })
+                .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
+              if (persistedPolicies && persistedPolicies.length > 0) {
+                await tx.insert(policies).values(
+                  persistedPolicies.map((policy) => ({
+                    id: crypto.randomUUID(),
+                    agentId,
+                    type: policy.type,
+                    enabled: policy.enabled,
+                    config: policy.config,
+                  })),
+                );
+              }
+            },
+          ),
+        }),
+      );
 
       wallets.push({
         agent: redactPregeneratedClaimPlatformId(identity),
@@ -1204,12 +1406,38 @@ agentRoutes.post("/pregenerated", async (c) => {
       });
     }
   } catch (error) {
-    return c.json<ApiResponse>(
+    const failure = `Failed to create pregenerated wallets: ${sanitizeErrorMessage(error)}`;
+    if (wallets.length === 0) {
+      return c.json<ApiResponse>({ ok: false, error: failure }, 500);
+    }
+    // Recoverable partial success. Each wallet is its own committed unit, so
+    // the earlier wallets exist and their one-time claim tokens exist only in
+    // this response. Return them with 207 instead of discarding them behind a
+    // generic 500: the caller keeps the tokens and retries the remainder. The
+    // failed item rolled back with its own unit and left nothing behind.
+    setNoStoreHeaders(c);
+    return c.json<
+      ApiResponse<{
+        wallets: Array<{ agent: AgentIdentity; claimToken: string; claimExpiresAt: string }>;
+        partial: true;
+        requested: number;
+        created: number;
+        warning: string;
+      }>
+    >(
       {
         ok: false,
-        error: `Failed to create pregenerated wallets: ${sanitizeErrorMessage(error)}`,
+        error: failure,
+        data: {
+          wallets,
+          partial: true,
+          requested: count,
+          created: wallets.length,
+          warning:
+            "Partial batch: the listed wallets were created and their claim tokens are shown once here. Steward stores only SHA-256 hashes and cannot recover lost claim tokens. Retry only the remaining count.",
+        },
       },
-      500,
+      207,
     );
   }
 
@@ -1355,36 +1583,69 @@ agentRoutes.post("/pregenerated/:agentId/claim-token/rotate", async (c) => {
   const claimTokenHash = hashSha256Hex(claimToken);
   const platformId = pregeneratedClaimPlatformId(claimTokenHash, claimExpiresAt);
 
-  await writeAgentAudit(c, {
+  // Ordered unit (#966): authority key and agent row first, the UPDATE under
+  // them, then the queued authorization and the completion audit last.
+  const rotateMetadata = { claimExpiresAt: claimExpiresAt.toISOString() };
+  const rotation = await withOrderedMutation(
     tenantId,
-    action: "agent.pregenerated_user_wallet.claim_token.rotate.authorized",
-    resourceType: "agent",
-    resourceId: agentId,
-    metadata: { claimExpiresAt: claimExpiresAt.toISOString() },
-  });
-
-  const [updated] = await db
-    .update(agents)
-    .set({ platformId, updatedAt: new Date() })
-    .where(
-      and(
-        eq(agents.id, agentId),
-        eq(agents.tenantId, tenantId),
-        eq(agents.walletType, PREGENERATED_USER_WALLET_TYPE),
-      ),
-    )
-    .returning();
+    { authorities: [agentId], agentRows: { ids: [agentId], mode: "update" } },
+    async (txOrdered, locks, queueAudit) => {
+      const tx = txOrdered as unknown as typeof db;
+      await queueAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.pregenerated_user_wallet.claim_token.rotate.authorized",
+          resourceType: "agent",
+          resourceId: agentId,
+          metadata: rotateMetadata,
+        }),
+      );
+      // Recheck on the row this unit locked (#966): a claim reservation that
+      // committed after the unlocked read above has set the claimed marker,
+      // and rotating over it would reopen a wallet whose custody is moving.
+      const locked = locks.agents.get(agentId);
+      if (!locked || locked.walletType !== PREGENERATED_USER_WALLET_TYPE) {
+        return { kind: "missing" as const };
+      }
+      if (locked.platformId?.startsWith(CLAIMED_PREGENERATED_CLAIM_PREFIX)) {
+        return { kind: "claimed" as const };
+      }
+      // CAS on the marker read under the lock, so the write cannot land on
+      // any other claim state.
+      const [row] = await tx
+        .update(agents)
+        .set({ platformId, updatedAt: new Date() })
+        .where(
+          and(
+            eq(agents.id, agentId),
+            eq(agents.tenantId, tenantId),
+            eq(agents.walletType, PREGENERATED_USER_WALLET_TYPE),
+            locked.platformId === null
+              ? isNull(agents.platformId)
+              : eq(agents.platformId, locked.platformId),
+          ),
+        )
+        .returning();
+      return row ? { kind: "rotated" as const, row } : { kind: "missing" as const };
+    },
+    (outcome) =>
+      outcome.kind === "rotated"
+        ? agentAuditEvent(c, {
+            tenantId,
+            action: "agent.pregenerated_user_wallet.claim_token.rotate",
+            resourceType: "agent",
+            resourceId: agentId,
+            metadata: rotateMetadata,
+          })
+        : null,
+  );
+  if (rotation.kind === "claimed") {
+    return c.json<ApiResponse>({ ok: false, error: "Pregenerated wallet is already claimed" }, 409);
+  }
+  const updated = rotation.kind === "rotated" ? rotation.row : null;
   if (!updated) {
     return c.json<ApiResponse>({ ok: false, error: "Pregenerated wallet not found" }, 404);
   }
-
-  await writeAgentAudit(c, {
-    tenantId,
-    action: "agent.pregenerated_user_wallet.claim_token.rotate",
-    resourceType: "agent",
-    resourceId: agentId,
-    metadata: { claimExpiresAt: claimExpiresAt.toISOString() },
-  });
 
   return c.json<
     ApiResponse<{
@@ -1435,6 +1696,8 @@ agentRoutes.post("/:agentId/token", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Agent token creation");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<{
     expiresIn?: string;
@@ -1464,24 +1727,26 @@ agentRoutes.post("/:agentId/token", async (c) => {
   if (mfaResponse) return mfaResponse;
 
   try {
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.token.create.authorized",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { scopes, expiresIn },
+    // Ordered agent-row unit (#966): authority key and agent row first, the
+    // token signed under them, authorization and completion evidence last.
+    const tokenEvent = (action: string) =>
+      agentAuditEvent(c, {
+        tenantId,
+        action,
+        resourceType: "agent",
+        resourceId: agentId,
+        metadata: { scopes, expiresIn },
+      });
+    const token = await createAgentTokenForExistingAgent(agentId, tenantId, expiresIn, scopes, {
+      authorization: tokenEvent("agent.token.create.authorized"),
+      completion: tokenEvent("agent.token.create"),
+      // This endpoint forbids protected agents: enforced on the locked row,
+      // not only in the unlocked precheck above (#966).
+      posture: "refuse-protected",
     });
-    const token = await createAgentTokenForExistingAgent(agentId, tenantId, expiresIn, scopes);
     if (!token) {
       return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
     }
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.token.create",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { scopes, expiresIn },
-    });
     c.header("Cache-Control", "no-store, max-age=0");
     c.header("Pragma", "no-cache");
     c.header("Expires", "0");
@@ -1499,6 +1764,17 @@ agentRoutes.post("/:agentId/token", async (c) => {
       data: { token, agentId, tenantId, scope: "agent", scopes, expiresIn },
     });
   } catch (e: unknown) {
+    if (e instanceof ProtectedAgentTokenRefused) {
+      // Same response as the unlocked precheck (rejectIfProtectedAgent).
+      return c.json<ApiResponse & { code: typeof PROTECTED_AGENT_IMMUTABLE_CODE }>(
+        {
+          ok: false,
+          code: PROTECTED_AGENT_IMMUTABLE_CODE,
+          error: "Agent token creation is forbidden for protected signer agents",
+        },
+        403,
+      );
+    }
     const requestId = c.get("requestId") || "unknown";
     console.error(
       `[${requestId}] Failed to generate agent token for ${agentId}`,
@@ -1508,7 +1784,7 @@ agentRoutes.post("/:agentId/token", async (c) => {
   }
 });
 
-// Create venue-scoped wallet (Sprint 4)
+// Create a venue-scoped wallet.
 //
 // POST /agents/:agentId/wallets
 // Body: { venue?: string, scope?: string, chainType: "evm" | "solana" | "bitcoin", purpose?: string }
@@ -1540,6 +1816,8 @@ agentRoutes.post("/:agentId/wallets", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Wallet provisioning");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<{
     venue?: string;
@@ -1595,66 +1873,73 @@ agentRoutes.post("/:agentId/wallets", async (c) => {
     );
   }
 
+  const walletChainType = body.chainType;
   try {
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.wallet.create.authorized",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: {
-        venue: scope ?? null,
-        chainType: body.chainType,
-        purpose: body.purpose ?? null,
-        bitcoinNetwork: body.bitcoinNetwork ?? null,
-        bitcoinAddressType: body.bitcoinAddressType ?? null,
-        moneroNetwork: body.moneroNetwork ?? null,
-      },
-    });
-    const wallet = await vault.createWallet({
-      agentId,
-      // SEC-162: vault-layer tenant verification (defense-in-depth on top of
-      // ensureAgentForTenant above).
-      tenantId,
-      venue: body.venue,
-      scope: body.scope,
-      chainType: body.chainType,
-      purpose: body.purpose,
-      bitcoin:
-        body.chainType === "bitcoin"
-          ? {
-              network: body.bitcoinNetwork,
-              addressType: body.bitcoinAddressType,
-              account: body.account,
-              change: body.change,
-              index: body.index,
-            }
-          : undefined,
-      monero:
-        body.chainType === "monero"
-          ? {
-              network: body.moneroNetwork,
-              account: body.account,
-            }
-          : undefined,
-    });
-    try {
-      await writeAgentAudit(c, {
+    await commitPreflightAudit(
+      agentAuditEvent(c, {
         tenantId,
-        action: "agent.wallet.create",
+        action: "agent.wallet.create.authorized",
         resourceType: "agent",
         resourceId: agentId,
         metadata: {
-          venue: wallet.venue,
+          venue: scope ?? null,
           chainType: body.chainType,
           purpose: body.purpose ?? null,
-          address: wallet.address,
-          walletMetadata: redactWalletMetadataSecrets(wallet.metadata),
+          bitcoinNetwork: body.bitcoinNetwork ?? null,
+          bitcoinAddressType: body.bitcoinAddressType ?? null,
+          moneroNetwork: body.moneroNetwork ?? null,
         },
-      });
-    } catch (error) {
-      await deleteAgentWalletRows(agentId, wallet.chainFamily, wallet.venue);
-      throw error;
-    }
+      }),
+      committedUnitPrincipal(c),
+    );
+    // One ordered unit (#966): the vault takes tenant parent, authority,
+    // custody tuple and agent row before the key write; the completion audit
+    // records the created wallet and takes the chain last.
+    const wallet = await runCommittedAgentUnit(c, tenantId, () =>
+      vault.createWallet({
+        agentId,
+        // SEC-162: vault-layer tenant verification (defense-in-depth on top of
+        // ensureAgentForTenant above).
+        tenantId,
+        venue: body.venue,
+        scope: body.scope,
+        chainType: walletChainType,
+        purpose: body.purpose,
+        bitcoin:
+          walletChainType === "bitcoin"
+            ? {
+                network: body.bitcoinNetwork,
+                addressType: body.bitcoinAddressType,
+                account: body.account,
+                change: body.change,
+                index: body.index,
+              }
+            : undefined,
+        monero:
+          walletChainType === "monero"
+            ? {
+                network: body.moneroNetwork,
+                account: body.account,
+              }
+            : undefined,
+        withinUnit: completeAgentUnit(
+          c,
+          (created: Awaited<ReturnType<typeof vault.createWallet>>) => ({
+            tenantId,
+            action: "agent.wallet.create",
+            resourceType: "agent",
+            resourceId: agentId,
+            metadata: {
+              venue: created.venue,
+              chainType: walletChainType,
+              purpose: body.purpose ?? null,
+              address: created.address,
+              walletMetadata: redactWalletMetadataSecrets(created.metadata),
+            },
+          }),
+        ),
+      }),
+    );
     return c.json<
       ApiResponse<{
         agentId: string;
@@ -1748,6 +2033,8 @@ agentRoutes.put("/:agentId/policy", async (c) => {
   const agentId = c.req.param("agentId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Trade policy updates");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<AgentTradePolicyPatch>(c);
   if (!body) return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
@@ -1792,17 +2079,18 @@ agentRoutes.put("/:agentId/policy", async (c) => {
     : (c.get("userId") ?? "unknown");
   const updatedReason = body.reason.trim();
 
-  const mutation = await withTenantAuditedTransaction(
+  const mutation = await withOrderedMutation(
     tenantId,
-    async (txRaw, appendRequiredAudit) => {
-      const tx = txRaw as typeof db;
-      // Serialize the complete partial-patch read/materialize/write sequence,
-      // including initial-row creation where SELECT FOR UPDATE has no row to
-      // lock. PGLite runs tests on one connection and lacks this PG function.
-      if (process.env.STEWARD_PGLITE_MEMORY !== "true") {
-        await tx.execute(
-          sql`SELECT pg_advisory_xact_lock(hashtextextended(${`agent-policy:${tenantId}:${agentId}`}, 0))`,
-        );
+    agentAuthorityPlan(agentId),
+    async (txOrdered, locks, appendRequiredAudit) => {
+      const tx = txOrdered as unknown as typeof db;
+      // Share the canonical authority lock with signer, quorum, rule-policy,
+      // and user-wallet signer mutations. This also serializes initial policy
+      // creation, where SELECT FOR UPDATE has no row to lock.
+      const authority = agentAuthorityState(locks, agentId);
+      if (authority === "protected") return { kind: "protected-agent" as const };
+      if (authority === "missing") {
+        return { kind: "missing-agent" as const };
       }
       const [existing] = await tx
         .select()
@@ -1903,6 +2191,17 @@ agentRoutes.put("/:agentId/policy", async (c) => {
     },
   );
 
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+
+      403,
+    );
+  }
+
+  if (mutation.kind === "missing-agent") {
+    return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  }
   if (mutation.kind === "invalid") {
     return c.json<ApiResponse>({ ok: false, error: mutation.error }, mutation.status);
   }
@@ -1933,13 +2232,20 @@ agentRoutes.get("/:agentId", async (c) => {
   }
 
   const tenantId = c.get("tenantId");
-  const agent = await vault.getAgent(tenantId, c.req.param("agentId"));
+  const agentId = c.req.param("agentId");
+  const agent = await vault.getAgent(tenantId, agentId);
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const posture = await loadProtectedAgentPosture(tenantId, agentId);
   return c.json<ApiResponse<AgentIdentity>>({
     ok: true,
-    data: redactPregeneratedClaimPlatformId(agent),
+    data: {
+      ...redactPregeneratedClaimPlatformId(agent),
+      ...(posture.isProtected
+        ? { isProtected: true, protectedConfig: posture.protectedConfig }
+        : {}),
+    },
   });
 });
 
@@ -1967,9 +2273,11 @@ agentRoutes.delete("/:agentId", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Agent deletion");
+  if (protectedBlock) return protectedBlock;
 
   try {
-    await writeAgentAudit(c, {
+    const authorizationAudit = agentAuditEvent(c, {
       tenantId,
       action: "agent.delete.authorized",
       resourceType: "agent",
@@ -1984,14 +2292,22 @@ agentRoutes.delete("/:agentId", async (c) => {
       resourceId: agentId,
       metadata: {},
     });
+    // Token revocation is not transactional: it runs after the authorization
+    // audit was appended and before the completion audit. A failed
+    // authorization audit refuses the request before any revocation
+    // (SEC-209); a failed completion audit rolls the deletion back and leaves
+    // the revocation in force. Every database lock precedes both appends (#966).
     const deletion = await deleteAgentAuthority({
       tenantId,
       agentId,
+      authorizationAudit,
       completionAudit,
       beforeDelete: async () => {
         issuedBefore = Math.floor(Date.now() / 1000);
-        await revocationStore.revokeAgentTokens(agentId, issuedBefore);
         completionAudit.metadata = { revokedAgentTokensIssuedBefore: issuedBefore };
+      },
+      afterAuthorizationAudit: async () => {
+        await revocationStore.revokeAgentTokens(agentId, issuedBefore);
       },
     });
 
@@ -2011,6 +2327,16 @@ agentRoutes.delete("/:agentId", async (c) => {
       return c.json<ApiResponse>(
         { ok: false, error: "Agent has unresolved execution evidence; reconcile it first" },
         409,
+      );
+    }
+    if (deletion === "protected") {
+      return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+        {
+          ok: false,
+          code: "PROTECTED_AGENT_IMMUTABLE",
+          error: "Protected agents cannot be deleted",
+        },
+        403,
       );
     }
     if (deletion === "missing") {
@@ -2453,6 +2779,8 @@ agentRoutes.post("/:agentId/signers", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Signer creation");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<Record<string, unknown>>(c);
   if (!body) {
@@ -2561,14 +2889,6 @@ agentRoutes.post("/:agentId/signers", async (c) => {
     );
   }
 
-  await writeAgentAudit(c, {
-    tenantId,
-    action: "agent.signer.create.authorized",
-    resourceType: "agent",
-    resourceId: agentId,
-    metadata: { signerType, subjectType, subjectId, permissions, policyIds },
-  });
-
   try {
     const storedMetadata = {
       ...metadata,
@@ -2579,39 +2899,90 @@ agentRoutes.post("/:agentId/signers", async (c) => {
           }
         : {}),
     };
-    const [row] = await db
-      .insert(agentSigners)
-      .values({
-        tenantId,
-        agentId,
-        signerType,
-        subjectType,
-        subjectId,
-        keyType,
-        publicKey,
-        address,
-        chainFamily,
-        label,
-        permissions,
-        policyIds,
-        metadata: storedMetadata,
-        status: "active",
-        createdBy: c.get("userId") ?? c.get("authType") ?? null,
-      })
-      .returning();
-
-    try {
-      await writeAgentAudit(c, {
-        tenantId,
-        action: "agent.signer.create",
-        resourceType: "agent_signer",
-        resourceId: row.id,
-        metadata: { agentId, signerType, subjectType, subjectId },
-      });
-    } catch (error) {
-      await deleteAgentSignerRow(row.id);
-      throw error;
+    const mutation = await withOrderedMutation(
+      tenantId,
+      agentAuthorityPlan(agentId),
+      async (txOrdered, locks, appendRequiredAudit) => {
+        const tx = txOrdered as unknown as typeof db;
+        // Resource locks precede the authorization audit, which takes the
+        // tenant chain lock last on this same handle (#966 canonical order).
+        const agentPresentLock = agentAuthorityState(locks, agentId);
+        const agentPresent = agentPresentLock === "present";
+        await appendRequiredAudit(
+          agentAuditEvent(c, {
+            tenantId,
+            action: "agent.signer.create.authorized",
+            resourceType: "agent",
+            resourceId: agentId,
+            metadata: { signerType, subjectType, subjectId, permissions, policyIds },
+          }),
+        );
+        if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
+        if (!agentPresent) {
+          return { kind: "missing-agent" as const };
+        }
+        const [duplicate] = await tx
+          .select({ id: agentSigners.id })
+          .from(agentSigners)
+          .where(
+            and(
+              eq(agentSigners.tenantId, tenantId),
+              eq(agentSigners.agentId, agentId),
+              eq(agentSigners.subjectType, subjectType),
+              eq(agentSigners.subjectId, subjectId),
+            ),
+          )
+          .for("update");
+        if (duplicate) return { kind: "duplicate" as const };
+        await validateSignerPolicyIdsForAgent(agentId, policyIds, tx);
+        const [row] = await tx
+          .insert(agentSigners)
+          .values({
+            tenantId,
+            agentId,
+            signerType,
+            subjectType,
+            subjectId,
+            keyType,
+            publicKey,
+            address,
+            chainFamily,
+            label,
+            permissions,
+            policyIds,
+            metadata: storedMetadata,
+            status: "active",
+            createdBy: c.get("userId") ?? c.get("authType") ?? null,
+          })
+          .returning();
+        await appendRequiredAudit(
+          agentAuditEvent(c, {
+            tenantId,
+            action: "agent.signer.create",
+            resourceType: "agent_signer",
+            resourceId: row.id,
+            metadata: { agentId, signerType, subjectType, subjectId },
+          }),
+        );
+        return { kind: "created" as const, row };
+      },
+    );
+    if (mutation.kind === "protected-agent") {
+      return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+        { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+        403,
+      );
     }
+    if (mutation.kind === "missing-agent") {
+      return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+    }
+    if (mutation.kind === "duplicate") {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Signer already exists for this agent and subject" },
+        409,
+      );
+    }
+    const { row } = mutation;
 
     if (credentialSecret) {
       c.header("Cache-Control", "no-store, max-age=0");
@@ -2659,6 +3030,8 @@ agentRoutes.patch("/:agentId/signers/:signerId", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Signer updates");
+  if (protectedBlock) return protectedBlock;
 
   const [existingSigner] = await db
     .select()
@@ -2791,42 +3164,99 @@ agentRoutes.patch("/:agentId/signers/:signerId", async (c) => {
     if (mfaResponse) return mfaResponse;
   }
 
-  await writeAgentAudit(c, {
+  const mutation = await withOrderedMutation(
     tenantId,
-    action: "agent.signer.update.authorized",
-    resourceType: "agent_signer",
-    resourceId: signerId,
-    metadata: { agentId, fields: Object.keys(updates) },
-  });
-
-  const [row] = await db
-    .update(agentSigners)
-    .set(updates)
-    .where(
-      and(
-        eq(agentSigners.id, signerId),
-        eq(agentSigners.tenantId, tenantId),
-        eq(agentSigners.agentId, agentId),
-      ),
-    )
-    .returning();
-
-  if (!row) return c.json<ApiResponse>({ ok: false, error: "Signer not found" }, 404);
-
-  try {
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.signer.update",
-      resourceType: "agent_signer",
-      resourceId: row.id,
-      metadata: { agentId, status: row.status },
-    });
-  } catch (error) {
-    await restoreAgentSigner(existingSigner);
-    throw error;
+    agentAuthorityPlan(agentId),
+    async (txOrdered, locks, appendRequiredAudit) => {
+      const tx = txOrdered as unknown as typeof db;
+      // Resource locks precede the authorization audit, which takes the
+      // tenant chain lock last on this same handle (#966 canonical order).
+      const agentPresentLock = agentAuthorityState(locks, agentId);
+      const agentPresent = agentPresentLock === "present";
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.signer.update.authorized",
+          resourceType: "agent_signer",
+          resourceId: signerId,
+          metadata: { agentId, fields: Object.keys(updates) },
+        }),
+      );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
+      if (!agentPresent) {
+        return { kind: "missing-agent" as const };
+      }
+      const [locked] = await tx
+        .select()
+        .from(agentSigners)
+        .where(
+          and(
+            eq(agentSigners.id, signerId),
+            eq(agentSigners.tenantId, tenantId),
+            eq(agentSigners.agentId, agentId),
+          ),
+        )
+        .for("update");
+      if (!locked) return { kind: "missing" as const };
+      if (authoritySnapshot(locked) !== authoritySnapshot(existingSigner)) {
+        return { kind: "conflict" as const };
+      }
+      if (updates.policyIds) {
+        await validateSignerPolicyIdsForAgent(agentId, updates.policyIds, tx);
+      }
+      const exactUpdates =
+        body.metadata === undefined
+          ? updates
+          : {
+              ...updates,
+              metadata: mergeSignerMetadataPreservingReserved(
+                locked.metadata,
+                normalizeSignerMetadata(body.metadata),
+              ),
+            };
+      const [row] = await tx
+        .update(agentSigners)
+        .set(exactUpdates)
+        .where(
+          and(
+            eq(agentSigners.id, signerId),
+            eq(agentSigners.tenantId, tenantId),
+            eq(agentSigners.agentId, agentId),
+          ),
+        )
+        .returning();
+      if (!row) return { kind: "missing" as const };
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.signer.update",
+          resourceType: "agent_signer",
+          resourceId: row.id,
+          metadata: { agentId, status: row.status },
+        }),
+      );
+      return { kind: "updated" as const, row };
+    },
+  );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
   }
-
-  return c.json<ApiResponse>({ ok: true, data: toAgentSignerResponse(row) });
+  if (mutation.kind === "missing-agent") {
+    return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  }
+  if (mutation.kind === "missing") {
+    return c.json<ApiResponse>({ ok: false, error: "Signer not found" }, 404);
+  }
+  if (mutation.kind === "conflict") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Signer changed concurrently; retry against the latest signer" },
+      409,
+    );
+  }
+  return c.json<ApiResponse>({ ok: true, data: toAgentSignerResponse(mutation.row) });
 });
 
 agentRoutes.delete("/:agentId/signers/:signerId", async (c) => {
@@ -2846,6 +3276,8 @@ agentRoutes.delete("/:agentId/signers/:signerId", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Signer revocation");
+  if (protectedBlock) return protectedBlock;
   const [existingSigner] = await db
     .select()
     .from(agentSigners)
@@ -2858,42 +3290,79 @@ agentRoutes.delete("/:agentId/signers/:signerId", async (c) => {
     );
   if (!existingSigner) return c.json<ApiResponse>({ ok: false, error: "Signer not found" }, 404);
 
-  await writeAgentAudit(c, {
+  const mutation = await withOrderedMutation(
     tenantId,
-    action: "agent.signer.revoke.authorized",
-    resourceType: "agent_signer",
-    resourceId: signerId,
-    metadata: { agentId },
-  });
-
-  const [row] = await db
-    .update(agentSigners)
-    .set({ status: "revoked" })
-    .where(
-      and(
-        eq(agentSigners.id, signerId),
-        eq(agentSigners.tenantId, tenantId),
-        eq(agentSigners.agentId, agentId),
-      ),
-    )
-    .returning();
-
-  if (!row) return c.json<ApiResponse>({ ok: false, error: "Signer not found" }, 404);
-
-  try {
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.signer.revoke",
-      resourceType: "agent_signer",
-      resourceId: row.id,
-      metadata: { agentId },
-    });
-  } catch (error) {
-    await restoreAgentSigner(existingSigner);
-    throw error;
+    agentAuthorityPlan(agentId),
+    async (txOrdered, locks, appendRequiredAudit) => {
+      const tx = txOrdered as unknown as typeof db;
+      // Resource locks precede the authorization audit, which takes the
+      // tenant chain lock last on this same handle (#966 canonical order).
+      const agentPresentLock = agentAuthorityState(locks, agentId);
+      const agentPresent = agentPresentLock === "present";
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.signer.revoke.authorized",
+          resourceType: "agent_signer",
+          resourceId: signerId,
+          metadata: { agentId },
+        }),
+      );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
+      if (!agentPresent) {
+        return { kind: "missing-agent" as const };
+      }
+      const [locked] = await tx
+        .select()
+        .from(agentSigners)
+        .where(
+          and(
+            eq(agentSigners.id, signerId),
+            eq(agentSigners.tenantId, tenantId),
+            eq(agentSigners.agentId, agentId),
+          ),
+        )
+        .for("update");
+      if (!locked) return { kind: "missing" as const };
+      if (authoritySnapshot(locked) !== authoritySnapshot(existingSigner)) {
+        return { kind: "conflict" as const };
+      }
+      const [row] = await tx
+        .update(agentSigners)
+        .set({ status: "revoked" })
+        .where(eq(agentSigners.id, signerId))
+        .returning();
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.signer.revoke",
+          resourceType: "agent_signer",
+          resourceId: row.id,
+          metadata: { agentId },
+        }),
+      );
+      return { kind: "revoked" as const, row };
+    },
+  );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
   }
-
-  return c.json<ApiResponse>({ ok: true, data: toAgentSignerResponse(row) });
+  if (mutation.kind === "missing-agent") {
+    return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  }
+  if (mutation.kind === "missing") {
+    return c.json<ApiResponse>({ ok: false, error: "Signer not found" }, 404);
+  }
+  if (mutation.kind === "conflict") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Signer changed concurrently; retry against the latest signer" },
+      409,
+    );
+  }
+  return c.json<ApiResponse>({ ok: true, data: toAgentSignerResponse(mutation.row) });
 });
 
 // ─── Agent signing freeze (kill-switch) ──────────────────────────────────────
@@ -3116,6 +3585,8 @@ agentRoutes.post("/:agentId/key-quorums", async (c) => {
   const agentId = c.req.param("agentId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Key quorum creation");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<Record<string, unknown>>(c);
   if (!body) return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
@@ -3153,44 +3624,77 @@ agentRoutes.post("/:agentId/key-quorums", async (c) => {
   );
   if (memberError) return c.json<ApiResponse>({ ok: false, error: memberError }, 400);
 
-  await writeAgentAudit(c, {
+  const mutation = await withOrderedMutation(
     tenantId,
-    action: "agent.key_quorum.create.authorized",
-    resourceType: "agent_key_quorum",
-    resourceId: agentId,
-    metadata: { agentId, name, threshold, memberSignerIds, memberQuorumIds, permissions },
-  });
-
-  const [row] = await db
-    .insert(agentKeyQuorums)
-    .values({
-      tenantId,
-      agentId,
-      name,
-      threshold,
-      memberSignerIds,
-      memberQuorumIds,
-      permissions,
-      metadata,
-      status: "active",
-      createdBy: c.get("userId") ?? c.get("authType") ?? null,
-    })
-    .returning();
-
-  try {
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.key_quorum.create",
-      resourceType: "agent_key_quorum",
-      resourceId: row.id,
-      metadata: { agentId, threshold, memberSignerIds, memberQuorumIds },
-    });
-  } catch (error) {
-    await deleteAgentKeyQuorumRow(row.id);
-    throw error;
+    agentAuthorityPlan(agentId),
+    async (txOrdered, locks, appendRequiredAudit) => {
+      const tx = txOrdered as unknown as typeof db;
+      // Resource locks precede the authorization audit, which takes the
+      // tenant chain lock last on this same handle (#966 canonical order).
+      const agentPresentLock = agentAuthorityState(locks, agentId);
+      const agentPresent = agentPresentLock === "present";
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.key_quorum.create.authorized",
+          resourceType: "agent_key_quorum",
+          resourceId: agentId,
+          metadata: { agentId, name, threshold, memberSignerIds, memberQuorumIds, permissions },
+        }),
+      );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
+      if (!agentPresent) {
+        return { kind: "missing-agent" as const };
+      }
+      const lockedMemberError = await validateQuorumMembers(
+        tenantId,
+        agentId,
+        memberSignerIds,
+        memberQuorumIds,
+        undefined,
+        tx,
+      );
+      if (lockedMemberError) return { kind: "invalid" as const, error: lockedMemberError };
+      const [row] = await tx
+        .insert(agentKeyQuorums)
+        .values({
+          tenantId,
+          agentId,
+          name,
+          threshold,
+          memberSignerIds,
+          memberQuorumIds,
+          permissions,
+          metadata,
+          status: "active",
+          createdBy: c.get("userId") ?? c.get("authType") ?? null,
+        })
+        .returning();
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.key_quorum.create",
+          resourceType: "agent_key_quorum",
+          resourceId: row.id,
+          metadata: { agentId, threshold, memberSignerIds, memberQuorumIds },
+        }),
+      );
+      return { kind: "created" as const, row };
+    },
+  );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
   }
-
-  return c.json<ApiResponse>({ ok: true, data: toAgentKeyQuorumResponse(row) }, 201);
+  if (mutation.kind === "missing-agent") {
+    return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  }
+  if (mutation.kind === "invalid") {
+    return c.json<ApiResponse>({ ok: false, error: mutation.error }, 400);
+  }
+  return c.json<ApiResponse>({ ok: true, data: toAgentKeyQuorumResponse(mutation.row) }, 201);
 });
 
 agentRoutes.patch("/:agentId/key-quorums/:quorumId", async (c) => {
@@ -3205,6 +3709,8 @@ agentRoutes.patch("/:agentId/key-quorums/:quorumId", async (c) => {
   const quorumId = c.req.param("quorumId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Key quorum updates");
+  if (protectedBlock) return protectedBlock;
 
   const [existing] = await db
     .select()
@@ -3294,40 +3800,93 @@ agentRoutes.patch("/:agentId/key-quorums/:quorumId", async (c) => {
     if (mfaResponse) return mfaResponse;
   }
 
-  await writeAgentAudit(c, {
+  const mutation = await withOrderedMutation(
     tenantId,
-    action: "agent.key_quorum.update.authorized",
-    resourceType: "agent_key_quorum",
-    resourceId: quorumId,
-    metadata: { agentId, fields: Object.keys(updates) },
-  });
-
-  const [row] = await db
-    .update(agentKeyQuorums)
-    .set({ ...updates, updatedAt: new Date() })
-    .where(
-      and(
-        eq(agentKeyQuorums.id, quorumId),
-        eq(agentKeyQuorums.tenantId, tenantId),
-        eq(agentKeyQuorums.agentId, agentId),
-      ),
-    )
-    .returning();
-
-  try {
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.key_quorum.update",
-      resourceType: "agent_key_quorum",
-      resourceId: row.id,
-      metadata: { agentId, status: row.status },
-    });
-  } catch (error) {
-    await restoreAgentKeyQuorum(existing);
-    throw error;
+    agentAuthorityPlan(agentId),
+    async (txOrdered, locks, appendRequiredAudit) => {
+      const tx = txOrdered as unknown as typeof db;
+      // Resource locks precede the authorization audit, which takes the
+      // tenant chain lock last on this same handle (#966 canonical order).
+      const agentPresentLock = agentAuthorityState(locks, agentId);
+      const agentPresent = agentPresentLock === "present";
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.key_quorum.update.authorized",
+          resourceType: "agent_key_quorum",
+          resourceId: quorumId,
+          metadata: { agentId, fields: Object.keys(updates) },
+        }),
+      );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
+      if (!agentPresent) {
+        return { kind: "missing-agent" as const };
+      }
+      const [locked] = await tx
+        .select()
+        .from(agentKeyQuorums)
+        .where(
+          and(
+            eq(agentKeyQuorums.id, quorumId),
+            eq(agentKeyQuorums.tenantId, tenantId),
+            eq(agentKeyQuorums.agentId, agentId),
+          ),
+        )
+        .for("update");
+      if (!locked) return { kind: "missing" as const };
+      if (authoritySnapshot(locked) !== authoritySnapshot(existing)) {
+        return { kind: "conflict" as const };
+      }
+      const nextSignerIds = (updates.memberSignerIds ?? locked.memberSignerIds) as string[];
+      const nextQuorumIds = (updates.memberQuorumIds ?? locked.memberQuorumIds) as string[];
+      const lockedMemberError = await validateQuorumMembers(
+        tenantId,
+        agentId,
+        nextSignerIds,
+        nextQuorumIds,
+        quorumId,
+        tx,
+      );
+      if (lockedMemberError) return { kind: "invalid" as const, error: lockedMemberError };
+      const [row] = await tx
+        .update(agentKeyQuorums)
+        .set({ ...updates, updatedAt: new Date() })
+        .where(eq(agentKeyQuorums.id, quorumId))
+        .returning();
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.key_quorum.update",
+          resourceType: "agent_key_quorum",
+          resourceId: row.id,
+          metadata: { agentId, status: row.status },
+        }),
+      );
+      return { kind: "updated" as const, row };
+    },
+  );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
   }
-
-  return c.json<ApiResponse>({ ok: true, data: toAgentKeyQuorumResponse(row) });
+  if (mutation.kind === "missing-agent") {
+    return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  }
+  if (mutation.kind === "missing") {
+    return c.json<ApiResponse>({ ok: false, error: "Key quorum not found" }, 404);
+  }
+  if (mutation.kind === "conflict") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Key quorum changed concurrently; retry against the latest quorum" },
+      409,
+    );
+  }
+  if (mutation.kind === "invalid") {
+    return c.json<ApiResponse>({ ok: false, error: mutation.error }, 400);
+  }
+  return c.json<ApiResponse>({ ok: true, data: toAgentKeyQuorumResponse(mutation.row) });
 });
 
 agentRoutes.delete("/:agentId/key-quorums/:quorumId", async (c) => {
@@ -3344,6 +3903,13 @@ agentRoutes.delete("/:agentId/key-quorums/:quorumId", async (c) => {
   const quorumId = c.req.param("quorumId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(
+    c,
+    tenantId,
+    agentId,
+    "Key quorum revocation",
+  );
+  if (protectedBlock) return protectedBlock;
   const [existing] = await db
     .select()
     .from(agentKeyQuorums)
@@ -3356,41 +3922,79 @@ agentRoutes.delete("/:agentId/key-quorums/:quorumId", async (c) => {
     );
   if (!existing) return c.json<ApiResponse>({ ok: false, error: "Key quorum not found" }, 404);
 
-  await writeAgentAudit(c, {
+  const mutation = await withOrderedMutation(
     tenantId,
-    action: "agent.key_quorum.revoke.authorized",
-    resourceType: "agent_key_quorum",
-    resourceId: quorumId,
-    metadata: { agentId },
-  });
-
-  const [row] = await db
-    .update(agentKeyQuorums)
-    .set({ status: "revoked", updatedAt: new Date() })
-    .where(
-      and(
-        eq(agentKeyQuorums.id, quorumId),
-        eq(agentKeyQuorums.tenantId, tenantId),
-        eq(agentKeyQuorums.agentId, agentId),
-      ),
-    )
-    .returning();
-  if (!row) return c.json<ApiResponse>({ ok: false, error: "Key quorum not found" }, 404);
-
-  try {
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.key_quorum.revoke",
-      resourceType: "agent_key_quorum",
-      resourceId: row.id,
-      metadata: { agentId },
-    });
-  } catch (error) {
-    await restoreAgentKeyQuorum(existing);
-    throw error;
+    agentAuthorityPlan(agentId),
+    async (txOrdered, locks, appendRequiredAudit) => {
+      const tx = txOrdered as unknown as typeof db;
+      // Resource locks precede the authorization audit, which takes the
+      // tenant chain lock last on this same handle (#966 canonical order).
+      const agentPresentLock = agentAuthorityState(locks, agentId);
+      const agentPresent = agentPresentLock === "present";
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.key_quorum.revoke.authorized",
+          resourceType: "agent_key_quorum",
+          resourceId: quorumId,
+          metadata: { agentId },
+        }),
+      );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
+      if (!agentPresent) {
+        return { kind: "missing-agent" as const };
+      }
+      const [locked] = await tx
+        .select()
+        .from(agentKeyQuorums)
+        .where(
+          and(
+            eq(agentKeyQuorums.id, quorumId),
+            eq(agentKeyQuorums.tenantId, tenantId),
+            eq(agentKeyQuorums.agentId, agentId),
+          ),
+        )
+        .for("update");
+      if (!locked) return { kind: "missing" as const };
+      if (authoritySnapshot(locked) !== authoritySnapshot(existing)) {
+        return { kind: "conflict" as const };
+      }
+      const [row] = await tx
+        .update(agentKeyQuorums)
+        .set({ status: "revoked", updatedAt: new Date() })
+        .where(eq(agentKeyQuorums.id, quorumId))
+        .returning();
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.key_quorum.revoke",
+          resourceType: "agent_key_quorum",
+          resourceId: row.id,
+          metadata: { agentId },
+        }),
+      );
+      return { kind: "revoked" as const, row };
+    },
+  );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
   }
-
-  return c.json<ApiResponse>({ ok: true, data: toAgentKeyQuorumResponse(row) });
+  if (mutation.kind === "missing-agent") {
+    return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  }
+  if (mutation.kind === "missing") {
+    return c.json<ApiResponse>({ ok: false, error: "Key quorum not found" }, 404);
+  }
+  if (mutation.kind === "conflict") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Key quorum changed concurrently; retry against the latest quorum" },
+      409,
+    );
+  }
+  return c.json<ApiResponse>({ ok: true, data: toAgentKeyQuorumResponse(mutation.row) });
 });
 
 // ─── Batch create agents ──────────────────────────────────────────────────────
@@ -3495,57 +4099,54 @@ export async function createAgentBatch(c: Context<{ Variables: AppVariables }>) 
       }
       batchIds.add(clientReferenceId);
       const agentId = generateAgentId();
-      await writeAgentAudit(c, {
-        tenantId,
-        action: "agent.create.authorized",
-        resourceType: "agent",
-        resourceId: agentId,
-        metadata: {
-          name: agentSpec.name,
-          requestedId: agentSpec.id ?? null,
-          platformId: agentSpec.platformId ?? null,
-          batch: true,
-          appliedPolicyCount: body.applyPolicies?.length ?? 0,
-        },
-      });
-      let identity: AgentIdentity | null = null;
-      identity = await vault.createAgent(tenantId, agentId, agentSpec.name, agentSpec.platformId);
-
-      try {
-        if (body.applyPolicies && body.applyPolicies.length > 0) {
-          const persistedPolicies = body.applyPolicies.map(toPersistedPolicyRule);
-          await db.transaction(async (tx) => {
-            await tx.delete(policies).where(eq(policies.agentId, agentId));
-            await tx.insert(policies).values(
-              persistedPolicies.map((policy) => ({
-                id: crypto.randomUUID(),
-                agentId,
-                type: policy.type,
-                enabled: policy.enabled,
-                config: policy.config,
-              })),
-            );
-          });
-        }
-
-        created.push(identity);
-        await writeAgentAudit(c, {
+      const batchMetadata = {
+        name: agentSpec.name,
+        requestedId: agentSpec.id ?? null,
+        platformId: agentSpec.platformId ?? null,
+        batch: true,
+        appliedPolicyCount: body.applyPolicies?.length ?? 0,
+      };
+      await commitPreflightAudit(
+        agentAuditEvent(c, {
           tenantId,
-          action: "agent.create",
+          action: "agent.create.authorized",
           resourceType: "agent",
           resourceId: agentId,
-          metadata: {
-            name: agentSpec.name,
-            requestedId: agentSpec.id ?? null,
-            platformId: agentSpec.platformId ?? null,
-            batch: true,
-            appliedPolicyCount: body.applyPolicies?.length ?? 0,
-          },
-        });
-      } catch (postCreateError) {
-        await deleteAgentRows(agentId, tenantId);
-        throw postCreateError;
-      }
+          metadata: batchMetadata,
+        }),
+        committedUnitPrincipal(c),
+      );
+      // Each agent is its own committed ordered unit (#966): agent A's chain
+      // append is released before agent B's authority and custody locks.
+      const identity = await runCommittedAgentUnit(c, tenantId, () =>
+        vault.createAgent(tenantId, agentId, agentSpec.name, agentSpec.platformId, undefined, {
+          withinUnit: completeAgentUnit(
+            c,
+            () => ({
+              tenantId,
+              action: "agent.create",
+              resourceType: "agent",
+              resourceId: agentId,
+              metadata: batchMetadata,
+            }),
+            async (tx) => {
+              if (!body.applyPolicies || body.applyPolicies.length === 0) return;
+              const persistedPolicies = body.applyPolicies.map(toPersistedPolicyRule);
+              await tx.delete(policies).where(eq(policies.agentId, agentId));
+              await tx.insert(policies).values(
+                persistedPolicies.map((policy) => ({
+                  id: crypto.randomUUID(),
+                  agentId,
+                  type: policy.type,
+                  enabled: policy.enabled,
+                  config: policy.config,
+                })),
+              );
+            },
+          ),
+        }),
+      );
+      created.push(identity);
     } catch (e: unknown) {
       errors.push({
         id: clientReferenceId,
@@ -3617,6 +4218,8 @@ agentRoutes.put("/:agentId/policies", async (c) => {
   if (!agent) {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
   }
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Policy updates");
+  if (protectedBlock) return protectedBlock;
 
   const nextPolicies = await safeJsonParse<PolicyRule[]>(c);
 
@@ -3648,54 +4251,87 @@ agentRoutes.put("/:agentId/policies", async (c) => {
     );
   }
 
-  await writeAgentAudit(c, {
-    tenantId,
-    action: "agent.policies.update.authorized",
-    resourceType: "agent",
-    resourceId: agentId,
-    metadata: {
-      count: nextPolicies.length,
-      types: nextPolicies.map((policy) => policy.type),
-    },
-  });
-
   const previousPolicies = await snapshotAgentPolicies(agentId);
-  const storedPolicies = await db.transaction(async (tx) => {
-    await tx.delete(policies).where(eq(policies.agentId, agentId));
 
-    if (nextPolicies.length > 0) {
-      const persistedPolicies = nextPolicies.map(toPersistedPolicyRule);
-      await tx.insert(policies).values(
-        persistedPolicies.map((policy) => ({
-          id: crypto.randomUUID(),
-          agentId,
-          type: policy.type,
-          enabled: policy.enabled,
-          config: policy.config,
-        })),
+  const mutation = await withOrderedMutation(
+    tenantId,
+    agentAuthorityPlan(agentId),
+    async (txOrdered, locks, appendRequiredAudit) => {
+      const tx = txOrdered as unknown as typeof db;
+      // Resource locks precede the authorization audit, which takes the
+      // tenant chain lock last on this same handle (#966 canonical order).
+      const agentPresentLock = agentAuthorityState(locks, agentId);
+      const agentPresent = agentPresentLock === "present";
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.policies.update.authorized",
+          resourceType: "agent",
+          resourceId: agentId,
+          metadata: {
+            count: nextPolicies.length,
+            types: nextPolicies.map((policy) => policy.type),
+          },
+        }),
       );
-    }
-
-    return tx.select().from(policies).where(eq(policies.agentId, agentId));
-  });
-
-  await invalidateAgentPolicyCache(agentId, tenantId);
-
-  try {
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.policies.update",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: {
-        count: storedPolicies.length,
-        types: storedPolicies.map((p) => p.type),
-      },
-    });
-  } catch (error) {
-    await restoreAgentPolicies(agentId, previousPolicies);
-    throw error;
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
+      if (!agentPresent) {
+        return { kind: "missing-agent" as const };
+      }
+      const lockedPolicies = await tx
+        .select()
+        .from(policies)
+        .where(eq(policies.agentId, agentId))
+        .for("update");
+      if (policySetSnapshot(lockedPolicies) !== policySetSnapshot(previousPolicies)) {
+        return { kind: "conflict" as const };
+      }
+      await tx.delete(policies).where(eq(policies.agentId, agentId));
+      if (nextPolicies.length > 0) {
+        const persistedPolicies = nextPolicies.map(toPersistedPolicyRule);
+        await tx.insert(policies).values(
+          persistedPolicies.map((policy) => ({
+            id: crypto.randomUUID(),
+            agentId,
+            type: policy.type,
+            enabled: policy.enabled,
+            config: policy.config,
+          })),
+        );
+      }
+      const storedPolicies = await tx.select().from(policies).where(eq(policies.agentId, agentId));
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.policies.update",
+          resourceType: "agent",
+          resourceId: agentId,
+          metadata: {
+            count: storedPolicies.length,
+            types: storedPolicies.map((p) => p.type),
+          },
+        }),
+      );
+      return { kind: "updated" as const, storedPolicies };
+    },
+  );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
   }
+  if (mutation.kind === "missing-agent") {
+    return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  }
+  if (mutation.kind === "conflict") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Agent policies changed concurrently; retry against the latest set" },
+      409,
+    );
+  }
+  const { storedPolicies } = mutation;
+  await invalidateAgentPolicyCache(agentId, tenantId);
 
   return c.json<ApiResponse<PolicyRule[]>>({
     ok: true,
@@ -3739,6 +4375,8 @@ agentRoutes.post("/:agentId/policies/rules", async (c) => {
   const agentId = c.req.param("agentId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Policy rule creation");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<unknown>(c);
   if (!body) return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
@@ -3750,9 +4388,8 @@ agentRoutes.post("/:agentId/policies/rules", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: sanitizeErrorMessage(e) }, 400);
   }
 
-  const currentRules = (await db.select().from(policies).where(eq(policies.agentId, agentId))).map(
-    toPolicyRule,
-  );
+  const currentRows = await db.select().from(policies).where(eq(policies.agentId, agentId));
+  const currentRules = currentRows.map(toPolicyRule);
   const nextRules = [...currentRules, nextRule];
   const policyValidationError = getPolicyRulesValidationError(nextRules);
   if (policyValidationError) {
@@ -3766,38 +4403,79 @@ agentRoutes.post("/:agentId/policies/rules", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: conditionSetValidationError }, 400);
   }
 
-  await writeAgentAudit(c, {
-    tenantId,
-    action: "agent.policy_rule.create.authorized",
-    resourceType: "policy_rule",
-    resourceId: nextRule.id,
-    metadata: { agentId, type: nextRule.type },
-  });
-
   const persistedRule = toPersistedPolicyRule(nextRule);
-  await db.insert(policies).values({
-    id: persistedRule.id,
-    agentId,
-    type: persistedRule.type,
-    enabled: persistedRule.enabled,
-    config: persistedRule.config,
-  });
-
-  try {
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.policy_rule.create",
-      resourceType: "policy_rule",
-      resourceId: nextRule.id,
-      metadata: { agentId, type: nextRule.type },
-    });
-  } catch (error) {
-    await db
-      .delete(policies)
-      .where(and(eq(policies.agentId, agentId), eq(policies.id, nextRule.id)));
-    throw error;
+  const mutation = await withOrderedMutation(
+    tenantId,
+    agentAuthorityPlan(agentId),
+    async (txOrdered, locks, appendRequiredAudit) => {
+      const tx = txOrdered as unknown as typeof db;
+      // Resource locks precede the authorization audit, which takes the
+      // tenant chain lock last on this same handle (#966 canonical order).
+      const agentPresentLock = agentAuthorityState(locks, agentId);
+      const agentPresent = agentPresentLock === "present";
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.policy_rule.create.authorized",
+          resourceType: "policy_rule",
+          resourceId: nextRule.id,
+          metadata: { agentId, type: nextRule.type },
+        }),
+      );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
+      if (!agentPresent) {
+        return { kind: "missing-agent" as const };
+      }
+      const lockedRows = await tx
+        .select()
+        .from(policies)
+        .where(eq(policies.agentId, agentId))
+        .for("update");
+      if (policySetSnapshot(lockedRows) !== policySetSnapshot(currentRows)) {
+        return { kind: "conflict" as const };
+      }
+      const lockedValidation = getPolicyRulesValidationError([
+        ...lockedRows.map(toPolicyRule),
+        nextRule,
+      ]);
+      if (lockedValidation) return { kind: "invalid" as const, error: lockedValidation };
+      await tx.insert(policies).values({
+        id: persistedRule.id,
+        agentId,
+        type: persistedRule.type,
+        enabled: persistedRule.enabled,
+        config: persistedRule.config,
+      });
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.policy_rule.create",
+          resourceType: "policy_rule",
+          resourceId: nextRule.id,
+          metadata: { agentId, type: nextRule.type },
+        }),
+      );
+      return { kind: "created" as const };
+    },
+  );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
   }
-
+  if (mutation.kind === "missing-agent") {
+    return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  }
+  if (mutation.kind === "conflict") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Agent policies changed concurrently; retry against the latest set" },
+      409,
+    );
+  }
+  if (mutation.kind === "invalid") {
+    return c.json<ApiResponse>({ ok: false, error: mutation.error }, 400);
+  }
   await invalidateAgentPolicyCache(agentId, tenantId);
   return c.json<ApiResponse<PolicyRule>>({ ok: true, data: nextRule }, 201);
 });
@@ -3815,7 +4493,6 @@ agentRoutes.get("/:agentId/policies/rules/:ruleId", async (c) => {
   const ruleId = c.req.param("ruleId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
-
   const [rule] = await db
     .select()
     .from(policies)
@@ -3840,6 +4517,8 @@ agentRoutes.patch("/:agentId/policies/rules/:ruleId", async (c) => {
   const ruleId = c.req.param("ruleId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Policy rule updates");
+  if (protectedBlock) return protectedBlock;
 
   const body = await safeJsonParse<unknown>(c);
   if (!body) return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
@@ -3868,50 +4547,80 @@ agentRoutes.patch("/:agentId/policies/rules/:ruleId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: conditionSetValidationError }, 400);
   }
 
-  await writeAgentAudit(c, {
-    tenantId,
-    action: "agent.policy_rule.update.authorized",
-    resourceType: "policy_rule",
-    resourceId: ruleId,
-    metadata: { agentId, type: nextRule.type },
-  });
-
   const persistedRule = toPersistedPolicyRule(nextRule);
-  const [updated] = await db
-    .update(policies)
-    .set({
-      type: persistedRule.type,
-      enabled: persistedRule.enabled,
-      config: persistedRule.config,
-      updatedAt: new Date(),
-    })
-    .where(and(eq(policies.agentId, agentId), eq(policies.id, ruleId)))
-    .returning();
-  if (!updated) return c.json<ApiResponse>({ ok: false, error: "Policy rule not found" }, 404);
-
-  try {
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.policy_rule.update",
-      resourceType: "policy_rule",
-      resourceId: ruleId,
-      metadata: { agentId, type: nextRule.type },
-    });
-  } catch (error) {
-    await db
-      .update(policies)
-      .set({
-        type: existing.type,
-        enabled: existing.enabled,
-        config: existing.config,
-        updatedAt: existing.updatedAt,
-      })
-      .where(and(eq(policies.agentId, agentId), eq(policies.id, ruleId)));
-    throw error;
+  const mutation = await withOrderedMutation(
+    tenantId,
+    agentAuthorityPlan(agentId),
+    async (txOrdered, locks, appendRequiredAudit) => {
+      const tx = txOrdered as unknown as typeof db;
+      // Resource locks precede the authorization audit, which takes the
+      // tenant chain lock last on this same handle (#966 canonical order).
+      const agentPresentLock = agentAuthorityState(locks, agentId);
+      const agentPresent = agentPresentLock === "present";
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.policy_rule.update.authorized",
+          resourceType: "policy_rule",
+          resourceId: ruleId,
+          metadata: { agentId, type: nextRule.type },
+        }),
+      );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
+      if (!agentPresent) {
+        return { kind: "missing-agent" as const };
+      }
+      const lockedRows = await tx
+        .select()
+        .from(policies)
+        .where(eq(policies.agentId, agentId))
+        .for("update");
+      if (policySetSnapshot(lockedRows) !== policySetSnapshot(currentRows)) {
+        return { kind: "conflict" as const };
+      }
+      if (!lockedRows.some((rule) => rule.id === ruleId)) return { kind: "missing" as const };
+      const [updated] = await tx
+        .update(policies)
+        .set({
+          type: persistedRule.type,
+          enabled: persistedRule.enabled,
+          config: persistedRule.config,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(policies.agentId, agentId), eq(policies.id, ruleId)))
+        .returning();
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.policy_rule.update",
+          resourceType: "policy_rule",
+          resourceId: ruleId,
+          metadata: { agentId, type: nextRule.type },
+        }),
+      );
+      return { kind: "updated" as const, updated };
+    },
+  );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
   }
-
+  if (mutation.kind === "missing-agent") {
+    return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  }
+  if (mutation.kind === "missing") {
+    return c.json<ApiResponse>({ ok: false, error: "Policy rule not found" }, 404);
+  }
+  if (mutation.kind === "conflict") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Agent policies changed concurrently; retry against the latest set" },
+      409,
+    );
+  }
   await invalidateAgentPolicyCache(agentId, tenantId);
-  return c.json<ApiResponse<PolicyRule>>({ ok: true, data: toPolicyRule(updated) });
+  return c.json<ApiResponse<PolicyRule>>({ ok: true, data: toPolicyRule(mutation.updated) });
 });
 
 agentRoutes.delete("/:agentId/policies/rules/:ruleId", async (c) => {
@@ -3929,34 +4638,79 @@ agentRoutes.delete("/:agentId/policies/rules/:ruleId", async (c) => {
   const ruleId = c.req.param("ruleId");
   const agent = await ensureAgentForTenant(tenantId, agentId);
   if (!agent) return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  const protectedBlock = await rejectIfProtectedAgent(c, tenantId, agentId, "Policy rule deletion");
+  if (protectedBlock) return protectedBlock;
+  const [existing] = await db
+    .select()
+    .from(policies)
+    .where(and(eq(policies.agentId, agentId), eq(policies.id, ruleId)));
+  if (!existing) return c.json<ApiResponse>({ ok: false, error: "Policy rule not found" }, 404);
 
-  await writeAgentAudit(c, {
+  const mutation = await withOrderedMutation(
     tenantId,
-    action: "agent.policy_rule.delete.authorized",
-    resourceType: "policy_rule",
-    resourceId: ruleId,
-    metadata: { agentId },
-  });
-
-  const [deleted] = await db
-    .delete(policies)
-    .where(and(eq(policies.agentId, agentId), eq(policies.id, ruleId)))
-    .returning();
-  if (!deleted) return c.json<ApiResponse>({ ok: false, error: "Policy rule not found" }, 404);
-
-  try {
-    await writeAgentAudit(c, {
-      tenantId,
-      action: "agent.policy_rule.delete",
-      resourceType: "policy_rule",
-      resourceId: ruleId,
-      metadata: { agentId, type: deleted.type },
-    });
-  } catch (error) {
-    await db.insert(policies).values(deleted);
-    throw error;
+    agentAuthorityPlan(agentId),
+    async (txOrdered, locks, appendRequiredAudit) => {
+      const tx = txOrdered as unknown as typeof db;
+      // Resource locks precede the authorization audit, which takes the
+      // tenant chain lock last on this same handle (#966 canonical order).
+      const agentPresentLock = agentAuthorityState(locks, agentId);
+      const agentPresent = agentPresentLock === "present";
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.policy_rule.delete.authorized",
+          resourceType: "policy_rule",
+          resourceId: ruleId,
+          metadata: { agentId },
+        }),
+      );
+      if (agentPresentLock === "protected") return { kind: "protected-agent" as const };
+      if (!agentPresent) {
+        return { kind: "missing-agent" as const };
+      }
+      const [locked] = await tx
+        .select()
+        .from(policies)
+        .where(and(eq(policies.agentId, agentId), eq(policies.id, ruleId)))
+        .for("update");
+      if (!locked) return { kind: "missing" as const };
+      if (authoritySnapshot(locked) !== authoritySnapshot(existing)) {
+        return { kind: "conflict" as const };
+      }
+      const [deleted] = await tx
+        .delete(policies)
+        .where(and(eq(policies.agentId, agentId), eq(policies.id, ruleId)))
+        .returning();
+      await appendRequiredAudit(
+        agentAuditEvent(c, {
+          tenantId,
+          action: "agent.policy_rule.delete",
+          resourceType: "policy_rule",
+          resourceId: ruleId,
+          metadata: { agentId, type: deleted.type },
+        }),
+      );
+      return { kind: "deleted" as const, deleted };
+    },
+  );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
   }
-
+  if (mutation.kind === "missing-agent") {
+    return c.json<ApiResponse>({ ok: false, error: "Agent not found" }, 404);
+  }
+  if (mutation.kind === "missing") {
+    return c.json<ApiResponse>({ ok: false, error: "Policy rule not found" }, 404);
+  }
+  if (mutation.kind === "conflict") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Policy rule changed concurrently; retry against the latest rule" },
+      409,
+    );
+  }
   await invalidateAgentPolicyCache(agentId, tenantId);
-  return c.json<ApiResponse<PolicyRule>>({ ok: true, data: toPolicyRule(deleted) });
+  return c.json<ApiResponse<PolicyRule>>({ ok: true, data: toPolicyRule(mutation.deleted) });
 });

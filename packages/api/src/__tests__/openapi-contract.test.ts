@@ -193,6 +193,36 @@ describe("generated OpenAPI contract", () => {
     expect(
       totpEnroll.responses["200"].content["application/json"].schema.properties.data.properties,
     ).toHaveProperty("otpauthUri");
+    for (const path of [
+      "/auth/sms/verify",
+      "/auth/whatsapp/verify",
+      "/auth/mfa/totp/complete",
+      "/auth/mfa/totp/step-up",
+      "/auth/mfa/totp/unenroll",
+      "/auth/mfa/recovery-codes/regenerate",
+      "/auth/mfa/sms/verify",
+      "/auth/mfa/sms/complete",
+      "/auth/mfa/sms/step-up",
+      "/auth/mfa/sms/unenroll",
+    ]) {
+      const schema = spec.paths[path].post.responses["429"].content["application/json"].schema;
+      expect(schema.required).toEqual(["ok", "error"]);
+      expect(schema.properties.code.enum).toEqual([
+        path.endsWith("/complete") ? "mfa_challenge_exhausted" : "mfa_code_attempts_exhausted",
+      ]);
+    }
+    for (const channel of ["sms", "whatsapp"]) {
+      const verify = spec.paths[`/user/me/accounts/phone/${channel}/verify`].post;
+      expect(verify.security).toEqual([{ bearerAuth: [] }]);
+      const schema = verify.responses["429"].content["application/json"].schema;
+      expect(schema.required).toEqual(["ok", "error"]);
+      expect(schema.properties.code.enum).toEqual(["mfa_code_attempts_exhausted"]);
+      expect(verify.requestBody.content["application/json"].schema.properties.phone.pattern).toBe(
+        "^\\+[1-9]\\d{6,14}$",
+      );
+      expect(verify.description).toContain("separate from phone login");
+      expect(Boolean(verify.responses["503"])).toBe(channel === "whatsapp");
+    }
     const totpComplete = spec.paths["/auth/mfa/totp/complete"].post;
     expect(totpComplete.description).toContain("Consumes exactly one pending TOTP MFA challenge");
     expect(totpComplete.requestBody.content["application/json"].schema.oneOf).toEqual([
@@ -526,6 +556,12 @@ describe("generated OpenAPI contract", () => {
     expect(
       approvalApprove.requestBody.content["application/json"].schema.properties.comment.maxLength,
     ).toBe(1000);
+    const vote = spec.paths["/vault/{agentId}/approve/{txId}"].post;
+    expect(vote.security).toEqual([{ bearerAuth: [] }]);
+    expect(
+      vote.responses["409"].content["application/json"].schema.anyOf[0].properties.code.const,
+    ).toBe("outcome_unknown");
+    expect(vote.responses["503"].description).toContain("PGlite refuses");
     const approvalDeny = spec.paths["/approvals/{txId}/deny"].post;
     expect(approvalDeny.requestBody.content["application/json"].schema.required).toEqual([
       "reason",
@@ -841,6 +877,7 @@ describe("generated OpenAPI contract", () => {
     const transfer = spec.paths["/vault/{agentId}/actions/transfer"].post;
     const sendCalls = spec.paths["/vault/{agentId}/actions/send-calls"].post;
     const status = spec.paths["/vault/{agentId}/actions/{actionId}"].get;
+    const retirement = spec.paths["/vault/{agentId}/transactions/{txId}/retire-signed"].post;
 
     const transferBody = transfer.requestBody.content["application/json"].schema;
     expect(quote.requestBody.content["application/json"].schema).toBe(transferBody);
@@ -858,6 +895,7 @@ describe("generated OpenAPI contract", () => {
       "confirmed",
       "failed",
       "outcome_unknown",
+      "retired",
     ]);
     expect(transfer.responses).toHaveProperty("202");
     expect(transfer.responses).toHaveProperty("429");
@@ -868,6 +906,10 @@ describe("generated OpenAPI contract", () => {
     expect(transfer.description).toContain("Policy-denied actions return 403");
     expect(transfer.description).toContain("Broadcast actions require idempotency");
     expect(quote.description).toContain("ERC20 execution requires");
+    expect(retirement.security).toEqual([{ bearerAuth: [] }]);
+    expect(retirement.requestBody.content["application/json"].schema.required).toEqual(["reason"]);
+    expect(retirement.description).toContain("exact deterministic signature");
+    expect(retirement.description).toContain("unsupported EVM artifacts remain non-terminal");
 
     const sendCallsData =
       sendCalls.responses["202"].content["application/json"].schema.properties.data;
@@ -996,6 +1038,54 @@ describe("generated OpenAPI contract", () => {
     expect(caseManifest.required).toContain("requestActor");
     expect(caseManifest.required).toContain("dependencyRevisions");
     expect(caseManifest.required).toContain("events");
+  });
+
+  it("registers hierarchical delegation chain surfaces", () => {
+    const paths = getOpenApiSpec().paths;
+    expect(paths["/v2/delegations"]).toHaveProperty("get");
+    expect(paths["/v2/delegations"]).toHaveProperty("post");
+    expect(paths["/v2/delegations/{id}"]).toHaveProperty("get");
+    expect(paths["/v2/delegations/{id}/revoke"]).toHaveProperty("post");
+    expect(paths["/v2/delegations/{id}/reserve"]).toHaveProperty("post");
+    expect(paths["/v2/delegations/reservations/{reservationId}/settle"]).toHaveProperty("post");
+    expect(paths["/v2/delegations/reservations/{reservationId}/release"]).toHaveProperty("post");
+    expectHardening(paths["/v2/delegations/{id}/reserve"].post, "/v2/delegations");
+    expect(paths["/v2/delegations/{id}"].get.description).toContain("union over all ancestors");
+  });
+
+  it("documents the PROTECTED_CLAIM_OWNED refusal on generic lifecycle and replace", () => {
+    const paths = getOpenApiSpec().paths;
+    for (const path of [
+      "/vault/{agentId}/transactions/{txId}/lifecycle",
+      "/vault/{agentId}/transactions/{txId}/replace",
+    ]) {
+      const operation = paths[path].post;
+      expect(operation.security).toEqual([{ bearerAuth: [] }]);
+      expect(operation.description).toContain("PROTECTED_CLAIM_OWNED");
+      const conflict = operation.responses["409"].content["application/json"].schema;
+      expect(conflict.properties.code.enum).toEqual(["PROTECTED_CLAIM_OWNED"]);
+      expect(conflict.required).toEqual(["ok", "error"]);
+      if (path.endsWith("/lifecycle")) {
+        for (const message of [
+          "Confirmed transactions cannot be relabeled as failed",
+          "txHash does not match transaction",
+        ]) {
+          expect(operation.description).toContain(message);
+          expect(conflict.properties.error.examples).toContain(message);
+        }
+      }
+      expectHardening(operation, "/vault");
+    }
+    expect(
+      paths["/vault/{agentId}/transactions/{txId}/lifecycle"].post.requestBody.content[
+        "application/json"
+      ].schema.required,
+    ).toEqual(["type"]);
+    expect(
+      paths["/vault/{agentId}/transactions/{txId}/replace"].post.requestBody.content[
+        "application/json"
+      ].schema.required,
+    ).toEqual(["replacementTxHash"]);
   });
 
   it("serves the generated contract at /openapi.json", async () => {

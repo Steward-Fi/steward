@@ -120,22 +120,24 @@ beforeAll(async () => {
   }
 
   // Link test user to open tenant
-  await db
-    .insert(tenants)
-    .values({
-      id: `personal-${testUserId}`,
-      name: "Personal Tenant",
-      apiKeyHash: generateApiKey().hash,
-    })
-    .onConflictDoNothing();
+  await db.transaction(async (tx) => {
+    await tx
+      .insert(tenants)
+      .values({
+        id: `personal-${testUserId}`,
+        name: "Personal Tenant",
+        apiKeyHash: generateApiKey().hash,
+      })
+      .onConflictDoNothing();
 
-  await db
-    .insert(userTenants)
-    .values([
-      { userId: testUserId, tenantId: `personal-${testUserId}`, role: "owner" },
-      { userId: testUserId, tenantId: OPEN_TENANT, role: "member" },
-    ])
-    .onConflictDoNothing();
+    await tx
+      .insert(userTenants)
+      .values([
+        { userId: testUserId, tenantId: `personal-${testUserId}`, role: "owner" },
+        { userId: testUserId, tenantId: OPEN_TENANT, role: "member" },
+      ])
+      .onConflictDoNothing();
+  });
 });
 
 afterAll(async () => {
@@ -143,13 +145,14 @@ afterAll(async () => {
     return;
   }
   const db = getDb();
-  // Clean up in reverse order of dependencies
+  // Clean up in reverse order of dependencies (delete personal tenant before
+  // user_tenants so cascade avoids the reserved-membership delete guard).
+  await db.delete(tenants).where(eq(tenants.id, `personal-${testUserId}`));
   await db.delete(userTenants).where(eq(userTenants.userId, testUserId));
   await db.delete(tenantConfigs).where(eq(tenantConfigs.tenantId, OPEN_TENANT));
   await db.delete(tenantConfigs).where(eq(tenantConfigs.tenantId, INVITE_TENANT));
   await db.delete(tenantConfigs).where(eq(tenantConfigs.tenantId, CLOSED_TENANT));
   await db.delete(tenantConfigs).where(eq(tenantConfigs.tenantId, NO_CONFIG_TENANT));
-  await db.delete(tenants).where(eq(tenants.id, `personal-${testUserId}`));
   await db.delete(tenants).where(eq(tenants.id, OPEN_TENANT));
   await db.delete(tenants).where(eq(tenants.id, INVITE_TENANT));
   await db.delete(tenants).where(eq(tenants.id, CLOSED_TENANT));
@@ -163,7 +166,10 @@ function testUserAddress(): `0x${string}` {
   return `0x${testUserId.replace(/-/g, "").padEnd(40, "0").slice(0, 40)}` as `0x${string}`;
 }
 
-async function getTestUserToken(tenantId?: string): Promise<string> {
+async function getTestUserToken(
+  tenantId?: string,
+  authMethod: "email" | null = "email",
+): Promise<string> {
   const { createSessionToken } = await import("../routes/auth");
   const sessionTenantId = tenantId ?? `personal-${testUserId}`;
   return createSessionToken(testUserAddress(), sessionTenantId, {
@@ -171,6 +177,8 @@ async function getTestUserToken(tenantId?: string): Promise<string> {
     email: TEST_USER_EMAIL,
     tenantId: sessionTenantId,
     activeTenantId: sessionTenantId,
+    // The fixture is a verified email user. Its synthetic address is not a SIWE login.
+    ...(authMethod === null ? {} : { authMethod }),
     mfaVerifiedAt: Date.now(),
     mfaMethod: "totp",
   });
@@ -270,6 +278,23 @@ describeWithDatabase("Cross-Tenant Identity", () => {
       expect(typeof body.data.token).toBe("string");
       expect(body.data.tenantId).toBe(OPEN_TENANT);
       expect(body.data.activeTenantId).toBe(OPEN_TENANT);
+    });
+
+    it("rejects a member with recent MFA but no login provenance", async () => {
+      const token = await getTestUserToken(undefined, null);
+      const res = await fetch(`${BASE_URL}/user/me/tenants/switch`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ tenantId: OPEN_TENANT }),
+      });
+      expect({ status: res.status, body: await res.json() }).toEqual({
+        status: 403,
+        body: {
+          ok: false,
+          code: "login_method_not_allowed",
+          error: "Session authentication method cannot be verified for tenant switching",
+        },
+      });
     });
 
     it("rejects switching to a tenant the user is not a member of", async () => {

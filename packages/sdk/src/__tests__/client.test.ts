@@ -14,6 +14,7 @@ import type {
   DigitalAssetAccount as RootDigitalAssetAccount,
   DigitalAssetAccountAggregation as RootDigitalAssetAccountAggregation,
   DigitalAssetAccountMutationInput as RootDigitalAssetAccountMutationInput,
+  LinkedAccountTransferFailureEvidence as RootLinkedAccountTransferFailureEvidence,
   PlatformLinkAccountResult as RootPlatformLinkAccountResult,
   PlatformTenantInvitationCreateResult as RootPlatformTenantInvitationCreateResult,
   PlatformTenantUser as RootPlatformTenantUser,
@@ -204,6 +205,7 @@ describe("root SDK parity exports", () => {
   it("exports platform admin and pregenerated wallet result types from the public entrypoint", () => {
     type PublicParityTypes =
       | RootPlatformLinkAccountResult
+      | RootLinkedAccountTransferFailureEvidence
       | RootPlatformTenantInvitationCreateResult
       | RootPlatformTenantUser
       | RootPlatformUserIdentity
@@ -262,7 +264,7 @@ describe("StewardClient construction", () => {
     const client = new StewardClient({ baseUrl: "https://api.example.com///" });
     await client.listAgents();
     expect(lastCapture?.url).not.toContain("///agents");
-    expect(lastCapture?.url).toMatch(/\/agents$/);
+    expect(new URL(lastCapture!.url).pathname).toBe("/agents");
   });
 
   it("creates a client with all config options", () => {
@@ -1081,7 +1083,7 @@ describe("HTTP request building", () => {
     installMockFetch({ ok: true, data: [mockAgent] });
     await makeClient().listAgents();
     expect(lastCapture?.method).toBe("GET");
-    expect(lastCapture?.url).toBe("https://api.steward.example/agents");
+    expect(lastCapture?.url).toBe("https://api.steward.example/agents?limit=200&offset=0");
   });
 
   it("getAgent → GET /agents/:id", async () => {
@@ -1464,6 +1466,26 @@ describe("HTTP request building", () => {
     await makeClient({ bearerToken: "user-token" }).unlinkUserAccount("google", "google-1");
     expect(lastCapture?.method).toBe("DELETE");
     expect(lastCapture?.url).toBe("https://api.steward.example/user/me/accounts/google/google-1");
+
+    installMockFetch(
+      {
+        ok: false,
+        error: "Internal server error",
+        data: { accountUnlinked: false, sessionsRevoked: true, issuedBefore: 456 },
+      },
+      500,
+    );
+    try {
+      await makeClient({ bearerToken: "user-token" }).unlinkUserAccount("google", "google-1");
+      throw new Error("expected unlink failure");
+    } catch (error) {
+      expect(error).toBeInstanceOf(StewardApiError);
+      expect((error as StewardApiError).data).toEqual({
+        accountUnlinked: false,
+        sessionsRevoked: true,
+        issuedBefore: 456,
+      });
+    }
   });
 
   it("getUserAccount → GET /user/me/account", async () => {
@@ -2258,6 +2280,30 @@ describe("HTTP request building", () => {
     expect(lastCapture?.url).toBe("https://api.steward.example/user/me/accounts/phone/sms/verify");
     expect(lastCapture?.body).toEqual({ phone: "+14155550123", code: "123456" });
     expect(linked.account.provider).toBe("phone");
+  });
+
+  it("user phone account link verify surfaces only a string error code", async () => {
+    for (const code of ["mfa_code_attempts_exhausted", undefined, 42]) {
+      installMockFetch(
+        { ok: false, error: "Try later", code, data: { results: [] }, token: "not public" },
+        429,
+      );
+      const error = await makeClient({ bearerToken: "user-token" })
+        .verifyUserPhoneAccountLinkOtp({ phone: "+14155550123", code: "123456" }, "whatsapp")
+        .catch((err: unknown) => err);
+      expect(lastCapture?.url).toBe(
+        "https://api.steward.example/user/me/accounts/phone/whatsapp/verify",
+      );
+      expect(error).toBeInstanceOf(StewardApiError);
+      expect(error).toMatchObject({
+        message: "Try later",
+        status: 429,
+        code: typeof code === "string" ? code : undefined,
+        data: { results: [] },
+      });
+      expect(error).not.toHaveProperty("token");
+      expect(JSON.stringify((error as StewardApiError).data)).not.toContain("not public");
+    }
   });
 
   it("user Telegram and Farcaster account link helpers use social proof endpoints", async () => {
@@ -3976,7 +4022,9 @@ describe("HTTP request building", () => {
     installMockFetch({ ok: true, data: [] });
     await makeClient().getHistory("agent-1");
     expect(lastCapture?.method).toBe("GET");
-    expect(lastCapture?.url).toBe("https://api.steward.example/vault/agent-1/history");
+    expect(lastCapture?.url).toBe(
+      "https://api.steward.example/vault/agent-1/history?limit=200&offset=0",
+    );
   });
 
   it("listTransactions and getTransaction use first-class transaction endpoints", async () => {
@@ -4844,8 +4892,11 @@ describe("Error handling", () => {
 // ─── Response Parsing Tests ───────────────────────────────────────────────
 
 describe("Response parsing", () => {
-  it("listAgents returns parsed agent array", async () => {
-    installMockFetch({ ok: true, data: [mockAgent] });
+  it("listAgents consumes the canonical paginated response and returns parsed agents", async () => {
+    installMockFetch({
+      ok: true,
+      data: { agents: [mockAgent], limit: 25, offset: 0 },
+    });
     const agents = await makeClient().listAgents();
     expect(agents).toHaveLength(1);
     expect(agents[0].id).toBe("agent-1");
@@ -4853,10 +4904,124 @@ describe("Response parsing", () => {
   });
 
   it("listAgents parses createdAt as Date object", async () => {
-    installMockFetch({ ok: true, data: [mockAgent] });
+    installMockFetch({
+      ok: true,
+      data: { agents: [mockAgent], limit: 100, offset: 0 },
+    });
     const agents = await makeClient().listAgents();
     // parseAgentIdentity converts createdAt string to Date
     expect(agents[0].createdAt).toBeInstanceOf(Date);
+  });
+
+  it("listAgentsPage preserves canonical pagination metadata and sends page parameters", async () => {
+    installMockFetch({
+      ok: true,
+      data: { agents: [mockAgent], limit: 10, offset: 20 },
+    });
+
+    const page = await makeClient().listAgentsPage({ limit: 10, offset: 20 });
+
+    expect(lastCapture?.url).toBe("https://api.steward.example/agents?limit=10&offset=20");
+    expect(page.limit).toBe(10);
+    expect(page.offset).toBe(20);
+    expect(page.agents[0]?.createdAt).toBeInstanceOf(Date);
+  });
+
+  it("listAgents walks every canonical page before returning the historical array shape", async () => {
+    const requestedUrls: string[] = [];
+    global.fetch = async (input: RequestInfo | URL) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      const offset = Number(new URL(url).searchParams.get("offset") ?? "0");
+      const pageAgents =
+        offset === 0
+          ? [mockAgent, { ...mockAgent, id: "agent-2" }]
+          : [{ ...mockAgent, id: "agent-3" }];
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: { agents: pageAgents, limit: 2, offset },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const agents = await makeClient().listAgents();
+
+    expect(requestedUrls).toEqual([
+      "https://api.steward.example/agents?limit=200&offset=0",
+      "https://api.steward.example/agents?limit=200&offset=2",
+    ]);
+    expect(agents.map((agent) => agent.id)).toEqual(["agent-1", "agent-2", "agent-3"]);
+  });
+
+  it("listAgents fails closed on repeated agents across pages", async () => {
+    global.fetch = async (input: RequestInfo | URL) => {
+      const url = new URL(
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
+      );
+      const offset = Number(url.searchParams.get("offset"));
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: {
+            agents: offset === 0 ? [mockAgent, { ...mockAgent, id: "agent-2" }] : [mockAgent],
+            limit: 2,
+            offset,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    await expect(makeClient().listAgents()).rejects.toThrow("Duplicate agent");
+  });
+
+  it("getTransactionHistory walks every canonical page", async () => {
+    const requestedUrls: string[] = [];
+    const tx = (id: string) => ({
+      id,
+      agentId: "agent-1",
+      status: "pending",
+      request: {
+        agentId: "agent-1",
+        tenantId: "tenant-1",
+        to: "0x1111111111111111111111111111111111111111",
+        value: "1",
+        chainId: 8453,
+      },
+      policyResults: [],
+      createdAt: "2026-08-20T00:00:00.000Z",
+    });
+    global.fetch = async (input: RequestInfo | URL) => {
+      const url = new URL(
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
+      );
+      requestedUrls.push(url.toString());
+      const offset = Number(url.searchParams.get("offset"));
+      const transactions = offset === 0 ? [tx("tx-1"), tx("tx-2")] : [tx("tx-3")];
+      return new Response(JSON.stringify({ ok: true, data: { transactions, limit: 2, offset } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const transactions = await makeClient().getTransactionHistory("agent-1");
+    expect(requestedUrls).toEqual([
+      "https://api.steward.example/vault/agent-1/history?limit=200&offset=0",
+      "https://api.steward.example/vault/agent-1/history?limit=200&offset=2",
+    ]);
+    expect(transactions.map((transaction) => transaction.id)).toEqual(["tx-1", "tx-2", "tx-3"]);
+  });
+
+  it("listAgents retains compatibility with legacy bare-array responses", async () => {
+    installMockFetch({ ok: true, data: [mockAgent] });
+
+    const page = await makeClient().listAgentsPage();
+
+    expect(page).toMatchObject({ limit: 1, offset: 0 });
+    expect(page.agents[0]?.id).toBe("agent-1");
   });
 
   it("getAgent returns single agent", async () => {

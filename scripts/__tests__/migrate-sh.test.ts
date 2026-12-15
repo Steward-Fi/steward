@@ -10,7 +10,7 @@ import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const REPO_ROOT = join(import.meta.dir, "..", "..");
 const CAPTURE = "capture.txt";
@@ -19,6 +19,46 @@ const CAPTURE = "capture.txt";
 // Loaded CI runners can exceed Bun's 5s default even though each shim exits
 // immediately, so keep this behavioral suite deterministic.
 setDefaultTimeout(15_000);
+
+// SIGKILL bound for the synchronous bash spawn. Bun's per-test timer cannot
+// fire while execFileSync blocks the event loop, so the child must be killed
+// well before the 15s per-test budget and the failure surfaced explicitly.
+const SPAWN_TIMEOUT_MS = 10_000;
+
+// Explicit, minimal child env: never inherit BASH_ENV/ENV startup hooks or
+// other ambient state from the runner. migrate.sh needs the psql shim, a real
+// `bun` (lib/parse-psql-url.ts), and coreutils (mktemp, grep, head, cat, rm).
+function isolatedEnv(shimDir: string, databaseUrl: string): NodeJS.ProcessEnv {
+  return {
+    PATH: `${shimDir}:${dirname(process.execPath)}:/usr/bin:/bin`,
+    TMPDIR: tmpdir(),
+    DATABASE_URL: databaseUrl,
+  };
+}
+
+function runBashBounded(script: string, env: NodeJS.ProcessEnv): void {
+  try {
+    execFileSync("/bin/bash", [script], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: SPAWN_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+    });
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & {
+      signal?: NodeJS.Signals | null;
+      status?: number | null;
+      stdout?: Buffer;
+      stderr?: Buffer;
+    };
+    // A timeout kill must fail loudly, never masquerade as a script failure.
+    expect(failure.code).not.toBe("ETIMEDOUT");
+    expect(failure.signal ?? null).toBeNull();
+    throw new Error(
+      `migrate.sh exited ${failure.status}: ${failure.stdout?.toString() ?? ""}${failure.stderr?.toString() ?? ""}`,
+    );
+  }
+}
 
 function runMigrate(databaseUrl: string): { argv: string; env: string } {
   const dir = mkdtempSync(join(tmpdir(), "migrate-sh-test-"));
@@ -29,14 +69,7 @@ function runMigrate(databaseUrl: string): { argv: string; env: string } {
       `#!/bin/bash\necho "$@" > "${join(dir, CAPTURE)}"\necho "PGPASSWORD=$PGPASSWORD" >> "${join(dir, CAPTURE)}"\nexit 0\n`,
     );
     chmodSync(shim, 0o755);
-    execFileSync("bash", [join(REPO_ROOT, "scripts", "migrate.sh")], {
-      env: {
-        ...process.env,
-        PATH: `${dir}:${process.env.PATH}`,
-        DATABASE_URL: databaseUrl,
-      },
-      stdio: "pipe",
-    });
+    runBashBounded(join(REPO_ROOT, "scripts", "migrate.sh"), isolatedEnv(dir, databaseUrl));
     const capture = readFileSync(join(dir, CAPTURE), "utf8");
     const [argvLine, envLine] = capture.trim().split("\n");
     return { argv: argvLine ?? "", env: envLine ?? "" };

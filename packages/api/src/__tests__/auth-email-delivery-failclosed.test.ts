@@ -12,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import type { EmailDeliveryReceipt, EmailProvider } from "@stwd/auth";
 import { closeDb, getDb, tenantConfigs, tenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { withRuntimeEnvironment } from "@stwd/shared/runtime-env";
 import type { Hono } from "hono";
 import {
   clearEmailAuthTenantCacheForTests,
@@ -32,6 +33,8 @@ const ORIGINAL_ENV = {
   REDIS_URL: process.env.REDIS_URL,
   STEWARD_EMAIL_CODE_SECRET: process.env.STEWARD_EMAIL_CODE_SECRET,
   STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL: process.env.STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL,
+  STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT:
+    process.env.STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT,
   STEWARD_PGLITE_MEMORY: process.env.STEWARD_PGLITE_MEMORY,
   STEWARD_MASTER_PASSWORD: process.env.STEWARD_MASTER_PASSWORD,
   STEWARD_JWT_SECRET: process.env.STEWARD_JWT_SECRET,
@@ -56,6 +59,7 @@ describe("fail-closed email delivery routes (production)", () => {
     process.env.APP_URL = "https://app.example.com";
     process.env.STEWARD_EMAIL_CODE_SECRET = "route-fail-closed-email-code-secret";
     process.env.STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL = "true";
+    process.env.STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT = "true";
     process.env.STEWARD_PGLITE_MEMORY = "true";
     process.env.STEWARD_MASTER_PASSWORD = "route-fail-closed-master-password";
     process.env.STEWARD_JWT_SECRET = "route-fail-closed-jwt-secret-32-chars!!";
@@ -136,104 +140,134 @@ describe("fail-closed email delivery routes (production)", () => {
   });
 
   it("returns 502, keeps the challenge staged, and redacts logs when the provider rejects", async () => {
-    // Prime the tenant cache with a delivery-capable EmailAuth (Resend key
-    // present), then swap in a rejecting provider — the seam a Resend outage
-    // or invalid key hits in production.
-    process.env.RESEND_API_KEY = "re_test_route_key";
-    invalidateEmailAuthForTenant(TENANT_LIVE);
-    const emailAuth = await getEmailAuthForTenant(TENANT_LIVE);
-    delete process.env.RESEND_API_KEY;
-
-    let text = "";
-    (emailAuth as unknown as { provider: EmailProvider }).provider = {
-      send: async (_to, _subject, body) => {
-        text = body; // what WOULD have been delivered
-        throw new Error("Resend error: unauthorized");
-      },
+    // Prime the request-scoped tenant cache with a delivery-capable EmailAuth
+    // (Resend key present), then swap in a rejecting provider — the seam a
+    // Resend outage or invalid key hits in production.
+    const runtimeSnapshot = {
+      NODE_ENV: "production",
+      RESEND_API_KEY: "re_test_route_key",
+      EMAIL_FROM: "Steward <login@steward.fi>",
+      APP_URL: "https://app.example.com",
+      STEWARD_EMAIL_CODE_SECRET: "route-fail-closed-email-code-secret",
+      STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL: "true",
+      STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT: "true",
+      STEWARD_PGLITE_MEMORY: "true",
+      STEWARD_MASTER_PASSWORD: "route-fail-closed-master-password",
+      STEWARD_JWT_SECRET: "route-fail-closed-jwt-secret-32-chars!!",
     };
+    await withRuntimeEnvironment(runtimeSnapshot, async () => {
+      invalidateEmailAuthForTenant(TENANT_LIVE);
+      const emailAuth = await getEmailAuthForTenant(TENANT_LIVE);
 
-    const logged: string[] = [];
-    const originalError = console.error;
-    const originalLog = console.log;
-    console.error = (...args: unknown[]) => void logged.push(args.map(String).join(" "));
-    console.log = (...args: unknown[]) => void logged.push(args.map(String).join(" "));
-    let response: Response;
-    try {
-      response = await postJson(
-        "/auth/email/send",
-        { email: "outage-victim@example.com" },
+      let text = "";
+      (emailAuth as unknown as { provider: EmailProvider }).provider = {
+        send: async (_to, _subject, body) => {
+          text = body; // what WOULD have been delivered
+          throw new Error("Resend error: unauthorized");
+        },
+      };
+
+      const logged: string[] = [];
+      const originalError = console.error;
+      const originalLog = console.log;
+      console.error = (...args: unknown[]) => void logged.push(args.map(String).join(" "));
+      console.log = (...args: unknown[]) => void logged.push(args.map(String).join(" "));
+      let response: Response;
+      try {
+        response = await postJson(
+          "/auth/email/send",
+          { email: "outage-victim@example.com" },
+          TENANT_LIVE,
+        );
+      } finally {
+        console.error = originalError;
+        console.log = originalLog;
+      }
+
+      expect(response.status).toBe(502);
+      const body = (await response.json()) as { ok: boolean; error: string };
+      expect(body.ok).toBe(false);
+      expect(body.error).toBe("Email could not be sent. Please try again later.");
+
+      // The would-be credentials must not redeem while delivery remains staged.
+      const token = text.match(/[?&]token=([a-f0-9]{64})/)?.[1] ?? "";
+      const code = text.match(/\b(\d{6})\b/)?.[1] ?? "";
+      expect(token).not.toBe("");
+      expect(code).not.toBe("");
+      const verifyResponse = await postJson(
+        "/auth/email/verify",
+        { token, email: "outage-victim@example.com", tenantId: TENANT_LIVE },
         TENANT_LIVE,
       );
-    } finally {
-      console.error = originalError;
-      console.log = originalLog;
-    }
+      expect(verifyResponse.status).toBe(401);
+      const codeResponse = await postJson(
+        "/auth/email/code/verify",
+        { email: "outage-victim@example.com", code, tenantId: TENANT_LIVE },
+        TENANT_LIVE,
+      );
+      expect(codeResponse.status).toBe(401);
 
-    expect(response.status).toBe(502);
-    const body = (await response.json()) as { ok: boolean; error: string };
-    expect(body.ok).toBe(false);
-    expect(body.error).toBe("Email could not be sent. Please try again later.");
-
-    // The would-be credentials must not redeem while delivery remains staged.
-    const token = text.match(/[?&]token=([a-f0-9]{64})/)?.[1] ?? "";
-    const code = text.match(/\b(\d{6})\b/)?.[1] ?? "";
-    expect(token).not.toBe("");
-    expect(code).not.toBe("");
-    const verifyResponse = await postJson(
-      "/auth/email/verify",
-      { token, email: "outage-victim@example.com", tenantId: TENANT_LIVE },
-      TENANT_LIVE,
-    );
-    expect(verifyResponse.status).toBe(401);
-    const codeResponse = await postJson(
-      "/auth/email/code/verify",
-      { email: "outage-victim@example.com", code, tenantId: TENANT_LIVE },
-      TENANT_LIVE,
-    );
-    expect(codeResponse.status).toBe(401);
-
-    // Nothing sensitive in server logs: no recipient, token, code, or raw
-    // provider error text.
-    const allLogs = logged.join("\n");
-    expect(allLogs).not.toContain("outage-victim");
-    expect(allLogs).not.toContain(token);
-    expect(allLogs).not.toContain(code);
-    expect(allLogs).not.toContain("unauthorized");
+      // Nothing sensitive in server logs: no recipient, token, code, or raw
+      // provider error text.
+      const allLogs = logged.join("\n");
+      expect(allLogs).not.toContain("outage-victim");
+      expect(allLogs).not.toContain(token);
+      expect(allLogs).not.toContain(code);
+      expect(allLogs).not.toContain("unauthorized");
+    });
   });
 
   it("returns 200 with a live challenge only after an acceptance receipt", async () => {
-    process.env.RESEND_API_KEY = "re_test_route_key";
-    invalidateEmailAuthForTenant(TENANT_LIVE);
-    const emailAuth = await getEmailAuthForTenant(TENANT_LIVE);
-    delete process.env.RESEND_API_KEY;
-
-    (emailAuth as unknown as { provider: EmailProvider }).provider = {
-      send: async (): Promise<EmailDeliveryReceipt> => ({ provider: "test", id: "accepted-42" }),
+    const runtimeSnapshot = {
+      NODE_ENV: "production",
+      RESEND_API_KEY: "re_test_route_key",
+      EMAIL_FROM: "Steward <login@steward.fi>",
+      APP_URL: "https://app.example.com",
+      STEWARD_EMAIL_CODE_SECRET: "route-fail-closed-email-code-secret",
+      STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL: "true",
+      STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT: "true",
+      STEWARD_PGLITE_MEMORY: "true",
+      STEWARD_MASTER_PASSWORD: "route-fail-closed-master-password",
+      STEWARD_JWT_SECRET: "route-fail-closed-jwt-secret-32-chars!!",
     };
+    await withRuntimeEnvironment(runtimeSnapshot, async () => {
+      invalidateEmailAuthForTenant(TENANT_LIVE);
+      const emailAuth = await getEmailAuthForTenant(TENANT_LIVE);
 
-    const response = await postJson(
-      "/auth/email/send",
-      { email: "delivered@example.com" },
-      TENANT_LIVE,
-    );
-    expect(response.status).toBe(200);
-    const body = (await response.json()) as {
-      ok: boolean;
-      data: { expiresAt: string; challengeId: string; pollSecret: string };
-    };
-    expect(body.ok).toBe(true);
-    expect(body.data.challengeId).toMatch(/^[a-f0-9]{64}$/);
-    expect(body.data.pollSecret).toMatch(/^[a-f0-9]{64}$/);
-    expect(new Date(body.data.expiresAt).getTime()).toBeGreaterThan(Date.now());
+      (emailAuth as unknown as { provider: EmailProvider }).provider = {
+        send: async (): Promise<EmailDeliveryReceipt> => ({
+          provider: "test",
+          id: "accepted-42",
+        }),
+      };
 
-    // The challenge is genuinely live: polling reports pending.
-    const statusResponse = await postJson(
-      "/auth/email/status",
-      { challengeId: body.data.challengeId, pollSecret: body.data.pollSecret },
-      TENANT_LIVE,
-    );
-    expect(statusResponse.status).toBe(200);
-    const statusBody = (await statusResponse.json()) as { ok: boolean; data: { status: string } };
-    expect(statusBody.data.status).toBe("pending");
+      const response = await postJson(
+        "/auth/email/send",
+        { email: "delivered@example.com" },
+        TENANT_LIVE,
+      );
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as {
+        ok: boolean;
+        data: { expiresAt: string; challengeId: string; pollSecret: string };
+      };
+      expect(body.ok).toBe(true);
+      expect(body.data.challengeId).toMatch(/^[a-f0-9]{64}$/);
+      expect(body.data.pollSecret).toMatch(/^[a-f0-9]{64}$/);
+      expect(new Date(body.data.expiresAt).getTime()).toBeGreaterThan(Date.now());
+
+      // The challenge is genuinely live: polling reports pending.
+      const statusResponse = await postJson(
+        "/auth/email/status",
+        { challengeId: body.data.challengeId, pollSecret: body.data.pollSecret },
+        TENANT_LIVE,
+      );
+      expect(statusResponse.status).toBe(200);
+      const statusBody = (await statusResponse.json()) as {
+        ok: boolean;
+        data: { status: string };
+      };
+      expect(statusBody.data.status).toBe("pending");
+    });
   });
 });

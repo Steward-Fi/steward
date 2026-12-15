@@ -14,11 +14,10 @@
 import {
   getDb as getVaultDb,
   secretRoutes as secretRouteRows,
-  secrets as secretRows,
   tenantConfigs as tenantConfigsTable,
 } from "@stwd/db";
-import { SecretVault, validateSecretRouteConfig } from "@stwd/vault";
-import { and, eq, inArray } from "drizzle-orm";
+import { type SecretVault, validateSecretRouteConfig } from "@stwd/vault";
+import { and, eq } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 import {
   type AuditEventInput,
@@ -30,7 +29,6 @@ import {
   type AppVariables,
   ensureAgentForTenant,
   isNonEmptyString,
-  MASTER_PASSWORD,
   safeJsonParse,
   sanitizeErrorMessage,
   setNoStoreHeaders,
@@ -42,6 +40,7 @@ import {
   lockSecretRouteNamespaces,
   SecretRouteAuthorityConflict,
 } from "../services/secret-route-authority";
+import { getConfiguredSecretVault } from "../services/vault-factory";
 
 export const secretsRoutes = new Hono<{ Variables: AppVariables }>();
 
@@ -300,11 +299,8 @@ function parseSecretRouteCreate(
   };
 }
 
-// Lazily initialised so context.ts can set MASTER_PASSWORD first
-let _secretVault: SecretVault | undefined;
 function getSecretVault(): SecretVault {
-  _secretVault ??= new SecretVault(MASTER_PASSWORD);
-  return _secretVault;
+  return getConfiguredSecretVault();
 }
 
 function requireTenantAdminSession(c: Context<{ Variables: AppVariables }>): boolean {
@@ -369,6 +365,100 @@ function validateSecretValue(value: string): string | null {
   return null;
 }
 
+/**
+ * Outcome of re-reading a secret under the canonical lock boundary. A handler's
+ * unlocked pre-read only shapes the authorization audit; the decision to mutate
+ * is always taken from the lineage re-read inside the audited transaction.
+ */
+class SecretMutationStale extends Error {
+  constructor(
+    readonly status: 404 | 409,
+    message: string,
+  ) {
+    super(message);
+    this.name = "SecretMutationStale";
+  }
+}
+
+/**
+ * Canonical lock order for secret mutations: the tenant audit chain is taken by
+ * withTenantAuditedTransaction, then the secret lineage, then its versions and
+ * routes (lockSecretLineageWithinTx). Tenant ownership and active status are
+ * re-read from the locked lineage, so a secret that was deleted or rotated
+ * between the handler's pre-read and this lock fails closed instead of mutating
+ * a successor version the caller never named.
+ *
+ * A target superseded by an active successor is always 409. `tombstonedStatus`
+ * is the outcome when the whole lineage is gone: 404 for delete (the requested
+ * end state already holds), 409 for rotate (the caller's write lost a race and
+ * must not resurrect the lineage).
+ */
+async function lockActiveSecretWithinTx(
+  sv: SecretVault,
+  tx: VaultTx,
+  tenantId: string,
+  secretId: string,
+  expectedName: string,
+  tombstonedStatus: 404 | 409,
+): Promise<void> {
+  const lineage = await sv.lockSecretLineageWithinTx(tx, tenantId, expectedName);
+  const target = lineage.find((row) => row.id === secretId);
+  if (target && target.deletedAt === null) return;
+  if (!target) throw new SecretMutationStale(404, "Secret not found");
+  if (tombstonedStatus === 409 || lineage.some((row) => row.deletedAt === null)) {
+    throw new SecretMutationStale(409, "Secret changed concurrently");
+  }
+  throw new SecretMutationStale(404, "Secret not found");
+}
+
+async function rotateSecretAtomically(
+  c: Context<{ Variables: AppVariables }>,
+  secretId: string,
+  value: string,
+): Promise<Response> {
+  const tenantId = c.get("tenantId");
+  const sv = getSecretVault();
+  const existing = await sv.getSecretById(tenantId, secretId);
+  if (!existing) {
+    return c.json<ApiResponse>({ ok: false, error: "Secret not found" }, 404);
+  }
+
+  try {
+    await writeSecretsAudit(c, {
+      tenantId,
+      actorType: "user",
+      actorId: c.get("userId") ?? c.get("authType") ?? tenantId,
+      action: "secret.rotate.authorized",
+      resourceType: "secret",
+      resourceId: secretId,
+      metadata: { name: existing.name },
+    });
+    const rotated = await withTenantAuditedTransaction(tenantId, async (txRaw, appendAudit) => {
+      const tx = txRaw as VaultTx;
+      await lockActiveSecretWithinTx(sv, tx, tenantId, secretId, existing.name, 409);
+      const changed = await sv.rotateSecretWithinTx(tx, tenantId, existing.name, value);
+      await appendAudit(
+        secretsAuditEvent(c, {
+          tenantId,
+          actorType: "user",
+          actorId: c.get("userId") ?? c.get("authType") ?? tenantId,
+          action: "secret.rotate",
+          resourceType: "secret",
+          resourceId: changed.id,
+          metadata: { name: existing.name },
+        }),
+      );
+      return changed;
+    });
+    return c.json<ApiResponse>({ ok: true, data: rotated });
+  } catch (e: unknown) {
+    if (e instanceof SecretMutationStale) {
+      return c.json<ApiResponse>({ ok: false, error: e.message }, e.status);
+    }
+    return c.json<ApiResponse>({ ok: false, error: sanitizeErrorMessage(e) }, 500);
+  }
+}
+
 // ─── Secret CRUD (collection) ─────────────────────────────────────────────────
 
 /** POST /secrets — create a new secret */
@@ -411,33 +501,36 @@ secretsRoutes.post("/", async (c) => {
       resourceId: body.name,
       metadata: { name: body.name, hasExpiry: !!body.expiresAt },
     });
-    const secret = await sv.createSecret(tenantId, body.name, body.value, {
-      description: body.description,
-      expiresAt: body.expiresAt ? new Date(body.expiresAt) : undefined,
-    });
-    try {
-      await writeSecretsAudit(c, {
-        tenantId,
-        actorType: "user",
-        actorId: c.get("userId") ?? c.get("authType") ?? tenantId,
-        action: "secret.create",
-        resourceType: "secret",
-        resourceId: secret.id,
-        metadata: { name: body.name, hasExpiry: !!body.expiresAt },
+    const secret = await withTenantAuditedTransaction(tenantId, async (txRaw, appendAudit) => {
+      const tx = txRaw as VaultTx;
+      // Name ownership is decided from the locked lineage, not from a driver
+      // error string: any existing version (active or soft-deleted) reserves
+      // the name for this tenant.
+      const lineage = await sv.lockSecretLineageWithinTx(tx, tenantId, body.name);
+      if (lineage.length > 0) {
+        throw new SecretMutationStale(409, `Secret "${body.name}" already exists`);
+      }
+      const created = await sv.createSecretWithinTx(tx, tenantId, body.name, body.value, {
+        description: body.description,
+        expiresAt: body.expiresAt ? new Date(body.expiresAt) : undefined,
       });
-    } catch (err) {
-      const now = new Date();
-      await getVaultDb()
-        .update(secretRows)
-        .set({ deletedAt: now, updatedAt: now })
-        .where(and(eq(secretRows.id, secret.id), eq(secretRows.tenantId, tenantId)));
-      throw err;
-    }
+      await appendAudit(
+        secretsAuditEvent(c, {
+          tenantId,
+          actorType: "user",
+          actorId: c.get("userId") ?? c.get("authType") ?? tenantId,
+          action: "secret.create",
+          resourceType: "secret",
+          resourceId: created.id,
+          metadata: { name: body.name, hasExpiry: !!body.expiresAt },
+        }),
+      );
+      return created;
+    });
     return c.json<ApiResponse>({ ok: true, data: secret }, 201);
   } catch (e: unknown) {
-    const msg = e instanceof Error ? e.message : "Unknown error";
-    if (msg.includes("duplicate") || msg.includes("unique")) {
-      return c.json<ApiResponse>({ ok: false, error: `Secret "${body.name}" already exists` }, 409);
+    if (e instanceof SecretMutationStale) {
+      return c.json<ApiResponse>({ ok: false, error: e.message }, e.status);
     }
     return c.json<ApiResponse>({ ok: false, error: sanitizeErrorMessage(e) }, 500);
   }
@@ -502,6 +595,10 @@ secretsRoutes.post("/routes", async (c) => {
     }
 
     const sv = getSecretVault();
+    const secretBefore = await sv.getSecretById(tenantId, routeInput.secretId);
+    if (!secretBefore) {
+      return c.json<ApiResponse>({ ok: false, error: "Secret not found" }, 404);
+    }
     await writeSecretsAudit(c, {
       tenantId,
       actorType: "user",
@@ -525,6 +622,11 @@ secretsRoutes.post("/routes", async (c) => {
     });
     const route = await withTenantAuditedTransaction(tenantId, async (txRaw, appendAudit) => {
       const tx = txRaw as VaultTx;
+      await sv.lockSecretLineageWithinTx(tx, tenantId, secretBefore.name);
+      const currentSecret = await sv.getSecretByIdWithinTx(tx, tenantId, routeInput.secretId);
+      if (!currentSecret || currentSecret.version !== secretBefore.version) {
+        throw new SecretRouteAuthorityConflict("secret changed during route creation");
+      }
       await lockSecretRouteNamespaces(tx, tenantId, [routeInput.agentId]);
       const created = await sv.createRouteWithinTx(tx, tenantId, routeInput.secretId, {
         agentId: routeInput.agentId,
@@ -637,6 +739,10 @@ secretsRoutes.put("/routes/:id", async (c) => {
   if (!existing) {
     return c.json<ApiResponse>({ ok: false, error: "Route not found" }, 404);
   }
+  const existingSecret = await sv.getSecretById(tenantId, existing.secretId);
+  if (!existingSecret) {
+    return c.json<ApiResponse>({ ok: false, error: "Secret not found" }, 404);
+  }
   try {
     assertGovernedRouteUpdateIsSafe(existing, update);
   } catch (e) {
@@ -681,6 +787,7 @@ secretsRoutes.put("/routes/:id", async (c) => {
   try {
     updated = await withTenantAuditedTransaction(tenantId, async (txRaw, appendAudit) => {
       const tx = txRaw as VaultTx;
+      await sv.lockSecretLineageWithinTx(tx, tenantId, existingSecret.name);
       const [currentBeforeLock] = await tx
         .select()
         .from(secretRouteRows)
@@ -700,7 +807,11 @@ secretsRoutes.put("/routes/:id", async (c) => {
         .from(secretRouteRows)
         .where(and(eq(secretRouteRows.id, routeId), eq(secretRouteRows.tenantId, tenantId)))
         .limit(1);
-      if (!current || current.agentId !== currentBeforeLock.agentId) {
+      if (
+        !current ||
+        current.agentId !== currentBeforeLock.agentId ||
+        current.secretId !== existing.secretId
+      ) {
         throw new SecretRouteAuthorityConflict("route changed during update");
       }
       assertGovernedRouteUpdateIsSafe(current, update);
@@ -750,6 +861,10 @@ secretsRoutes.delete("/routes/:id", async (c) => {
   if (!existing) {
     return c.json<ApiResponse>({ ok: false, error: "Route not found" }, 404);
   }
+  const existingSecret = await sv.getSecretById(tenantId, existing.secretId);
+  if (!existingSecret) {
+    return c.json<ApiResponse>({ ok: false, error: "Secret not found" }, 404);
+  }
   await writeSecretsAudit(c, {
     tenantId,
     actorType: "user",
@@ -763,6 +878,7 @@ secretsRoutes.delete("/routes/:id", async (c) => {
   try {
     deleted = await withTenantAuditedTransaction(tenantId, async (txRaw, appendAudit) => {
       const tx = txRaw as VaultTx;
+      await sv.lockSecretLineageWithinTx(tx, tenantId, existingSecret.name);
       const [currentBeforeLock] = await tx
         .select()
         .from(secretRouteRows)
@@ -778,7 +894,11 @@ secretsRoutes.delete("/routes/:id", async (c) => {
         .from(secretRouteRows)
         .where(and(eq(secretRouteRows.id, routeId), eq(secretRouteRows.tenantId, tenantId)))
         .limit(1);
-      if (!current || current.agentId !== currentBeforeLock.agentId) {
+      if (
+        !current ||
+        current.agentId !== currentBeforeLock.agentId ||
+        current.secretId !== existing.secretId
+      ) {
         throw new SecretRouteAuthorityConflict("route changed during delete");
       }
       const [removed] = await tx
@@ -839,7 +959,6 @@ secretsRoutes.put("/:id", async (c) => {
   const mfaResponse = await requireRecentTenantAdminMfa(c, "Secret management");
   if (mfaResponse) return mfaResponse;
 
-  const tenantId = c.get("tenantId");
   const secretId = c.req.param("id");
   const body = await safeJsonParse<{ value: string }>(c);
 
@@ -851,57 +970,7 @@ secretsRoutes.put("/:id", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: secretValueError }, 400);
   }
 
-  const sv = getSecretVault();
-  const existing = await sv.getSecretById(tenantId, secretId);
-  if (!existing) {
-    return c.json<ApiResponse>({ ok: false, error: "Secret not found" }, 404);
-  }
-
-  try {
-    await writeSecretsAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: c.get("userId") ?? c.get("authType") ?? tenantId,
-      action: "secret.rotate.authorized",
-      resourceType: "secret",
-      resourceId: secretId,
-      metadata: { name: existing.name },
-    });
-    const rotated = await sv.rotateSecret(tenantId, existing.name, body.value);
-    try {
-      await writeSecretsAudit(c, {
-        tenantId,
-        actorType: "user",
-        actorId: c.get("userId") ?? c.get("authType") ?? tenantId,
-        action: "secret.rotate",
-        resourceType: "secret",
-        resourceId: secretId,
-        metadata: { name: existing.name },
-      });
-    } catch (err) {
-      const now = new Date();
-      await getVaultDb().transaction(async (tx) => {
-        await tx
-          .update(secretRouteRows)
-          .set({ secretId: existing.id })
-          .where(
-            and(eq(secretRouteRows.tenantId, tenantId), eq(secretRouteRows.secretId, rotated.id)),
-          );
-        await tx
-          .update(secretRows)
-          .set({ deletedAt: now, updatedAt: now })
-          .where(and(eq(secretRows.id, rotated.id), eq(secretRows.tenantId, tenantId)));
-        await tx
-          .update(secretRows)
-          .set({ deletedAt: null, updatedAt: existing.updatedAt })
-          .where(and(eq(secretRows.id, existing.id), eq(secretRows.tenantId, tenantId)));
-      });
-      throw err;
-    }
-    return c.json<ApiResponse>({ ok: true, data: rotated });
-  } catch (e: unknown) {
-    return c.json<ApiResponse>({ ok: false, error: sanitizeErrorMessage(e) }, 500);
-  }
+  return rotateSecretAtomically(c, secretId, body.value);
 });
 
 /** DELETE /secrets/:id — soft delete */
@@ -916,23 +985,6 @@ secretsRoutes.delete("/:id", async (c) => {
   if (!existing) {
     return c.json<ApiResponse>({ ok: false, error: "Secret not found" }, 404);
   }
-  const secretVersions = await getVaultDb()
-    .select()
-    .from(secretRows)
-    .where(and(eq(secretRows.tenantId, tenantId), eq(secretRows.name, existing.name)));
-  const versionIds = secretVersions.map((row) => row.id);
-  const routeSnapshot =
-    versionIds.length > 0
-      ? await getVaultDb()
-          .select()
-          .from(secretRouteRows)
-          .where(
-            and(
-              eq(secretRouteRows.tenantId, tenantId),
-              inArray(secretRouteRows.secretId, versionIds),
-            ),
-          )
-      : [];
   await writeSecretsAudit(c, {
     tenantId,
     actorType: "user",
@@ -942,50 +994,29 @@ secretsRoutes.delete("/:id", async (c) => {
     resourceId: secretId,
     metadata: { name: existing.name },
   });
-  const deleted = await sv.deleteSecret(tenantId, secretId);
-
-  if (!deleted) {
-    return c.json<ApiResponse>({ ok: false, error: "Secret not found" }, 404);
-  }
-
   try {
-    await writeSecretsAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: c.get("userId") ?? c.get("authType") ?? tenantId,
-      action: "secret.delete",
-      resourceType: "secret",
-      resourceId: secretId,
+    await withTenantAuditedTransaction(tenantId, async (txRaw, appendAudit) => {
+      const tx = txRaw as VaultTx;
+      await lockActiveSecretWithinTx(sv, tx, tenantId, secretId, existing.name, 404);
+      const removed = await sv.deleteSecretWithinTx(tx, tenantId, secretId, existing.name);
+      if (!removed) throw new SecretMutationStale(404, "Secret not found");
+      await appendAudit(
+        secretsAuditEvent(c, {
+          tenantId,
+          actorType: "user",
+          actorId: c.get("userId") ?? c.get("authType") ?? tenantId,
+          action: "secret.delete",
+          resourceType: "secret",
+          resourceId: secretId,
+          metadata: { name: existing.name },
+        }),
+      );
     });
-  } catch (err) {
-    await getVaultDb().transaction(async (tx) => {
-      for (const row of secretVersions) {
-        await tx
-          .update(secretRows)
-          .set({ deletedAt: row.deletedAt, updatedAt: row.updatedAt })
-          .where(and(eq(secretRows.id, row.id), eq(secretRows.tenantId, tenantId)));
-      }
-      if (routeSnapshot.length > 0) {
-        await tx.insert(secretRouteRows).values(
-          routeSnapshot.map((route) => ({
-            id: route.id,
-            tenantId: route.tenantId,
-            agentId: route.agentId,
-            secretId: route.secretId,
-            hostPattern: route.hostPattern,
-            pathPattern: route.pathPattern,
-            method: route.method,
-            injectAs: route.injectAs,
-            injectKey: route.injectKey,
-            injectFormat: route.injectFormat,
-            priority: route.priority,
-            enabled: route.enabled,
-            createdAt: route.createdAt,
-          })),
-        );
-      }
-    });
-    throw err;
+  } catch (e) {
+    if (e instanceof SecretMutationStale) {
+      return c.json<ApiResponse>({ ok: false, error: e.message }, e.status);
+    }
+    throw e;
   }
 
   return c.json<ApiResponse>({ ok: true, data: { deleted: secretId } });
@@ -996,7 +1027,6 @@ secretsRoutes.post("/:id/rotate", async (c) => {
   const mfaResponse = await requireRecentTenantAdminMfa(c, "Secret management");
   if (mfaResponse) return mfaResponse;
 
-  const tenantId = c.get("tenantId");
   const secretId = c.req.param("id");
   const body = await safeJsonParse<{ value: string }>(c);
 
@@ -1008,55 +1038,5 @@ secretsRoutes.post("/:id/rotate", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: secretValueError }, 400);
   }
 
-  const sv = getSecretVault();
-  const existing = await sv.getSecretById(tenantId, secretId);
-  if (!existing) {
-    return c.json<ApiResponse>({ ok: false, error: "Secret not found" }, 404);
-  }
-
-  try {
-    await writeSecretsAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: c.get("userId") ?? c.get("authType") ?? tenantId,
-      action: "secret.rotate.authorized",
-      resourceType: "secret",
-      resourceId: secretId,
-      metadata: { name: existing.name },
-    });
-    const rotated = await sv.rotateSecret(tenantId, existing.name, body.value);
-    try {
-      await writeSecretsAudit(c, {
-        tenantId,
-        actorType: "user",
-        actorId: c.get("userId") ?? c.get("authType") ?? tenantId,
-        action: "secret.rotate",
-        resourceType: "secret",
-        resourceId: secretId,
-        metadata: { name: existing.name },
-      });
-    } catch (err) {
-      const now = new Date();
-      await getVaultDb().transaction(async (tx) => {
-        await tx
-          .update(secretRouteRows)
-          .set({ secretId: existing.id })
-          .where(
-            and(eq(secretRouteRows.tenantId, tenantId), eq(secretRouteRows.secretId, rotated.id)),
-          );
-        await tx
-          .update(secretRows)
-          .set({ deletedAt: now, updatedAt: now })
-          .where(and(eq(secretRows.id, rotated.id), eq(secretRows.tenantId, tenantId)));
-        await tx
-          .update(secretRows)
-          .set({ deletedAt: null, updatedAt: existing.updatedAt })
-          .where(and(eq(secretRows.id, existing.id), eq(secretRows.tenantId, tenantId)));
-      });
-      throw err;
-    }
-    return c.json<ApiResponse>({ ok: true, data: rotated });
-  } catch (e: unknown) {
-    return c.json<ApiResponse>({ ok: false, error: sanitizeErrorMessage(e) }, 500);
-  }
+  return rotateSecretAtomically(c, secretId, body.value);
 });

@@ -79,7 +79,7 @@ function approvalItem(index: number): Element {
 
 async function click(target: HTMLButtonElement): Promise<void> {
   await React.act(async () => {
-    target.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    target.dispatchEvent(new MouseEvent("click", { bubbles: true }));
   });
 }
 
@@ -98,8 +98,8 @@ async function rerenderQueue(): Promise<void> {
 }
 
 async function renderQueue(): Promise<void> {
-  container = window.document.createElement("div") as unknown as HTMLDivElement;
-  window.document.body.replaceChildren(container);
+  container = document.createElement("div");
+  document.body.replaceChildren(container);
   root = createRoot(container);
   await React.act(async () => {
     root?.render(<ApprovalQueue onResolve={onResolve} />);
@@ -134,7 +134,9 @@ describe("<ApprovalQueue /> mutation failures", () => {
     await click(opener);
 
     const dialog = container.querySelector('[role="dialog"]');
-    if (!(dialog instanceof window.HTMLDivElement)) throw new Error("dialog not found");
+    if (!(dialog instanceof HTMLElement) || dialog.tagName !== "DIV") {
+      throw new Error("dialog not found");
+    }
     expect(dialog.getAttribute("aria-modal")).toBe("true");
     const title = window.document.getElementById(dialog.getAttribute("aria-labelledby") ?? "");
     const descriptionIds = (dialog.getAttribute("aria-describedby") ?? "").split(" ");
@@ -146,20 +148,20 @@ describe("<ApprovalQueue /> mutation failures", () => {
 
     const cancel = button("Cancel", dialog);
     const confirm = button("Approve", dialog);
-    expect(window.document.activeElement).toBe(cancel);
+    expect(document.activeElement).toBe(cancel);
 
     await pressKey("Tab", true);
-    expect(window.document.activeElement).toBe(confirm);
+    expect(document.activeElement).toBe(confirm);
     await pressKey("Tab");
-    expect(window.document.activeElement).toBe(cancel);
+    expect(document.activeElement).toBe(cancel);
 
     opener.focus();
     await pressKey("Tab");
-    expect(window.document.activeElement).toBe(cancel);
+    expect(document.activeElement).toBe(cancel);
 
     await pressKey("Escape");
     expect(container.querySelector('[role="dialog"]')).toBeNull();
-    expect(window.document.activeElement).toBe(opener);
+    expect(document.activeElement).toBe(opener);
   });
 
   test("does not dismiss on Escape while a resolution is in progress", async () => {
@@ -177,7 +179,7 @@ describe("<ApprovalQueue /> mutation failures", () => {
     await rerenderQueue();
     await pressKey("Escape");
     expect(container.querySelector('[role="dialog"]')).toBeNull();
-    expect(window.document.activeElement).toBe(opener);
+    expect(document.activeElement).toBe(opener);
   });
 
   test("keeps an approve confirmation open, reports a safe error, and succeeds on retry", async () => {
@@ -203,8 +205,9 @@ describe("<ApprovalQueue /> mutation failures", () => {
     expect(onResolve).not.toHaveBeenCalled();
     const dialog = container.querySelector('[role="dialog"]');
     const alert = container.querySelector('[role="alert"]');
-    expect(alert?.id).not.toBe("");
-    expect((dialog?.getAttribute("aria-describedby") ?? "").split(" ")).toContain(alert?.id);
+    if (!alert) throw new Error("alert not found");
+    expect(alert.id).not.toBe("");
+    expect((dialog?.getAttribute("aria-describedby") ?? "").split(" ")).toContain(alert.id);
 
     await click(button("Approve", container.querySelector(".stwd-modal")!));
 

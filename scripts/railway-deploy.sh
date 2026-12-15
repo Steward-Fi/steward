@@ -192,8 +192,12 @@ fi
 # expected source revision before mutating Railway. The post-deploy check below
 # then binds that same digest to the exact Railway deployment id.
 if [[ "${RAILWAY_REQUIRE_READY:-false}" == "true" ]]; then
+  if ! command -v timeout >/dev/null 2>&1; then
+    fail "timeout (GNU coreutils) is required; on macOS install coreutils and put gtimeout on PATH as timeout"
+    exit 1
+  fi
   PROVENANCE_TAG="${IMAGE_REPO}:sha-${EXPECTED_REVISION}"
-  PROVENANCE_MANIFEST=$(docker buildx imagetools inspect \
+  PROVENANCE_MANIFEST=$(timeout -k 5s 60s docker buildx imagetools inspect \
     "$PROVENANCE_TAG" --format '{{json .Manifest}}' 2>/dev/null) || {
     fail "Could not inspect the exact-revision image manifest"
     exit 1
@@ -208,7 +212,7 @@ if [[ "${RAILWAY_REQUIRE_READY:-false}" == "true" ]]; then
     fail "Exact-revision image tag does not resolve to RAILWAY_IMAGE_DIGEST"
     exit 1
   fi
-  IMAGE_PROVENANCE=$(docker buildx imagetools inspect \
+  IMAGE_PROVENANCE=$(timeout -k 5s 60s docker buildx imagetools inspect \
     "$PROVENANCE_TAG" \
     --format '{{json .Provenance.SLSA.buildDefinition.externalParameters.request.args}}' \
     2>/dev/null) || {
@@ -225,7 +229,7 @@ if [[ "${RAILWAY_REQUIRE_READY:-false}" == "true" ]]; then
     exit 1
   fi
   # Close the tag-movement window between the manifest and provenance reads.
-  RECHECK_MANIFEST=$(docker buildx imagetools inspect \
+  RECHECK_MANIFEST=$(timeout -k 5s 60s docker buildx imagetools inspect \
     "$PROVENANCE_TAG" --format '{{json .Manifest}}' 2>/dev/null) || {
     fail "Could not recheck the exact-revision image manifest"
     exit 1
@@ -247,8 +251,8 @@ fi
 # Helper: GraphQL request
 # ---------------------------------------------------------------------------
 gql() {
-  local query="$1"
-  curl -sf -X POST "$API" \
+  local query="$1" max_time="${2:-30}"
+  curl -sf --max-time "$max_time" -X POST "$API" \
     -H "Authorization: Bearer ${RAILWAY_TOKEN}" \
     -H "Content-Type: application/json" \
     -d "$query"
@@ -410,7 +414,7 @@ CONNECT_PAYLOAD=$(jq -n \
   --arg img "$FULL_IMAGE" \
   '{query: "mutation($sid: String!, $eid: String!, $input: ServiceInstanceUpdateInput!) { serviceInstanceUpdate(serviceId: $sid, environmentId: $eid, input: $input) }", variables: {sid: $sid, eid: $eid, input: {source: {image: $img}, healthcheckPath: "/health", overlapSeconds: 0}}}')
 
-CONNECT_RESULT=$(gql "$CONNECT_PAYLOAD" 2>&1) || {
+CONNECT_RESULT=$(gql "$CONNECT_PAYLOAD" 90 2>&1) || {
   fail "serviceInstanceUpdate mutation failed"
   fail "Response: $CONNECT_RESULT"
   exit 1
@@ -460,7 +464,7 @@ DEPLOY_PAYLOAD=$(jq -n \
   --arg eid "$ENV_ID" \
   '{query: "mutation($sid: String!, $eid: String!) { serviceInstanceDeployV2(serviceId: $sid, environmentId: $eid) }", variables: {sid: $sid, eid: $eid}}')
 
-DEPLOY_TRIGGER=$(gql "$DEPLOY_PAYLOAD" 2>&1) || {
+DEPLOY_TRIGGER=$(gql "$DEPLOY_PAYLOAD" 90 2>&1) || {
   fail "serviceInstanceDeployV2 mutation failed"
   exit 1
 }
@@ -520,7 +524,7 @@ DEPLOY_ID=""
 # and prints RAW responses so a wrong field name / auth-scope problem is still
 # visible rather than silently swallowed.
 gql_raw() {
-  curl -s -X POST "$API" \
+  curl -s --max-time 30 -X POST "$API" \
     -H "Authorization: Bearer ${RAILWAY_TOKEN}" \
     -H "Content-Type: application/json" \
     -d "$1" 2>/dev/null
@@ -735,7 +739,7 @@ else
   log "Verifying public health endpoint: ${BASE_URL}/health"
   HEALTH_OK=false
   for i in 1 2 3; do
-    HTTP_CODE=$(curl -sf -o /dev/null -w "%{http_code}" "${BASE_URL}/health" 2>/dev/null) || HTTP_CODE="000"
+    HTTP_CODE=$(curl -sf --max-time 20 -o /dev/null -w "%{http_code}" "${BASE_URL}/health" 2>/dev/null) || HTTP_CODE="000"
     if [[ "$HTTP_CODE" == "200" ]]; then
       HEALTH_OK=true
       break

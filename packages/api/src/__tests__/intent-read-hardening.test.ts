@@ -108,7 +108,7 @@ describe("intent read hardening", () => {
     expect(JSON.stringify(status)).not.toContain(canary);
   });
 
-  it("attributes intent audits to the actual auth type and writes lifecycle authorization audit first", () => {
+  it("attributes intent audits to the actual auth type and writes lifecycle authorization audit after the guarded transition", () => {
     const auditStart = routeSource.indexOf("async function writeIntentAudit");
     expect(auditStart).toBeGreaterThanOrEqual(0);
     const auditBody = routeSource.slice(
@@ -127,7 +127,12 @@ describe("intent read hardening", () => {
     const mutation = routeSource.indexOf(".update(intents)", lifecycleUpdateStart);
     expect(authorizedAudit).toBeGreaterThan(lifecycleUpdateStart);
     expect(mutation).toBeGreaterThan(lifecycleUpdateStart);
-    expect(authorizedAudit).toBeLessThan(mutation);
+    // #966: the guarded intent UPDATE (row lock) precedes the lifecycle
+    // evidence, which takes the audit chain last on the request transaction.
+    // Attempt evidence is still written for a lost transition.
+    expect(mutation).toBeLessThan(authorizedAudit);
+    const lifecycle = routeSource.slice(lifecycleUpdateStart);
+    expect(lifecycle.split("await writeAttemptAudit();").length - 1).toBe(3);
   });
 
   it("does not allow intent resourceId to choose the transaction primary key", () => {

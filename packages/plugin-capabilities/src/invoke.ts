@@ -1,5 +1,5 @@
 /**
- * invoke.ts - the AGENT-FACING capability invoke path (W-1c).
+ * invoke.ts - the agent-facing capability invoke path.
  *
  * POST /capabilities/:name/invoke  { args?, body?, query? }
  * POST /capabilities/:name/openai/v1/chat/completions  <OpenAI chat body>
@@ -164,7 +164,7 @@ async function capabilityMapsToGovernedRoute(
 ): Promise<boolean> {
   const { and, eq, gt, isNull, or } = await import("drizzle-orm");
   const now = new Date();
-  // Mirror the proxy's route SELECTION (codex P2): only ENABLED governed routes
+  // Mirror the proxy's route selection: only ENABLED governed routes
   // whose backing secret is currently active (not deleted, not expired) can ever
   // be selected by the proxy, so only those should gate the plugin. A disabled
   // governed route or one backed by a deleted/expired secret is unselectable and
@@ -333,7 +333,7 @@ async function recordAndJson(
 }
 
 /**
- * Shared capability invoke core. This preserves the W-1c invariants for both the
+ * Shared capability invoke core. This preserves the invoke invariants for both the
  * envelope invoke route and the OpenAI-compatible adapter: resolve enabled
  * capability + active grant, count invocations, default-deny capability-intent
  * policy, approval 202, proxy env 503, server-side proxy signing, and exactly one
@@ -447,7 +447,7 @@ export async function invokeCapabilityThroughProxy(
   try {
     await engine.evaluate(capRules, evaluatorCtx);
 
-    // CANONICAL PRECEDENCE (master-plan §5.3): the policy-engine helper composes
+    // CANONICAL PRECEDENCE: the policy-engine helper composes
     // ALL enabled capability-intent rules in the one true order — hard deny
     // (incl. malformed config / failed hard constraint) > approval_required >
     // allow > default-deny. This is the single source of truth: an applicable
@@ -576,9 +576,36 @@ export async function invokeCapabilityThroughProxy(
     });
   }
 
+  let reservation: string | null = null;
+  try {
+    reservation = await store.reserveInvocation(
+      tenantId,
+      agentId,
+      cap.id,
+      (count) =>
+        composeCapabilityIntentDecision(capRules, {
+          ...evaluatorCtx,
+          capabilityInvokeCount1h: count,
+        }).effect === "allow",
+    );
+  } catch {
+    // An unavailable reservation must never authorize dispatch.
+  }
+  if (!reservation) {
+    return recordAndJson(store, {
+      tenantId,
+      agentId,
+      capabilityId: cap.id,
+      decision: "deny",
+      status: 403,
+      payload: { ok: false, error: "capability reservation denied" },
+    });
+  }
+
   let upstreamStatus: number;
   let upstreamBody: string;
   let upstreamContentType: string | null;
+  let dispatchStarted = false;
   try {
     const token = await signAgentToken(
       { agentId, tenantId, scopes: ["agent", PROXY_SCOPE] },
@@ -600,23 +627,20 @@ export async function invokeCapabilityThroughProxy(
       init.body = typeof request.body === "string" ? request.body : JSON.stringify(request.body);
       init.headers = { "content-type": "application/json" };
     }
+    dispatchStarted = true;
     const res = await client.fetch(path, init);
     upstreamStatus = res.status;
     upstreamContentType = res.headers.get("content-type");
     upstreamBody = await res.text();
   } catch {
-    return recordAndJson(store, {
-      tenantId,
-      agentId,
-      capabilityId: cap.id,
-      decision: "error",
-      status: 502,
-      payload: { ok: false, error: "capability delegation failed" } satisfies ApiResponse,
-    });
+    await store
+      .finishInvocation(reservation, dispatchStarted ? "dispatch_error" : "error")
+      .catch(() => {});
+    return jsonResponse({ ok: false, error: "capability delegation failed" }, 502);
   }
 
   try {
-    await store.recordInvocation({ tenantId, agentId, capabilityId: cap.id, decision: "allow" });
+    await store.finishInvocation(reservation, "allow");
   } catch {
     // audit write failed: do NOT block the already-authorized upstream response.
   }
@@ -658,7 +682,7 @@ export function createInvokeRoutes(ctx: StewardAppContext): Hono<{ Variables: Ap
 
     // Per-agent throttle BEFORE any DB/upstream work (SEC-094); the 429 path
     // deliberately writes no invocation row (that write is the vector throttled).
-    const rate = await enforceCapabilityRateLimit(ctx, "invoke", agentId);
+    const rate = await enforceCapabilityRateLimit(ctx, "invoke", tenantId, agentId);
     if (!rate.allowed) {
       const res = jsonResponse({ ok: false, error: "capability invoke rate limit exceeded" }, 429);
       res.headers.set("Retry-After", String(Math.ceil(rate.resetMs / 1000)));
@@ -737,7 +761,7 @@ export function createInvokeRoutes(ctx: StewardAppContext): Hono<{ Variables: Ap
     }
 
     // Same per-agent throttle as the envelope invoke route (SEC-094).
-    const rate = await enforceCapabilityRateLimit(ctx, "invoke", agentId);
+    const rate = await enforceCapabilityRateLimit(ctx, "invoke", tenantId, agentId);
     if (!rate.allowed) {
       const res = openAIError("capability invoke rate limit exceeded", 429);
       res.headers.set("Retry-After", String(Math.ceil(rate.resetMs / 1000)));

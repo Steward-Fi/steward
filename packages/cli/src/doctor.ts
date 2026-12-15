@@ -2,15 +2,26 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ApiError, StewardApiClient } from "./api";
 import { describeSecret } from "./format";
+import { institutionalChecks } from "./institutional";
 
 export type DoctorCheck = {
   name: string;
   ok: boolean;
   detail: string;
+  /** Passing check that still deserves operator attention. */
+  warning?: boolean;
 };
 
 export type DoctorOptions = {
   strict?: boolean;
+  /**
+   * Institutional self-hosting profile. Adds static production invariants
+   * (Postgres, key strength, explicit origins, pinned JWT, distributed rate
+   * limits, explicit RPC) and fails the run on any violation. Without
+   * `strict`, live API probes are skipped so this works as a pre-deploy gate
+   * before the API is running.
+   */
+  institutional?: boolean;
   envPath?: string;
   api?: StewardApiClient;
 };
@@ -57,6 +68,22 @@ function parseEnv(path: string): Record<string, string> {
   return out;
 }
 
+function hasConfiguredPlatformScope(raw: string | undefined, required: string): boolean {
+  if (!raw?.trim()) return false;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    return Object.values(parsed).some(
+      (value) =>
+        Array.isArray(value) &&
+        value.every((scope) => typeof scope === "string") &&
+        (value.includes(required) || value.includes("platform:*") || value.includes("*")),
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function runDoctor(
   options: DoctorOptions = {},
 ): Promise<{ ok: boolean; checks: DoctorCheck[] }> {
@@ -91,6 +118,12 @@ export async function runDoctor(
       detail: "platform key should include platform:tenant:create for steward tenant create",
     });
     checks.push({
+      name: "strict:operator-recovery-scope",
+      ok: hasConfiguredPlatformScope(env.STEWARD_PLATFORM_KEY_SCOPES, "platform:trade:operator"),
+      detail:
+        "at least one platform key must explicitly include platform:trade:operator, platform:*, or * before operator recovery is enabled",
+    });
+    checks.push({
       name: "strict:proxy-request-signing",
       ok: Boolean(env.STEWARD_PROXY_REQUEST_SIGNING_SECRETS),
       detail: "required for production proxy request signing",
@@ -108,6 +141,13 @@ export async function runDoctor(
         "mint/claim and STEWARD_AUDIT_SIGNING_KEY for /evidence. Missing either " +
         "fails closed at dispatch/evidence, never a silent pass.",
     });
+  }
+
+  if (options.institutional) {
+    checks.push(...institutionalChecks(env));
+    if (!options.strict) {
+      return { ok: checks.every((check) => check.ok), checks };
+    }
   }
 
   const api = options.api ?? new StewardApiClient({ baseUrl: env.STEWARD_API_URL });

@@ -1,5 +1,27 @@
 # Repository operating guide
 
+This file is a router. Task-specific procedures live in [`docs/playbooks/`](docs/playbooks/README.md); read the one that matches the work before starting.
+
+| Task | Playbook |
+| --- | --- |
+| Any change (defaults, fail-closed rules) | [principles](docs/playbooks/principles.md) |
+| Protocol, policy, auth, signing, or trading logic | [formal-verification](docs/playbooks/formal-verification.md) |
+| Reviewing a PR or your own diff | [adversarial-review](docs/playbooks/adversarial-review.md) |
+| Porting a fix or feature from upstream or a fork | [upstream-port](docs/playbooks/upstream-port.md) |
+
+## Fail-closed rules
+
+- Missing, empty, malformed, or unknown input is a deny. No silent defaults that widen authority.
+- A check that did not run is not a pass. A skipped tool, a timeout, or a crashed step is a failure.
+- Never weaken a test, invariant, or gate to make a change pass. Fix the code or document the accepted risk in review.
+- When a covered file changes (see `// covered_files:` in `packages/invariants/quint/*.qnt` and `packages/invariants/dafny/*.dfy`), re-verify the spec and bump `// last_checked_sha:` in the same commit.
+
+## Verification gate
+
+- `bun run scripts/gate.ts --strict-tools` runs the formal gate DAG: `hygiene`, `formal-vacuity`, `dafny-verify`, `dafny-audit`, `quint-check`, `itf-replay`, `itf-mutant`, `trace-checker`. Receipts land in `.runs/gates/` (ignored).
+- `bun run scripts/gate.ts --target <name>` runs one target and its dependencies; add `--require-clean` before tagging a release and `--no-cache` to force a re-run.
+- `bun scripts/check-hygiene.ts --diff origin/develop` scans only your changes for private or internal leaks.
+
 ## Setup
 
 - Use Bun 1.3 or newer and install dependencies with `bun install --frozen-lockfile`.
@@ -15,8 +37,7 @@
 
 ## Generated files
 
-- Run `bun scripts/generate-openapi.ts` to refresh `docs/openapi.json` and `docs/api-reference/openapi.json` from the runtime contract.
-- Run `cd packages/api && bun run openapi` to refresh both OpenAPI documents and generated SDK API types. Commit every generated output with its source change.
+- Run `cd packages/api && bun run openapi` (or the root wrapper `bun scripts/generate-openapi.ts`, which delegates to it) to refresh `docs/openapi.json`, `docs/api-reference/openapi.json`, and `packages/sdk/src/generated/api-types.ts` from the runtime contract. Commit every generated output with its source change.
 - Do not hand-edit lockfiles or generated API outputs; use the owning generator or package manager.
 
 ## Database migrations

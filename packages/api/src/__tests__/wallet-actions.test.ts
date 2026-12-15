@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { agents, closeDb, getDb, policies, tenants, transactions } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { ExternalBroadcastOutcomeUnknownError } from "@stwd/vault";
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import type { AppVariables } from "../services/context";
@@ -17,6 +18,10 @@ const TOKEN = "0x4200000000000000000000000000000000000006";
 const ALLOWED_SOLANA = "7J9kqM5kV8Fh1Q3b6N2pR4tYwLcXzAaBbCcDdEeFfGg";
 const BLOCKED_SOLANA = "8J9kqM5kV8Fh1Q3b6N2pR4tYwLcXzAaBbCcDdEeFfGg";
 const SOLANA_MINT = "So11111111111111111111111111111111111111112";
+const ORIGINAL_REDIS_URL = process.env.REDIS_URL;
+const ORIGINAL_REDIS_REQUIRED = process.env.REDIS_REQUIRED;
+const SERIALIZED_SPL_TRANSFER =
+  "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIF6UPMZDHYTBaZ84s4PYnN/eY1HN26Qb0JbdXSFq+/tZZh2lmTgEh2HN5KGa6apfFlq4jJQUkI4Gb/A5au2FTWSwR4o/Pr5Ke0sw7ZpMZJP/G4jcxjJ16HXZc5252A2hpABpuIV/6rgYT7aH9jRhjANdrEOdwa6ztVmKDwAAAAAAEG3fbh12Whk9nL4UbO63msHLSF7V9bN5E6jPWFfv8AqQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQQEAgMBAAoMewAAAAAAAAAJ";
 
 function expectedErc20TransferCalldata(recipient: string, amount: string) {
   return `0xa9059cbb${recipient.toLowerCase().replace(/^0x/, "").padStart(64, "0")}${BigInt(amount).toString(16).padStart(64, "0")}`;
@@ -41,6 +46,8 @@ describe("wallet transfer actions", () => {
   let app: Awaited<ReturnType<typeof makeApp>>;
 
   beforeAll(async () => {
+    delete process.env.REDIS_URL;
+    delete process.env.REDIS_REQUIRED;
     process.env.STEWARD_PGLITE_MEMORY = "true";
     process.env.STEWARD_MASTER_PASSWORD = "wallet-actions-master-password";
     process.env.STEWARD_ALLOW_DEV_SECRETS = "true";
@@ -167,8 +174,14 @@ describe("wallet transfer actions", () => {
 
   afterAll(async () => {
     await closeDb();
+    if (ORIGINAL_REDIS_URL === undefined) delete process.env.REDIS_URL;
+    else process.env.REDIS_URL = ORIGINAL_REDIS_URL;
+    if (ORIGINAL_REDIS_REQUIRED === undefined) delete process.env.REDIS_REQUIRED;
+    else process.env.REDIS_REQUIRED = ORIGINAL_REDIS_REQUIRED;
     delete process.env.STEWARD_MASTER_PASSWORD;
     delete process.env.STEWARD_ALLOW_DEV_SECRETS;
+    if (ORIGINAL_REDIS_URL === undefined) delete process.env.REDIS_URL;
+    else process.env.REDIS_URL = ORIGINAL_REDIS_URL;
   });
 
   it("quotes native transfers and records rejected transfer actions for status polling", async () => {
@@ -328,8 +341,10 @@ describe("wallet transfer actions", () => {
     const context = await import("../services/context");
     const originalSignTransaction = context.vault.signTransaction.bind(context.vault);
     const calldata = expectedErc20TransferCalldata(ALLOWED, "42");
+    let signCalls = 0;
 
     context.vault.signTransaction = async (request, metadata) => {
+      signCalls += 1;
       expect(request.agentId).toBe(AGENT_ID);
       expect(request.to).toBe(TOKEN);
       expect(request.value).toBe("0");
@@ -397,15 +412,40 @@ describe("wallet transfer actions", () => {
         amount: string;
         broadcast: boolean;
         referenceId?: string;
+        requestDigest?: string;
       };
-      expect(actionPayload).toEqual({
+      expect(actionPayload).toMatchObject({
         type: "transfer",
         token: TOKEN,
         recipient: ALLOWED,
         amount: "42",
         broadcast: false,
         referenceId: "erc20-transfer-success",
+        requestDigest: expect.any(String),
       });
+
+      for (const changed of [
+        { value: "43" },
+        { to: BLOCKED },
+        { token: "native" },
+        { chainId: 1 },
+      ]) {
+        const conflict = await app.request(`/vault/${AGENT_ID}/actions/transfer`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            to: ALLOWED,
+            token: TOKEN,
+            value: "42",
+            chainId: 8453,
+            broadcast: false,
+            referenceId: "erc20-transfer-success",
+            ...changed,
+          }),
+        });
+        expect(conflict.status).toBe(409);
+      }
+      expect(signCalls).toBe(1);
 
       const statusResponse = await app.request(`/vault/${AGENT_ID}/actions/${body.data.id}`);
       expect(statusResponse.status).toBe(200);
@@ -470,6 +510,78 @@ describe("wallet transfer actions", () => {
       expect(tx.data).toBe(expectedErc20TransferCalldata(ALLOWED, "1"));
     } finally {
       context.vault.signTransaction = originalSignTransaction;
+    }
+  });
+
+  it("recovers a broadcast transfer by idempotency key before changed policy gates", async () => {
+    const context = await import("../services/context");
+    const originalSignTransaction = context.vault.signTransaction.bind(context.vault);
+    const txHash = `0x${"ab".repeat(32)}`;
+    let signCalls = 0;
+    context.vault.signTransaction = async () => {
+      signCalls += 1;
+      return txHash;
+    };
+    const key = `transfer-accounting-${crypto.randomUUID()}`;
+    const request = (value = "42") =>
+      new Request(`http://localhost/vault/${AGENT_ID}/actions/transfer`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "Idempotency-Key": key },
+        body: JSON.stringify({
+          to: ALLOWED,
+          token: TOKEN,
+          value,
+          chainId: 8453,
+          broadcast: true,
+        }),
+      });
+    process.env.REDIS_URL = "redis://127.0.0.1:1";
+    try {
+      const first = await app.request(request());
+      expect(first.status).toBe(503);
+      const firstBody = (await first.json()) as {
+        data: { txId: string; status: string; accounting: string };
+      };
+      expect(firstBody.data).toMatchObject({ status: "broadcast", accounting: "pending" });
+      const [pending] = await getDb()
+        .select({ actionPayload: transactions.actionPayload })
+        .from(transactions)
+        .where(eq(transactions.id, firstBody.data.txId));
+      const occurredAt = (pending?.actionPayload as Record<string, unknown>)
+        .recoveryEffectsOccurredAt;
+
+      await getDb()
+        .update(policies)
+        .set({ config: { addresses: [], mode: "whitelist" } })
+        .where(eq(policies.id, "approved-recipients"));
+      const mismatch = await app.request(request("43"));
+      expect(mismatch.status).toBe(409);
+      expect(signCalls).toBe(1);
+
+      delete process.env.REDIS_URL;
+      const replay = await app.request(request());
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toMatchObject({
+        ok: true,
+        data: { id: firstBody.data.txId, txHash, status: "broadcast" },
+      });
+      expect(signCalls).toBe(1);
+      const [complete] = await getDb()
+        .select({ actionPayload: transactions.actionPayload })
+        .from(transactions)
+        .where(eq(transactions.id, firstBody.data.txId));
+      expect(complete?.actionPayload).toMatchObject({ recoveryEffectsState: "complete" });
+      expect((complete?.actionPayload as Record<string, unknown>).recoveryEffectsOccurredAt).toBe(
+        occurredAt,
+      );
+    } finally {
+      await getDb()
+        .update(policies)
+        .set({ config: { addresses: [ALLOWED, TOKEN], mode: "whitelist" } })
+        .where(eq(policies.id, "approved-recipients"));
+      context.vault.signTransaction = originalSignTransaction;
+      if (ORIGINAL_REDIS_URL === undefined) delete process.env.REDIS_URL;
+      else process.env.REDIS_URL = ORIGINAL_REDIS_URL;
     }
   });
 
@@ -572,13 +684,14 @@ describe("wallet transfer actions", () => {
       expect(tx.value).toBe("123");
       expect(tx.data).toBeNull();
       expect(tx.chainId).toBe(101);
-      expect(tx.actionPayload).toEqual({
+      expect(tx.actionPayload).toMatchObject({
         type: "transfer",
         token: "native",
         recipient: ALLOWED_SOLANA,
         amount: "123",
         broadcast: false,
         referenceId: "native-solana-transfer-success",
+        requestDigest: expect.any(String),
       });
     } finally {
       context.vault.signTransaction = originalSignTransaction;
@@ -641,7 +754,7 @@ describe("wallet transfer actions", () => {
       expect(request.value).toBe("123");
       expect(request.chainId).toBe(101);
       return {
-        transaction: "base64-spl-transfer-transaction",
+        transaction: SERIALIZED_SPL_TRANSFER,
         sourceTokenAccount: "source-token-account",
         destinationTokenAccount: "destination-token-account",
         mint: SOLANA_MINT,
@@ -652,7 +765,7 @@ describe("wallet transfer actions", () => {
     context.vault.signSolanaTransaction = async (request) => {
       expect(request.agentId).toBe(SOLANA_AGENT_ID);
       expect(request.tenantId).toBe(TENANT_ID);
-      expect(request.transaction).toBe("base64-spl-transfer-transaction");
+      expect(request.transaction).toBe(SERIALIZED_SPL_TRANSFER);
       expect(request.chainId).toBe(101);
       expect(request.broadcast).toBe(false);
       expect(request.expectedTo).toBeUndefined();
@@ -661,6 +774,13 @@ describe("wallet transfer actions", () => {
         signature: "base64-signed-spl-transfer-transaction",
         broadcast: false,
         chainId: request.chainId,
+        artifactSignature:
+          "3oL4p7QvN3UH7V5wMGZgW5PuzEk4A9LXLHk9RxAoKjDKuLbQBsfXN8kEvKfj5K1oEJa8wFF6RVp2h7pP9w2f51ZV",
+        signer: "11111111111111111111111111111111",
+        recentBlockhash: "11111111111111111111111111111111",
+        blockhashKind: "recent",
+        lastValidBlockHeight: 1_000,
+        rawIntentDigest: "a".repeat(64),
       };
     };
 
@@ -705,19 +825,253 @@ describe("wallet transfer actions", () => {
       expect(tx.status).toBe("signed");
       expect(tx.toAddress).toBe(ALLOWED_SOLANA);
       expect(tx.value).toBe("123");
-      expect(tx.data).toBe("base64-spl-transfer-transaction");
+      expect(tx.data).toBe(SERIALIZED_SPL_TRANSFER);
       expect(tx.chainId).toBe(101);
-      expect(tx.actionPayload).toEqual({
+      expect(tx.actionPayload).toMatchObject({
         type: "transfer",
         token: SOLANA_MINT,
         recipient: ALLOWED_SOLANA,
         amount: "123",
         broadcast: false,
         referenceId: "spl-transfer-success",
+        requestDigest: expect.any(String),
       });
     } finally {
       context.vault.buildSolanaSplTransferTransaction = originalBuildSplTransfer;
       context.vault.signSolanaTransaction = originalSignSolanaTransaction;
+    }
+  });
+
+  it("anchors and durably replays an ambiguous SPL broadcast without resending", async () => {
+    const context = await import("../services/context");
+    const originalBuild = context.vault.buildSolanaSplTransferTransaction.bind(context.vault);
+    const originalSign = context.vault.signSolanaTransaction.bind(context.vault);
+    const signature =
+      "4oL4p7QvN3UH7V5wMGZgW5PuzEk4A9LXLHk9RxAoKjDKuLbQBsfXN8kEvKfj5K1oEJa8wFF6RVp2h7pP9w2f51ZV";
+    let signCalls = 0;
+    let buildCalls = 0;
+    let signalBuildStarted!: () => void;
+    let releaseBuild!: () => void;
+    const buildStarted = new Promise<void>((resolve) => {
+      signalBuildStarted = resolve;
+    });
+    const buildRelease = new Promise<void>((resolve) => {
+      releaseBuild = resolve;
+    });
+    context.vault.buildSolanaSplTransferTransaction = async () => {
+      buildCalls += 1;
+      signalBuildStarted();
+      await buildRelease;
+      return {
+        transaction: SERIALIZED_SPL_TRANSFER,
+        sourceTokenAccount: "source-token-account",
+        destinationTokenAccount: "destination-token-account",
+        mint: SOLANA_MINT,
+        tokenProgram: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        decimals: 9,
+      };
+    };
+    context.vault.signSolanaTransaction = async (request) => {
+      signCalls += 1;
+      await request.onBroadcastPrepared?.({
+        signature,
+        recentBlockhash: "11111111111111111111111111111111",
+        blockhashKind: "recent",
+      });
+      throw new ExternalBroadcastOutcomeUnknownError(signature);
+    };
+    const request = (value = "123", referenceId?: string, sponsor = false) =>
+      app.request(`/vault/${SOLANA_AGENT_ID}/actions/transfer`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "Idempotency-Key": "durable-spl" },
+        body: JSON.stringify({
+          to: ALLOWED_SOLANA,
+          token: SOLANA_MINT,
+          value,
+          chainId: 101,
+          broadcast: true,
+          referenceId,
+          sponsor,
+        }),
+      });
+
+    try {
+      const firstPromise = request();
+      await buildStarted;
+      const concurrentReplayPromise = request();
+      await Bun.sleep(25);
+      expect(buildCalls).toBe(1);
+      releaseBuild();
+      const [first, concurrentReplay] = await Promise.all([firstPromise, concurrentReplayPromise]);
+      const firstBody = await first.json();
+      expect(first.status, JSON.stringify(firstBody)).toBe(202);
+      expect(concurrentReplay.status).toBe(202);
+      expect(firstBody).toMatchObject({
+        ok: false,
+        data: { txHash: signature, reconciliationRequired: true },
+      });
+      await getDb()
+        .update(policies)
+        .set({ enabled: false })
+        .where(eq(policies.agentId, SOLANA_AGENT_ID));
+      const replay = await request();
+      expect(replay.status).toBe(202);
+      expect(signCalls).toBe(1);
+      expect(buildCalls).toBe(1);
+      const mismatch = await request("124");
+      expect(mismatch.status).toBe(409);
+      const referenceMismatch = await request("123", "durable-spl-other-reference");
+      expect(referenceMismatch.status).toBe(409);
+      const sponsorshipMismatch = await request("123", undefined, true);
+      expect(sponsorshipMismatch.status).toBe(409);
+      expect(signCalls).toBe(1);
+      expect(buildCalls).toBe(1);
+
+      const [row] = await getDb()
+        .select()
+        .from(transactions)
+        .where(eq(transactions.txHash, signature));
+      expect(row.status).toBe("outcome_unknown");
+      expect(row.actionType).toBe("transfer");
+      expect(row.actionPayload).toMatchObject({
+        type: "transfer",
+        recoveryType: "solana_transaction",
+        recoveryActionType: "transfer",
+        token: SOLANA_MINT,
+        recentBlockhash: "11111111111111111111111111111111",
+      });
+    } finally {
+      await getDb()
+        .update(policies)
+        .set({ enabled: true })
+        .where(eq(policies.agentId, SOLANA_AGENT_ID));
+      context.vault.buildSolanaSplTransferTransaction = originalBuild;
+      context.vault.signSolanaTransaction = originalSign;
+    }
+  });
+
+  it("replays pending and rejected Solana transfers before mutable gates", async () => {
+    const context = await import("../services/context");
+    const originalBuild = context.vault.buildSolanaSplTransferTransaction.bind(context.vault);
+    const originalSign = context.vault.signSolanaTransaction.bind(context.vault);
+    let buildCalls = 0;
+    context.vault.buildSolanaSplTransferTransaction = async () => {
+      buildCalls += 1;
+      return {
+        transaction: SERIALIZED_SPL_TRANSFER,
+        sourceTokenAccount: "source-token-account",
+        destinationTokenAccount: "destination-token-account",
+        mint: SOLANA_MINT,
+        tokenProgram: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        decimals: 9,
+      };
+    };
+    context.vault.signSolanaTransaction = async () => {
+      throw new Error("pending/rejected Solana transfer must not reach signing");
+    };
+    const request = (agentId: string, key: string, value = "123") =>
+      app.request(`/vault/${agentId}/actions/transfer`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "Idempotency-Key": key },
+        body: JSON.stringify({
+          to: ALLOWED_SOLANA,
+          token: SOLANA_MINT,
+          value,
+          chainId: 101,
+          broadcast: true,
+        }),
+      });
+
+    try {
+      await getDb()
+        .update(policies)
+        .set({ config: { threshold: "1" } })
+        .where(eq(policies.id, "solana-auto-approve-threshold"));
+      expect((await request(SOLANA_AGENT_ID, "pending-solana-transfer")).status).toBe(202);
+      await getDb()
+        .update(policies)
+        .set({ enabled: false })
+        .where(eq(policies.agentId, SOLANA_AGENT_ID));
+      expect((await request(SOLANA_AGENT_ID, "pending-solana-transfer")).status).toBe(202);
+      expect((await request(SOLANA_AGENT_ID, "pending-solana-transfer", "124")).status).toBe(409);
+
+      expect((await request(SOLANA_AGENT_WITHOUT_MINT_ID, "rejected-solana-transfer")).status).toBe(
+        403,
+      );
+      await getDb()
+        .update(policies)
+        .set({ enabled: false })
+        .where(eq(policies.agentId, SOLANA_AGENT_WITHOUT_MINT_ID));
+      expect((await request(SOLANA_AGENT_WITHOUT_MINT_ID, "rejected-solana-transfer")).status).toBe(
+        403,
+      );
+      expect(
+        (await request(SOLANA_AGENT_WITHOUT_MINT_ID, "rejected-solana-transfer", "124")).status,
+      ).toBe(409);
+      expect(buildCalls).toBe(2);
+    } finally {
+      await getDb()
+        .update(policies)
+        .set({ enabled: true })
+        .where(eq(policies.agentId, SOLANA_AGENT_ID));
+      await getDb()
+        .update(policies)
+        .set({ config: { threshold: "999" } })
+        .where(eq(policies.id, "solana-auto-approve-threshold"));
+      await getDb()
+        .update(policies)
+        .set({ enabled: true })
+        .where(eq(policies.agentId, SOLANA_AGENT_WITHOUT_MINT_ID));
+      context.vault.buildSolanaSplTransferTransaction = originalBuild;
+      context.vault.signSolanaTransaction = originalSign;
+    }
+  });
+
+  it("checkpoints native SOL before its lower-level broadcast and preserves the route payload", async () => {
+    const context = await import("../services/context");
+    const originalSign = context.vault.signTransaction.bind(context.vault);
+    const signature =
+      "5oL4p7QvN3UH7V5wMGZgW5PuzEk4A9LXLHk9RxAoKjDKuLbQBsfXN8kEvKfj5K1oEJa8wFF6RVp2h7pP9w2f51ZV";
+    let signCalls = 0;
+    context.vault.signTransaction = async (_request, metadata) => {
+      signCalls += 1;
+      await metadata.onSolanaBroadcastPrepared?.({
+        signature,
+        recentBlockhash: "11111111111111111111111111111111",
+        blockhashKind: "recent",
+      });
+      throw new ExternalBroadcastOutcomeUnknownError(signature);
+    };
+    const request = () =>
+      app.request(`/vault/${SOLANA_AGENT_ID}/actions/transfer`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "Idempotency-Key": "durable-native-sol" },
+        body: JSON.stringify({
+          to: ALLOWED_SOLANA,
+          value: "321",
+          chainId: 101,
+          broadcast: true,
+        }),
+      });
+
+    try {
+      expect((await request()).status).toBe(202);
+      expect((await request()).status).toBe(202);
+      expect(signCalls).toBe(1);
+      const [row] = await getDb()
+        .select()
+        .from(transactions)
+        .where(eq(transactions.txHash, signature));
+      expect(row).toMatchObject({ status: "outcome_unknown", actionType: "transfer" });
+      expect(row.actionPayload).toMatchObject({
+        type: "transfer",
+        token: "native",
+        amount: "321",
+        recoveryActionType: "transfer",
+        recentBlockhash: "11111111111111111111111111111111",
+      });
+    } finally {
+      context.vault.signTransaction = originalSign;
     }
   });
 
@@ -729,7 +1083,7 @@ describe("wallet transfer actions", () => {
     const originalSignSolanaTransaction = context.vault.signSolanaTransaction.bind(context.vault);
 
     context.vault.buildSolanaSplTransferTransaction = async () => ({
-      transaction: "base64-spl-transfer-transaction-without-mint-policy",
+      transaction: SERIALIZED_SPL_TRANSFER,
       sourceTokenAccount: "source-token-account",
       destinationTokenAccount: "destination-token-account",
       mint: SOLANA_MINT,

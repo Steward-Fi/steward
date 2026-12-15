@@ -11,6 +11,7 @@ export * from "./execution-payload.js";
 export * from "./generic-http-provider-action.js";
 export * from "./google-provider-action.js";
 export * from "./google-provider-action.js";
+export * from "./governed-dispatch-auth.js";
 export * from "./oauth-token.js";
 export type { PriceOracle } from "./price-oracle.js";
 export { createPriceOracle } from "./price-oracle.js";
@@ -21,6 +22,8 @@ export * from "./provider-case.js";
 export * from "./provider-execution-auth.js";
 export * from "./provider-profile-conformance.js";
 export * from "./provider-profile-registry.js";
+// ─── Offline-verifiable receipts (steward.receipt.v1) ───
+export * from "./receipt.js";
 // ─── Non-throwing description of an arbitrary thrown value (fail-closed catches) ───
 export {
   describeThrown,
@@ -34,7 +37,11 @@ export * from "./slack-provider-action.js";
 // ─── Token Registry & Price Oracle ───
 export * from "./tokens.js";
 // ─── Per-request app context shape (shared so plugins can type routes) ───
-export type { AppVariables, VerifiedAgentPrincipal } from "./types/app-variables.js";
+export type {
+  ApplicationPrincipalContext,
+  AppVariables,
+  VerifiedAgentPrincipal,
+} from "./types/app-variables.js";
 // ─── Lean-core + opt-in-plugin contract ───
 export type {
   AdapterContribution,
@@ -44,7 +51,7 @@ export type {
   PolicyRuleContribution,
   StewardPlugin,
 } from "./types/plugin.js";
-// ─── Trading venues (Sprint 4) ───
+// ─── Trading venues ───
 export * from "./types/venue.js";
 // ─── Runtime-extensible webhook event registry (core ∪ plugin-declared) ───
 export { WebhookEventRegistry } from "./webhook-event-registry.js";
@@ -486,8 +493,21 @@ export interface AggregationConditionConfig {
  * addresses to EVM format).
  */
 export interface ContractAllowlistConfig {
+  /**
+   * When true, blocks blind/unlimited ERC-20 approvals (approve, increaseAllowance,
+   * EIP-2612 permit with amount >= 2^255) and ERC-721/1155 setApprovalForAll(..., true)
+   * even when the selector is in the allowlist.
+   */
+  blockUnlimitedApprovals?: boolean;
+  /**
+   * Optional global cap (decimal uint256 string) applied to ERC-20 approval
+   * selectors (approve, increaseAllowance, permit) across all allowlisted contracts.
+   */
+  maxApprovalAmount?: string;
+  chainIds?: number[];
   contracts: Array<{
     address: string;
+    chainId?: number;
     selectors: string[];
     constraints?: Record<
       string,
@@ -569,7 +589,7 @@ export interface RawSigningChainConditionConfig {
 }
 
 /**
- * `venue-allowlist` policy config (Sprint 4).
+ * `venue-allowlist` policy config.
  *
  * Allows trades only on the named venues. Evaluator NACKs if the eval
  * context's `venue` is absent or not in the list.
@@ -579,11 +599,11 @@ export interface VenueAllowlistConfig {
 }
 
 /**
- * `leverage-cap` policy config (Sprint 4).
+ * `leverage-cap` policy config.
  *
  * Caps requested leverage at `maxLeverage`. Non-leveraged trades (no
- * `leverage` in eval context) always pass. Per-venue refinement is
- * Phase 2 work; for now this is a single cap per agent.
+ * `leverage` in eval context) always pass. The cap applies per agent rather
+ * than varying by venue.
  */
 export interface LeverageCapConfig {
   maxLeverage: number;
@@ -599,9 +619,12 @@ export type TxStatus =
   | "broadcast"
   | "confirmed"
   | "failed"
-  | "outcome_unknown";
+  | "outcome_unknown"
+  | "retired";
 
 export interface SignRequest {
+  /** Optional caller reference scoped to this agent. */
+  executionRef?: string;
   agentId: string;
   tenantId: string;
   to: string;
@@ -634,12 +657,18 @@ export interface SignTypedDataRequest {
   agentId: string;
   tenantId: string;
   /**
-   * Sprint 4: optional venue scope. When set, vault.signTypedData will
-   * look up the venue-scoped wallet under (agentId, venue) instead of
-   * the legacy NULL-venue row. Phase 1 is hyperliquid-only; the field is
-   * accepted but not yet routed through the new lookup path.
+   * Optional venue scope. When set, Vault.signTypedData resolves the signing
+   * key by (tenantId, agentId, chainFamily, venue) and enforces that scope;
+   * otherwise it resolves the unscoped wallet.
    */
   venue?: VenueId;
+  /**
+   * Optional fail-closed assertion for a wallet identity authorized before the
+   * custody boundary. The vault never uses this value to select a key: under
+   * the custody-transition lock it resolves the current scoped wallet and key,
+   * then requires both to derive this address before signing.
+   */
+  expectedWalletAddress?: string;
   domain: TypedDataDomain;
   types: Record<string, TypedDataField[]>;
   primaryType: string;
@@ -668,6 +697,8 @@ export interface SignSolanaTransactionRequest {
   transaction: string; // base64-encoded serialized transaction
   chainId?: number; // 101 = mainnet, 102 = devnet
   broadcast?: boolean; // default true
+  /** Conservative expiry boundary supplied with the recent blockhash. */
+  lastValidBlockHeight?: number;
   expectedTo?: string; // policy-evaluated recipient for serialized transfer validation
   expectedValue?: string; // policy-evaluated lamports for serialized transfer validation
   /**
@@ -689,7 +720,129 @@ export interface SignSolanaTransactionRequest {
   onBroadcastPrepared?: (checkpoint: {
     signature: string;
     recentBlockhash: string;
+    blockhashKind: "recent" | "durable_nonce" | "unknown";
+    lastValidBlockHeight?: number;
+    durableNonceAccount?: string;
+    durableNonceAuthority?: string;
   }) => Promise<void>;
+}
+
+/** Public, non-secret evidence binding an exact signed artifact to its lifetime. */
+export type SignedArtifactEvidence =
+  | {
+      version: 1;
+      chainFamily: "evm";
+      artifactHash: string;
+      signer: string;
+      nonce: string;
+      rawIntentDigest: string;
+    }
+  | {
+      version: 1;
+      chainFamily: "solana";
+      artifactSignature: string;
+      signer: string;
+      recentBlockhash: string;
+      blockhashKind: "recent" | "durable_nonce";
+      lastValidBlockHeight?: number;
+      durableNonceAccount?: string;
+      durableNonceAuthority?: string;
+      rawIntentDigest: string;
+    };
+
+const EVM_ARTIFACT_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+const EVM_SIGNER_RE = /^0x[0-9a-fA-F]{40}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+function hasBase58DecodedLength(value: unknown, expectedLength: number): boolean {
+  if (typeof value !== "string" || !value) return false;
+  let numeric = 0n;
+  for (const character of value) {
+    const digit = BASE58_ALPHABET.indexOf(character);
+    if (digit < 0) return false;
+    numeric = numeric * 58n + BigInt(digit);
+  }
+  let byteLength = 0;
+  for (let remaining = numeric; remaining > 0n; remaining >>= 8n) byteLength += 1;
+  let leadingZeroBytes = 0;
+  while (value[leadingZeroBytes] === "1") leadingZeroBytes += 1;
+  return leadingZeroBytes + byteLength === expectedLength;
+}
+
+/** Runtime validator for public evidence loaded from durable JSONB. */
+export function isSignedArtifactEvidence(value: unknown): value is SignedArtifactEvidence {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const evidence = value as Record<string, unknown>;
+  if (evidence.version !== 1 || !SHA256_HEX_RE.test(String(evidence.rawIntentDigest ?? ""))) {
+    return false;
+  }
+  if (evidence.chainFamily === "evm") {
+    if (
+      !EVM_ARTIFACT_HASH_RE.test(String(evidence.artifactHash ?? "")) ||
+      !EVM_SIGNER_RE.test(String(evidence.signer ?? "")) ||
+      !/^\d+$/.test(String(evidence.nonce ?? ""))
+    ) {
+      return false;
+    }
+    return Object.keys(evidence).every((key) =>
+      ["version", "chainFamily", "artifactHash", "signer", "nonce", "rawIntentDigest"].includes(
+        key,
+      ),
+    );
+  }
+  if (
+    evidence.chainFamily !== "solana" ||
+    !hasBase58DecodedLength(evidence.artifactSignature, 64) ||
+    !hasBase58DecodedLength(evidence.signer, 32) ||
+    !hasBase58DecodedLength(evidence.recentBlockhash, 32)
+  ) {
+    return false;
+  }
+  if (evidence.blockhashKind === "recent") {
+    if (
+      !Number.isSafeInteger(evidence.lastValidBlockHeight) ||
+      Number(evidence.lastValidBlockHeight) < 0 ||
+      evidence.durableNonceAccount !== undefined ||
+      evidence.durableNonceAuthority !== undefined
+    ) {
+      return false;
+    }
+    return Object.keys(evidence).every((key) =>
+      [
+        "version",
+        "chainFamily",
+        "artifactSignature",
+        "signer",
+        "recentBlockhash",
+        "blockhashKind",
+        "lastValidBlockHeight",
+        "rawIntentDigest",
+      ].includes(key),
+    );
+  }
+  if (evidence.blockhashKind !== "durable_nonce" || evidence.lastValidBlockHeight !== undefined) {
+    return false;
+  }
+  if (
+    !hasBase58DecodedLength(evidence.durableNonceAccount, 32) ||
+    !hasBase58DecodedLength(evidence.durableNonceAuthority, 32)
+  ) {
+    return false;
+  }
+  return Object.keys(evidence).every((key) =>
+    [
+      "version",
+      "chainFamily",
+      "artifactSignature",
+      "signer",
+      "recentBlockhash",
+      "blockhashKind",
+      "durableNonceAccount",
+      "durableNonceAuthority",
+      "rawIntentDigest",
+    ].includes(key),
+  );
 }
 
 /**
@@ -810,6 +963,10 @@ export interface TenantEmbeddedWalletFeatureFlags {
   createOnLogin?: EmbeddedWalletCreateOnLogin;
 }
 
+export type HostedWalletCustodyTier = "standard" | "institutional-kms" | "institutional-safe";
+
+export type WalletExportPolicy = "allow" | "deny" | "audited-step-up";
+
 export interface TenantFeatureFlags {
   showFundingQR?: boolean;
   showTransactionHistory?: boolean;
@@ -822,6 +979,14 @@ export interface TenantFeatureFlags {
   allowAddressExport?: boolean;
   embeddedWallets?: TenantEmbeddedWalletFeatureFlags;
   embeddedWalletCreateOnLogin?: EmbeddedWalletCreateOnLogin;
+  /** Per-tenant policy controlling hosted wallet private-key export. */
+  walletExportPolicy?: WalletExportPolicy;
+  /** Default custody tier for newly provisioned hosted user wallets. */
+  hostedWalletTier?: HostedWalletCustodyTier;
+  /** Require a fresh digest-bound WebAuthn step-up token for hosted wallet signing. */
+  requireDigestBoundStepUp?: boolean;
+  /** Native value threshold (decimal wei string) above which digest-bound step-up is required. */
+  stepUpValueThresholdWei?: string;
 }
 
 export interface TenantTheme {
@@ -1354,3 +1519,4 @@ export function getExplorerTxLink(chainId: number, txHash: string): string | und
   const meta = CHAIN_META[chainId];
   return meta ? `${meta.explorerTxUrl}${txHash}` : undefined;
 }
+export * from "./delegation.js";

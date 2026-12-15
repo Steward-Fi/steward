@@ -4,7 +4,7 @@ import {
   verifyXSummonAttestation,
   type XSummonAttestationV1,
   xSummonAttestationSignatureInput,
-} from "../x-summon-attestation";
+} from "../x-summon-attestation.js";
 
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 const rawPublicKey = publicKey.export({ format: "der", type: "spki" }).subarray(-32);

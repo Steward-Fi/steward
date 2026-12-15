@@ -17,3 +17,10 @@ Dockerfile @0xSolace @lalalune
 docker-compose*.yml @0xSolace @lalalune
 deploy/ @0xSolace @lalalune
 scripts/ @0xSolace @lalalune
+
+# Self-hosting trust boundary: token verification and production preflight.
+packages/sdk/src/token-verify.ts @0xSolace @lalalune
+packages/cli/src/institutional.ts @0xSolace @lalalune
+packages/cli/src/doctor.ts @0xSolace @lalalune
+docs/runbooks/institutional-self-hosting.md @0xSolace @lalalune
+SECURITY.md @0xSolace @lalalune

@@ -2,11 +2,15 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, type Locator, type Page, type Route, test } from "@playwright/test";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 const API = "http://127.0.0.1:3299";
 const ACTION_ID = "pa_00000000-0000-4000-8000-000000000001";
 const HASH_A = `sha256:${"a".repeat(64)}`;
 const HASH_B = `sha256:${"b".repeat(64)}`;
+const PROVIDER_IDEMPOTENCY_HASH = `sha256:${"d".repeat(64)}`;
+const RAW_CANONICAL_BYTES = "raw-canonical-provider-action-must-not-render";
+const RAW_CREDENTIAL = "ghp_raw-provider-secret-must-not-render";
 
 type ApprovalAttempt = {
   body: Record<string, unknown>;
@@ -61,6 +65,12 @@ function approvalDetail(status = "pending_approval") {
     operationId: "operation-trust",
     providerAccountId: "account-trust",
     workspaceId: "workspace-trust",
+    // Deliberately hostile extra fields prove that the reachable page renders
+    // its safe projection rather than reflecting an over-broad API payload.
+    canonicalBytes: RAW_CANONICAL_BYTES,
+    canonicalActionBytes: RAW_CANONICAL_BYTES,
+    commentBody: RAW_CANONICAL_BYTES,
+    credential: { value: RAW_CREDENTIAL },
   };
 }
 
@@ -106,7 +116,7 @@ function baseCaseManifest() {
       dispatchState: "succeeded",
       upstreamStatusCode: 201,
       reconciled: false,
-      providerIdempotencyKeyHash: `sha256:${"d".repeat(64)}`,
+      providerIdempotencyKeyHash: PROVIDER_IDEMPOTENCY_HASH,
     },
     safeSummary: { operation: "github.pr.comment.create" },
     genesisAt: "2026-08-16T22:00:00.000Z",
@@ -118,7 +128,9 @@ interface TrustFixtureOptions {
   tenants?: Array<{ tenantId: string; tenantName: string; role: string }>;
   approvalStatus?: string;
   approvalErrorStatus?: number;
+  approvalDecisionError?: { status: number; body: unknown };
   caseErrorStatus?: number;
+  caseErrorBody?: unknown;
   manifest?: ReturnType<typeof baseCaseManifest> & Record<string, unknown>;
 }
 
@@ -213,6 +225,12 @@ async function mockAccessibilityApis(
         authorization?.startsWith("Bearer ") === true &&
         tenant === "tenant-trust";
       attempts.push({ body, authorization, tenant, accepted });
+      if (options.approvalDecisionError) {
+        return route.fulfill({
+          status: options.approvalDecisionError.status,
+          json: options.approvalDecisionError.body,
+        });
+      }
       if (!accepted) {
         return route.fulfill({
           status: 409,
@@ -226,7 +244,10 @@ async function mockAccessibilityApis(
       if (options.caseErrorStatus) {
         return route.fulfill({
           status: options.caseErrorStatus,
-          json: { ok: false, error: { code: `PRIVATE_${options.caseErrorStatus}` } },
+          json: options.caseErrorBody ?? {
+            ok: false,
+            error: { code: `PRIVATE_${options.caseErrorStatus}` },
+          },
         });
       }
       return route.fulfill({ json: options.manifest ?? caseManifest() });
@@ -276,9 +297,23 @@ test("mocked-session approval detail passes WCAG 2.1 AA and complete binding is 
 
   const approve = page.getByRole("button", { name: "Approve this provider action" });
   const deny = page.getByRole("button", { name: "Deny this provider action" });
+  await expect(page.getByLabel("Reason (required for approve and deny)")).toHaveAttribute(
+    "aria-required",
+    "true",
+  );
   const [approveBox, denyBox] = await Promise.all([approve.boundingBox(), deny.boundingBox()]);
   expect(approveBox?.width).toBe(denyBox?.width);
   expect(approveBox?.height).toBe(denyBox?.height);
+  await expect(page.getByLabel("Redacted safe summary")).toContainText(
+    '"operation": "github.pr.comment.create"',
+  );
+  await expect(page.getByLabel("Redacted safe summary")).toContainText(
+    '"repository": "Steward-Fi/steward"',
+  );
+  await expect(page.getByText(HASH_A)).toBeVisible();
+  await expect(page.getByText(HASH_B)).toBeVisible();
+  await expect(page.getByText(RAW_CANONICAL_BYTES)).toHaveCount(0);
+  await expect(page.getByText(RAW_CREDENTIAL)).toHaveCount(0);
 
   // The mock is deliberately fail-closed: a stale/mismatched commitment must
   // be rejected and must not alter the pending approval state.
@@ -352,6 +387,11 @@ test("mocked-session approval detail passes WCAG 2.1 AA and complete binding is 
   await denyPage.goto(`/dashboard/approvals/${ACTION_ID}`);
   await expect(denyPage.getByRole("heading", { name: "Provider action approval" })).toBeVisible();
   await expect(denyPage.getByRole("heading", { name: "Exact action" })).toBeVisible();
+  await denyPage.getByRole("button", { name: "Deny this provider action" }).click();
+  await expect(
+    denyPage.getByText("A typed reason is required for both approve and deny."),
+  ).toBeVisible();
+  expect(denyMocked.attempts).toHaveLength(0);
   const denyReason = denyPage.getByLabel("Reason (required for approve and deny)");
   await focusWithTab(denyPage, denyReason);
   await denyPage.keyboard.type("Denied after exact-request review");
@@ -381,6 +421,9 @@ test("mocked-session case detail passes WCAG 2.1 AA without widening the scan", 
   await page.goto(`/dashboard/actions/${ACTION_ID}`);
   await expect(page.getByRole("heading", { name: "Provider action case" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Commitments" })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "Completeness: complete" })).toHaveClass(
+    /border-success/,
+  );
   await expectWcag21Aa(page, 'main[aria-labelledby="case-heading"]');
 });
 
@@ -400,6 +443,10 @@ test("the approval queue loads once and exposes per-item decisions", async ({ pa
   await expect(page.getByRole("heading", { name: "Approval Queue" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(1);
   await expect(page.getByRole("button", { name: "Reject", exact: true })).toHaveCount(1);
+  await expect(
+    page.getByRole("button", { name: /bulk approve|approve all|select all/i }),
+  ).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: /select all/i })).toHaveCount(0);
   await page.waitForTimeout(1_000);
   const installedToken = await page.evaluate(() =>
     window.sessionStorage.getItem("steward_session_token"),
@@ -409,9 +456,7 @@ test("the approval queue loads once and exposes per-item decisions", async ({ pa
   expect(approvalRequests).toBe(1);
 });
 
-test("the approval queue remains actionable while optional wallet chunks never settle", async ({
-  page,
-}) => {
+function findWalletChunkPaths(): Set<string> {
   const chunkRoot = join(process.cwd(), ".next", "static", "chunks");
   const walletChunkPaths = new Set<string>();
   const inspectChunks = (directory: string) => {
@@ -433,6 +478,11 @@ test("the approval queue remains actionable while optional wallet chunks never s
     }
   };
   inspectChunks(chunkRoot);
+  return walletChunkPaths;
+}
+
+test("the approval queue never sits under the optional wallet providers", async ({ page }) => {
+  const walletChunkPaths = findWalletChunkPaths();
   expect(walletChunkPaths.size).toBeGreaterThan(0);
 
   let stalledOptionalChunks = 0;
@@ -457,7 +507,239 @@ test("the approval queue remains actionable while optional wallet chunks never s
   });
   await expect(page.getByRole("button", { name: "Approve", exact: true })).toBeEnabled();
   await expect(page.getByRole("button", { name: "Reject", exact: true })).toBeEnabled();
-  expect(stalledOptionalChunks).toBeGreaterThan(0);
+  // Wallet providers are mounted only by the login wallet slot, so a late
+  // wallet runtime can never wrap (and remount) the approval queue.
+  expect(stalledOptionalChunks).toBe(0);
+});
+
+async function openSignedOutLogin(
+  browser: import("@playwright/test").Browser,
+  holdWalletChunk: (path: string) => Promise<"continue" | "abort">,
+) {
+  // The suite seeds a session in every default page; /login needs a
+  // signed-out visitor, so use a fresh context.
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  const walletChunkPaths = findWalletChunkPaths();
+  await page.route("**/_next/static/chunks/*.js", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (walletChunkPaths.has(path) && (await holdWalletChunk(path)) === "abort") {
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+  // Signed-out visitor with SIWE and SIWS enabled by discovery.
+  await page.route(`${API}/**`, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/health") return route.fulfill({ json: { ok: true, status: "ok" } });
+    if (path === "/auth/providers") {
+      return route.fulfill({
+        json: { ok: true, email: true, passkey: true, siwe: true, siws: true, oauth: {} },
+      });
+    }
+    return route.fulfill({ status: 401, json: { ok: false, error: "unauthenticated" } });
+  });
+  return { context, page, pageErrors };
+}
+
+test("login is usable before the wallet runtime and keeps input when wallets load", async ({
+  browser,
+}) => {
+  let releaseWalletChunks: () => void = () => {};
+  const walletChunksReleased = new Promise<void>((resolve) => {
+    releaseWalletChunks = resolve;
+  });
+  let delayedWalletChunks = 0;
+  const { context, page, pageErrors } = await openSignedOutLogin(browser, async () => {
+    delayedWalletChunks += 1;
+    await walletChunksReleased;
+    return "continue";
+  });
+
+  await page.goto("/login", { waitUntil: "domcontentloaded" });
+  const email = page.getByLabel("email");
+  // Email sign-in does not wait for the optional wallet runtime.
+  await expect(email).toBeVisible();
+  await expect.poll(() => delayedWalletChunks).toBeGreaterThan(0);
+  await expect(page.getByTestId("stwd-login-wallets-loading")).toBeVisible();
+  await email.fill("operator@example.test");
+
+  releaseWalletChunks();
+  await expect(page.getByTestId("stwd-login-wallets")).toBeVisible();
+  await expect(page.getByRole("heading", { name: /^ethereum$/i })).toBeVisible();
+  await expect(page.getByRole("heading", { name: /^solana$/i })).toBeVisible();
+  await expect(email).toHaveValue("operator@example.test");
+  expect(pageErrors).toEqual([]);
+  await context.close();
+});
+
+test("login keeps one usable form and no wallet panels when wallet chunks fail", async ({
+  browser,
+}) => {
+  let abortedWalletChunks = 0;
+  const { context, page, pageErrors } = await openSignedOutLogin(browser, async () => {
+    abortedWalletChunks += 1;
+    return "abort";
+  });
+
+  await page.goto("/login", { waitUntil: "domcontentloaded" });
+  const email = page.getByLabel("email");
+  await expect(email).toBeVisible();
+  await email.fill("operator@example.test");
+  // Both negative checks below also hold before discovery finishes, so first
+  // wait until a wallet chunk request has actually been aborted.
+  await expect.poll(() => abortedWalletChunks).toBeGreaterThan(0);
+  await expect(page.getByTestId("stwd-login-wallets-loading")).toHaveCount(0);
+  await expect(page.getByTestId("stwd-login-wallets")).toHaveCount(0);
+  await expect(email).toHaveValue("operator@example.test");
+  expect(pageErrors).toEqual([]);
+  await context.close();
+});
+
+test("a wallet second factor can be restarted, then completes on login and redirects once", async ({
+  browser,
+}) => {
+  const account = privateKeyToAccount(generatePrivateKey());
+  const { context, page, pageErrors } = await openSignedOutLogin(browser, async () => "continue");
+  // Injected EIP-1193 wallet backed by a local key: drives the real
+  // RainbowKit, wagmi, and SDK SIWE flow without an extension.
+  await page.exposeFunction("__stwdSignMessage", (message: string) =>
+    account.signMessage({ message }),
+  );
+  await page.addInitScript((address) => {
+    const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+    const provider = {
+      isMetaMask: true,
+      request: async ({ method, params }: { method: string; params?: unknown[] }) => {
+        switch (method) {
+          case "eth_requestAccounts":
+          case "eth_accounts":
+            return [address];
+          case "eth_chainId":
+            return "0x1";
+          case "net_version":
+            return "1";
+          case "wallet_requestPermissions":
+          case "wallet_getPermissions":
+            return [{ parentCapability: "eth_accounts" }];
+          case "personal_sign": {
+            const hex = String(params?.[0] ?? "").replace(/^0x/, "");
+            const bytes = new Uint8Array(
+              hex.match(/../g)?.map((b) => Number.parseInt(b, 16)) ?? [],
+            );
+            const message = new TextDecoder().decode(bytes);
+            return (
+              window as never as { __stwdSignMessage: (m: string) => Promise<string> }
+            ).__stwdSignMessage(message);
+          }
+          default:
+            throw Object.assign(new Error(`unsupported ${method}`), { code: 4200 });
+        }
+      },
+      on: (event: string, handler: (...args: unknown[]) => void) => {
+        listeners.set(event, [...(listeners.get(event) ?? []), handler]);
+      },
+      removeListener: (event: string, handler: (...args: unknown[]) => void) => {
+        listeners.set(
+          event,
+          (listeners.get(event) ?? []).filter((candidate) => candidate !== handler),
+        );
+      },
+    };
+    Object.defineProperty(window, "ethereum", { value: provider, configurable: true });
+  }, account.address);
+
+  const verifyRequests: string[] = [];
+  const mfaCodes: string[] = [];
+  const challenge = {
+    type: "totp",
+    challengeId: "wallet-mfa-challenge",
+    expiresAt: new Date(Date.now() + 300_000).toISOString(),
+  };
+  const user = { id: "wallet-user", email: "", walletAddress: account.address };
+  await page.route(`${API}/auth/nonce`, (route) =>
+    route.fulfill({ json: { ok: true, nonce: "walletmfanonce1234" } }),
+  );
+  let currentChallengeId = challenge.challengeId;
+  await page.route(`${API}/auth/verify`, async (route) => {
+    verifyRequests.push(route.request().postData() ?? "");
+    currentChallengeId = `${challenge.challengeId}-${verifyRequests.length}`;
+    await route.fulfill({
+      json: {
+        ok: true,
+        mfaRequired: true,
+        mfa: { ...challenge, challengeId: currentChallengeId },
+        user,
+      },
+    });
+  });
+  await page.route(`${API}/auth/mfa/totp/complete`, async (route) => {
+    const body = JSON.parse(route.request().postData() ?? "{}") as {
+      challengeId?: string;
+      code?: string;
+    };
+    mfaCodes.push(body.code ?? "");
+    expect(body.challengeId).toBe(currentChallengeId);
+    if (body.code !== "123456") {
+      await route.fulfill({ status: 401, json: { ok: false, error: "invalid code" } });
+      return;
+    }
+    // No refresh token, so the session is held without the cookie proxy.
+    await route.fulfill({
+      json: { ok: true, token: sessionToken("tenant-trust"), user, expiresIn: 900 },
+    });
+  });
+
+  const navigations: string[] = [];
+  page.on("framenavigated", (frame) => {
+    if (frame === page.mainFrame()) navigations.push(new URL(frame.url()).pathname);
+  });
+
+  await page.goto("/login", { waitUntil: "domcontentloaded" });
+  await page.getByLabel("email").fill("operator@example.test");
+  await expect(page.getByTestId("stwd-login-wallets")).toBeVisible();
+  await page.getByRole("button", { name: "connect wallet" }).click();
+  await page
+    .getByRole("button", { name: /metamask/i })
+    .first()
+    .click();
+  await page
+    .getByRole("button", { name: /sign in with/i })
+    .first()
+    .click();
+
+  await expect(page.getByRole("heading", { name: "multi-factor verification" })).toBeVisible();
+  expect(verifyRequests).toHaveLength(1);
+  expect(new URL(page.url()).pathname).toBe("/login");
+
+  const code = page.getByLabel("totp code");
+  await code.fill("000000");
+  await page.getByRole("button", { name: "verify", exact: true }).click();
+  await expect(page.locator(".stwd-mfa-error")).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe("/login");
+
+  // Abandon this challenge, then sign in again for a fresh one.
+  await page.getByRole("button", { name: "use a different sign-in method" }).click();
+  await expect(page.getByLabel("email")).toHaveValue("operator@example.test");
+  await page
+    .getByRole("button", { name: /sign in with/i })
+    .first()
+    .click();
+  await expect(page.getByRole("heading", { name: "multi-factor verification" })).toBeVisible();
+  expect(verifyRequests).toHaveLength(2);
+  // The challenge UI is keyed by challenge, so the earlier code is gone.
+  await expect(code).toHaveValue("");
+
+  await code.fill("123456");
+  await page.getByRole("button", { name: "verify", exact: true }).click();
+  await page.waitForURL(/\/dashboard$/);
+  expect(mfaCodes).toEqual(["000000", "123456"]);
+  expect(navigations.filter((path) => path === "/dashboard")).toHaveLength(1);
+  expect(pageErrors).toEqual([]);
+  await context.close();
 });
 
 test("a later same-session remount refreshes the approval queue", async ({ page }) => {
@@ -680,25 +962,33 @@ test("case detail preserves incomplete and unknown evidence without exposing raw
   browser,
   page,
 }) => {
-  const rawCredential = "ghp_raw-provider-secret-must-not-render";
   await mockAccessibilityApis(page, {
     manifest: caseManifest({
       completeness: "incomplete",
       incompletenessReasons: ["provider receipt missing"],
       missingRequiredRoles: ["provider_receipt"],
-      canonicalBytes: rawCredential,
-      credential: { value: rawCredential },
+      canonicalBytes: RAW_CANONICAL_BYTES,
+      canonicalActionBytes: RAW_CANONICAL_BYTES,
+      commentBody: RAW_CANONICAL_BYTES,
+      credential: { value: RAW_CREDENTIAL },
     }),
   });
   await page.goto(`/dashboard/actions/${ACTION_ID}`);
   await expect(page.getByText("Completeness: incomplete")).toBeVisible();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Completeness: incomplete" }),
+  ).toHaveClass(/border-warning/);
   await expect(page.getByText("provider receipt missing")).toBeVisible();
   await expect(page.getByText(/Missing required roles:/)).toContainText("provider_receipt");
   await expect(page.getByText(/NOT an operator-integrity proof/)).toBeVisible();
   await expect(page.getByText(/--expected-key-fingerprint/)).toBeVisible();
+  await expect(page.getByText(/verify-evidence-bundle\.mjs/)).toBeVisible();
+  await expect(page.getByText(/verifying against the embedded key/)).toBeVisible();
   await expect(page.getByText(HASH_A)).toBeVisible();
   await expect(page.getByText(HASH_B)).toBeVisible();
-  await expect(page.getByText(rawCredential)).toHaveCount(0);
+  await expect(page.getByText(PROVIDER_IDEMPOTENCY_HASH)).toBeVisible();
+  await expect(page.getByText(RAW_CANONICAL_BYTES)).toHaveCount(0);
+  await expect(page.getByText(RAW_CREDENTIAL)).toHaveCount(0);
 
   const unknownContext = await browser.newContext();
   const unknownPage = await unknownContext.newPage();
@@ -708,6 +998,9 @@ test("case detail preserves incomplete and unknown evidence without exposing raw
   });
   await unknownPage.goto(`/dashboard/actions/${ACTION_ID}`);
   await expect(unknownPage.getByText("Completeness: unknown")).toBeVisible();
+  await expect(
+    unknownPage.getByRole("status").filter({ hasText: "Completeness: unknown" }),
+  ).toHaveClass(/border-warning/);
   await expect(unknownPage.getByText("audit gap")).toBeVisible();
   await unknownContext.close();
 });
@@ -724,15 +1017,56 @@ test("terminal approvals disable both decisions and errors do not enumerate priv
 
   const renderedErrors: string[] = [];
   for (const status of [403, 404]) {
-    const context = await browser.newContext();
-    const errorPage = await context.newPage();
-    await seedSession(errorPage);
-    await mockAccessibilityApis(errorPage, { caseErrorStatus: status });
-    await errorPage.goto(`/dashboard/actions/${ACTION_ID}`);
-    const alert = errorPage.getByRole("alert");
-    await expect(alert.getByText("Not found or not authorized")).toBeVisible();
-    renderedErrors.push(await alert.getByText("Not found or not authorized").innerText());
-    await context.close();
+    for (const surface of ["approval", "case"] as const) {
+      const context = await browser.newContext();
+      const errorPage = await context.newPage();
+      await seedSession(errorPage);
+      await mockAccessibilityApis(errorPage, {
+        approvalErrorStatus: surface === "approval" ? status : undefined,
+        caseErrorStatus: surface === "case" ? status : undefined,
+      });
+      await errorPage.goto(
+        surface === "approval"
+          ? `/dashboard/approvals/${ACTION_ID}`
+          : `/dashboard/actions/${ACTION_ID}`,
+      );
+      const alert = errorPage.locator("main").getByRole("alert");
+      await expect(alert.getByText("Not found or not authorized")).toBeVisible();
+      await expect(alert).not.toContainText(`PRIVATE_${status}`);
+      renderedErrors.push((await alert.innerText()).replaceAll(/\s+/g, " ").trim());
+      await context.close();
+    }
   }
-  expect(renderedErrors).toEqual(["Not found or not authorized", "Not found or not authorized"]);
+  expect(renderedErrors).toEqual([
+    "Not found or not authorized not found / not authorized",
+    "Not found or not authorized not found / not authorized",
+    "Not found or not authorized not found / not authorized",
+    "Not found or not authorized not found / not authorized",
+  ]);
+});
+
+test("non-auth provider failures preserve reachable API diagnostics", async ({ browser, page }) => {
+  await mockAccessibilityApis(page, {
+    caseErrorStatus: 500,
+    caseErrorBody: { ok: false, error: "CASE_EXPORT_UNAVAILABLE" },
+  });
+  await page.goto(`/dashboard/actions/${ACTION_ID}`);
+  await expect(page.locator("main").getByRole("alert")).toContainText("CASE_EXPORT_UNAVAILABLE");
+
+  const approvalContext = await browser.newContext();
+  const approvalPage = await approvalContext.newPage();
+  await seedSession(approvalPage);
+  await mockAccessibilityApis(approvalPage, {
+    approvalDecisionError: {
+      status: 400,
+      body: { ok: false, error: { code: "APPROVAL_FIELD_INVALID" } },
+    },
+  });
+  await approvalPage.goto(`/dashboard/approvals/${ACTION_ID}`);
+  await approvalPage
+    .getByLabel("Reason (required for approve and deny)")
+    .fill("Reviewed but server rejected one field");
+  await approvalPage.getByRole("button", { name: "Approve this provider action" }).click();
+  await expect(approvalPage.getByRole("status")).toContainText("Error: APPROVAL_FIELD_INVALID");
+  await approvalContext.close();
 });

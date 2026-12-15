@@ -454,13 +454,36 @@ function apiResponse(dataSchema: JsonSchema): JsonSchema {
   };
 }
 
-function errorResponse(): JsonSchema {
+function errorResponse(code?: JsonSchema): JsonSchema {
   return {
     type: "object",
     required: ["ok", "error"],
     properties: {
       ok: { type: "boolean", const: false },
       error: stringSchema,
+      ...(code ? { code } : {}),
+    },
+  };
+}
+
+/**
+ * 409 from a generic transaction writer that reached a row owned by a
+ * consumed protected proposal. Other 409 conflicts on the same operation
+ * (stale state, hash mismatch) omit `code`.
+ */
+function protectedClaimOwnedErrorResponse(error: JsonSchema = stringSchema): JsonSchema {
+  return {
+    type: "object",
+    required: ["ok", "error"],
+    properties: {
+      ok: { type: "boolean", const: false },
+      error,
+      code: {
+        type: "string",
+        enum: ["PROTECTED_CLAIM_OWNED"],
+        description:
+          "Present when the transaction belongs to a consumed protected proposal; only the protected claim path may change its outcome.",
+      },
     },
   };
 }
@@ -483,6 +506,236 @@ function errorResponses(): JsonSchema {
     "403": jsonResponse(errorResponse()),
     "404": jsonResponse(errorResponse()),
     "409": jsonResponse(errorResponse()),
+  };
+}
+
+const delegationSecurity = [{ tenantApiKey: [] }, { bearerAuth: [] }];
+const delegationScopeSchema: JsonSchema = {
+  type: "object",
+  required: ["operations", "resources"],
+  properties: {
+    operations: { type: "array", items: stringSchema, minItems: 1, maxItems: 256 },
+    resources: { type: "array", items: stringSchema, maxItems: 256 },
+    hosts: { type: "array", items: stringSchema, maxItems: 256 },
+    chains: { type: "array", items: { type: "integer", minimum: 1 }, maxItems: 256 },
+  },
+  additionalProperties: false,
+};
+const atomicAmountSchema: JsonSchema = { type: "string", pattern: "^(0|[1-9][0-9]{0,77})$" };
+const delegationGrantSchema: JsonSchema = {
+  type: "object",
+  required: ["id", "rootGrantId", "granteeId", "resourceScope", "depth", "status"],
+  properties: {
+    id: stringSchema,
+    tenantId: stringSchema,
+    parentGrantId: nullableStringSchema,
+    rootGrantId: stringSchema,
+    grantorId: stringSchema,
+    grantorType: { type: "string", enum: ["agent", "api-key", "user", "system"] },
+    granteeId: stringSchema,
+    beneficiaryId: stringSchema,
+    resourceScope: delegationScopeSchema,
+    budgetLimitAtomic: { anyOf: [atomicAmountSchema, { type: "null" }] },
+    budgetSpentAtomic: atomicAmountSchema,
+    budgetReservedAtomic: atomicAmountSchema,
+    canDelegate: { type: "boolean" },
+    depth: { type: "integer", minimum: 0, maximum: 8 },
+    maxDepth: { type: "integer", minimum: 0, maximum: 8 },
+    approvalRequired: { type: "boolean" },
+    approvalQuorum: { type: "integer", minimum: 0, maximum: 64 },
+    status: { type: "string", enum: ["active", "revoked", "expired"] },
+    reason: nullableStringSchema,
+    expiresAt: { type: ["string", "null"], format: "date-time" },
+    revokedAt: { type: ["string", "null"], format: "date-time" },
+    revokedBy: nullableStringSchema,
+    createdAt: dateTimeSchema,
+    updatedAt: dateTimeSchema,
+  },
+};
+const delegationCreateSchema: JsonSchema = {
+  type: "object",
+  required: ["granteeId", "resourceScope"],
+  properties: {
+    parentGrantId: nullableStringSchema,
+    granteeId: stringSchema,
+    beneficiaryId: stringSchema,
+    resourceScope: delegationScopeSchema,
+    budgetLimitAtomic: { anyOf: [atomicAmountSchema, { type: "null" }] },
+    canDelegate: { type: "boolean" },
+    maxDepth: { type: "integer", minimum: 0, maximum: 8 },
+    approvalRequired: { type: "boolean" },
+    approvalQuorum: { type: "integer", minimum: 0, maximum: 64 },
+    reason: nullableStringSchema,
+    expiresAt: { type: ["string", "null"], format: "date-time" },
+  },
+  additionalProperties: false,
+};
+const delegationEffectiveSchema: JsonSchema = {
+  type: "object",
+  required: ["grantId", "rootGrantId", "depth", "chain", "approvalRequired", "approvalQuorum"],
+  properties: {
+    grantId: stringSchema,
+    rootGrantId: stringSchema,
+    depth: { type: "integer" },
+    chain: { type: "array", items: stringSchema },
+    resourceScope: delegationScopeSchema,
+    approvalRequired: { type: "boolean" },
+    approvalQuorum: { type: "integer", minimum: 0 },
+    expiresAt: { type: ["string", "null"], format: "date-time" },
+    remainingBudgetAtomic: { anyOf: [atomicAmountSchema, { type: "null" }] },
+  },
+};
+const delegationReservationSchema: JsonSchema = {
+  type: "object",
+  required: ["id", "grantId", "ancestorGrantIds", "amountAtomic", "executionRef", "status"],
+  properties: {
+    id: stringSchema,
+    tenantId: stringSchema,
+    grantId: stringSchema,
+    ancestorGrantIds: { type: "array", items: stringSchema },
+    amountAtomic: atomicAmountSchema,
+    executionRef: stringSchema,
+    status: { type: "string", enum: ["reserved", "settled", "released"] },
+    expiresAt: { type: ["string", "null"], format: "date-time" },
+    createdAt: dateTimeSchema,
+    updatedAt: dateTimeSchema,
+  },
+};
+
+function delegationPaths(): Record<string, OpenApiPathItem> {
+  return {
+    "/v2/delegations": {
+      get: {
+        tags: ["Delegations"],
+        summary: "List delegation grants in the tenant",
+        description: "Agent tokens only see grants whose granteeId is their own agent id.",
+        security: delegationSecurity,
+        parameters: [
+          parameter("granteeId", "query"),
+          parameter("beneficiaryId", "query"),
+          parameter("status", "query", { type: "string", enum: ["active", "revoked", "expired"] }),
+          parameter("parentGrantId", "query"),
+          parameter("limit", "query", { type: "integer", minimum: 1, maximum: 500 }),
+        ],
+        responses: {
+          "200": jsonResponse(apiResponse({ type: "array", items: delegationGrantSchema })),
+          ...errorResponses(),
+        },
+      },
+      post: {
+        tags: ["Delegations"],
+        summary: "Create a root or attenuated child delegation grant",
+        description:
+          "Child grants must be monotonic attenuations of the parent: operations, resources, hosts, and chains are subsets; expiresAt, budgetLimitAtomic, and maxDepth cannot exceed the parent; the parent must have canDelegate=true; depth is parent.depth + 1 and bounded by maxDepth and the system ceiling of 8. Every ancestor is revalidated under lock.",
+        security: delegationSecurity,
+        requestBody: jsonRequestBody(delegationCreateSchema),
+        responses: {
+          "201": jsonResponse(apiResponse(delegationGrantSchema)),
+          ...errorResponses(),
+        },
+      },
+    },
+    "/v2/delegations/{id}": {
+      parameters: [parameter("id", "path")],
+      get: {
+        tags: ["Delegations"],
+        summary: "Get a delegation grant with its resolved effective chain",
+        description:
+          "Effective approval obligations are the union over all ancestors: approvalRequired is true when any ancestor requires approval and approvalQuorum is the maximum ancestor quorum.",
+        security: delegationSecurity,
+        responses: {
+          "200": jsonResponse(
+            apiResponse({
+              type: "object",
+              required: ["grant", "effective", "valid", "invalidReason"],
+              properties: {
+                grant: delegationGrantSchema,
+                effective: { anyOf: [delegationEffectiveSchema, { type: "null" }] },
+                valid: { type: "boolean" },
+                invalidReason: nullableStringSchema,
+              },
+            }),
+          ),
+          ...errorResponses(),
+        },
+      },
+    },
+    "/v2/delegations/{id}/revoke": {
+      parameters: [parameter("id", "path")],
+      post: {
+        tags: ["Delegations"],
+        summary: "Revoke a delegation grant and all of its descendants",
+        description:
+          "Cascades to every descendant and releases their outstanding budget reservations atomically.",
+        security: delegationSecurity,
+        requestBody: jsonRequestBody(
+          { type: "object", properties: { reason: stringSchema }, additionalProperties: false },
+          false,
+        ),
+        responses: {
+          "200": jsonResponse(
+            apiResponse({
+              type: "object",
+              required: ["revokedGrantIds", "releasedReservationIds"],
+              properties: {
+                revokedGrantIds: { type: "array", items: stringSchema },
+                releasedReservationIds: { type: "array", items: stringSchema },
+              },
+            }),
+          ),
+          ...errorResponses(),
+        },
+      },
+    },
+    "/v2/delegations/{id}/reserve": {
+      parameters: [parameter("id", "path")],
+      post: {
+        tags: ["Delegations"],
+        summary: "Atomically reserve budget against a grant and all of its ancestors",
+        description:
+          "Locks the chain in ascending id order, revalidates every ancestor, and requires spent + reserved + amount <= budgetLimitAtomic on every bounded ancestor. Idempotent on executionRef; 409 when the shared budget would be exceeded.",
+        security: delegationSecurity,
+        requestBody: jsonRequestBody({
+          type: "object",
+          required: ["amountAtomic", "executionRef"],
+          properties: {
+            amountAtomic: { type: "string", pattern: "^[1-9][0-9]{0,77}$" },
+            executionRef: { type: "string", minLength: 1, maxLength: 255 },
+            expiresAt: { type: ["string", "null"], format: "date-time" },
+          },
+          additionalProperties: false,
+        }),
+        responses: {
+          "200": jsonResponse(apiResponse(delegationReservationSchema)),
+          "201": jsonResponse(apiResponse(delegationReservationSchema)),
+          ...errorResponses(),
+        },
+      },
+    },
+    "/v2/delegations/reservations/{reservationId}/settle": {
+      parameters: [parameter("reservationId", "path")],
+      post: {
+        tags: ["Delegations"],
+        summary: "Settle a delegation budget reservation (reserved -> spent)",
+        security: delegationSecurity,
+        responses: {
+          "200": jsonResponse(apiResponse(delegationReservationSchema)),
+          ...errorResponses(),
+        },
+      },
+    },
+    "/v2/delegations/reservations/{reservationId}/release": {
+      parameters: [parameter("reservationId", "path")],
+      post: {
+        tags: ["Delegations"],
+        summary: "Release a delegation budget reservation",
+        security: delegationSecurity,
+        responses: {
+          "200": jsonResponse(apiResponse(delegationReservationSchema)),
+          ...errorResponses(),
+        },
+      },
+    },
   };
 }
 
@@ -1598,6 +1851,7 @@ const transferActionSchema: JsonSchema = {
         "confirmed",
         "failed",
         "outcome_unknown",
+        "retired",
       ],
     },
     chainId: { type: "integer", minimum: 1 },
@@ -3756,6 +4010,62 @@ function platformTenantManagementPaths(): Record<string, unknown> {
   };
 }
 
+// Ordinary request throttling shares 429 but omits the exhaustion code.
+function mfaAttemptLimitResponse(): JsonSchema {
+  return jsonResponse(
+    errorResponse({
+      type: "string",
+      enum: ["mfa_code_attempts_exhausted"],
+      description:
+        "Wait before retrying verification. Request a fresh OTP if needed. Omitted for generic throttling.",
+    }),
+  );
+}
+
+const userPhoneLinkVerify = (channel: string, article: string) => ({
+  post: {
+    tags: ["Auth"],
+    summary: `Verify ${article} ${channel} code and link the phone number to the authenticated user`,
+    description:
+      channel === "WhatsApp"
+        ? "Requires a personal user session with a recent MFA step-up and an E.164 phone number. Returns 503 when WhatsApp OTP is not configured. Invalid codes count against a temporary limit for this user, channel and phone number, separate from phone login."
+        : "Requires a personal user session with a recent MFA step-up and an E.164 phone number. Invalid codes count against a temporary limit for this user, channel and phone number, separate from phone login.",
+    security: [{ bearerAuth: [] }],
+    requestBody: jsonRequestBody({
+      type: "object",
+      required: ["phone", "code"],
+      properties: {
+        phone: { type: "string", pattern: "^\\+[1-9]\\d{6,14}$" },
+        code: { type: "string", pattern: "^\\d{6}$" },
+      },
+    }),
+    responses: {
+      "200": jsonResponse(
+        apiResponse({
+          type: "object",
+          required: ["account", "isNew"],
+          properties: {
+            account: {
+              type: "object",
+              required: ["id", "provider", "providerAccountId"],
+              properties: {
+                id: stringSchema,
+                provider: stringSchema,
+                providerAccountId: stringSchema,
+                expiresAt: { type: ["string", "null"], format: "date-time" },
+              },
+            },
+            isNew: { type: "boolean" },
+          },
+        }),
+      ),
+      "429": mfaAttemptLimitResponse(),
+      ...errorResponses(),
+      ...(channel === "WhatsApp" ? { "503": jsonResponse(errorResponse()) } : {}),
+    },
+  },
+});
+
 function authPaths(): Record<string, unknown> {
   const sessionDescription =
     "Sensitive authentication session mutation. Responses that issue or rotate tokens are no-store; refresh tokens are single-use and reuse detection revokes the user's refresh-token family.";
@@ -3764,7 +4074,123 @@ function authPaths(): Record<string, unknown> {
   const mfaChallengeDescription =
     "Consumes a pending MFA challenge atomically, rate-limits invalid attempts, re-checks active tenant membership before session issuance, and returns no-store session tokens only after verification.";
 
+  const oidcAuthorizeDescription =
+    "Requires an authenticated Steward session; codes are never minted for anonymous callers. Validates client_id against STEWARD_OIDC_CLIENTS, requires an exact-match registered redirect_uri (no prefix matching or open redirects), response_type=code, code_challenge_method=S256 (plain is rejected) and a 43-128 char base64url code_challenge. Stores a hashed, single-use, 120-second authorization code bound to the user, tenant, client, redirect URI, challenge, nonce, scope, auth_time and amr.";
+  const oidcAuthorizeRequestSchema = {
+    type: "object",
+    required: [
+      "client_id",
+      "redirect_uri",
+      "response_type",
+      "code_challenge",
+      "code_challenge_method",
+    ],
+    properties: {
+      client_id: stringSchema,
+      redirect_uri: stringSchema,
+      response_type: { type: "string", enum: ["code"] },
+      code_challenge: { type: "string", pattern: "^[A-Za-z0-9_-]{43,128}$" },
+      code_challenge_method: { type: "string", enum: ["S256"] },
+      scope: stringSchema,
+      state: stringSchema,
+      nonce: stringSchema,
+      response_mode: { type: "string", enum: ["json", "redirect"] },
+    },
+  };
+  const oidcAuthorizeResponseSchema = {
+    type: "object",
+    required: ["ok", "code", "redirect_uri", "redirect_to", "expires_in"],
+    properties: {
+      ok: { type: "boolean", const: true },
+      code: stringSchema,
+      state: stringSchema,
+      redirect_uri: stringSchema,
+      redirect_to: stringSchema,
+      expires_in: { type: "integer" },
+    },
+  };
+  const oidcTokenRequestSchema = {
+    type: "object",
+    required: ["grant_type", "code", "redirect_uri", "client_id", "code_verifier"],
+    properties: {
+      grant_type: { type: "string", enum: ["authorization_code"] },
+      code: stringSchema,
+      redirect_uri: stringSchema,
+      client_id: stringSchema,
+      code_verifier: { type: "string", pattern: "^[A-Za-z0-9._~-]{43,128}$" },
+    },
+  };
+
+  // Ordinary request throttling shares 429 but omits the exhaustion code.
+  const challengeLimit = jsonResponse(
+    errorResponse({
+      type: "string",
+      enum: ["mfa_challenge_exhausted"],
+      description: "Start a new login challenge. Omitted for generic throttling.",
+    }),
+  );
+  const attemptLimit = mfaAttemptLimitResponse();
+  const phoneLogin = (channel: string) => ({
+    post: {
+      tags: ["Auth"],
+      summary: `Verify login code sent via ${channel}`,
+      security: [],
+      requestBody: jsonRequestBody({
+        type: "object",
+        required: ["phone", "code"],
+        properties: { phone: stringSchema, code: stringSchema, tenantId: stringSchema },
+      }),
+      responses: {
+        "200": jsonResponse({
+          oneOf: [
+            authTokenResponseSchema,
+            {
+              type: "object",
+              required: ["ok", "mfaRequired", "mfa"],
+              properties: {
+                ok: { type: "boolean", const: true },
+                mfaRequired: { type: "boolean", const: true },
+                mfa: {
+                  type: "object",
+                  required: ["type", "challengeId", "expiresAt"],
+                  properties: {
+                    type: stringSchema,
+                    challengeId: stringSchema,
+                    expiresAt: dateTimeSchema,
+                  },
+                },
+                user: { type: "object", additionalProperties: true },
+              },
+            },
+          ],
+        }),
+        "429": attemptLimit,
+        ...errorResponses(),
+      },
+    },
+  });
+
   return {
+    "/auth/sms/verify": phoneLogin("SMS"),
+    "/auth/whatsapp/verify": phoneLogin("WhatsApp"),
+    "/auth/mfa/totp/unenroll": {
+      post: {
+        tags: ["Auth"],
+        summary: "Unenroll TOTP MFA",
+        description: mfaManagementDescription,
+        security: [{ bearerAuth: [] }],
+        requestBody: jsonRequestBody(mfaCodeBodySchema),
+        responses: {
+          "200": jsonResponse({
+            type: "object",
+            required: ["ok"],
+            properties: { ok: { type: "boolean", const: true } },
+          }),
+          "429": attemptLimit,
+          ...errorResponses(),
+        },
+      },
+    },
     "/auth/mfa/totp/enroll": {
       post: {
         tags: ["Auth"],
@@ -3817,12 +4243,13 @@ function authPaths(): Record<string, unknown> {
         summary: "Complete a TOTP MFA login challenge",
         description:
           "Consumes exactly one pending TOTP MFA challenge using either a six-digit TOTP code or a recovery code. " +
+          "Both share five attempts. Invalid codes return 401 until the fifth failure, which deletes the challenge and returns 429 with mfa_challenge_exhausted. Start a new login. " +
           mfaChallengeDescription,
         security: [],
         requestBody: jsonRequestBody(mfaChallengeBodySchema),
         responses: {
           "200": jsonResponse(authTokenResponseSchema),
-          "429": jsonResponse(errorResponse()),
+          "429": challengeLimit,
           ...errorResponses(),
         },
       },
@@ -3844,7 +4271,7 @@ function authPaths(): Record<string, unknown> {
         }),
         responses: {
           "200": jsonResponse(authTokenResponseSchema),
-          "429": jsonResponse(errorResponse()),
+          "429": attemptLimit,
           ...errorResponses(),
         },
       },
@@ -3865,7 +4292,7 @@ function authPaths(): Record<string, unknown> {
               properties: { recoveryCodes: { type: "array", items: stringSchema } },
             }),
           ),
-          "429": jsonResponse(errorResponse()),
+          "429": attemptLimit,
           ...errorResponses(),
         },
       },
@@ -3898,7 +4325,7 @@ function authPaths(): Record<string, unknown> {
         requestBody: jsonRequestBody(mfaCodeBodySchema),
         responses: {
           "200": jsonResponse(maskedMfaPhoneResponseSchema),
-          "429": jsonResponse(errorResponse()),
+          "429": attemptLimit,
           ...errorResponses(),
         },
       },
@@ -3922,7 +4349,9 @@ function authPaths(): Record<string, unknown> {
       post: {
         tags: ["Auth"],
         summary: "Complete an SMS MFA login challenge",
-        description: mfaChallengeDescription,
+        description:
+          "When all five SMS attempts are claimed, further requests return 429 with mfa_challenge_exhausted. Start a new login rather than requesting another code for this challenge. " +
+          mfaChallengeDescription,
         security: [],
         requestBody: jsonRequestBody({
           type: "object",
@@ -3934,7 +4363,7 @@ function authPaths(): Record<string, unknown> {
         }),
         responses: {
           "200": jsonResponse(authTokenResponseSchema),
-          "429": jsonResponse(errorResponse()),
+          "429": challengeLimit,
           ...errorResponses(),
         },
       },
@@ -3949,7 +4378,7 @@ function authPaths(): Record<string, unknown> {
         requestBody: jsonRequestBody(mfaCodeBodySchema),
         responses: {
           "200": jsonResponse(authTokenResponseSchema),
-          "429": jsonResponse(errorResponse()),
+          "429": attemptLimit,
           ...errorResponses(),
         },
       },
@@ -3969,7 +4398,7 @@ function authPaths(): Record<string, unknown> {
               properties: { enabled: { type: "boolean", const: false } },
             }),
           ),
-          "429": jsonResponse(errorResponse()),
+          "429": attemptLimit,
           ...errorResponses(),
         },
       },
@@ -4034,6 +4463,80 @@ function authPaths(): Record<string, unknown> {
         responses: {
           "200": jsonResponse(authTokenResponseSchema),
           "429": jsonResponse(errorResponse()),
+          ...errorResponses(),
+        },
+      },
+    },
+    "/auth/oidc/authorize": {
+      get: {
+        tags: ["Auth"],
+        summary: "Issue an OIDC authorization code (Authorization Code + S256 PKCE)",
+        description: oidcAuthorizeDescription,
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          parameter("client_id", "query"),
+          parameter("redirect_uri", "query"),
+          parameter("response_type", "query", { type: "string", enum: ["code"] }),
+          parameter("code_challenge", "query"),
+          parameter("code_challenge_method", "query", { type: "string", enum: ["S256"] }),
+          parameter("scope", "query"),
+          parameter("state", "query"),
+          parameter("nonce", "query"),
+          parameter("response_mode", "query", { type: "string", enum: ["json", "redirect"] }),
+        ],
+        responses: {
+          "200": jsonResponse(oidcAuthorizeResponseSchema),
+          "302": { description: "Redirect to the registered redirect_uri with code and state" },
+          ...errorResponses(),
+        },
+      },
+      post: {
+        tags: ["Auth"],
+        summary: "Issue an OIDC authorization code (Authorization Code + S256 PKCE)",
+        description: oidcAuthorizeDescription,
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": { schema: oidcAuthorizeRequestSchema },
+            "application/x-www-form-urlencoded": { schema: oidcAuthorizeRequestSchema },
+          },
+        },
+        responses: {
+          "200": jsonResponse(oidcAuthorizeResponseSchema),
+          "302": { description: "Redirect to the registered redirect_uri with code and state" },
+          ...errorResponses(),
+        },
+      },
+    },
+    "/auth/oidc/token": {
+      post: {
+        tags: ["Auth"],
+        summary: "Redeem an OIDC authorization code with a PKCE code_verifier",
+        description:
+          "Public-client token endpoint (token_endpoint_auth_method=none). Atomically consumes the single-use code before any validation so replays fail closed, requires exact client_id and redirect_uri matches, re-checks that the client is still registered and that its current tenant binding (when set) still matches the tenant the code was issued for (invalid_grant otherwise), verifies BASE64URL(SHA256(code_verifier)) against the stored S256 challenge in constant time, and returns no-store RS256/ES256 id_token and access_token with aud=client_id, verifiable via /.well-known/jwks.json.",
+        security: [],
+        requestBody: {
+          required: true,
+          content: {
+            "application/x-www-form-urlencoded": { schema: oidcTokenRequestSchema },
+            "application/json": { schema: oidcTokenRequestSchema },
+          },
+        },
+        responses: {
+          "200": jsonResponse({
+            type: "object",
+            required: ["access_token", "token_type", "expires_in", "id_token"],
+            properties: {
+              access_token: stringSchema,
+              token_type: { type: "string", const: "Bearer" },
+              expires_in: { type: "integer" },
+              id_token: stringSchema,
+              scope: stringSchema,
+            },
+          }),
+          "429": jsonResponse(errorResponse()),
+          "503": jsonResponse(errorResponse()),
           ...errorResponses(),
         },
       },
@@ -6430,6 +6933,8 @@ export function getOpenApiSpec() {
       { name: "Trading" },
       { name: "Tenant Config" },
       { name: "Provider Authority" },
+      { name: "Delegations" },
+      { name: "Safe" },
     ],
     components: {
       securitySchemes: {
@@ -6454,6 +6959,7 @@ export function getOpenApiSpec() {
     paths: {
       ...authPaths(),
       ...providerAuthorityPaths(),
+      ...delegationPaths(),
       ...accountPaths(),
       ...accountPaths("/v1"),
       ...policyPaths(),
@@ -6765,6 +7271,125 @@ export function getOpenApiSpec() {
           },
         },
       },
+      "/vault/{agentId}/approve/{txId}": {
+        parameters: [parameter("agentId", "path"), parameter("txId", "path")],
+        post: {
+          tags: ["Vault"],
+          summary: "Approve a pending transaction or record an officer vote",
+          security: [{ bearerAuth: [] }],
+          description:
+            "Requires a current owner/admin session and recent MFA. For protected primary EVM proposals, supply the review digest: a below-threshold vote returns pending. The deciding vote is consumed before a single dispatch. An approved legacy proposal cannot be resumed. A spent attempt with an unknown result requires reconciliation, not another signature.",
+          requestBody: jsonRequestBody(
+            {
+              type: "object",
+              properties: {
+                reviewDigest: {
+                  type: "string",
+                  pattern: "^sha256:[0-9a-f]{64}$",
+                  description: "Required for protected officer votes",
+                },
+              },
+            },
+            false,
+          ),
+          responses: {
+            ...errorResponses(),
+            "200": jsonResponse(
+              apiResponse({
+                oneOf: [
+                  vaultSignSuccessSchema,
+                  {
+                    type: "object",
+                    required: ["txId", "status", "remaining", "reviewDigest"],
+                    properties: {
+                      txId: stringSchema,
+                      status: { type: "string", const: "pending" },
+                      remaining: { type: "integer", minimum: 1 },
+                      reviewDigest: stringSchema,
+                      requiredApprovals: { type: "integer" },
+                      approvalsRecorded: { type: "integer" },
+                      officerApprovals: {
+                        type: "array",
+                        items: {
+                          type: "object",
+                          required: ["userId", "approvedAt", "reviewDigest"],
+                          properties: {
+                            userId: stringSchema,
+                            approvedAt: { type: "string", format: "date-time" },
+                            reviewDigest: stringSchema,
+                          },
+                        },
+                      },
+                    },
+                  },
+                ],
+              }),
+            ),
+            "202": jsonResponse(vaultSignOutcomeUnknownSchema),
+            "409": {
+              description:
+                "Vote conflict, legacy proposal requiring fresh submission, or a spent claim. Never auto-sign on outcome_unknown.",
+              content: {
+                "application/json": {
+                  schema: {
+                    anyOf: [
+                      {
+                        type: "object",
+                        required: ["ok", "error", "code", "data"],
+                        properties: {
+                          ok: { type: "boolean", const: false },
+                          error: stringSchema,
+                          code: { type: "string", const: "outcome_unknown" },
+                          data: {
+                            type: "object",
+                            required: ["txId", "status"],
+                            properties: {
+                              txId: stringSchema,
+                              status: { type: "string", const: "outcome_unknown" },
+                            },
+                          },
+                        },
+                      },
+                      {
+                        type: "object",
+                        required: ["ok", "error"],
+                        not: {
+                          required: ["code"],
+                          properties: { code: { const: "outcome_unknown" } },
+                        },
+                        properties: {
+                          ok: { type: "boolean", const: false },
+                          error: stringSchema,
+                          code: stringSchema,
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            "423": jsonResponse(errorResponse()),
+            "429": jsonResponse(errorResponse()),
+            "503": {
+              description:
+                "Execution capacity or an independent commit boundary is unavailable, or durable accounting remains pending. PGlite refuses a deciding protected vote.",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    required: ["ok", "error"],
+                    properties: {
+                      ok: { type: "boolean", const: false },
+                      error: stringSchema,
+                      code: stringSchema,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
       "/vault/{agentId}/actions/transfer/quote": {
         parameters: [parameter("agentId", "path")],
         post: {
@@ -7022,6 +7647,372 @@ export function getOpenApiSpec() {
                 },
               }),
             ),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/vault/{agentId}/transactions/{txId}/lifecycle": {
+        parameters: [parameter("agentId", "path"), parameter("txId", "path")],
+        post: {
+          tags: ["Vault"],
+          summary: "Record a generic transaction lifecycle event",
+          description:
+            "Requires an owner/admin browser session with recent MFA. Records an externally observed lifecycle event for an ordinary vault transaction. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing (no state change, audit, or webhook). For transaction.failed, transaction.provider_error, and transaction.execution_reverted, a confirmed transaction returns 409 (Confirmed transactions cannot be relabeled as failed), as does a supplied txHash that conflicts with the stored hash (txHash does not match transaction).",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["type"],
+            properties: {
+              type: {
+                type: "string",
+                enum: [
+                  "transaction.broadcasted",
+                  "transaction.confirmed",
+                  "transaction.execution_reverted",
+                  "transaction.replaced",
+                  "transaction.failed",
+                  "transaction.provider_error",
+                  "transaction.still_pending",
+                  "wallet.funds_deposited",
+                  "wallet.funds_withdrawn",
+                ],
+              },
+              txHash: stringSchema,
+              replacementTxHash: stringSchema,
+              reason: stringSchema,
+              error: stringSchema,
+              provider: stringSchema,
+              blockNumber: { anyOf: [{ type: "number" }, { type: "string" }] },
+              confirmations: { type: "integer" },
+              amount: stringSchema,
+              asset: { type: "object", additionalProperties: true },
+              sender: stringSchema,
+              recipient: stringSchema,
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse({ type: "object", additionalProperties: true })),
+            ...errorResponses(),
+            "409": jsonResponse(
+              protectedClaimOwnedErrorResponse({
+                ...stringSchema,
+                examples: [
+                  "Confirmed transactions cannot be relabeled as failed",
+                  "txHash does not match transaction",
+                ],
+              }),
+            ),
+          },
+        },
+      },
+      "/vault/{agentId}/transactions/{txId}/replace": {
+        parameters: [parameter("agentId", "path"), parameter("txId", "path")],
+        post: {
+          tags: ["Vault"],
+          summary: "Record an ordinary transaction replacement",
+          description:
+            "Requires an owner/admin browser session with recent MFA. Records that an ordinary broadcast transaction was replaced by replacementTxHash. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing, even after its accounting completes.",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["replacementTxHash"],
+            properties: {
+              replacementTxHash: stringSchema,
+              reason: stringSchema,
+              provider: stringSchema,
+              blockNumber: { anyOf: [{ type: "number" }, { type: "string" }] },
+              confirmations: { type: "integer" },
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse({ type: "object", additionalProperties: true })),
+            ...errorResponses(),
+            "409": jsonResponse(protectedClaimOwnedErrorResponse()),
+          },
+        },
+      },
+      "/vault/{agentId}/transactions/{txId}/retire-signed": {
+        parameters: [parameter("agentId", "path"), parameter("txId", "path")],
+        post: {
+          tags: ["Vault"],
+          summary: "Authoritatively retire a signed transaction artifact",
+          description:
+            "Requires an owner/admin browser session with recent MFA. Solana retirement succeeds only when the exact deterministic signature is absent from chain history and its byte-classified ordinary blockhash is expired. Durable-nonce and unclassified artifacts remain blocked. Landed artifacts are reconciled instead. Provider uncertainty and unsupported EVM artifacts remain non-terminal.",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            additionalProperties: false,
+            required: ["reason"],
+            properties: { reason: { type: "string", minLength: 1, maxLength: 500 } },
+          }),
+          responses: {
+            "200": jsonResponse(
+              apiResponse({
+                type: "object",
+                required: ["txId", "status", "artifactId", "retiredAt"],
+                properties: {
+                  txId: stringSchema,
+                  status: { type: "string", const: "retired" },
+                  artifactId: stringSchema,
+                  retiredAt: stringSchema,
+                },
+              }),
+            ),
+            "409": jsonResponse(errorResponse()),
+            "502": jsonResponse(errorResponse()),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/user/me/accounts/phone/sms/verify": userPhoneLinkVerify("SMS", "an"),
+      "/user/me/accounts/phone/whatsapp/verify": userPhoneLinkVerify("WhatsApp", "a"),
+      "/user/me/wallet/step-up/challenge": {
+        post: {
+          tags: ["Wallets"],
+          summary:
+            "Create a digest-bound WebAuthn step-up challenge for a sensitive hosted wallet action",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["action"],
+            properties: {
+              action: {
+                type: "string",
+                enum: ["sign_transaction", "wallet_export", "recovery_change", "transfer"],
+              },
+              walletIndex: { type: "integer", minimum: 0, maximum: 255 },
+              chainId: { type: "integer", minimum: 1 },
+              target: stringSchema,
+              asset: stringSchema,
+              amount: stringSchema,
+              data: stringSchema,
+              dataHash: stringSchema,
+              nonce: stringSchema,
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/user/me/wallet/step-up/verify": {
+        post: {
+          tags: ["Wallets"],
+          summary:
+            "Verify a digest-bound WebAuthn step-up assertion and issue a single-use step-up token",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["challengeId", "response"],
+            properties: {
+              challengeId: stringSchema,
+              response: metadataSchema,
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/accounts": {
+        get: {
+          tags: ["Safe"],
+          summary: "List registered Safe multisig accounts for the active tenant",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(apiResponse({ type: "array", items: metadataSchema })),
+            ...errorResponses(),
+          },
+        },
+        post: {
+          tags: ["Safe"],
+          summary: "Register a Safe multisig account after live on-chain governance preflight",
+          description:
+            "Requires an owner/admin session with recent MFA. Reads owners, threshold, and Safe version directly from chain and enforces signer independence policy.",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["chainId", "safeAddress"],
+            properties: {
+              chainId: { type: "integer", minimum: 1 },
+              safeAddress: stringSchema,
+              version: stringSchema,
+              signerRoles: { type: "array", items: metadataSchema },
+              policyConfig: metadataSchema,
+            },
+          }),
+          responses: {
+            "201": jsonResponse(apiResponse(metadataSchema)),
+            "409": jsonResponse(errorResponse()),
+            "422": jsonResponse(errorResponse()),
+            "503": jsonResponse(errorResponse()),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/accounts/{id}": {
+        parameters: [parameter("id", "path")],
+        get: {
+          tags: ["Safe"],
+          summary: "Get a registered Safe multisig account",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/accounts/{id}/refresh": {
+        parameters: [parameter("id", "path")],
+        post: {
+          tags: ["Safe"],
+          summary: "Refresh Safe owners and threshold from chain and reject drifted proposals",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            "503": jsonResponse(errorResponse()),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/accounts/{id}/proposals": {
+        parameters: [parameter("id", "path")],
+        get: {
+          tags: ["Safe"],
+          summary: "List Safe transaction proposals",
+          security: [{ bearerAuth: [] }],
+          parameters: [parameter("status", "query")],
+          responses: {
+            "200": jsonResponse(apiResponse({ type: "array", items: metadataSchema })),
+            ...errorResponses(),
+          },
+        },
+        post: {
+          tags: ["Safe"],
+          summary: "Create a Safe transaction proposal with live on-chain governance preflight",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["to", "nonce"],
+            properties: {
+              to: stringSchema,
+              value: stringSchema,
+              data: stringSchema,
+              operation: { type: "integer", enum: [0, 1] },
+              safeTxGas: stringSchema,
+              baseGas: stringSchema,
+              gasPrice: stringSchema,
+              gasToken: stringSchema,
+              refundReceiver: stringSchema,
+              nonce: stringSchema,
+            },
+          }),
+          responses: {
+            "201": jsonResponse(apiResponse(metadataSchema)),
+            "409": jsonResponse(errorResponse()),
+            "422": jsonResponse(errorResponse()),
+            "503": jsonResponse(errorResponse()),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/proposals/{proposalId}": {
+        parameters: [parameter("proposalId", "path")],
+        get: {
+          tags: ["Safe"],
+          summary: "Get a Safe proposal with canonical EIP-712 typed data",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/proposals/{proposalId}/signatures": {
+        parameters: [parameter("proposalId", "path")],
+        post: {
+          tags: ["Safe"],
+          summary: "Verify and attach a Steward or external owner signature to a Safe proposal",
+          security: [{ bearerAuth: [] }],
+          requestBody: jsonRequestBody({
+            type: "object",
+            required: ["owner", "kind", "signature", "source", "signerKind"],
+            properties: {
+              owner: stringSchema,
+              kind: { type: "string", enum: ["eip712", "eth_sign", "contract"] },
+              signature: stringSchema,
+              source: { type: "string", enum: ["steward", "external"] },
+              signerKind: stringSchema,
+              physicalSignerId: stringSchema,
+            },
+          }),
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            "409": jsonResponse(errorResponse()),
+            "422": jsonResponse(errorResponse()),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/proposals/{proposalId}/readiness": {
+        parameters: [parameter("proposalId", "path")],
+        post: {
+          tags: ["Safe"],
+          summary: "Re-check a Safe proposal using its stored signatures",
+          description:
+            "Requires an owner or admin session with recent MFA. Returns the proposal with readiness. Pending proposals must pass signer independence, quorum and live governance checks. A failed re-check preflight returns 200 with ready=false and a reason, even after concurrent signatures. At promotion, changed signatures return 409 if the proposal is still pending, or 200 with ready=true if a concurrent signature made it ready. Already-ready proposals return ready=true without another preflight or audit. Execution payloads still require fresh checks. Missing or foreign proposals return 404; terminal proposals return 409.",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(
+              apiResponse({
+                type: "object",
+                additionalProperties: true,
+                required: ["readiness"],
+                properties: {
+                  readiness: {
+                    type: "object",
+                    required: ["ready"],
+                    properties: {
+                      ready: { type: "boolean" },
+                      reason: stringSchema,
+                      violations: {
+                        type: "array",
+                        items: { type: "object", additionalProperties: true },
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/proposals/{proposalId}/execution-payload": {
+        parameters: [parameter("proposalId", "path")],
+        post: {
+          tags: ["Safe"],
+          summary: "Pack verified signatures and return Safe execTransaction calldata",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            "409": jsonResponse(errorResponse()),
+            "503": jsonResponse(errorResponse()),
+            ...errorResponses(),
+          },
+        },
+      },
+      "/safe/proposals/{proposalId}/cancel": {
+        parameters: [parameter("proposalId", "path")],
+        post: {
+          tags: ["Safe"],
+          summary: "Cancel a pending or ready Safe proposal",
+          security: [{ bearerAuth: [] }],
+          responses: {
+            "200": jsonResponse(apiResponse(metadataSchema)),
+            "409": jsonResponse(errorResponse()),
             ...errorResponses(),
           },
         },

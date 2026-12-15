@@ -2,22 +2,26 @@
  * trade.ts — trade-session management + venue order routes (Hyperliquid +
  * Polymarket).
  *
- * MOVED from `@stwd/api` (packages/api/src/routes/trade.ts) into the opt-in
- * trading plugin. behavior is IDENTICAL to the pre-move route: every endpoint,
- * auth check, policy evaluation, audit event, idempotency rule, and error
- * response is preserved. the only structural change is that the core services
- * this route used to import from `../services/context`, `../services/audit`,
- * `../services/agent-token-status`, and `../middleware/redis` are now INJECTED
- * via the plugin context (`StewardAppContext`), so this file does not import
- * `@stwd/api` (no circular dependency: the core does not import the plugin and
- * the plugin does not import the core).
+ * Core services are injected through `StewardAppContext`, so this opt-in plugin
+ * remains decoupled from `@stwd/api` while enforcing the same tenant, policy,
+ * audit, idempotency, and durable production rate-limit boundaries as the core.
  *
  * `createTradeRoutes(ctx)` returns the hono router the plugin mounts at
  * /trade + /v1/trade.
  */
 
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:crypto";
-import { agentPolicies, eq, getDb, proxyAuditLog } from "@stwd/db";
+import {
+  agentPolicies,
+  agents,
+  agentWallets,
+  and,
+  eq,
+  getDb,
+  proxyAuditLog,
+  sql,
+  tradeSessions,
+} from "@stwd/db";
 import {
   assetAllowlistEvaluator,
   evaluateTradeOrder,
@@ -26,7 +30,9 @@ import {
 } from "@stwd/policy-engine";
 import { checkRateLimit } from "@stwd/redis";
 import { type ApiResponse, type AppVariables, redactedThrownDiagnostics } from "@stwd/shared";
+import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import { type TradeSession, TradeSessionManager } from "@stwd/trade-sessions";
+import { custodyTransitionLockKey } from "@stwd/vault";
 import {
   getMarketableLimitPx,
   HyperliquidAdapter,
@@ -54,6 +60,141 @@ import { Hono } from "hono";
 import { z } from "zod";
 import type { StewardAppContext } from "../context";
 import { DurableIdempotencyStore } from "./idempotency";
+import {
+  beginTradeRecovery,
+  checkpointReconciledTradeResult,
+  checkpointTradeAmbiguous,
+  checkpointTradeResult,
+  checkpointTradeSubmissionStart,
+  drainTradeRecoveryAudit,
+  findTradeRecovery,
+  hyperliquidOrderStatusEvidence,
+  polymarketOrderStatusEvidence,
+  readTradeCheckpointAfterLoss,
+  refreshTradeRecovery,
+  tradeRecoveryEnvelope,
+  tradeRecoveryHash,
+} from "./trade-recovery";
+import {
+  enforceTradingRateLimit,
+  MemoryTradingRateLimiter,
+  type TradingRateLimitResult,
+} from "./trading-rate-limit";
+
+const PM_CREDS_KEY_DOMAIN = "steward-kdf:pm-clob-l2-cache:v2";
+const PM_CREDS_CACHE_PREFIX = "stwd_pmclob_v1:";
+
+function polymarketCredentialCacheAuthority(): {
+  password: string;
+  salt: string;
+} | null {
+  const password = runtimeEnvironmentValue("STEWARD_MASTER_PASSWORD")?.trim();
+  if (!password) return null;
+  const salt = runtimeEnvironmentValue("STEWARD_KDF_SALT") ?? "";
+  return { password, salt };
+}
+
+function pmCredsCacheEncryptionKey(): Buffer | null {
+  const authority = polymarketCredentialCacheAuthority();
+  if (!authority) return null;
+  return scryptSync(authority.password, `${PM_CREDS_KEY_DOMAIN}:${authority.salt}`, 32) as Buffer;
+}
+
+/** Encrypt one Redis credential-cache value under the current request authority. */
+export function encryptPolymarketCredentialCacheValue(
+  plaintext: string,
+  cacheKey: string,
+): string | null {
+  const key = pmCredsCacheEncryptionKey();
+  if (!key) return null;
+  try {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    cipher.setAAD(Buffer.from(cacheKey, "utf8"));
+    let ciphertext = cipher.update(plaintext, "utf8", "hex");
+    ciphertext += cipher.final("hex");
+    return `${PM_CREDS_CACHE_PREFIX}${JSON.stringify({
+      ciphertext,
+      iv: iv.toString("hex"),
+      tag: cipher.getAuthTag().toString("hex"),
+    })}`;
+  } finally {
+    key.fill(0);
+  }
+}
+
+/** Decrypt only envelopes authenticated by the current request authority. */
+export function decryptPolymarketCredentialCacheValue(
+  stored: string,
+  cacheKey: string,
+): string | null {
+  if (!stored.startsWith(PM_CREDS_CACHE_PREFIX)) return null;
+  const key = pmCredsCacheEncryptionKey();
+  if (!key) return null;
+  try {
+    const payload = JSON.parse(stored.slice(PM_CREDS_CACHE_PREFIX.length)) as {
+      ciphertext: string;
+      iv: string;
+      tag: string;
+    };
+    const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(payload.iv, "hex"));
+    decipher.setAAD(Buffer.from(cacheKey, "utf8"));
+    decipher.setAuthTag(Buffer.from(payload.tag, "hex"));
+    let plaintext = decipher.update(payload.ciphertext, "hex", "utf8");
+    plaintext += decipher.final("utf8");
+    return plaintext;
+  } catch {
+    return null;
+  } finally {
+    key.fill(0);
+  }
+}
+
+type PolymarketRuntimeConfig = {
+  clobUrl?: string;
+  testCredentialsRequested: boolean;
+  testCredentialsEnabled: boolean;
+};
+
+function resolvePolymarketRuntimeConfig(): PolymarketRuntimeConfig {
+  const configuredNodeEnvironment = runtimeEnvironmentValue("NODE_ENV")?.trim();
+  const nodeEnvironment =
+    configuredNodeEnvironment ||
+    (runtimeEnvironmentValue("STEWARD_RUNTIME") === "workers" ? "production" : undefined);
+  const testCredentialsRequested = runtimeEnvironmentValue("STEWARD_PM_TEST_CREDS") === "1";
+  const raw = runtimeEnvironmentValue("POLYMARKET_CLOB_API_URL")?.trim();
+  let clobUrl: string | undefined;
+  if (raw) {
+    if (raw.length > 2_048 || /[\u0000-\u001f\u007f]/.test(raw)) {
+      throw new Error("POLYMARKET_CLOB_API_URL is invalid");
+    }
+    const url = new URL(raw);
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      throw new Error("POLYMARKET_CLOB_API_URL must use http or https");
+    }
+    if (url.username || url.password || url.search || url.hash) {
+      throw new Error("POLYMARKET_CLOB_API_URL must not contain credentials, query, or fragment");
+    }
+    if (nodeEnvironment === "production" && url.protocol !== "https:") {
+      throw new Error("POLYMARKET_CLOB_API_URL must use https in production");
+    }
+    clobUrl = url.toString().replace(/\/$/, "");
+  }
+  return {
+    ...(clobUrl ? { clobUrl } : {}),
+    testCredentialsRequested,
+    testCredentialsEnabled: testCredentialsRequested && nodeEnvironment !== "production",
+  };
+}
+
+function configuredPolymarketClobUrl(): string | undefined {
+  return resolvePolymarketRuntimeConfig().clobUrl;
+}
+
+/** Internal behavior hook for request-authority isolation tests. */
+export function _polymarketRuntimeConfigForTests(): PolymarketRuntimeConfig {
+  return resolvePolymarketRuntimeConfig();
+}
 
 // Prediction-market session asset: pm:<tokenId> (a single outcome token) or
 // pm:cond:<conditionId> (a whole market). Mirrors @stwd/trade-sessions'
@@ -168,13 +309,14 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     ensureAgentForTenant,
     safeJsonParse,
     writeAuditEvent,
+    withTenantAuditedTransaction,
     getAgentTokenStatus,
     getRedisClient,
   } = ctx;
 
   const tradeRoutes = new Hono<{ Variables: AppVariables }>();
 
-  const memoryRateLimit = new Map<string, { count: number; resetAt: number }>();
+  const memoryRateLimit = new MemoryTradingRateLimiter();
 
   // SEC-043: idempotency records are Redis-backed when a client is available
   // (multi-replica dedup survives restarts), with the bounded wave-2
@@ -321,24 +463,17 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     return JSON.stringify(body);
   }
 
-  async function enforceOrderRateLimit(
-    agentId: string,
-  ): Promise<{ allowed: boolean; resetMs: number }> {
+  async function enforceOrderRateLimit(agentId: string): Promise<TradingRateLimitResult> {
     const redis = getRedisClient();
-    if (redis) {
-      const result = await checkRateLimit(`ratelimit:trade:hyperliquid:${agentId}:1000`, 1000, 10);
-      return { allowed: result.allowed, resetMs: result.resetMs };
-    }
-
-    const now = Date.now();
-    const current = memoryRateLimit.get(agentId);
-    if (!current || current.resetAt <= now) {
-      memoryRateLimit.set(agentId, { count: 1, resetAt: now + 1000 });
-      return { allowed: true, resetMs: 1000 };
-    }
-    if (current.count >= 10) return { allowed: false, resetMs: current.resetAt - now };
-    current.count += 1;
-    return { allowed: true, resetMs: current.resetAt - now };
+    return enforceTradingRateLimit({
+      redisAvailable: redis !== null,
+      checkRedis: () =>
+        checkRateLimit(`ratelimit:trade:hyperliquid:${agentId}:1000`, 1_000, 10, redis!),
+      memoryKey: `hyperliquid:${agentId}`,
+      windowMs: 1_000,
+      maxRequests: 10,
+      memory: memoryRateLimit,
+    });
   }
 
   type RouteIdempotency = {
@@ -463,6 +598,14 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     return c.json(envelope.body, envelope.status);
   }
 
+  // T6/T9/T13b loser, shared by every venue route. The journal is
+  // authoritative: replay its terminal envelope or a 409 Retry-After, and
+  // write nothing to idempotency, audit or webhook from the loser's view.
+  async function lostTradeClaimResponse(c: Context<{ Variables: AppVariables }>, id: string) {
+    const stored = await readTradeCheckpointAfterLoss(db, id);
+    return tradeReplayResponse(c, stored as TradeIdempotencyResponse);
+  }
+
   async function completeTradeIdempotencyBestEffort(
     idempotency: Awaited<ReturnType<typeof getIdempotency>>,
     envelope: TradeIdempotencyResponse,
@@ -476,32 +619,36 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
 
   async function resolveHyperliquidWallet(
     agentId: string,
-    agent: { walletAddress: string; walletAddresses?: { evm?: string } },
+    _agent: { walletAddress: string; walletAddresses?: { evm?: string } },
   ): Promise<string | null> {
-    if ("getWallet" in vault && typeof vault.getWallet === "function") {
-      try {
-        const wallet = await vault.getWallet({ agentId, venue: "hyperliquid" });
-        return wallet.address;
-      } catch {
-        return null;
-      }
-    }
-    return (
-      agent.walletAddresses?.evm ??
-      (agent.walletAddress.startsWith("0x") ? agent.walletAddress : null)
-    );
+    const [wallet] = await getDb()
+      .select({ address: agentWallets.address })
+      .from(agentWallets)
+      .where(
+        and(
+          eq(agentWallets.agentId, agentId),
+          eq(agentWallets.venue, "hyperliquid"),
+          eq(agentWallets.chainFamily, "evm"),
+        ),
+      );
+    return wallet?.address ?? null;
   }
 
   // Resolve the agent's polymarket venue wallet address for session creation. The
   // session binds to this address (walletId); the per-order route separately
   // resolves the same wallet + its funder Safe + L2 creds at submit time.
   async function resolvePolymarketWallet(agentId: string): Promise<string | null> {
-    try {
-      const wallet = await vault.getWallet({ agentId, venue: "polymarket" });
-      return wallet.address;
-    } catch {
-      return null;
-    }
+    const [wallet] = await getDb()
+      .select({ address: agentWallets.address })
+      .from(agentWallets)
+      .where(
+        and(
+          eq(agentWallets.agentId, agentId),
+          eq(agentWallets.venue, "polymarket"),
+          eq(agentWallets.chainFamily, "evm"),
+        ),
+      );
+    return wallet?.address ?? null;
   }
 
   tradeRoutes.get("/token-status", async (c) => {
@@ -735,6 +882,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     const venueWallet = isPolymarket
       ? await resolvePolymarketWallet(agentId)
       : await resolveHyperliquidWallet(agentId, agent);
+    const walletAuthoritySource = venueWallet !== null ? "venue-wallet" : "caller-fallback";
     // Polymarket order execution resolves creds strictly via the venue-scoped
     // wallet (vault.getWallet({venue:"polymarket"})). Allowing a caller-supplied
     // walletAddress fallback here would mint a session that can never execute
@@ -762,7 +910,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     });
 
     const sessionManager = getSessionManager();
-    const session = await sessionManager.createSession({
+    const prepared = sessionManager.prepareSession({
       agentId,
       tenantId,
       venue,
@@ -773,30 +921,96 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
       allowedAssets: sessionAllowedAssets,
       ttlSeconds,
     });
-
-    try {
-      await writeAuditEvent({
-        tenantId,
-        actorType: auditActor.actorType,
-        actorId: auditActor.actorId,
-        action: "trade.session.created",
-        resourceType: "trade",
-        resourceId: session.id,
-        metadata: {
-          sessionId: session.id,
-          venue: session.venue,
-          walletId: session.walletId,
-          dailyCapUsd: session.dailyCapUsd,
-          perOrderCapUsd: session.perOrderCapUsd,
-          leverageCap: session.leverageCap,
-          allowedAssets: session.allowedAssets,
-        },
-        requestId: session.id,
-      });
-    } catch (error) {
-      await sessionManager.deleteSession({ tenantId, id: session.id });
-      throw error;
-    }
+    const session = await withTenantAuditedTransaction(
+      tenantId,
+      async (rawTx, appendRequiredAudit) => {
+        const tx = rawTx as typeof db;
+        const pgliteRuntime =
+          process.env.STEWARD_DB_MODE === "pglite" || process.env.STEWARD_PGLITE_MEMORY === "true";
+        if (!pgliteRuntime) {
+          // Share the vault's custody-transition lock. Unlike SELECT FOR UPDATE,
+          // this also serializes the no-row case with venue-wallet provisioning.
+          await tx.execute(
+            sql`SELECT pg_advisory_xact_lock(hashtextextended(${custodyTransitionLockKey(tenantId, agentId, "evm", venue)}, 0))`,
+          );
+        }
+        const [lockedAgent] = await tx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+          .for("update");
+        if (!lockedAgent) throw new Error("Agent not found");
+        if (!pgliteRuntime) {
+          // Match the policy mutation route's scoped lock. This also serializes
+          // the no-row case without taking a global table lock.
+          await tx.execute(
+            sql`SELECT pg_advisory_xact_lock(hashtextextended(${`agent-policy:${tenantId}:${agentId}`}, 0))`,
+          );
+        }
+        const [lockedPolicy] = await tx
+          .select()
+          .from(agentPolicies)
+          .where(eq(agentPolicies.agentId, agentId))
+          .for("update");
+        const policySnapshot = (policy: typeof agentPolicy) =>
+          policy
+            ? JSON.stringify({
+                tenantId: policy.tenantId,
+                dailyCapUsd: String(policy.dailyCapUsd),
+                perOrderCapUsd: String(policy.perOrderCapUsd),
+                leverageCap: String(policy.leverageCap),
+                allowedAssets: policy.allowedAssets,
+                allowedVenues: policy.allowedVenues,
+                allowBuilderPerps: policy.allowBuilderPerps,
+              })
+            : null;
+        if (policySnapshot(lockedPolicy) !== policySnapshot(agentPolicy)) {
+          throw new Error("Agent trade policy changed during session creation");
+        }
+        const [lockedVenueWallet] = await tx
+          .select({ address: agentWallets.address })
+          .from(agentWallets)
+          .where(
+            and(
+              eq(agentWallets.agentId, agentId),
+              eq(agentWallets.venue, venue),
+              eq(agentWallets.chainFamily, "evm"),
+            ),
+          )
+          .for("update");
+        const lockedWalletAddress = lockedVenueWallet?.address ?? null;
+        const walletAuthorityChanged =
+          walletAuthoritySource === "venue-wallet"
+            ? lockedWalletAddress !== venueWallet
+            : lockedWalletAddress !== null || walletAddress !== parsed.data.walletAddress;
+        if (walletAuthorityChanged) {
+          throw new Error("Agent wallet changed during session creation");
+        }
+        await tx.insert(tradeSessions).values(prepared.values);
+        await appendRequiredAudit({
+          tenantId,
+          actorType: auditActor.actorType,
+          actorId: auditActor.actorId,
+          action: "trade.session.created",
+          resourceType: "trade",
+          resourceId: prepared.session.id,
+          metadata: {
+            sessionId: prepared.session.id,
+            venue: prepared.session.venue,
+            walletId: prepared.session.walletId,
+            dailyCapUsd: prepared.session.dailyCapUsd,
+            perOrderCapUsd: prepared.session.perOrderCapUsd,
+            leverageCap: prepared.session.leverageCap,
+            allowedAssets: prepared.session.allowedAssets,
+          },
+          requestId: prepared.session.id,
+        });
+        return prepared.session;
+      },
+    );
+    // Deliberately omit cache publication. In production tenantAuth may own an
+    // outer transaction, so this callback's success is not the commit boundary.
+    // The durable DB row is authoritative and readDb provides bounded recovery.
 
     return c.json(
       responseData({
@@ -907,6 +1121,9 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     }
 
     const rate = await enforceOrderRateLimit(agentId);
+    if (rate.unavailable) {
+      return c.json<ApiResponse>({ ok: false, error: "Trade order rate limit unavailable" }, 503);
+    }
     if (!rate.allowed) {
       c.header("Retry-After", String(Math.ceil(rate.resetMs / 1000)));
       return c.json<ApiResponse>({ ok: false, error: "Trade order rate limit exceeded" }, 429);
@@ -923,6 +1140,104 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     };
     if (!body.idempotencyKey) {
       return c.json<ApiResponse>({ ok: false, error: "Idempotency-Key is required" }, 400);
+    }
+
+    const durableBodyHash = tradeRecoveryHash(hashBody({ ...body, idempotencyKey: undefined }));
+    const existingRecovery = await findTradeRecovery(db, {
+      tenantId,
+      agentId,
+      venue: "hyperliquid",
+      idempotencyKey: body.idempotencyKey,
+      bodyHash: durableBodyHash,
+    });
+    if (existingRecovery?.kind === "conflict") {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Idempotency key reused with a different body" },
+        409,
+      );
+    }
+    const lostClaimResponse = (id: string) => lostTradeClaimResponse(c, id);
+    if (existingRecovery?.kind === "existing") {
+      let currentClaimToken: string | undefined;
+      let recoveryRow = existingRecovery.row;
+      let auditOrderId = recoveryRow.venueIdentity;
+      let envelope = tradeRecoveryEnvelope(recoveryRow) as TradeIdempotencyResponse | null;
+      if (
+        (recoveryRow.state === "ambiguous" || recoveryRow.state === "submitting") &&
+        recoveryRow.venueIdentity
+      ) {
+        const storedSession = await getSessionManager().getSession({
+          tenantId,
+          id: recoveryRow.sessionId,
+        });
+        if (storedSession?.agentId === agentId && storedSession.venue === "hyperliquid") {
+          const vaultClient = {
+            signTypedData: (input: Omit<Parameters<typeof vault.signTypedData>[0], "tenantId">) =>
+              vault.signTypedData({
+                ...input,
+                tenantId,
+                venue: "hyperliquid",
+                expectedWalletAddress: storedSession.walletId,
+              }),
+          };
+          const adapter = new HyperliquidAdapter(vaultClient, agentId, storedSession.walletId);
+          try {
+            const evidence = await adapter.getOrderStatus(recoveryRow.venueIdentity);
+            // Only proven acceptance of THIS order (matching cloid) advances the
+            // row. A rejected lookup also stays ambiguous here: releasing spend
+            // needs the settlement transaction, so the reservation stays held.
+            const order = hyperliquidOrderStatusEvidence(evidence, recoveryRow.venueIdentity);
+            if (order?.kind === "accepted") {
+              const reconciledEnvelope: TradeIdempotencyResponse = {
+                status: 200,
+                body: responseData({
+                  orderId: order.orderId,
+                  status: order.status,
+                  filledQty: order.filledQty,
+                  avgPrice: order.avgPrice,
+                  txHash: null,
+                  builderPerp: isBuilderPerpSymbol(body.coin ?? body.asset ?? ""),
+                }),
+              };
+              const reconciled = await checkpointReconciledTradeResult(db, {
+                id: recoveryRow.id,
+                venueResult: evidence as Record<string, unknown>,
+                envelope: reconciledEnvelope,
+              });
+              if (!reconciled) return lostClaimResponse(recoveryRow.id);
+              currentClaimToken = reconciled.claimToken;
+              auditOrderId = order.orderId;
+              recoveryRow = reconciled.row;
+              envelope = reconciledEnvelope;
+            }
+          } catch {
+            // Reconciliation is evidence-only. A timeout/404 never authorizes a
+            // second submission; the durable ambiguous result remains replayed.
+          }
+        }
+      }
+      if (envelope && (recoveryRow.state === "submitted" || recoveryRow.state === "completed")) {
+        await drainTradeRecoveryAudit(db, {
+          row: recoveryRow,
+          currentClaimToken,
+          writeAuditEvent,
+          details: {
+            sessionId: recoveryRow.sessionId,
+            venue: "hyperliquid",
+            asset: body.coin ?? body.asset,
+            leverage: body.leverage,
+            size: body.size,
+            orderId: auditOrderId,
+          },
+        });
+        return tradeReplayResponse(c, envelope);
+      }
+      if (envelope) return tradeReplayResponse(c, envelope);
+      c.header("Retry-After", "1");
+      return c.json<ApiResponse>(
+        { ok: false, error: "Trade submission recovery is in progress" },
+        409,
+      );
     }
 
     let idempotency = await getIdempotency(tenantId, agentId, body.idempotencyKey, body);
@@ -1085,6 +1400,9 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
       limitPx: policyLimitPx,
       leverage: effectiveLeverage,
       reduceOnly: body.reduceOnly,
+      clientOrderId: `0x${tradeRecoveryHash(
+        `${tenantId}:${agentId}:hyperliquid:${body.idempotencyKey}`,
+      ).slice(0, 32)}`,
       ...(body.orderType ? { orderType: body.orderType } : {}),
     };
     // Revalidate the complete adapter contract before reserving spend or signing.
@@ -1099,7 +1417,6 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
       );
     }
 
-    const walletAddress = session.walletId;
     const manager = getSessionManager();
     const fenced = await manager.withActiveSubmissionFence(
       { tenantId, id: session.id },
@@ -1117,6 +1434,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
           await idempotency.store?.(envelope);
           return envelope;
         }
+        const walletAddress = activeSession.walletId;
 
         const reserved = await getSessionManager().incrementSpend({
           tenantId,
@@ -1145,7 +1463,12 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
 
         const vaultClient = {
           signTypedData: (input: Omit<Parameters<typeof vault.signTypedData>[0], "tenantId">) =>
-            vault.signTypedData({ ...input, tenantId, venue: "hyperliquid" }),
+            vault.signTypedData({
+              ...input,
+              tenantId,
+              venue: "hyperliquid",
+              expectedWalletAddress: walletAddress,
+            }),
         };
         const adapter = new HyperliquidAdapter(vaultClient, agentId, walletAddress);
         if (builderPerp) {
@@ -1239,19 +1562,84 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
           return envelope;
         }
 
-        let result: Awaited<ReturnType<HyperliquidAdapter["submitOrder"]>>;
-        try {
-          result = await adapter.submitOrder(signed);
-        } catch {
+        const recovery = await beginTradeRecovery(db, {
+          tenantId,
+          agentId,
+          sessionId: session.id,
+          venue: "hyperliquid",
+          idempotencyKey: body.idempotencyKey!,
+          bodyHash: durableBodyHash,
+        });
+        if (recovery.kind === "conflict") {
+          await getSessionManager().releaseSpend({
+            tenantId,
+            id: session.id,
+            amountUsd: sizeUsd,
+          });
+          return {
+            status: 409,
+            body: { ok: false, error: "Idempotency key reused with a different body" },
+          } satisfies TradeIdempotencyResponse;
+        }
+        if (recovery.kind === "existing") {
+          // Another request won the durable journal race. Never contact the
+          // venue from this owner; replay its checkpoint or report progress.
+          await getSessionManager().releaseSpend({
+            tenantId,
+            id: session.id,
+            amountUsd: sizeUsd,
+          });
+          const durableEnvelope = tradeRecoveryEnvelope(
+            recovery.row,
+          ) as TradeIdempotencyResponse | null;
+          if (durableEnvelope) return durableEnvelope;
+          return {
+            status: 409,
+            body: { ok: false, error: "Trade submission recovery is in progress" },
+            headers: { "Retry-After": "1" },
+          } satisfies TradeIdempotencyResponse;
+        }
+        const venueIdentity = String(order.clientOrderId);
+        if (
+          !(await checkpointTradeSubmissionStart(db, {
+            id: recovery.row.id,
+            claimToken: recovery.claimToken,
+            venueIdentity,
+          }))
+        ) {
+          throw new Error("TRADE_RECOVERY_SUBMIT_CLAIM_LOST");
+        }
+
+        // Venue outcome unknown (the call threw, or the response is not an
+        // allow-listed acceptance or a documented rejection): the order may
+        // have landed, so the reservation stays held and the row stays
+        // ambiguous until a lookup proves the outcome. No submitted audit.
+        const holdAmbiguous = async () => {
           const envelope: TradeIdempotencyResponse = {
             status: 502,
             body: { ok: false, error: "Trade submission status unknown" },
           };
+          const owned = await checkpointTradeAmbiguous(db, {
+            id: recovery.row.id,
+            claimToken: recovery.claimToken,
+            envelope,
+          });
+          if (!owned) return lostClaimResponse(recovery.row.id);
           await idempotency.store?.(envelope);
           return envelope;
+        };
+        let result: Awaited<ReturnType<HyperliquidAdapter["submitOrder"]>>;
+        try {
+          result = await adapter.submitOrder(signed);
+        } catch {
+          return holdAmbiguous();
         }
 
-        if (result.status === "rejected") {
+        // Three-way classification by allow-list: only an explicit acceptance
+        // proceeds to the submitted checkpoint, only a documented rejection
+        // releases, and every other result (including a missing kind) is held.
+        if (result.kind !== "accepted" && result.kind !== "rejected") return holdAmbiguous();
+        if (result.kind === "rejected") {
           await getSessionManager().releaseSpend({
             tenantId,
             id: session.id,
@@ -1265,6 +1653,13 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
               data: { status: result.status },
             },
           };
+          await checkpointTradeResult(db, {
+            id: recovery.row.id,
+            claimToken: recovery.claimToken,
+            venueResult: result as Record<string, unknown>,
+            envelope,
+            rejected: true,
+          });
           await auditTradeEvent(tenantId, agentId, "trade.order.canceled", {
             sessionId: session.id,
             venue: "hyperliquid",
@@ -1299,7 +1694,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
         }
 
         const response = {
-          orderId: result.orderId ?? crypto.randomUUID(),
+          orderId: result.orderId ?? venueIdentity,
           status: result.status,
           filledQty: result.filledQty ?? 0,
           avgPrice: result.avgPrice ?? 0,
@@ -1310,8 +1705,22 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
           status: 200,
           body: responseData(response),
         };
-        try {
-          await auditTradeEvent(tenantId, agentId, "trade.order.submitted", {
+        if (
+          !(await checkpointTradeResult(db, {
+            id: recovery.row.id,
+            claimToken: recovery.claimToken,
+            venueResult: result as Record<string, unknown>,
+            envelope,
+          }))
+        ) {
+          return lostClaimResponse(recovery.row.id);
+        }
+        const checkpointed = await refreshTradeRecovery(db, recovery.row.id);
+        await drainTradeRecoveryAudit(db, {
+          row: checkpointed,
+          currentClaimToken: recovery.claimToken,
+          writeAuditEvent,
+          details: {
             sessionId: session.id,
             venue: "hyperliquid",
             asset: parsedAsset.data,
@@ -1321,13 +1730,10 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
             size: body.size,
             sizeUsd,
             orderId: response.orderId,
-          });
-          await completeTradeIdempotencyBestEffort(idempotency, envelope);
-          return c.json(responseData(response));
-        } catch {
-          await completeTradeIdempotencyBestEffort(idempotency, envelope);
-          return c.json(responseData(response));
-        }
+          },
+        });
+        await completeTradeIdempotencyBestEffort(idempotency, envelope);
+        return c.json(responseData(response));
       },
     );
 
@@ -1373,23 +1779,17 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     return routeIdempotency(check);
   }
 
-  async function enforcePolymarketOrderRateLimit(
-    agentId: string,
-  ): Promise<{ allowed: boolean; resetMs: number }> {
+  async function enforcePolymarketOrderRateLimit(agentId: string): Promise<TradingRateLimitResult> {
     const redis = getRedisClient();
-    if (redis) {
-      const result = await checkRateLimit(`ratelimit:trade:polymarket:${agentId}:1000`, 1000, 10);
-      return { allowed: result.allowed, resetMs: result.resetMs };
-    }
-    const now = Date.now();
-    const current = memoryRateLimit.get(`pm:${agentId}`);
-    if (!current || current.resetAt <= now) {
-      memoryRateLimit.set(`pm:${agentId}`, { count: 1, resetAt: now + 1000 });
-      return { allowed: true, resetMs: 1000 };
-    }
-    if (current.count >= 10) return { allowed: false, resetMs: current.resetAt - now };
-    current.count += 1;
-    return { allowed: true, resetMs: current.resetAt - now };
+    return enforceTradingRateLimit({
+      redisAvailable: redis !== null,
+      checkRedis: () =>
+        checkRateLimit(`ratelimit:trade:polymarket:${agentId}:1000`, 1_000, 10, redis!),
+      memoryKey: `polymarket:${agentId}`,
+      windowMs: 1_000,
+      maxRequests: 10,
+      memory: memoryRateLimit,
+    });
   }
 
   // Notional USD of a Polymarket order. BUY: amount IS the USD spent. SELL: amount
@@ -1444,7 +1844,8 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
         signatureType: number;
         clobUrl?: string;
       }
-    | { ok: false; reason: "wallet-not-found" | "creds-not-provisioned" | "derive-failed" };
+    | { ok: false; reason: "wallet-not-found" | "creds-not-provisioned" | "derive-failed" }
+    | { ok: false; reason: "wallet-binding-mismatch"; walletAddress: string };
 
   // L2 CLOB creds are derived from the L1 delegate signer and cached. They are
   // SECRET; cache them only in Redis, ENCRYPTED, with a TTL (never in the DB
@@ -1455,87 +1856,17 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
   // SEC-108: the cached L2 creds carry full trading authority on the venue as
   // the agent (outside Steward's session caps and audit), so they never touch
   // the shared Redis in plaintext. The cache value is AES-256-GCM encrypted
-  // with a key scrypt-derived from STEWARD_MASTER_PASSWORD under a
-  // domain-separated label (same idiom as the webhook secret codec + embedded
-  // JWT derivation), so a process or tenant with read access to Redis cannot
-  // lift them. If no master password is configured the cache is SKIPPED
+  // with a key scrypt-derived from the request-local master-password + KDF-salt
+  // authority under a domain-separated label (same idiom as the webhook secret
+  // codec + embedded JWT derivation), so a process or tenant with read access to
+  // Redis cannot lift them. If no current master password is configured the cache is SKIPPED
   // entirely (fail closed: never write plaintext; re-derive per order).
-  const PM_CREDS_CACHE_PREFIX = "stwd_pmclob_v1:";
-  let pmCredsDerivedKey: { source: string; key: Buffer } | null = null;
-
-  function pmCredsCacheEncryptionKey(): Buffer | null {
-    const masterPassword = process.env.STEWARD_MASTER_PASSWORD;
-    if (!masterPassword) return null;
-    if (pmCredsDerivedKey?.source === masterPassword) return pmCredsDerivedKey.key;
-    const key = scryptSync(masterPassword, "steward-kdf:pm-clob-l2-cache:v1", 32) as Buffer;
-    pmCredsDerivedKey = { source: masterPassword, key };
-    return key;
-  }
-
-  function encryptPmCredsCacheValue(plaintext: string, cacheKey: string): string | null {
-    const key = pmCredsCacheEncryptionKey();
-    if (!key) return null;
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(Buffer.from(cacheKey, "utf8"));
-    let ciphertext = cipher.update(plaintext, "utf8", "hex");
-    ciphertext += cipher.final("hex");
-    return `${PM_CREDS_CACHE_PREFIX}${JSON.stringify({
-      ciphertext,
-      iv: iv.toString("hex"),
-      tag: cipher.getAuthTag().toString("hex"),
-    })}`;
-  }
-
-  // Returns null for anything that is not a valid envelope for THIS key —
-  // including legacy plaintext entries — so the caller treats it as a cache
-  // miss, re-derives, and overwrites with an encrypted value.
-  function decryptPmCredsCacheValue(stored: string, cacheKey: string): string | null {
-    if (!stored.startsWith(PM_CREDS_CACHE_PREFIX)) return null;
-    const key = pmCredsCacheEncryptionKey();
-    if (!key) return null;
-    try {
-      const payload = JSON.parse(stored.slice(PM_CREDS_CACHE_PREFIX.length)) as {
-        ciphertext: string;
-        iv: string;
-        tag: string;
-      };
-      const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(payload.iv, "hex"));
-      decipher.setAAD(Buffer.from(cacheKey, "utf8"));
-      decipher.setAuthTag(Buffer.from(payload.tag, "hex"));
-      let plaintext = decipher.update(payload.ciphertext, "hex", "utf8");
-      plaintext += decipher.final("utf8");
-      return plaintext;
-    } catch {
-      return null;
-    }
-  }
-
   // Optional endpoint override for deterministic integration environments and
   // compatible CLOB gateways. It is deployment configuration, not a test-creds
   // bypass: the real clob-client still performs L1 derivation, EIP-712 signing,
   // L2 HMAC auth, and order serialization against the configured HTTP edge.
   // SEC-111: in production the override must use https — a stray plain-http
   // endpoint would send L1-signed derivations + L2 HMAC headers in cleartext.
-  function configuredPolymarketClobUrl(): string | undefined {
-    const raw = process.env.POLYMARKET_CLOB_API_URL?.trim();
-    if (!raw) return undefined;
-    if (raw.length > 2_048 || /[\u0000-\u001f\u007f]/.test(raw)) {
-      throw new Error("POLYMARKET_CLOB_API_URL is invalid");
-    }
-    const url = new URL(raw);
-    if (url.protocol !== "http:" && url.protocol !== "https:") {
-      throw new Error("POLYMARKET_CLOB_API_URL must use http or https");
-    }
-    if (url.username || url.password || url.search || url.hash) {
-      throw new Error("POLYMARKET_CLOB_API_URL must not contain credentials, query, or fragment");
-    }
-    if (process.env.NODE_ENV === "production" && url.protocol !== "https:") {
-      throw new Error("POLYMARKET_CLOB_API_URL must use https in production");
-    }
-    return url.toString().replace(/\/$/, "");
-  }
-
   function pmCredsCacheKey(
     tenantId: string,
     agentId: string,
@@ -1567,6 +1898,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
   async function resolvePolymarketCreds(
     tenantId: string,
     agentId: string,
+    sessionWalletAddress: string,
   ): Promise<PolymarketCredsResolution> {
     // 1) Venue wallet (the L1 delegate signer address + optional funder Safe).
     let walletAddress: string;
@@ -1580,25 +1912,35 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
       return { ok: false, reason: "wallet-not-found" };
     }
 
+    // Session binding BEFORE any cache read or L1 signature: the session was
+    // approved against one specific wallet. If the venue wallet was rotated or
+    // reprovisioned since, a stale session must not derive (sign ClobAuth for)
+    // or load L2 credentials for a DIFFERENT wallet.
+    const sessionWallet = sessionWalletAddress.trim();
+    if (!sessionWallet || walletAddress.toLowerCase() !== sessionWallet.toLowerCase()) {
+      return { ok: false, reason: "wallet-binding-mismatch", walletAddress };
+    }
+
     // Funder + signatureType:
     //  - If a funder Safe is recorded in wallet metadata → sigType 2 (Safe funder).
     //  - Else (v1) the delegate EOA is its own funder → sigType 0 (EOA holds USDC).
     const funderAddress = funderMeta ?? walletAddress;
     const signatureType = funderMeta ? POLY_GNOSIS_SAFE_SIGNATURE_TYPE : POLY_EOA_SIGNATURE_TYPE;
 
-    let clobUrl: string | undefined;
+    let runtimeConfig: PolymarketRuntimeConfig;
     try {
-      clobUrl = configuredPolymarketClobUrl();
+      runtimeConfig = resolvePolymarketRuntimeConfig();
     } catch {
       return { ok: false, reason: "derive-failed" };
     }
+    const clobUrl = runtimeConfig.clobUrl;
 
     // 2) L2 CLOB apiCredentials. Test-only deterministic seam first (inert in prod).
     // SEC-111: hard-disabled in production (same force-off idiom as the
     // unsigned-webhook escape hatch) so a stray env var can never swap in the
     // hardcoded test creds on a live deployment.
-    if (process.env.STEWARD_PM_TEST_CREDS === "1") {
-      if (process.env.NODE_ENV === "production") {
+    if (runtimeConfig.testCredentialsRequested) {
+      if (!runtimeConfig.testCredentialsEnabled) {
         console.error(
           "[trade] STEWARD_PM_TEST_CREDS is set but ignored in production; real L2 creds stay required.",
         );
@@ -1620,7 +1962,9 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     if (redis) {
       try {
         const cached = await redis.get(cacheKey);
-        const cachedPlaintext = cached ? decryptPmCredsCacheValue(cached, cacheKey) : null;
+        const cachedPlaintext = cached
+          ? decryptPolymarketCredentialCacheValue(cached, cacheKey)
+          : null;
         if (cachedPlaintext) {
           const parsed = clobApiCredentialsSchema.safeParse(JSON.parse(cachedPlaintext));
           if (parsed.success) {
@@ -1642,7 +1986,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     // 2b) Derive L2 creds from the L1 delegate signer (idempotent), then cache.
     let apiCredentials: PolymarketAccount["apiCredentials"];
     try {
-      const signer = buildPolymarketVaultSigner(tenantId, agentId, walletAddress);
+      const signer = buildPolymarketVaultSigner(tenantId, agentId, walletAddress, sessionWallet);
       apiCredentials = await deriveApiCredentials(signer, clobUrl ? { clobUrl } : {});
     } catch {
       return { ok: false, reason: "derive-failed" };
@@ -1650,7 +1994,10 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     if (redis) {
       // Fail closed: without cache encryption key material, skip the write and
       // re-derive per order rather than ever storing the creds in plaintext.
-      const cacheValue = encryptPmCredsCacheValue(JSON.stringify(apiCredentials), cacheKey);
+      const cacheValue = encryptPolymarketCredentialCacheValue(
+        JSON.stringify(apiCredentials),
+        cacheKey,
+      );
       if (cacheValue) {
         await redis.setex(cacheKey, PM_CREDS_CACHE_TTL_SECONDS, cacheValue).catch(() => undefined);
       }
@@ -1683,11 +2030,19 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
    *     leaves the vault.
    *   - `getAddress()` / `.address` returns the agent's resolved polymarket wallet
    *     address.
+   *   - Every signature carries `expectedWalletAddress`, the wallet the caller
+   *     authorized before reaching the vault (the session wallet for orders,
+   *     the resolved venue wallet for L1 credential derivation). The vault
+   *     re-resolves the scoped wallet row and key under the custody-transition
+   *     lock and refuses to sign if either no longer derives that address, so a
+   *     wallet rotated after authorization cannot sign under a stale approval
+   *     (parity with the Hyperliquid signing fence).
    */
   function buildPolymarketVaultSigner(
     tenantId: string,
     agentId: string,
     walletAddress: string,
+    expectedWalletAddress: string = walletAddress,
   ): EthersSignerLike {
     const _signTypedData = async (...args: unknown[]): Promise<string> => {
       const [domain, types, value] = args as [
@@ -1704,6 +2059,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
         tenantId,
         venue: "polymarket",
         agentId,
+        expectedWalletAddress,
         domain: domain as Parameters<typeof vault.signTypedData>[0]["domain"],
         types: types as Parameters<typeof vault.signTypedData>[0]["types"],
         primaryType,
@@ -1736,6 +2092,9 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     }
 
     const rate = await enforcePolymarketOrderRateLimit(agentId);
+    if (rate.unavailable) {
+      return c.json<ApiResponse>({ ok: false, error: "Trade order rate limit unavailable" }, 503);
+    }
     if (!rate.allowed) {
       c.header("Retry-After", String(Math.ceil(rate.resetMs / 1000)));
       return c.json<ApiResponse>({ ok: false, error: "Trade order rate limit exceeded" }, 429);
@@ -1754,6 +2113,53 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
       return c.json<ApiResponse>({ ok: false, error: "Idempotency-Key is required" }, 400);
     }
 
+    const durableBodyHash = tradeRecoveryHash(hashBody({ ...body, idempotencyKey: undefined }));
+    const existingRecovery = await findTradeRecovery(db, {
+      tenantId,
+      agentId,
+      venue: "polymarket",
+      idempotencyKey: body.idempotencyKey,
+      bodyHash: durableBodyHash,
+    });
+    if (existingRecovery?.kind === "conflict") {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Idempotency key reused with a different body" },
+        409,
+      );
+    }
+    const pendingPolymarketRecovery =
+      existingRecovery?.kind === "existing" &&
+      (existingRecovery.row.state === "submitting" || existingRecovery.row.state === "ambiguous")
+        ? existingRecovery.row
+        : null;
+    if (existingRecovery?.kind === "existing" && !pendingPolymarketRecovery) {
+      const envelope = tradeRecoveryEnvelope(
+        existingRecovery.row,
+      ) as TradeIdempotencyResponse | null;
+      if (envelope) {
+        if (
+          existingRecovery.row.state === "submitted" ||
+          existingRecovery.row.state === "completed"
+        ) {
+          await drainTradeRecoveryAudit(db, {
+            row: existingRecovery.row,
+            writeAuditEvent,
+            details: {
+              sessionId: existingRecovery.row.sessionId,
+              venue: "polymarket",
+              tokenId: body.tokenId,
+              conditionId: body.conditionId ?? null,
+              side: body.side,
+              amount: Number(body.amount),
+              price: Number(body.price),
+              orderId: existingRecovery.row.venueIdentity,
+            },
+          });
+        }
+        return tradeReplayResponse(c, envelope);
+      }
+    }
+
     let idempotency = await getPmIdempotency(tenantId, agentId, body.idempotencyKey, body);
     if (idempotency.conflict) {
       return c.json<ApiResponse>(
@@ -1761,10 +2167,10 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
         409,
       );
     }
-    if (idempotency.response) {
+    if (idempotency.response && !pendingPolymarketRecovery) {
       return tradeReplayResponse(c, idempotency.response);
     }
-    if (idempotency.inProgress) {
+    if (idempotency.inProgress && !pendingPolymarketRecovery) {
       c.header("Retry-After", "1");
       return c.json<ApiResponse>(
         { ok: false, error: "Request with this idempotency key is in progress" },
@@ -1776,7 +2182,11 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     // needs the notional; the adapter re-validates the (0,1) price range).
     const amount = Number(body.amount);
     const price = Number(body.price);
-    idempotency = idempotency.claim ? await idempotency.claim() : idempotency;
+    idempotency = pendingPolymarketRecovery
+      ? {}
+      : idempotency.claim
+        ? await idempotency.claim()
+        : idempotency;
     if (idempotency.conflict) {
       return c.json<ApiResponse>(
         { ok: false, error: "Idempotency key reused with a different body" },
@@ -1977,28 +2387,12 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
 
     // Resolve creds BEFORE reserving spend so a fail-closed creds gap never
     // consumes the daily cap. FAIL CLOSED: no creds → 409, no order.
-    const creds = await resolvePolymarketCreds(tenantId, agentId);
-    if (!creds.ok) {
-      const reason =
-        creds.reason === "wallet-not-found"
-          ? "Polymarket venue wallet not found. Provision a polymarket wallet before trading."
-          : "Polymarket credentials are not provisioned for this agent.";
-      await auditTradeEvent(tenantId, agentId, "trade.order.policy-rejected", {
-        sessionId: session.id,
-        venue: "polymarket",
-        tokenId: body.tokenId,
-        conditionId: verifiedConditionId ?? null,
-        reason: creds.reason,
-      });
-      await idempotency.release?.();
-      return c.json<ApiResponse>({ ok: false, error: reason }, 409);
-    }
-
-    // Session binding: the session was approved against a specific wallet
-    // (session.walletId). If the venue wallet was rotated/reprovisioned after the
-    // session was created, the freshly-resolved creds.walletAddress will differ —
-    // reject rather than let a stale session authorize a DIFFERENT wallet/funder.
-    if (creds.walletAddress.toLowerCase() !== session.walletId.toLowerCase()) {
+    const creds = await resolvePolymarketCreds(tenantId, agentId, session.walletId);
+    if (!creds.ok && creds.reason === "wallet-binding-mismatch") {
+      // Session binding: the session was approved against a specific wallet
+      // (session.walletId). If the venue wallet was rotated/reprovisioned after
+      // the session was created, the freshly-resolved wallet differs. Reject
+      // rather than let a stale session authorize a DIFFERENT wallet/funder.
       await auditTradeEvent(tenantId, agentId, "trade.order.policy-rejected", {
         sessionId: session.id,
         venue: "polymarket",
@@ -2018,11 +2412,33 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
         409,
       );
     }
+    if (!creds.ok) {
+      const reason =
+        creds.reason === "wallet-not-found"
+          ? "Polymarket venue wallet not found. Provision a polymarket wallet before trading."
+          : "Polymarket credentials are not provisioned for this agent.";
+      await auditTradeEvent(tenantId, agentId, "trade.order.policy-rejected", {
+        sessionId: session.id,
+        venue: "polymarket",
+        tokenId: body.tokenId,
+        conditionId: verifiedConditionId ?? null,
+        reason: creds.reason,
+      });
+      await idempotency.release?.();
+      return c.json<ApiResponse>({ ok: false, error: reason }, 409);
+    }
 
     // Build the vault→ethers-signer bridge + the Polymarket account + adapter
     // BEFORE entering the fence. Builder attribution is resolved from env
     // (default OFF) — never hardcoded.
-    const signer = buildPolymarketVaultSigner(tenantId, agentId, creds.walletAddress);
+    // The signer asserts the SESSION wallet (not the freshly resolved one) to
+    // the vault, so the signature is bound to what the session approved.
+    const signer = buildPolymarketVaultSigner(
+      tenantId,
+      agentId,
+      creds.walletAddress,
+      session.walletId,
+    );
     const account: PolymarketAccount = {
       apiCredentials: creds.apiCredentials,
       funderAddress: creds.funderAddress,
@@ -2033,6 +2449,69 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
       builder: resolveBuilderConfig(),
       ...(creds.clobUrl ? { clobUrl: creds.clobUrl } : {}),
     });
+
+    if (pendingPolymarketRecovery) {
+      const envelope = tradeRecoveryEnvelope(
+        pendingPolymarketRecovery,
+      ) as TradeIdempotencyResponse | null;
+      let order: Record<string, unknown> | null = null;
+      let proof: ReturnType<typeof polymarketOrderStatusEvidence> = null;
+      const venueIdentity = pendingPolymarketRecovery.venueIdentity;
+      if (venueIdentity) {
+        try {
+          const evidence = await adapter.getOrder(venueIdentity);
+          // Only proven placement of THIS order (matching hash, affirmative
+          // status) advances the row. Error bodies and mismatches stay held.
+          proof = polymarketOrderStatusEvidence(evidence, venueIdentity);
+          if (proof) order = evidence as Record<string, unknown>;
+        } catch {
+          // Absence, timeout, or malformed evidence never authorizes a second
+          // POST. Preserve the explicit ambiguous checkpoint for another poll.
+        }
+      }
+      if (order && proof) {
+        const reconciledEnvelope: TradeIdempotencyResponse = {
+          status: 200,
+          body: responseData({
+            orderId: proof.orderId,
+            status: proof.status,
+            filledQty: proof.filledQty,
+            avgPrice: proof.avgPrice ?? price,
+            notionalUsd,
+          }),
+        };
+        const reconciled = await checkpointReconciledTradeResult(db, {
+          id: pendingPolymarketRecovery.id,
+          venueResult: order,
+          envelope: reconciledEnvelope,
+        });
+        // T13b: a lost CAS never echoes the pre-lookup snapshot.
+        if (!reconciled) return lostTradeClaimResponse(c, pendingPolymarketRecovery.id);
+        await drainTradeRecoveryAudit(db, {
+          row: reconciled.row,
+          currentClaimToken: reconciled.claimToken,
+          writeAuditEvent,
+          details: {
+            sessionId: reconciled.row.sessionId,
+            venue: "polymarket",
+            tokenId: body.tokenId,
+            conditionId: verifiedConditionId ?? null,
+            side: body.side,
+            amount,
+            price,
+            notionalUsd,
+            orderId: pendingPolymarketRecovery.venueIdentity,
+          },
+        });
+        return tradeReplayResponse(c, reconciledEnvelope);
+      }
+      if (envelope) return tradeReplayResponse(c, envelope);
+      c.header("Retry-After", "1");
+      return c.json<ApiResponse>(
+        { ok: false, error: "Trade submission recovery is in progress" },
+        409,
+      );
+    }
 
     const orderRequest: PolymarketOrderRequest = {
       tokenId: body.tokenId,
@@ -2053,7 +2532,49 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
     // re-check below, and the post-submit re-verification.
     const fenced = await manager.withActiveSubmissionFence(
       { tenantId, id: session.id },
-      async () => {
+      async (sessionFromFence?: TradeSession) => {
+        // Bind the submission to the wallet of the session row the fence just
+        // re-read as active (mirrors HL). Never fall back to the pre-fence
+        // snapshot: if no active session row is available, fail closed before
+        // reserving any spend.
+        const activeSession =
+          sessionFromFence ?? (await getSessionManager().getActive(tenantId, session.id));
+        if (!activeSession) {
+          const envelope: TradeIdempotencyResponse = {
+            status: 409,
+            body: {
+              ok: false,
+              error: "Trade session was revoked before order submission",
+            },
+          };
+          await idempotency.store?.(envelope);
+          return envelope;
+        }
+        const fencedWalletId = activeSession.walletId;
+        if (
+          fencedWalletId.toLowerCase() !== session.walletId.toLowerCase() ||
+          fencedWalletId.toLowerCase() !== creds.walletAddress.toLowerCase()
+        ) {
+          await auditTradeEvent(tenantId, agentId, "trade.order.policy-rejected", {
+            sessionId: session.id,
+            venue: "polymarket",
+            tokenId: body.tokenId,
+            conditionId: verifiedConditionId ?? null,
+            reason: "wallet-binding-mismatch",
+            sessionWallet: fencedWalletId,
+            resolvedWallet: creds.walletAddress,
+          });
+          await idempotency.release?.();
+          return {
+            status: 409,
+            body: {
+              ok: false,
+              error:
+                "Session wallet binding no longer matches the provisioned wallet. Re-create the session.",
+            },
+          } satisfies TradeIdempotencyResponse;
+        }
+
         // Re-confirm active inside the fence, then reserve spend (atomic; also
         // re-checks active + cap).
         const reserved = await getSessionManager().reserveSpend({
@@ -2142,6 +2663,68 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
           return envelope;
         }
 
+        let venueIdentity: string;
+        try {
+          venueIdentity = await adapter.orderIdentity(signedOrder);
+        } catch {
+          await getSessionManager().releaseSpend({
+            tenantId,
+            id: session.id,
+            amountUsd: notionalUsd,
+          });
+          await idempotency.release?.();
+          return {
+            status: 400,
+            body: { ok: false, error: "Order identity could not be derived; not submitted" },
+          } satisfies TradeIdempotencyResponse;
+        }
+        const recovery = await beginTradeRecovery(db, {
+          tenantId,
+          agentId,
+          sessionId: session.id,
+          venue: "polymarket",
+          idempotencyKey: body.idempotencyKey!,
+          bodyHash: durableBodyHash,
+        });
+        if (recovery.kind === "conflict") {
+          await getSessionManager().releaseSpend({
+            tenantId,
+            id: session.id,
+            amountUsd: notionalUsd,
+          });
+          return {
+            status: 409,
+            body: { ok: false, error: "Idempotency key reused with a different body" },
+          } satisfies TradeIdempotencyResponse;
+        }
+        if (recovery.kind === "existing") {
+          await getSessionManager().releaseSpend({
+            tenantId,
+            id: session.id,
+            amountUsd: notionalUsd,
+          });
+          const durableEnvelope = tradeRecoveryEnvelope(
+            recovery.row,
+          ) as TradeIdempotencyResponse | null;
+          return (
+            durableEnvelope ??
+            ({
+              status: 409,
+              body: { ok: false, error: "Trade submission recovery is in progress" },
+              headers: { "Retry-After": "1" },
+            } satisfies TradeIdempotencyResponse)
+          );
+        }
+        if (
+          !(await checkpointTradeSubmissionStart(db, {
+            id: recovery.row.id,
+            claimToken: recovery.claimToken,
+            venueIdentity,
+          }))
+        ) {
+          throw new Error("TRADE_RECOVERY_SUBMIT_CLAIM_LOST");
+        }
+
         // SUBMIT phase: post the ALREADY-built signed order. submitSignedOrder does
         // NOT rebuild/re-sign (no second CLOB metadata or signer round-trip), so a
         // throw HERE genuinely means the POST was attempted and the order may have
@@ -2182,11 +2765,32 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
               status: 400,
               body: { ok: false, error: "Trade submission could not be built" },
             };
+            await checkpointTradeResult(db, {
+              id: recovery.row.id,
+              claimToken: recovery.claimToken,
+              venueResult: {
+                venueIdentity,
+                rejectedBeforePost: true,
+              },
+              envelope,
+              rejected: true,
+            });
             await idempotency.store?.(envelope);
             return envelope;
           }
           // Otherwise the POST was attempted and the order may have landed —
-          // status unknown, KEEP spend (mirrors HL's 502).
+          // status unknown, KEEP spend (mirrors HL's 502). Checkpoint first:
+          // a loser writes no diagnostic that could contradict the winner.
+          const envelope: TradeIdempotencyResponse = {
+            status: 502,
+            body: { ok: false, error: "Trade submission status unknown" },
+          };
+          const owned = await checkpointTradeAmbiguous(db, {
+            id: recovery.row.id,
+            claimToken: recovery.claimToken,
+            envelope,
+          });
+          if (!owned) return lostTradeClaimResponse(c, recovery.row.id);
           await auditTradeEvent(tenantId, agentId, "trade.order.canceled", {
             sessionId: session.id,
             venue: "polymarket",
@@ -2196,10 +2800,6 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
             reason: "submit-status-unknown",
             ...redactedThrownDiagnostics(err),
           });
-          const envelope: TradeIdempotencyResponse = {
-            status: 502,
-            body: { ok: false, error: "Trade submission status unknown" },
-          };
           await idempotency.store?.(envelope);
           return envelope;
         }
@@ -2249,6 +2849,13 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
               data: { status: result.status ?? "rejected" },
             },
           };
+          await checkpointTradeResult(db, {
+            id: recovery.row.id,
+            claimToken: recovery.claimToken,
+            venueResult: result as Record<string, unknown>,
+            envelope,
+            rejected: true,
+          });
           await idempotency.store?.(envelope);
           return envelope;
         }
@@ -2273,7 +2880,7 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
         }
 
         const response = {
-          orderId: result.orderId ?? crypto.randomUUID(),
+          orderId: result.orderId ?? venueIdentity,
           status: result.status ?? "filled",
           filledQty: result.actualAmount ?? 0,
           avgPrice: result.actualPrice ?? Number(price),
@@ -2283,15 +2890,25 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
           status: 200,
           body: responseData(response),
         };
-        // The order HAS landed at the venue. Persist the idempotency record BEFORE
-        // the audit write so a retry after an audit failure replays this response
-        // instead of re-submitting a duplicate order.
+        if (
+          !(await checkpointTradeResult(db, {
+            id: recovery.row.id,
+            claimToken: recovery.claimToken,
+            venueResult: result as Record<string, unknown>,
+            envelope,
+          }))
+        ) {
+          return lostTradeClaimResponse(c, recovery.row.id);
+        }
+        // The order HAS landed. The durable response is checkpointed before any
+        // completion effect; a replay repairs a failed audit without a second POST.
         await idempotency.store?.(envelope);
-        // The audit write is best-effort here: the order is final + the response is
-        // recorded, so an audit failure must NOT turn a successful fill into an
-        // error to the client (which could prompt a duplicate retry). Log + proceed.
-        try {
-          await auditTradeEvent(tenantId, agentId, "trade.order.submitted", {
+        const checkpointed = await refreshTradeRecovery(db, recovery.row.id);
+        await drainTradeRecoveryAudit(db, {
+          row: checkpointed,
+          currentClaimToken: recovery.claimToken,
+          writeAuditEvent,
+          details: {
             sessionId: session.id,
             venue: "polymarket",
             tokenId: body.tokenId,
@@ -2301,13 +2918,8 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
             price,
             notionalUsd,
             orderId: response.orderId,
-          });
-        } catch (auditErr) {
-          console.error(
-            "[polymarket/order] submitted-audit write failed (order already final)",
-            redactedThrownDiagnostics(auditErr),
-          );
-        }
+          },
+        });
         return envelope;
       },
     );
@@ -2322,7 +2934,8 @@ export function createTradeRoutes(ctx: StewardAppContext): Hono<{ Variables: App
       await idempotency.store?.(envelope);
       return c.json(envelope.body, envelope.status);
     }
-    return c.json(fenced.body, fenced.status);
+    if (fenced instanceof Response) return fenced;
+    return c.json(fenced.body, fenced.status as 200 | 400 | 403 | 409 | 502);
   });
 
   return tradeRoutes;

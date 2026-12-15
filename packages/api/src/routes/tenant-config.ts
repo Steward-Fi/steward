@@ -9,6 +9,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { resolveTxt } from "node:dns/promises";
 import { hashSha256Hex } from "@stwd/auth";
 import {
+  afterTenantTransactionCommit,
   policies,
   tenantAppClientSecrets,
   tenantAppClients as tenantAppClientsTable,
@@ -38,7 +39,8 @@ import type {
   TenantTestAccountConfig,
   TenantTheme,
 } from "@stwd/shared";
-import { type EncryptedKey, KeyStore } from "@stwd/vault";
+import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
+import type { EncryptedKey, KeyStore } from "@stwd/vault";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { DEFAULT_TENANT_CONFIGS } from "../defaults/tenant-configs";
@@ -56,7 +58,6 @@ import {
   db,
   ensureAgentForTenant,
   getConditionSetReferenceValidationError,
-  MASTER_PASSWORD,
   requireTenantLevel,
   safeJsonParse,
   setNoStoreHeaders,
@@ -70,7 +71,22 @@ import {
   createTenantTestAccountConfig,
   publicTestAccount,
 } from "../services/test-account-credentials";
+import { getConfiguredKeyStore } from "../services/vault-factory";
+import { invalidateEmailAuthForTenant } from "./auth";
 import { requireTenantId } from "./tenants";
+
+/**
+ * `POST /auth/email/send` may build magic links against an origin taken from
+ * the tenant's `allowedOrigins`, and caches EmailAuth per {tenant, origin}.
+ * Any mutation of that allowlist must retire those instances so a removed
+ * origin stops producing links. Runs after the outer tenant transaction
+ * commits when there is one, mirroring the platform email-config routes.
+ */
+function invalidateEmailAuthAfterTenantCommit(tenantId: string): void {
+  if (!afterTenantTransactionCommit(() => invalidateEmailAuthForTenant(tenantId))) {
+    invalidateEmailAuthForTenant(tenantId);
+  }
+}
 
 export const tenantConfigRoutes = new Hono<{ Variables: AppVariables }>();
 
@@ -448,8 +464,8 @@ function hasLocalhostUrl(value: string): boolean {
 
 function configuredRequestSigningSecrets(): string[] {
   return [
-    ...(process.env.STEWARD_REQUEST_SIGNING_SECRETS ?? "").split(","),
-    process.env.STEWARD_REQUEST_SIGNING_SECRET ?? "",
+    ...(runtimeEnvironmentValue("STEWARD_REQUEST_SIGNING_SECRETS") ?? "").split(","),
+    runtimeEnvironmentValue("STEWARD_REQUEST_SIGNING_SECRET") ?? "",
   ]
     .map((secret) => secret.trim())
     .filter(Boolean);
@@ -480,13 +496,15 @@ function buildTenantSecurityChecklist(
   appClientSecrets: TenantAppClientSecret[],
   requestSigningKeys: TenantRequestSigningKey[],
 ): TenantSecurityChecklist {
-  const production = process.env.NODE_ENV === "production";
+  const production = runtimeEnvironmentValue("NODE_ENV") === "production";
   // SEC-010: these mirror the ACTUAL enforcement posture of the mounted
   // guards (app.ts). Freshness/signature headers are always verified when
   // present; they are REQUIRED only via the explicit env opt-ins, so the
   // checklist must not claim production enforcement that does not exist.
-  const requestExpiryRequired = process.env.STEWARD_REQUIRE_REQUEST_EXPIRY === "true";
-  const authSignatureRequired = process.env.STEWARD_REQUIRE_AUTH_SIGNATURE === "true";
+  const requestExpiryRequired =
+    runtimeEnvironmentValue("STEWARD_REQUIRE_REQUEST_EXPIRY") === "true";
+  const authSignatureRequired =
+    runtimeEnvironmentValue("STEWARD_REQUIRE_AUTH_SIGNATURE") === "true";
   const signingSecrets = configuredRequestSigningSecrets();
   const appClientSigningSecrets = appClientSecrets.filter(
     (secret) =>
@@ -885,7 +903,7 @@ function serializeTenantAppClientSecret(
 }
 
 function requestSigningKeyStore(): KeyStore {
-  return new KeyStore(MASTER_PASSWORD, undefined, "secret-vault");
+  return getConfiguredKeyStore("secret-vault");
 }
 
 function generateRequestSigningSecret(): { secret: string; prefix: string } {
@@ -979,9 +997,28 @@ function serializeTenantSamlSsoConfig(row: TenantSamlSsoConfigRow): TenantSamlSs
   };
 }
 
+function databaseErrorCode(error: unknown): string | undefined {
+  let current = error;
+  for (let depth = 0; depth < 3 && current && typeof current === "object"; depth++) {
+    const candidate = current as { code?: unknown; cause?: unknown };
+    if (typeof candidate.code === "string") return candidate.code;
+    current = candidate.cause;
+  }
+  return undefined;
+}
+
+type SsoDomainTxtResolver = (hostname: string) => Promise<string[][]>;
+
+let ssoDomainTxtResolver: SsoDomainTxtResolver = resolveTxt;
+
+/** Replace DNS only in tests so route behavior never depends on the public network. */
+export function __setSsoDomainTxtResolverForTests(resolver?: SsoDomainTxtResolver): void {
+  ssoDomainTxtResolver = resolver ?? resolveTxt;
+}
+
 async function hasSsoDomainVerificationTxt(domain: string, token: string): Promise<boolean> {
   try {
-    const records = await resolveTxt(`_steward-sso.${domain}`);
+    const records = await ssoDomainTxtResolver(`_steward-sso.${domain}`);
     return records.some((chunks) => chunks.join("").trim() === token);
   } catch {
     return false;
@@ -1949,34 +1986,45 @@ tenantConfigRoutes.post("/:id/sso-domains/:domain/verify", requireTenantId, asyn
       409,
     );
   }
-  const row = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
-    const tx = txRaw as typeof db;
-    const [updated] = await tx
-      .update(tenantSsoDomains)
-      .set({ status: "verified", verifiedAt: new Date(), updatedAt: new Date() })
-      .where(
-        and(
-          eq(tenantSsoDomains.tenantId, tenantId),
-          eq(tenantSsoDomains.domain, domain),
-          eq(tenantSsoDomains.verificationToken, previousDomain.verificationToken),
-        ),
-      )
-      .returning();
-    if (!updated) return null;
-    await appendRequiredAudit({
-      tenantId,
-      actorType: "user",
-      actorId: c.get("userId") ?? tenantId,
-      action: "tenant.sso_domain.verify",
-      resourceType: "tenant_sso_domain",
-      resourceId: updated.id,
-      metadata: { domain },
-      ipAddress: c.req.header("x-forwarded-for") ?? null,
-      userAgent: c.req.header("user-agent") ?? null,
-      requestId: c.get("requestId") ?? null,
+  let row: TenantSsoDomainRow | null;
+  try {
+    row = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      const [updated] = await tx
+        .update(tenantSsoDomains)
+        .set({ status: "verified", verifiedAt: new Date(), updatedAt: new Date() })
+        .where(
+          and(
+            eq(tenantSsoDomains.tenantId, tenantId),
+            eq(tenantSsoDomains.domain, domain),
+            eq(tenantSsoDomains.verificationToken, previousDomain.verificationToken),
+          ),
+        )
+        .returning();
+      if (!updated) return null;
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "user",
+        actorId: c.get("userId") ?? tenantId,
+        action: "tenant.sso_domain.verify",
+        resourceType: "tenant_sso_domain",
+        resourceId: updated.id,
+        metadata: { domain },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      });
+      return updated;
     });
-    return updated;
-  });
+  } catch (error) {
+    if (databaseErrorCode(error) === "23505") {
+      return c.json<ApiResponse>(
+        { ok: false, error: "SSO domain is already verified by another tenant" },
+        409,
+      );
+    }
+    throw error;
+  }
   if (!row) {
     return c.json<ApiResponse>({ ok: false, error: "SSO domain changed during verification" }, 409);
   }
@@ -2887,6 +2935,7 @@ tenantConfigRoutes.post("/:id/app-origins", requireTenantId, async (c) => {
     },
   );
   invalidateTenantCorsCache(tenantId);
+  invalidateEmailAuthAfterTenantCommit(tenantId);
 
   return c.json<ApiResponse<{ entries: string[] }>>({ ok: true, data: { entries } });
 });
@@ -2949,6 +2998,7 @@ tenantConfigRoutes.delete("/:id/app-origins", requireTenantId, async (c) => {
     },
   );
   invalidateTenantCorsCache(tenantId);
+  invalidateEmailAuthAfterTenantCommit(tenantId);
 
   return c.json<ApiResponse<{ entries: string[] }>>({ ok: true, data: { entries } });
 });
@@ -3755,6 +3805,7 @@ tenantConfigRoutes.put("/:id/config", requireTenantId, async (c) => {
   );
   const { row, persistedAppClients } = mutation;
   invalidateTenantCorsCache(tenantId);
+  invalidateEmailAuthAfterTenantCommit(tenantId);
 
   const config: TenantControlPlaneConfig = {
     tenantId: row.tenantId,

@@ -25,6 +25,12 @@ import {
  */
 export const dynamic = "force-dynamic";
 
+const RECOVERABLE_TENANT_SWITCH_CODES = new Set([
+  "step_up_required",
+  "login_method_not_allowed",
+  "not_member",
+]);
+
 export async function POST(request: Request): Promise<Response> {
   if (!hasProxyHeader(request)) {
     return proxyJson({ ok: false, error: "Forbidden" }, 403);
@@ -68,6 +74,25 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   if (upstream.status === 401 || upstream.status === 403) {
+    const switchRefusalCode =
+      tenantId &&
+      upstream.status === 403 &&
+      typeof upstream.json?.code === "string" &&
+      RECOVERABLE_TENANT_SWITCH_CODES.has(upstream.json.code)
+        ? upstream.json.code
+        : null;
+    if (switchRefusalCode) {
+      // Recoverable cross-tenant refusal: keep the valid source refresh cookie
+      // intact so the browser stays signed into its current tenant.
+      return proxyJson(
+        {
+          ok: false,
+          error: "Tenant switch refused",
+          code: switchRefusalCode,
+        },
+        403,
+      );
+    }
     // The refresh token is dead — drop the cookie so the client signs out.
     return proxyJson(
       {

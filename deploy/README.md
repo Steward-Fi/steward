@@ -19,7 +19,9 @@ cd steward
 cp .env.example .env
 $EDITOR .env   # fill in required vars (see table below)
 
-# 3. Start everything
+# 3. Start everything. Compose runs core through 0112 as admin → role bootstrap
+#    → 0113 as restricted migrator → privileged wrapper upgrade → remaining
+#    restricted core → plugins → final bootstrap/upgrade → RLS activation.
 docker compose up -d
 
 # 4. Tail logs
@@ -27,7 +29,7 @@ docker compose logs -f steward-api
 
 # 5. Verify
 curl http://localhost:3200/health   # {"status":"ok",...}
-curl http://localhost:3200/ready    # {"status":"ready",...} once migrations done
+curl http://localhost:3200/ready    # {"status":"ready",...} after activation/readiness
 curl http://localhost:8080/health   # {"ok":true,"service":"steward-proxy",...}
 ```
 
@@ -55,7 +57,21 @@ curl -s -X POST http://localhost:3200/platform/tenants \
 ```bash
 git pull
 docker compose build --no-cache steward-api
-docker compose up -d steward-api steward-proxy
+docker compose up -d
+```
+
+---
+
+## Institutional Self-Hosting
+
+For a hardened, single-tenant-organization deployment (forced RLS, ACL Redis,
+non-root read-only API container, no default secrets), use
+`deploy/institutional/` and follow
+[`docs/runbooks/institutional-self-hosting.md`](../docs/runbooks/institutional-self-hosting.md).
+Gate every deploy with:
+
+```bash
+bun run packages/cli/src/index.ts doctor --institutional --env deploy/institutional/.env
 ```
 
 ---
@@ -116,8 +132,9 @@ PORT=3200
 STEWARD_BIND_HOST=0.0.0.0
 NODE_ENV=production
 
-# Database
-DATABASE_URL=postgresql://steward:password@your-db-host/steward?sslmode=verify-full
+# Database runtime identity (restricted app role only)
+DATABASE_URL=postgresql://steward_app:password@your-db-host/steward?sslmode=verify-full
+SKIP_MIGRATIONS=1
 
 # Vault encryption — 32+ random bytes, hex-encoded
 STEWARD_MASTER_PASSWORD=<run: openssl rand -hex 32>
@@ -220,7 +237,8 @@ sudo nginx -t
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `STEWARD_MASTER_PASSWORD` | **Yes** | — | AES-256 vault encryption key. Use `openssl rand -hex 32`. Rotating this requires re-encrypting all vault entries. |
-| `DATABASE_URL` | **Yes** | — | PostgreSQL connection string. In Docker Compose, defaults to internal postgres container. |
+| `DATABASE_URL` | **Yes** | — | Restricted app-role PostgreSQL URL. Production startup rejects owner/bypass credentials and an incomplete RLS catalog. |
+| `SKIP_MIGRATIONS` | **Yes in production** | — | Must be `1`; use the out-of-band core/bootstrap/plugin/activation sequence in `docs/security/database-rls-rollout.mdx`. |
 | `STEWARD_PLATFORM_KEYS` | **Yes** | — | Comma-separated platform admin keys. Used for `/platform/*` routes (cross-tenant admin). |
 | `PORT` | No | `3200` | API listen port. |
 | `STEWARD_BIND_HOST` | No | `127.0.0.1` | Set to `0.0.0.0` when behind a reverse proxy or in Docker. |
@@ -230,7 +248,8 @@ sudo nginx -t
 | `AGENT_TOKEN_EXPIRY` | No | `24h` | Default expiry for agent-scoped JWTs. |
 | `RPC_URL` | No | `https://sepolia.base.org` | EVM RPC endpoint. |
 | `CHAIN_ID` | No | `84532` | Default chain ID (84532 = Base Sepolia, 8453 = Base mainnet). |
-| `REDIS_URL` | No | — | Redis connection string. Enables persistent rate limiting + spend tracking. Without it, falls back to in-memory (resets on restart). |
+| `REDIS_URL` | Production | — | Redis connection string for the production global limiter and spend tracking. Production fails closed without durable global rate-limit state unless the single-instance acknowledgement below is exact `true`; development uses bounded memory. |
+| `STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT` | No | — | Exact `true` permits a guaranteed single-instance production Bun service to use restart-resetting memory for the global limiter. Never use with multiple replicas; Workers ignore it. |
 | `RESEND_API_KEY` | No | — | Resend API key for magic link emails. Without it, tokens print to console (dev mode). |
 | `EMAIL_FROM` | No | `login@localhost` in root Compose; code fallback `login@steward.fi` | From address for magic links. |
 | `APP_URL` | No | `http://localhost:3200` in root Compose; set a public URL for production/OAuth | Base URL for magic link callbacks. |
@@ -241,8 +260,10 @@ sudo nginx -t
 | `STEWARD_PROXY_URL` | No | `http://steward-proxy:8080` in root Compose | Proxy URL used inside the API container; host-side clients normally use `http://localhost:8080`. |
 | `STEWARD_PROXY_REQUEST_SIGNING_SECRET` / `_SECRETS` | **Yes for full API+proxy Compose** | — | Shared HMAC root for signed proxy requests. Generate with `openssl rand -hex 32`; keep distinct from JWT/audit/master secrets. |
 | `STEWARD_DB_MODE` | No | — | Set to `pglite` for embedded DB (no Postgres needed). For local dev only. |
-| `POSTGRES_USER` | No | `steward` | Postgres user (Docker Compose internal DB). |
-| `POSTGRES_PASSWORD` | No | `changeme` | Postgres password (Docker Compose internal DB). Change this! |
+| `POSTGRES_USER` | No | `steward` | Bundled Postgres bootstrap administrator; retained for existing-volume compatibility and never exposed to API/proxy. |
+| `POSTGRES_PASSWORD` | **Yes for bundled DB** | — | Bundled bootstrap administrator password. |
+| `STEWARD_DB_APP_PASSWORD` | **Yes for bundled DB** | — | Distinct restricted runtime-role password. |
+| `STEWARD_DB_MIGRATION_PASSWORD` | **Yes for bundled DB** | — | Distinct migration-role password. |
 | `POSTGRES_DB` | No | `steward` | Postgres database name (Docker Compose internal DB). |
 
 ---

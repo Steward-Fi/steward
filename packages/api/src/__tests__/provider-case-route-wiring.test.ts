@@ -34,7 +34,7 @@ import { signAccessToken, signAgentToken } from "@stwd/auth";
 import { closeDb, getDb, tenants, users, userTenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 
-const TENANT = "default";
+const TENANT = "provider-case-wiring";
 const CASE_ID = "pa_0123abcd-0123-0123-0123-0123456789ab".slice(0, 39);
 
 describe("evidence case routes: real composed-app auth wiring", () => {

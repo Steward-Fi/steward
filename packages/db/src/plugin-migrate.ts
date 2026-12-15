@@ -1,7 +1,7 @@
 /**
  * plugin-migrate.ts — plugin-owned database migrations with NAMESPACED journals.
  *
- * WHY THIS EXISTS (Phase 2c)
+ * PLUGIN MIGRATION OWNERSHIP
  * --------------------------
  * a steward plugin (e.g. trading) may own tables the lean core does not know
  * about. it declares its schema via a {@link PluginMigrationSource}: its OWN
@@ -42,10 +42,14 @@
  * nothing.
  */
 
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { PluginMigrationSource } from "@stwd/shared";
+import { readMigrationFiles } from "drizzle-orm/migrator";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 
 import { createDb } from "./client";
+import { resolveMigrationTimeouts } from "./migrate";
 
 /** the schema the per-plugin bookkeeping table lives in (same as core's). */
 const PLUGIN_MIGRATIONS_SCHEMA = "drizzle";
@@ -119,6 +123,36 @@ export function pluginMigrationsTable(id: string): string {
  */
 export function pluginAdvisoryLockKey(id: string): string {
   return `steward_plugin_migrations_${boundedPluginMigrationId(id)}`;
+}
+
+export interface PluginMigrationLedgerExpectation {
+  id: string;
+  migrationsTable: string;
+  entries: Array<{ hash: string; createdAt: number }>;
+}
+
+/** Exact checked-in identities required for an enabled plugin to be ready. */
+export function getPluginMigrationLedgerExpectation(
+  source: PluginMigrationSource,
+): PluginMigrationLedgerExpectation {
+  const journal = JSON.parse(
+    readFileSync(`${source.migrationsFolder}/meta/_journal.json`, "utf8"),
+  ) as { entries?: Array<{ tag?: unknown; when?: unknown }> };
+  if (!Array.isArray(journal.entries) || journal.entries.length === 0) {
+    throw new Error(`plugin migration journal "${source.id}" is empty or malformed`);
+  }
+  const entries = journal.entries.map((entry) => {
+    if (typeof entry.tag !== "string" || !Number.isSafeInteger(entry.when)) {
+      throw new Error(`plugin migration journal "${source.id}" contains a malformed entry`);
+    }
+    return {
+      createdAt: entry.when as number,
+      hash: createHash("sha256")
+        .update(readFileSync(`${source.migrationsFolder}/${entry.tag}.sql`))
+        .digest("hex"),
+    };
+  });
+  return { id: source.id, migrationsTable: pluginMigrationsTable(source.id), entries };
 }
 
 /**
@@ -202,12 +236,31 @@ export async function runPluginMigrations(
   let ownsClient = false;
   let db = options.db;
   let client = options.client;
+  const timeouts = resolveMigrationTimeouts();
   if (!db) {
-    const created = createDb();
+    const created = createDb(undefined, {
+      max: 1,
+      connectTimeoutSeconds: timeouts.connectSeconds,
+      statementTimeoutMs: timeouts.statementMs,
+      lockTimeoutMs: timeouts.advisoryLockMs,
+      idleInTransactionTimeoutMs: timeouts.statementMs,
+    });
     db = created.db;
     client = created.client;
     ownsClient = true;
   }
+
+  let overallTimedOut = false;
+  let deadlineClose: Promise<void> | undefined;
+  const overallTimer = ownsClient
+    ? setTimeout(() => {
+        overallTimedOut = true;
+        const close = client.end({ timeout: 0 });
+        deadlineClose = close;
+        void close.catch(() => undefined);
+      }, timeouts.overallMs)
+    : undefined;
+  let advisoryLockHeld = false;
 
   try {
     if (useAdvisoryLock) {
@@ -217,28 +270,83 @@ export async function runPluginMigrations(
             "but no SQL client was provided. Pass `client` or set useAdvisoryLock:false.",
         );
       }
+      if (ownsClient) {
+        await client`SELECT set_config('statement_timeout', ${`${timeouts.advisoryLockMs}ms`}, false)`;
+      }
       await client`SELECT pg_advisory_lock(hashtextextended(${lockKey}, 0))`;
+      advisoryLockHeld = true;
+      if (ownsClient) {
+        await client`SELECT set_config('statement_timeout', ${`${timeouts.statementMs}ms`}, false)`;
+      }
     }
 
     try {
       // CRITICAL ISOLATION: migrationsTable scopes drizzle's applied-migrations
       // bookkeeping to the per-plugin table. The core's __drizzle_migrations is
       // NEVER touched by this call.
-      await migrateFn(db, {
-        migrationsFolder: source.migrationsFolder,
-        migrationsTable,
-        migrationsSchema: PLUGIN_MIGRATIONS_SCHEMA,
-      });
+      const [ledgerShape] =
+        ownsClient && useAdvisoryLock
+          ? await client.unsafe("SELECT to_regclass($1) IS NOT NULL AS ledger_exists", [
+              `${PLUGIN_MIGRATIONS_SCHEMA}.${migrationsTable}`,
+            ])
+          : [{ ledger_exists: false }];
+      if (ownsClient && ledgerShape?.ledger_exists) {
+        // Drizzle always issues CREATE SCHEMA IF NOT EXISTS before applying a
+        // plugin migration. PostgreSQL still requires database-level CREATE
+        // for that statement, even when the schema already exists. Activated
+        // deployments deliberately revoke that privilege from the migration
+        // role, so replay the checked-in suffix directly against the already-
+        // owned namespaced ledger instead.
+        const migrationFiles = readMigrationFiles({ migrationsFolder: source.migrationsFolder });
+        const ledgerRows = await client.unsafe(
+          `SELECT hash, created_at FROM ${PLUGIN_MIGRATIONS_SCHEMA}."${migrationsTable}" ORDER BY id ASC`,
+        );
+        if (ledgerRows.length > migrationFiles.length) {
+          throw new Error(`plugin migration "${source.id}" ledger is ahead of this build`);
+        }
+        for (const [index, row] of ledgerRows.entries()) {
+          const expected = migrationFiles[index];
+          if (row.hash !== expected?.hash || Number(row.created_at) !== expected.folderMillis) {
+            throw new Error(`plugin migration "${source.id}" ledger identity mismatch`);
+          }
+        }
+        // Release DDL locks between migrations; keep each ledger entry atomic with its DDL.
+        for (const migration of migrationFiles.slice(ledgerRows.length)) {
+          await client.begin(async (transaction: any) => {
+            for (const statement of migration.sql) await transaction.unsafe(statement);
+            await transaction.unsafe(
+              `INSERT INTO ${PLUGIN_MIGRATIONS_SCHEMA}."${migrationsTable}" (hash, created_at) VALUES ($1, $2)`,
+              [migration.hash, migration.folderMillis],
+            );
+          });
+        }
+      } else {
+        await migrateFn(db, {
+          migrationsFolder: source.migrationsFolder,
+          migrationsTable,
+          migrationsSchema: PLUGIN_MIGRATIONS_SCHEMA,
+        });
+      }
     } finally {
-      if (useAdvisoryLock && client) {
+      if (advisoryLockHeld && client && !overallTimedOut) {
         await client`SELECT pg_advisory_unlock(hashtextextended(${lockKey}, 0))`;
       }
     }
 
     return { id: source.id, migrationsTable };
+  } catch (error) {
+    if (overallTimedOut) {
+      throw new Error(
+        `plugin migration "${source.id}" exceeded the ${timeouts.overallMs}ms overall timeout`,
+        { cause: error },
+      );
+    }
+    throw error;
   } finally {
+    if (overallTimer) clearTimeout(overallTimer);
     if (ownsClient && client && typeof client.end === "function") {
-      await client.end();
+      if (deadlineClose) await deadlineClose.catch(() => undefined);
+      else await client.end({ timeout: 0 });
     }
   }
 }

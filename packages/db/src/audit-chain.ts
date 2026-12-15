@@ -24,8 +24,9 @@
 
 import { createHmac } from "node:crypto";
 import { observeSecurityAuditEvent } from "@stwd/shared";
-import { sql } from "drizzle-orm";
-import { DatabaseDeadlineExceededError, getDb } from "./client";
+import { type SQL, sql } from "drizzle-orm";
+import { DatabaseDeadlineExceededError, getDb, hasTenantTransactionDatabase } from "./client";
+import { LockClass, markLockOrderSavepoint, noteLockAcquisition } from "./lock-order-tracker";
 
 const ZERO_HASH = new Uint8Array(32);
 
@@ -417,11 +418,21 @@ export async function appendAuditEventWithinTx(
  */
 export async function appendAuditEvent(ev: AuditEventInput): Promise<void> {
   const db = getDb();
+  // Reject attempts to retarget an authenticated request's retained database
+  // capability before applying the standalone transaction-local RLS binding.
+  hasTenantTransactionDatabase({ tenantId: ev.tenantId, db });
 
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       await db.transaction(async (tx) => {
+        // Inside a request transaction this savepoint's chain lock is held
+        // until the request ends; record it so later domain locks are flagged.
+        noteLockAcquisition(tx, LockClass.auditChain, `audit:${ev.tenantId}`);
         if (!isPGLiteRuntime()) {
+          // Standalone platform/system writers do not arrive through the
+          // authenticated tenant middleware. Bind the exact audit tenant
+          // transaction-locally before touching forced-RLS audit tables.
+          await tx.execute(sql`SELECT set_config('steward.tenant_id', ${ev.tenantId}, true)`);
           await tx.execute(
             sql`SELECT pg_advisory_xact_lock(hashtextextended(${`steward_audit_${ev.tenantId}`}, 0))`,
           );
@@ -458,7 +469,30 @@ export async function appendAuditEvent(ev: AuditEventInput): Promise<void> {
  * operations (auth, signing, policy mutations).
  */
 export async function writeAuditEvent(ev: AuditEventInput): Promise<void> {
-  return withTenantAuditQueue(ev.tenantId, () => appendAuditEvent(ev));
+  if (isPGLiteRuntime()) {
+    return withTenantAuditQueue(ev.tenantId, () => appendAuditEvent(ev));
+  }
+  return appendAuditEvent(ev);
+}
+
+/**
+ * Append a required audit event on a transaction the caller already owns,
+ * taking the tenant chain lock LAST on that same handle (#966). Use this when
+ * a unit of work is opened by another module (for example the vault) and its
+ * completion evidence must commit or roll back with the domain writes.
+ */
+export async function appendRequiredAuditOnTransaction(
+  txHandle: { execute(query: SQL): PromiseLike<unknown> },
+  ev: AuditEventInput,
+): Promise<void> {
+  const tx = txHandle as unknown as AuditTxLike;
+  noteLockAcquisition(tx, LockClass.auditChain, `audit:${ev.tenantId}`);
+  if (!isPGLiteRuntime()) {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`steward_audit_${ev.tenantId}`}, 0))`,
+    );
+  }
+  await appendAuditEventWithinTx(tx, ev);
 }
 
 /**
@@ -499,6 +533,15 @@ export async function withTenantAuditedTransaction<T>(
   return withTenantAuditedTransactionOnDb(db, tenantId, fn);
 }
 
+/** Deletions must acquire their lifecycle fence and parent rows before the audit
+ * chain. Defer the chain lock until the first required append on this same tx. */
+export function withDeletionAuditedTransaction<T>(
+  tenantId: string,
+  fn: (tx: unknown, appendRequiredAudit: AppendRequiredAudit) => Promise<T>,
+): Promise<T> {
+  return withTenantAuditedTransactionOnDb(getDb(), tenantId, fn, undefined, true);
+}
+
 /** Deadline-aware form used by bounded credential-lease lifecycles. The
  * supplied handle is dedicated to that lifecycle, so all reads and audited
  * mutations share one driver cancellation boundary. */
@@ -507,6 +550,7 @@ export async function withTenantAuditedTransactionOnDb<T>(
   tenantId: string,
   fn: (tx: unknown, appendRequiredAudit: AppendRequiredAudit) => Promise<T>,
   deadlineAt?: number,
+  deferChainLock = false,
 ): Promise<T> {
   const assertRemaining = () => {
     if (deadlineAt !== undefined && deadlineAt - Date.now() < 1_000) {
@@ -514,44 +558,86 @@ export async function withTenantAuditedTransactionOnDb<T>(
     }
   };
 
+  const runOnTransaction = async (tx: AuditTxLike, auditTx: AuditTxLike = tx) => {
+    let chainLocked = false;
+    const lockChain = async () => {
+      if (chainLocked) return;
+      noteLockAcquisition(tx, LockClass.auditChain, `audit:${tenantId}`);
+      if (isPGLiteRuntime()) {
+        chainLocked = true;
+        return;
+      }
+      if (deadlineAt !== undefined) {
+        const remaining = Math.max(1, deadlineAt - Date.now());
+        await tx.execute(sql.raw(`SET LOCAL statement_timeout = '${remaining}ms'`));
+        await tx.execute(sql.raw(`SET LOCAL lock_timeout = '${remaining}ms'`));
+        await tx.execute(
+          sql.raw(`SET LOCAL idle_in_transaction_session_timeout = '${remaining}ms'`),
+        );
+      }
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtextextended(${`steward_audit_${tenantId}`}, 0))`,
+      );
+      chainLocked = true;
+    };
+    if (!deferChainLock) await lockChain();
+    const committedEvents: AuditEventInput[] = [];
+    const appendRequiredAudit: AppendRequiredAudit = async (event) => {
+      if (event.tenantId !== tenantId) {
+        throw new Error(
+          "withTenantAuditedTransaction: audit event tenant does not match transaction tenant",
+        );
+      }
+      await lockChain();
+      await appendAuditEventWithinTx(auditTx, event);
+      committedEvents.push(event);
+    };
+    const result = await fn(tx, appendRequiredAudit);
+    return { committedEvents, result };
+  };
+
+  const observeCommittedEvents = (events: AuditEventInput[]) => {
+    for (const event of events) {
+      try {
+        observeSecurityAuditEvent(event.action, event.metadata);
+      } catch {
+        // Monitoring must never become part of the security decision path.
+      }
+    }
+  };
+
   const execute = async () => {
+    if (hasTenantTransactionDatabase({ tenantId, db })) {
+      assertRemaining();
+      // The authenticated middleware owns the outer tenant transaction. Keep
+      // mutations and their required audit writes in the same savepoint. An
+      // audit failure must roll back to that savepoint before the route can
+      // return split-outcome evidence; issuing the audit through the outer
+      // executor leaves the request-owned transaction aborted on PostgreSQL.
+      // A savepoint that rolls back releases the locks it took; a released
+      // one keeps them until the request transaction ends.
+      const unwind = markLockOrderSavepoint(db);
+      let outcome: Awaited<ReturnType<typeof runOnTransaction>>;
+      try {
+        outcome = await db.transaction((tx) => runOnTransaction(tx as AuditTxLike));
+      } catch (error) {
+        unwind();
+        throw error;
+      }
+      observeCommittedEvents(outcome.committedEvents);
+      return outcome.result;
+    }
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
         assertRemaining();
-        const committedEvents: AuditEventInput[] = [];
-        const result = await db.transaction(async (tx) => {
+        const outcome = await db.transaction(async (tx) => {
           if (!isPGLiteRuntime()) {
-            if (deadlineAt !== undefined) {
-              const remaining = Math.max(1, deadlineAt - Date.now());
-              await tx.execute(sql.raw(`SET LOCAL statement_timeout = '${remaining}ms'`));
-              await tx.execute(sql.raw(`SET LOCAL lock_timeout = '${remaining}ms'`));
-              await tx.execute(
-                sql.raw(`SET LOCAL idle_in_transaction_session_timeout = '${remaining}ms'`),
-              );
-            }
-            await tx.execute(
-              sql`SELECT pg_advisory_xact_lock(hashtextextended(${`steward_audit_${tenantId}`}, 0))`,
-            );
+            await tx.execute(sql`SELECT set_config('steward.tenant_id', ${tenantId}, true)`);
           }
-          const appendRequiredAudit: AppendRequiredAudit = async (event) => {
-            if (event.tenantId !== tenantId) {
-              throw new Error(
-                "withTenantAuditedTransaction: audit event tenant does not match transaction tenant",
-              );
-            }
-            await appendAuditEventWithinTx(tx as AuditTxLike, event);
-            committedEvents.push(event);
-          };
-          return await fn(tx, appendRequiredAudit);
+          return runOnTransaction(tx as AuditTxLike);
         });
-        for (const event of committedEvents) {
-          try {
-            observeSecurityAuditEvent(event.action, event.metadata);
-          } catch {
-            // Monitoring must never become part of the security decision path.
-          }
-        }
-        return result;
+        observeCommittedEvents(outcome.committedEvents);
+        return outcome.result;
       } catch (err) {
         if (attempt < 4 && isAuditSequenceConflict(err)) {
           assertRemaining();
@@ -565,5 +651,8 @@ export async function withTenantAuditedTransactionOnDb<T>(
     throw new Error("withTenantAuditedTransaction: exhausted retries");
   };
 
-  return withTenantAuditQueue(tenantId, execute, deadlineAt);
+  if (isPGLiteRuntime()) {
+    return withTenantAuditQueue(tenantId, execute, deadlineAt);
+  }
+  return execute();
 }

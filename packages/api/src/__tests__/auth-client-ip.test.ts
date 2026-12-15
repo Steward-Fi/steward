@@ -16,6 +16,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, mock } from "bun:
 import { hashSha256Hex } from "@stwd/auth";
 import { closeDb } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { withRuntimeEnvironment } from "@stwd/shared/runtime-env";
 import { Hono } from "hono";
 import { SOCKET_PEER_ENV_KEY } from "../services/runtime-gate";
 
@@ -23,6 +24,7 @@ import { SOCKET_PEER_ENV_KEY } from "../services/runtime-gate";
 
 const rateLimitCalls: Array<{ key: string; windowMs: number; max: number }> = [];
 const rateLimitCounts = new Map<string, number>();
+const redisClientEnvironments: Array<Record<string, string | undefined>> = [];
 let forceDenyAll = false;
 
 const checkRateLimitMock = mock(async (key: string, windowMs: number, max: number) => {
@@ -33,10 +35,15 @@ const checkRateLimitMock = mock(async (key: string, windowMs: number, max: numbe
   return { allowed: count <= max, remaining: Math.max(max - count, 0), resetMs: windowMs };
 });
 const pingMock = mock(async () => "PONG");
+const createRedisClientMock = mock((env: Record<string, string | undefined>) => {
+  redisClientEnvironments.push(env);
+  return { ping: pingMock };
+});
 
 mock.module("@stwd/redis", () => ({
   checkRateLimit: checkRateLimitMock,
   checkSpendLimit: async () => ({ allowed: true, spent: 0, remaining: 1 }),
+  createRedisClient: createRedisClientMock,
   createUpstashIoredisAdapter: () => ({ ping: pingMock }),
   disconnectRedis: async () => undefined,
   estimateCost: () => 0,
@@ -130,6 +137,10 @@ async function connectMockRedis(): Promise<void> {
   process.env.REDIS_DRIVER = "ioredis";
   process.env.REDIS_URL = "redis://auth-client-ip.test:6379";
   expect(await redisMiddleware.initRedis()).toBe(true);
+  expect(redisClientEnvironments.at(-1)).toMatchObject({
+    REDIS_DRIVER: "ioredis",
+    REDIS_URL: "redis://auth-client-ip.test:6379",
+  });
 }
 
 function capturedKeys(endpoint: string): string[] {
@@ -139,6 +150,36 @@ function capturedKeys(endpoint: string): string[] {
 }
 
 describe("trustedClientIp", () => {
+  it("keeps hostile overlapping Worker trust snapshots request-local", async () => {
+    process.env.STEWARD_TRUST_CLOUDFLARE = "true";
+    process.env.STEWARD_TRUSTED_PROXY_HOPS = "10";
+    let releaseFirst!: () => void;
+    let firstReady!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      firstReady = resolve;
+    });
+    const barrier = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const first = withRuntimeEnvironment(
+      { STEWARD_RUNTIME: "workers", STEWARD_TRUST_CLOUDFLARE: "true" },
+      async () => {
+        firstReady();
+        await barrier;
+        return probeIp({ "cf-connecting-ip": "198.51.100.11", "x-forwarded-for": "203.0.113.1" });
+      },
+    );
+    await ready;
+    const second = await withRuntimeEnvironment(
+      { STEWARD_RUNTIME: "workers", STEWARD_TRUSTED_PROXY_HOPS: "1" },
+      () => probeIp({ "cf-connecting-ip": "198.51.100.22", "x-forwarded-for": "203.0.113.2" }),
+    );
+    releaseFirst();
+
+    expect(await first).toBe("198.51.100.11");
+    expect(second).toBe("203.0.113.2");
+  });
   it("trusts no forwarded header when no hops are configured (safe default)", async () => {
     delete process.env.STEWARD_TRUSTED_PROXY_HOPS;
     delete process.env.STEWARD_TRUST_PROXY_HEADERS;
@@ -310,6 +351,37 @@ describe("clientIpBucket", () => {
 });
 
 describe("auth rate-limit keying (route harness)", () => {
+  it("bounds mounted email OTP verification by exact email and tenant without minting a grant", async () => {
+    await connectMockRedis();
+    process.env.STEWARD_TRUSTED_PROXY_HOPS = "1";
+    const statuses: number[] = [];
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const response = await authRoutes.request("/email/otp/verify", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": "198.51.100.74",
+        },
+        body: JSON.stringify({
+          email: "bounded-route@example.test",
+          code: "000000",
+          tenantId: "default",
+        }),
+      });
+      statuses.push(response.status);
+      expect(
+        ((await response.json()) as { data?: { emailGrant?: string } }).data?.emailGrant,
+      ).toBeUndefined();
+    }
+    expect(statuses).toEqual([401, 401, 401, 401, 401, 429]);
+    const targetCalls = rateLimitCalls.filter((call) =>
+      call.key.startsWith("ratelimit:auth:email-otp-verify-target:"),
+    );
+    expect(targetCalls).toHaveLength(6);
+    expect(new Set(targetCalls.map(({ key }) => key))).toHaveLength(1);
+    expect(new Set(targetCalls.map(({ max }) => max))).toEqual(new Set([5]));
+  });
+
   it("keys per trusted client IP: spoofed prefixes share a bucket, real clients get independent budgets", async () => {
     await connectMockRedis();
     process.env.STEWARD_TRUSTED_PROXY_HOPS = "1";
@@ -324,7 +396,7 @@ describe("auth rate-limit keying (route harness)", () => {
       if (res.status === 429) denied = res;
     }
     const nonceKeys = capturedKeys("siwe-nonce");
-    const expectedKey = `ratelimit:auth:siwe-nonce:${hashSha256Hex("ip:198.51.100.7")}:60000`;
+    const expectedKey = `ratelimit:auth:siwe-nonce:${hashSha256Hex("ip:198.51.100.7")}:60000:30`;
     expect(new Set(nonceKeys)).toEqual(new Set([expectedKey]));
     expect(denied).not.toBeNull();
     expect(denied?.headers.get("retry-after")).toBe("60");
@@ -337,7 +409,7 @@ describe("auth rate-limit keying (route harness)", () => {
     });
     expect(other.status).toBe(400);
     expect(capturedKeys("siwe-nonce")).toContain(
-      `ratelimit:auth:siwe-nonce:${hashSha256Hex("ip:203.0.113.99")}:60000`,
+      `ratelimit:auth:siwe-nonce:${hashSha256Hex("ip:203.0.113.99")}:60000:30`,
     );
   });
 
@@ -349,7 +421,7 @@ describe("auth rate-limit keying (route harness)", () => {
     });
     expect(res.status).not.toBe(429);
     expect(capturedKeys("siwe-nonce")).toContain(
-      `ratelimit:auth:siwe-nonce:${hashSha256Hex("ip:198.51.100.7")}:60000`,
+      `ratelimit:auth:siwe-nonce:${hashSha256Hex("ip:198.51.100.7")}:60000:30`,
     );
   });
 
@@ -381,8 +453,8 @@ describe("auth rate-limit keying (route harness)", () => {
     // Host gets its own bucket, and no request ever lands in the legacy
     // "global" chokepoint or puts raw client-controlled bytes in the key.
     expect(calls.map((entry) => entry.key)).toEqual([
-      `ratelimit:auth:siwe-nonce:${hashSha256Hex("host:api.steward.example")}:60000`,
-      `ratelimit:auth:siwe-nonce:${hashSha256Hex("host:staging.steward.example")}:60000`,
+      `ratelimit:auth:siwe-nonce:${hashSha256Hex("host:api.steward.example")}:60000:150`,
+      `ratelimit:auth:siwe-nonce:${hashSha256Hex("host:staging.steward.example")}:60000:150`,
     ]);
     expect(calls[0]?.key).not.toBe(calls[1]?.key);
     for (const call of calls) {
@@ -404,7 +476,7 @@ describe("auth rate-limit keying (route harness)", () => {
       { [SOCKET_PEER_ENV_KEY]: "198.51.100.60" },
     );
     expect(capturedKeys("siwe-nonce")).toEqual([
-      `ratelimit:auth:siwe-nonce:${hashSha256Hex("ip:198.51.100.60")}:60000`,
+      `ratelimit:auth:siwe-nonce:${hashSha256Hex("ip:198.51.100.60")}:60000:30`,
     ]);
 
     // A non-IP injection (runtime could not supply a peer) must NOT become an
@@ -416,7 +488,7 @@ describe("auth rate-limit keying (route harness)", () => {
       { [SOCKET_PEER_ENV_KEY]: "not-an-ip" },
     );
     expect(capturedKeys("siwe-nonce")).toEqual([
-      `ratelimit:auth:siwe-nonce:${hashSha256Hex("host:api.steward.example")}:60000`,
+      `ratelimit:auth:siwe-nonce:${hashSha256Hex("host:api.steward.example")}:60000:150`,
     ]);
   });
 
@@ -438,7 +510,7 @@ describe("auth rate-limit keying (route harness)", () => {
     }
     // The destination limiter still keys deterministically on the email.
     expect(capturedKeys("email-send-destination")).toContain(
-      `ratelimit:auth:email-send-destination:${hashSha256Hex(email)}:600000`,
+      `ratelimit:auth:email-send-destination:${hashSha256Hex(email)}:600000:5`,
     );
   });
 
@@ -517,6 +589,29 @@ describe("auth rate-limit keying (route harness)", () => {
     });
     expect(strict.status).toBe(429);
     expect(strict.headers.get("retry-after")).toBe("60");
+  });
+
+  it("uses request-local Worker outage posture despite a permissive process mirror", async () => {
+    process.env.NODE_ENV = "development";
+    process.env.STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL = "true";
+    process.env.STEWARD_AUTH_RATE_LIMIT_OUTAGE_VALVE_MAX = "300";
+    process.env.REDIS_URL = "redis://ambient-soft-fail.invalid:6379";
+    await redisMiddleware.shutdownRedis();
+
+    const strict = await withRuntimeEnvironment(
+      {
+        STEWARD_RUNTIME: "workers",
+        NODE_ENV: "production",
+        REDIS_DRIVER: "ioredis",
+        REDIS_URL: "redis://request-local-outage.invalid:6379",
+        STEWARD_AUTH_RATE_LIMIT_OUTAGE_VALVE_MAX: "0",
+      },
+      () => authRoutes.request("/nonce"),
+    );
+
+    expect(strict.status).toBe(429);
+    expect(strict.headers.get("retry-after")).toBe("60");
+    expect(rateLimitCalls).toHaveLength(0);
   });
 
   it("never-configured Redis in production stays hard fail-closed (valve does not apply)", async () => {

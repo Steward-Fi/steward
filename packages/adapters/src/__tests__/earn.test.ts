@@ -13,7 +13,7 @@ describe("MockEarnAdapter.listVaults", () => {
     for (const v of vaults) {
       expect(v.chainId).toBe(8453);
       // The internal per-owner `shares` map must NOT be exposed.
-      expect((v as Record<string, unknown>).shares).toBeUndefined();
+      expect((v as unknown as Record<string, unknown>).shares).toBeUndefined();
     }
   });
 

@@ -28,7 +28,6 @@ import {
   secretRoutes,
   secrets,
   tenants,
-  users,
   userTenants,
   workspaces,
 } from "@stwd/db";
@@ -61,7 +60,6 @@ async function wipe() {
     secrets,
     workspaces,
     userTenants,
-    users,
     tenants,
   ]) {
     await db.delete(t);

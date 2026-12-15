@@ -16,7 +16,6 @@ import {
   describe,
   expect,
   it,
-  mock,
   setDefaultTimeout,
   spyOn,
 } from "bun:test";
@@ -24,7 +23,9 @@ import { ClobClient } from "@polymarket/clob-client";
 import { agents, closeDb, getDb, tenants, tradeSessions } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import type { AppVariables } from "@stwd/shared";
+import { withRuntimeEnvironment } from "@stwd/shared/runtime-env";
 import { TradeSessionManager } from "@stwd/trade-sessions";
+import { PolymarketExecutionAdapter } from "@stwd/venue-polymarket";
 import { Hono } from "hono";
 import type { StewardAppContext } from "../context";
 
@@ -49,6 +50,9 @@ const fakeRedis = {
     token: string,
     ...args: unknown[]
   ) => {
+    if (script.includes("ZREMRANGEBYSCORE") && script.includes("ZADD")) {
+      return [1, 1, Date.now(), Date.now(), 1_000];
+    }
     const raw = redisStore.get(key);
     if (!raw) return 0;
     const current = JSON.parse(raw) as { state?: string; claimToken?: string };
@@ -68,34 +72,6 @@ const fakeRedis = {
   },
 };
 
-// With a Redis client present the route's rate limiter calls the real
-// @stwd/redis singleton; keep it in-memory for this harness.
-mock.module("@stwd/redis", () => ({
-  // @stwd/auth's revocation store (SEC-032) statically imports this; the mock
-  // namespace must provide every name importers bind or bun throws at load.
-  assertRedisUrlTls: () => undefined,
-  checkRateLimit: async () => ({ allowed: true, remaining: 9, resetMs: 1_000 }),
-  checkSpendLimit: async () => ({ allowed: true, spent: 0, remaining: 1 }),
-  createUpstashIoredisAdapter: () => ({ ping: async () => "PONG" }),
-  disconnectRedis: async () => undefined,
-  estimateCost: () => 0,
-  getAggregationSnapshot: async () => null,
-  getCachedPolicies: async () => null,
-  getPricingTable: () => ({}),
-  getRedis: () => fakeRedis,
-  getRedisDriver: () => "ioredis",
-  getSpend: async () => 0,
-  getSpendByHost: async () => ({}),
-  invalidateCache: async () => undefined,
-  invalidateTenantCache: async () => undefined,
-  isKnownHost: () => false,
-  recordAggregationEvent: async () => undefined,
-  recordSpend: async () => undefined,
-  reserveSpend: async () => ({ allowed: true, reservationId: "reservation-test" }),
-  setCachedPolicies: async () => undefined,
-  settleReservedSpend: async () => undefined,
-}));
-
 const TOKEN_ID = "71321045679252212594626385532706912750332728571942532289631379312455583992563";
 const DERIVED_CREDS = {
   apiKey: "cache-test-key",
@@ -104,6 +80,7 @@ const DERIVED_CREDS = {
 };
 
 let fenceSpy: ReturnType<typeof spyOn> | undefined;
+let orderIdentitySpy: ReturnType<typeof spyOn> | undefined;
 
 async function seedTenantAgent(): Promise<{ tenantId: string; agentId: string }> {
   const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -171,10 +148,14 @@ beforeAll(async () => {
       return cb();
     }) as never,
   );
+  orderIdentitySpy = spyOn(PolymarketExecutionAdapter.prototype, "orderIdentity").mockResolvedValue(
+    `0x${"7".repeat(64)}`,
+  );
 });
 
 afterAll(async () => {
   fenceSpy?.mockRestore();
+  orderIdentitySpy?.mockRestore();
   await closeDb();
   delete process.env.STEWARD_PGLITE_MEMORY;
 });
@@ -184,6 +165,93 @@ beforeEach(() => {
 });
 
 describe("SEC-108: Polymarket L2 creds Redis cache is encrypted at rest", () => {
+  it("keeps runtime configuration isolated across hostile request overlap", async () => {
+    const {
+      _polymarketRuntimeConfigForTests,
+      decryptPolymarketCredentialCacheValue,
+      encryptPolymarketCredentialCacheValue,
+    } = await import("../routes/trade");
+    const authorityA = {
+      NODE_ENV: "test",
+      STEWARD_MASTER_PASSWORD: "shared-password",
+      STEWARD_KDF_SALT: "a1".repeat(16),
+      POLYMARKET_CLOB_API_URL: "https://clob-a.example.invalid",
+      STEWARD_PM_TEST_CREDS: "1",
+    };
+    const authorityB = {
+      STEWARD_RUNTIME: "workers",
+      STEWARD_MASTER_PASSWORD: "shared-password",
+      STEWARD_KDF_SALT: "b2".repeat(16),
+      POLYMARKET_CLOB_API_URL: "https://clob-b.example.invalid",
+      STEWARD_PM_TEST_CREDS: "1",
+    };
+
+    let releaseA: (() => void) | undefined;
+    let signalAStarted: (() => void) | undefined;
+    const aStarted = new Promise<void>((resolve) => {
+      signalAStarted = resolve;
+    });
+    const aMayResume = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    const requestA = withRuntimeEnvironment(authorityA, async () => {
+      const configBefore = _polymarketRuntimeConfigForTests();
+      signalAStarted?.();
+      await aMayResume;
+      return {
+        configBefore,
+        configAfter: _polymarketRuntimeConfigForTests(),
+      };
+    });
+
+    await aStarted;
+    const requestB = withRuntimeEnvironment(authorityB, () => ({
+      config: _polymarketRuntimeConfigForTests(),
+    }));
+    releaseA?.();
+    const resumedA = await requestA;
+
+    expect(resumedA.configAfter).toEqual(resumedA.configBefore);
+    expect(resumedA.configAfter).toEqual({
+      clobUrl: "https://clob-a.example.invalid",
+      testCredentialsRequested: true,
+      testCredentialsEnabled: true,
+    });
+    expect(requestB.config).toEqual({
+      clobUrl: "https://clob-b.example.invalid",
+      testCredentialsRequested: true,
+      testCredentialsEnabled: false,
+    });
+    expect(() =>
+      withRuntimeEnvironment(
+        {
+          STEWARD_RUNTIME: "workers",
+          NODE_ENV: " \t ",
+          POLYMARKET_CLOB_API_URL: "http://insecure.example.invalid",
+          STEWARD_PM_TEST_CREDS: "1",
+        },
+        _polymarketRuntimeConfigForTests,
+      ),
+    ).toThrow("POLYMARKET_CLOB_API_URL must use https in production");
+
+    const cacheKey = "pm:clob-l2:tenant:agent:wallet:endpoint";
+    const envelopeA = withRuntimeEnvironment(authorityA, () =>
+      encryptPolymarketCredentialCacheValue("authority-a", cacheKey),
+    );
+    expect(envelopeA).not.toBeNull();
+    const envelopeB = withRuntimeEnvironment(authorityB, () => {
+      expect(decryptPolymarketCredentialCacheValue(envelopeA as string, cacheKey)).toBeNull();
+      return encryptPolymarketCredentialCacheValue("authority-b", cacheKey);
+    });
+    expect(envelopeB).not.toBeNull();
+    withRuntimeEnvironment(authorityA, () => {
+      expect(decryptPolymarketCredentialCacheValue(envelopeB as string, cacheKey)).toBeNull();
+      expect(decryptPolymarketCredentialCacheValue(envelopeA as string, cacheKey)).toBe(
+        "authority-a",
+      );
+    });
+  });
+
   it("caches creds encrypted, serves the next order from cache, and rewrites legacy plaintext", async () => {
     const { createTradeRoutes } = await import("../routes/trade");
     const { testCtx } = await import("./_ctx");
@@ -191,7 +259,6 @@ describe("SEC-108: Polymarket L2 creds Redis cache is encrypted at rest", () => 
       ...testCtx(),
       getRedisClient: () => fakeRedis,
     } as unknown as StewardAppContext;
-    const tradeRoutes = createTradeRoutes(ctx);
 
     const { tenantId, agentId } = await seedTenantAgent();
     // Real provisioning into the encrypted venue-scoped vault; no key material
@@ -203,6 +270,7 @@ describe("SEC-108: Polymarket L2 creds Redis cache is encrypted at rest", () => 
       chainType: "evm",
     });
     const sessionId = await seedSession(tenantId, agentId, wallet.address);
+    const tradeRoutes = createTradeRoutes(ctx);
     const app = makeApp(tenantId, agentId, tradeRoutes);
 
     const authKeyRequests: unknown[] = [];
@@ -327,7 +395,7 @@ describe("SEC-108: Polymarket L2 creds Redis cache is encrypted at rest", () => 
     }
   });
 
-  it("skips the cache entirely when no encryption key material is configured", async () => {
+  it("fails the order closed when the current request has no custody key material", async () => {
     const { createTradeRoutes } = await import("../routes/trade");
     const { testCtx } = await import("./_ctx");
     const ctx = {
@@ -394,10 +462,10 @@ describe("SEC-108: Polymarket L2 creds Redis cache is encrypted at rest", () => 
           negRisk: true,
         }),
       });
-      // Fail closed WITHOUT failing the order: the order still executes (creds
-      // are derived fresh), but nothing is written to the shared Redis.
-      expect(res.status).toBe(200);
-      expect(deriveCount).toBe(1);
+      // The current request authority is missing, so the late-bound vault fails
+      // before deriving venue credentials or writing shared cache state.
+      expect(res.status).toBe(409);
+      expect(deriveCount).toBe(0);
       const pmKeys = [...redisStore.keys()].filter((key) => key.startsWith("pm:clob-l2:"));
       expect(pmKeys).toHaveLength(0);
     } finally {

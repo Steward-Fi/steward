@@ -12,6 +12,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   CanonError,
+  type CanonErrorCode,
   canonicalizeRawInternalXAction,
   canonicalizeXOrigin,
   computeXActionDigest,
@@ -30,7 +31,7 @@ function denies(fn: () => unknown): boolean {
   }
 }
 
-function expectCanon(fn: () => unknown, code: string) {
+function expectCanon(fn: () => unknown, code: CanonErrorCode) {
   try {
     fn();
     throw new Error(`expected CanonError ${code} but none thrown`);

@@ -5,6 +5,7 @@ import { and, eq } from "drizzle-orm";
 import { createAgentToken, DEFAULT_TENANT_ID, vault } from "../packages/api/src/services/context";
 import { TradeSessionManager } from "../packages/trade-sessions/src/index";
 import { type DefaultTenantStore, ensureDefaultTenant } from "./lib/default-tenant";
+import { ensureProvisionedAgent } from "./lib/provision-agent-id";
 import { type ProvisionSecrets, writeProvisionSecrets } from "./lib/provision-secrets";
 
 const USAGE = `Usage:
@@ -46,21 +47,7 @@ const defaultTenantStore: DefaultTenantStore = {
 };
 
 async function ensureAgent(agentId: string, ownerAddress: string) {
-  try {
-    const created = await vault.createAgent(
-      DEFAULT_TENANT_ID,
-      agentId,
-      agentId === "sol" ? "Sol" : agentId,
-      ownerAddress,
-    );
-    return { agent: created, created: true };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    if (!/already exists/i.test(message)) throw err;
-    const existing = await vault.getAgent(DEFAULT_TENANT_ID, agentId);
-    if (!existing) throw new Error(`Agent ${agentId} already exists but could not be loaded`);
-    return { agent: existing, created: false };
-  }
+  return ensureProvisionedAgent(vault, DEFAULT_TENANT_ID, agentId, ownerAddress);
 }
 
 async function ensureHyperliquidWallet(agentId: string) {

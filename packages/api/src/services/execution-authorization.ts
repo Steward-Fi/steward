@@ -13,9 +13,14 @@ import {
   type ExecutionCapability,
   loadExecutionAuthV2Keys,
   type NormalizedEvmExecutionPayload,
+  type NormalizedMessageExecutionPayload,
+  type NormalizedTypedDataExecutionPayload,
   normalizeEvmExecutionPayload,
+  normalizeEvmTypedDataExecutionPayload,
+  normalizeMessageExecutionPayload,
   type PolicyRule,
   type SignRequest,
+  type SignTypedDataRequest,
 } from "@stwd/shared";
 
 // V2 signing crypto lives in @stwd/shared (pure, no DB) so the separate
@@ -73,6 +78,34 @@ export function executionPayloadDigestForEvmSign(request: SignRequest): string {
   return sha256Hex(executionPayloadForEvmSign(request));
 }
 
+export function executionPayloadForTypedData(
+  request: SignTypedDataRequest,
+): NormalizedTypedDataExecutionPayload {
+  return normalizeEvmTypedDataExecutionPayload(request);
+}
+
+export function executionPayloadDigestForTypedData(request: SignTypedDataRequest): string {
+  return sha256Hex(executionPayloadForTypedData(request));
+}
+
+export function executionPayloadForMessage(input: {
+  tenantId: string;
+  agentId: string;
+  message: string;
+  venue?: string | null;
+}): NormalizedMessageExecutionPayload {
+  return normalizeMessageExecutionPayload(input);
+}
+
+export function executionPayloadDigestForMessage(input: {
+  tenantId: string;
+  agentId: string;
+  message: string;
+  venue?: string | null;
+}): string {
+  return sha256Hex(executionPayloadForMessage(input));
+}
+
 export async function policyRevisionHashForAgent(agentId: string): Promise<string> {
   const rows = await getDb()
     .select({
@@ -126,6 +159,8 @@ export interface MintExecutionAuthorizationInput {
 
 export async function mintExecutionAuthorization(
   input: MintExecutionAuthorizationInput,
+  db: Pick<ReturnType<typeof getDb>, "insert"> = getDb(),
+  authorizationId: string = randomUUID(),
 ): Promise<ExecutionAuthorization> {
   if (
     (input.backend === "external-custody" &&
@@ -140,7 +175,7 @@ export async function mintExecutionAuthorization(
   const now = input.now ?? new Date();
   const expiresAt = new Date(now.getTime() + EXECUTION_AUTHORIZATION_TTL_MS);
   const authorization: ExecutionAuthorization = {
-    id: randomUUID(),
+    id: authorizationId,
     requestId: input.requestId,
     tenantId: input.tenantId,
     agentId: input.agentId,
@@ -158,7 +193,7 @@ export async function mintExecutionAuthorization(
   };
   authorization.signature = signExecutionAuthorization(authorization);
 
-  await getDb().insert(executionAuthorizationNonces).values({
+  await db.insert(executionAuthorizationNonces).values({
     authorizationId: authorization.id,
     requestId: authorization.requestId,
     tenantId: authorization.tenantId,
@@ -192,14 +227,35 @@ export interface ConsumeExecutionAuthorizationContext {
 export async function consumeExecutionAuthorization(
   authorization: ExecutionAuthorization,
   expected: ConsumeExecutionAuthorizationContext,
+  db: Pick<ReturnType<typeof getDb>, "update"> = getDb(),
 ): Promise<void> {
+  await consumeExecutionAuthorizationNonce(authorization, expected, db);
+}
+
+export async function consumeExecutionAuthorizationNonce(
+  authorization: ExecutionAuthorization,
+  expected: ConsumeExecutionAuthorizationContext,
+  db: Pick<ReturnType<typeof getDb>, "update"> = getDb(),
+): Promise<string> {
   verifyExecutionAuthorization(authorization, expected);
-  const [row] = await getDb()
+  const [row] = await db
     .update(executionAuthorizationNonces)
     .set({ status: "consumed", consumedAt: new Date() })
     .where(
       and(
         eq(executionAuthorizationNonces.authorizationId, authorization.id),
+        eq(executionAuthorizationNonces.version, 1),
+        eq(executionAuthorizationNonces.requestId, authorization.requestId),
+        eq(executionAuthorizationNonces.capability, expected.capability),
+        eq(executionAuthorizationNonces.agentId, expected.agentId),
+        eq(executionAuthorizationNonces.tenantId, expected.tenantId),
+        eq(executionAuthorizationNonces.payloadDigest, expected.payloadDigest),
+        authorization.approvalId === undefined
+          ? sql`${executionAuthorizationNonces.approvalId} is null`
+          : eq(executionAuthorizationNonces.approvalId, authorization.approvalId),
+        authorization.policyRevisionHash === undefined
+          ? sql`${executionAuthorizationNonces.policyRevisionHash} is null`
+          : eq(executionAuthorizationNonces.policyRevisionHash, authorization.policyRevisionHash),
         eq(executionAuthorizationNonces.nonce, authorization.nonce),
         eq(executionAuthorizationNonces.backend, authorization.backend),
         authorization.backendIdentityDigest
@@ -219,6 +275,7 @@ export async function consumeExecutionAuthorization(
       Date.parse(authorization.expiresAt) <= Date.now() ? "expired" : "nonce_consumed",
     );
   }
+  return row.id;
 }
 
 export function verifyExecutionAuthorization(

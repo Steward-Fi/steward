@@ -38,7 +38,7 @@ describe("MockKycAdapter privacy", () => {
     expect(serialized).not.toContain(secret);
     expect(serialized).not.toContain("PASSPORT-NUMBER");
     // No `content`/`raw`/`bytes` field leaked.
-    expect((doc as Record<string, unknown>).content).toBeUndefined();
+    expect((doc as unknown as Record<string, unknown>).content).toBeUndefined();
   });
 
   test("hash is stable for identical bytes and differs for different bytes", async () => {

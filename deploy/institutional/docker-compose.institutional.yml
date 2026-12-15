@@ -1,0 +1,403 @@
+# Steward institutional self-hosting profile.
+#
+# A hardened single-host topology for organizations that run Steward inside
+# their own trust boundary: PostgreSQL 16 with forced row-level security,
+# Redis for distributed rate limits and replay state, and the Steward API in a
+# non-root, read-only container with all Linux capabilities dropped.
+#
+# This file layers on the same migration and RLS activation chain as
+# deploy/enterprise-reference (admin core migrations -> role bootstrap ->
+# restricted migrator -> plugins -> forced-RLS activation). Read
+# docs/runbooks/institutional-self-hosting.md end to end before first use.
+#
+# Usage:
+#   cp deploy/institutional/.env.institutional.example deploy/institutional/.env
+#   # fill every value from your secret manager (see the runbook), then:
+#   bun run packages/cli/src/index.ts doctor --institutional --env deploy/institutional/.env
+#   docker compose --env-file deploy/institutional/.env \
+#     -f deploy/institutional/docker-compose.institutional.yml up -d
+#   bun run packages/cli/src/index.ts doctor --institutional --strict --env deploy/institutional/.env
+#
+# Docker Compose 2.33.1 or newer is required (gw_priority).
+#
+# Every secret uses `${VAR:?...}` so compose refuses to start with a missing
+# value instead of silently substituting an empty string. There are no
+# defaults for secrets anywhere in this file.
+
+x-steward-hardening: &steward-hardening
+  user: "1000:1000"
+  read_only: true
+  cap_drop: ["ALL"]
+  security_opt:
+    - "no-new-privileges:true"
+  tmpfs:
+    # Bun's transpiler cache and short-lived TSA verification scratch files.
+    - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+  init: true
+  ulimits:
+    nofile:
+      soft: 65536
+      hard: 65536
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "5"
+
+x-steward-image: &steward-image
+  image: "${STEWARD_IMAGE:?STEWARD_IMAGE required (pin an immutable digest, e.g. registry/steward@sha256:...)}"
+
+x-migration-env: &migration-env
+  # Read-only root filesystem: keep Bun's home and transpiler cache off disk.
+  HOME: /tmp
+  BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0"
+  STEWARD_ALLOW_INSECURE_DB: "${STEWARD_ALLOW_INSECURE_DB:-}"
+  STEWARD_ALLOW_UNVERIFIED_DB_TLS: "${STEWARD_ALLOW_UNVERIFIED_DB_TLS:-}"
+
+x-psql-job: &psql-job
+  image: postgres:16-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
+  entrypoint: ["psql"]
+  user: "70:70"
+  read_only: true
+  cap_drop: ["ALL"]
+  security_opt:
+    - "no-new-privileges:true"
+  volumes:
+    - ../../scripts/postgres:/scripts/postgres:ro
+  networks:
+    steward-data: {}
+  restart: "no"
+
+services:
+  # ── Data plane ──────────────────────────────────────────────────────────────
+
+  postgres:
+    image: postgres:16-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
+    environment:
+      POSTGRES_DB: steward
+      POSTGRES_USER: steward
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required}"
+      PGDATA: /var/lib/postgresql/data/pgdata
+      # scram-sha-256 for every role; md5 and trust are never accepted.
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256 --data-checksums"
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    command:
+      - "postgres"
+      - "-c"
+      - "password_encryption=scram-sha-256"
+      - "-c"
+      - "log_connections=on"
+      - "-c"
+      - "log_disconnections=on"
+      - "-c"
+      - "log_statement=ddl"
+      - "-c"
+      - "row_security=on"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    security_opt:
+      - "no-new-privileges:true"
+    shm_size: "256m"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U steward -d steward"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks:
+      - steward-data
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2
+    # ACL-protected: the default user is disabled and the API authenticates as
+    # a dedicated user. Redis stays on the internal data network (no published
+    # port), so plaintext redis:// is acknowledged below. Use rediss:// with a
+    # managed TLS Redis if Redis ever leaves this host.
+    command:
+      - "sh"
+      - "-ec"
+      - |
+        umask 077
+        printf 'user default off\nuser steward on >%s ~* &* +@all -flushall -flushdb -debug -config -shutdown -module -replicaof -slaveof -acl\n' "$$REDIS_STEWARD_PASSWORD" > /tmp/users.acl
+        exec redis-server --aclfile /tmp/users.acl --appendonly yes --appendfsync everysec --protected-mode yes
+    environment:
+      REDIS_STEWARD_PASSWORD: "${REDIS_STEWARD_PASSWORD:?REDIS_STEWARD_PASSWORD required}"
+    user: "999:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=999
+    cap_drop: ["ALL"]
+    security_opt:
+      - "no-new-privileges:true"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_STEWARD_PASSWORD\" redis-cli --user steward ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks:
+      - steward-data
+    restart: unless-stopped
+
+  # ── One-shot migration + forced-RLS activation chain ────────────────────────
+
+  steward-core-migrate:
+    <<: [*steward-image, *steward-hardening]
+    command: ["bun", "packages/api/scripts/migrate-production.ts", "core-through-0112"]
+    environment:
+      <<: *migration-env
+      MIGRATION_DATABASE_URL: "${STEWARD_ADMIN_DATABASE_URL:?STEWARD_ADMIN_DATABASE_URL required}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      steward-data: {}
+    restart: "no"
+
+  steward-rls-bootstrap:
+    <<: *psql-job
+    command:
+      - "--no-psqlrc"
+      - "-v"
+      - "steward_app_role=steward_app"
+      - "-v"
+      - "steward_migration_role=steward_migrator"
+      - "-v"
+      - "steward_bootstrap_role=steward_bootstrap_owner"
+      - "-v"
+      - "steward_platform_role=steward_platform"
+      - "-f"
+      - "/scripts/postgres/rls-compose-bootstrap.sql"
+    environment:
+      PGDATABASE: "${STEWARD_ADMIN_DATABASE_URL:?STEWARD_ADMIN_DATABASE_URL required}"
+      STEWARD_DB_APP_PASSWORD: "${STEWARD_DB_APP_PASSWORD:?STEWARD_DB_APP_PASSWORD required}"
+      STEWARD_DB_MIGRATION_PASSWORD: "${STEWARD_DB_MIGRATION_PASSWORD:?STEWARD_DB_MIGRATION_PASSWORD required}"
+      STEWARD_DB_PLATFORM_PASSWORD: "${STEWARD_DB_PLATFORM_PASSWORD:?STEWARD_DB_PLATFORM_PASSWORD required}"
+      STEWARD_BOOTSTRAP_SET_ROLE_PASSWORDS: "true"
+    depends_on:
+      steward-core-migrate:
+        condition: service_completed_successfully
+
+  steward-rls-prepare-0113:
+    <<: *psql-job
+    command: ["--no-psqlrc", "-v", "steward_migration_role=steward_migrator", "-v", "steward_bootstrap_role=steward_bootstrap_owner", "-f", "/scripts/postgres/rls-prepare-personal-lifecycle.sql"]
+    environment:
+      PGDATABASE: "${STEWARD_ADMIN_DATABASE_URL:?STEWARD_ADMIN_DATABASE_URL required}"
+    depends_on:
+      steward-rls-bootstrap:
+        condition: service_completed_successfully
+
+  steward-core-migrate-0113:
+    <<: [*steward-image, *steward-hardening]
+    command: ["bun", "packages/api/scripts/migrate-production.ts", "core-through-0113"]
+    environment:
+      <<: *migration-env
+      MIGRATION_DATABASE_URL: "${MIGRATION_DATABASE_URL:?MIGRATION_DATABASE_URL required}"
+    depends_on:
+      steward-rls-prepare-0113:
+        condition: service_completed_successfully
+    networks:
+      steward-data: {}
+    restart: "no"
+
+  steward-rls-upgrade-pre:
+    <<: *psql-job
+    command: ["--no-psqlrc", "-v", "steward_app_role=steward_app", "-v", "steward_migration_role=steward_migrator", "-v", "steward_bootstrap_role=steward_bootstrap_owner", "-f", "/scripts/postgres/rls-upgrade-personal-lifecycle.sql"]
+    environment:
+      PGDATABASE: "${STEWARD_ADMIN_DATABASE_URL:?STEWARD_ADMIN_DATABASE_URL required}"
+    depends_on:
+      steward-core-migrate-0113:
+        condition: service_completed_successfully
+
+  steward-core-migrate-final:
+    <<: [*steward-image, *steward-hardening]
+    command: ["bun", "packages/api/scripts/migrate-production.ts", "core"]
+    environment:
+      <<: *migration-env
+      MIGRATION_DATABASE_URL: "${MIGRATION_DATABASE_URL:?MIGRATION_DATABASE_URL required}"
+    depends_on:
+      steward-rls-upgrade-pre:
+        condition: service_completed_successfully
+    networks:
+      steward-data: {}
+    restart: "no"
+
+  steward-plugin-migrate:
+    <<: [*steward-image, *steward-hardening]
+    command: ["bun", "packages/api/scripts/migrate-production.ts", "plugins"]
+    environment:
+      <<: *migration-env
+      MIGRATION_DATABASE_URL: "${MIGRATION_DATABASE_URL:?MIGRATION_DATABASE_URL required}"
+      STEWARD_PLUGINS: "${STEWARD_PLUGINS:-}"
+    depends_on:
+      steward-core-migrate-final:
+        condition: service_completed_successfully
+    networks:
+      steward-data: {}
+    restart: "no"
+
+  steward-rls-bootstrap-final:
+    <<: *psql-job
+    command:
+      - "--no-psqlrc"
+      - "-v"
+      - "steward_app_role=steward_app"
+      - "-v"
+      - "steward_migration_role=steward_migrator"
+      - "-v"
+      - "steward_bootstrap_role=steward_bootstrap_owner"
+      - "-v"
+      - "steward_platform_role=steward_platform"
+      - "-f"
+      - "/scripts/postgres/rls-compose-bootstrap.sql"
+    environment:
+      PGDATABASE: "${STEWARD_ADMIN_DATABASE_URL:?STEWARD_ADMIN_DATABASE_URL required}"
+      STEWARD_DB_APP_PASSWORD: "${STEWARD_DB_APP_PASSWORD:?STEWARD_DB_APP_PASSWORD required}"
+      STEWARD_DB_MIGRATION_PASSWORD: "${STEWARD_DB_MIGRATION_PASSWORD:?STEWARD_DB_MIGRATION_PASSWORD required}"
+      STEWARD_DB_PLATFORM_PASSWORD: "${STEWARD_DB_PLATFORM_PASSWORD:?STEWARD_DB_PLATFORM_PASSWORD required}"
+      STEWARD_BOOTSTRAP_SET_ROLE_PASSWORDS: "true"
+    depends_on:
+      steward-plugin-migrate:
+        condition: service_completed_successfully
+
+  steward-rls-upgrade-final:
+    <<: *psql-job
+    command: ["--no-psqlrc", "-v", "steward_app_role=steward_app", "-v", "steward_migration_role=steward_migrator", "-v", "steward_bootstrap_role=steward_bootstrap_owner", "-f", "/scripts/postgres/rls-upgrade-personal-lifecycle.sql"]
+    environment:
+      PGDATABASE: "${STEWARD_ADMIN_DATABASE_URL:?STEWARD_ADMIN_DATABASE_URL required}"
+    depends_on:
+      steward-rls-bootstrap-final:
+        condition: service_completed_successfully
+
+  # ENABLE + FORCE ROW LEVEL SECURITY on every tenant table, atomically.
+  steward-rls-activate:
+    <<: *psql-job
+    command:
+      - "--no-psqlrc"
+      - "-v"
+      - "steward_app_role=steward_app"
+      - "-v"
+      - "steward_migration_role=steward_migrator"
+      - "-v"
+      - "steward_platform_role=steward_platform"
+      - "-v"
+      - "steward_bootstrap_role=steward_bootstrap_owner"
+      - "-f"
+      - "/scripts/postgres/rls-activate.sql"
+    environment:
+      PGDATABASE: "${MIGRATION_DATABASE_URL:?MIGRATION_DATABASE_URL required}"
+    depends_on:
+      steward-rls-upgrade-final:
+        condition: service_completed_successfully
+
+  # ── Steward API (hardened runtime) ──────────────────────────────────────────
+
+  steward-api:
+    <<: [*steward-image, *steward-hardening]
+    command: ["bun", "packages/api/src/index.ts"]
+    environment:
+      HOME: /tmp
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0"
+      NODE_ENV: production
+      PORT: "3200"
+      STEWARD_BIND_HOST: "0.0.0.0"
+      # Migrations ran out of band above; production with RLS refuses inline migrations.
+      SKIP_MIGRATIONS: "true"
+      STEWARD_REPLICA_COUNT: "${STEWARD_REPLICA_COUNT:?STEWARD_REPLICA_COUNT required}"
+
+      # Database: the API connects as the least-privileged RLS-subject role.
+      DATABASE_URL: "${DATABASE_URL:?DATABASE_URL required}"
+      STEWARD_PLATFORM_DATABASE_URL: "${STEWARD_PLATFORM_DATABASE_URL:?STEWARD_PLATFORM_DATABASE_URL required}"
+      STEWARD_APP_DATABASE_ROLE: steward_app
+      STEWARD_BOOTSTRAP_DATABASE_ROLE: steward_bootstrap_owner
+      STEWARD_MIGRATION_DATABASE_ROLE: steward_migrator
+      STEWARD_PLATFORM_DATABASE_ROLE: steward_platform
+      STEWARD_ALLOW_INSECURE_DB: "${STEWARD_ALLOW_INSECURE_DB:-}"
+      STEWARD_ALLOW_UNVERIFIED_DB_TLS: "${STEWARD_ALLOW_UNVERIFIED_DB_TLS:-}"
+
+      # Redis: distributed rate limits, replay, and auth state across replicas.
+      REDIS_URL: "${REDIS_URL:?REDIS_URL required}"
+      REDIS_REQUIRED: "true"
+      STEWARD_ALLOW_INSECURE_REDIS: "${STEWARD_ALLOW_INSECURE_REDIS:-}"
+
+      # Root secrets. No defaults; each must come from your secret manager.
+      STEWARD_MASTER_PASSWORD: "${STEWARD_MASTER_PASSWORD:?STEWARD_MASTER_PASSWORD required}"
+      STEWARD_KDF_SALT: "${STEWARD_KDF_SALT:?STEWARD_KDF_SALT required}"
+      STEWARD_JWT_SECRET: "${STEWARD_JWT_SECRET:?STEWARD_JWT_SECRET required}"
+      STEWARD_EMAIL_CODE_SECRET: "${STEWARD_EMAIL_CODE_SECRET:?STEWARD_EMAIL_CODE_SECRET required}"
+      STEWARD_EXECUTION_AUTH_SECRET: "${STEWARD_EXECUTION_AUTH_SECRET:?STEWARD_EXECUTION_AUTH_SECRET required}"
+      STEWARD_AUDIT_HMAC_KEY: "${STEWARD_AUDIT_HMAC_KEY:?STEWARD_AUDIT_HMAC_KEY required}"
+      STEWARD_AUDIT_SIGNING_KEY: "${STEWARD_AUDIT_SIGNING_KEY:?STEWARD_AUDIT_SIGNING_KEY required}"
+      STEWARD_PLATFORM_KEYS: "${STEWARD_PLATFORM_KEYS:?STEWARD_PLATFORM_KEYS required}"
+      STEWARD_PLATFORM_KEY_SCOPES: "${STEWARD_PLATFORM_KEY_SCOPES:?STEWARD_PLATFORM_KEY_SCOPES required}"
+      STEWARD_PROXY_REQUEST_SIGNING_SECRETS: "${STEWARD_PROXY_REQUEST_SIGNING_SECRETS:?STEWARD_PROXY_REQUEST_SIGNING_SECRETS required}"
+
+      # Custody posture. Prefer an external KMS/HSM; local custody must be
+      # acknowledged explicitly (see docs/security/custody-posture.md).
+      STEWARD_KMS_PROVIDER: "${STEWARD_KMS_PROVIDER:-}"
+      STEWARD_ACK_LOCAL_CUSTODY: "${STEWARD_ACK_LOCAL_CUSTODY:-}"
+
+      # Identity JWTs consumed by your relying-party services (verify them with
+      # createStewardJwtVerifier from @stwd/sdk). Issuer and audience are exact.
+      STEWARD_IDENTITY_JWT_ALG: "${STEWARD_IDENTITY_JWT_ALG:-RS256}"
+      STEWARD_IDENTITY_JWT_PRIVATE_KEY: "${STEWARD_IDENTITY_JWT_PRIVATE_KEY:-}"
+      STEWARD_IDENTITY_JWT_KID: "${STEWARD_IDENTITY_JWT_KID:-}"
+      STEWARD_IDENTITY_JWT_ISSUER: "${STEWARD_IDENTITY_JWT_ISSUER:?STEWARD_IDENTITY_JWT_ISSUER required}"
+      STEWARD_IDENTITY_JWT_AUDIENCE: "${STEWARD_IDENTITY_JWT_AUDIENCE:?STEWARD_IDENTITY_JWT_AUDIENCE required}"
+
+      # Browser origins: explicit, https, never wildcard.
+      APP_URL: "${APP_URL:?APP_URL required}"
+      PASSKEY_RP_NAME: "${PASSKEY_RP_NAME:?PASSKEY_RP_NAME required}"
+      PASSKEY_RP_ID: "${PASSKEY_RP_ID:?PASSKEY_RP_ID required}"
+      PASSKEY_ORIGIN: "${PASSKEY_ORIGIN:?PASSKEY_ORIGIN required}"
+      PASSKEY_ALLOWED_ORIGINS: "${PASSKEY_ALLOWED_ORIGINS:?PASSKEY_ALLOWED_ORIGINS required}"
+      SIWE_ALLOWED_DOMAINS: "${SIWE_ALLOWED_DOMAINS:-}"
+
+      # Chain access: explicit, dedicated endpoints only. No public fallback.
+      RPC_URL: "${RPC_URL:?RPC_URL required}"
+      CHAIN_ID: "${CHAIN_ID:?CHAIN_ID required}"
+      STEWARD_EVM_RPC_URLS_JSON: "${STEWARD_EVM_RPC_URLS_JSON:-}"
+      SOLANA_RPC_URL: "${SOLANA_RPC_URL:-}"
+
+      # Number of trusted reverse-proxy hops in front of the API, used to
+      # derive the client IP for auth rate limiting. Set it to your topology.
+      STEWARD_TRUSTED_PROXY_HOPS: "${STEWARD_TRUSTED_PROXY_HOPS:-}"
+    depends_on:
+      steward-rls-activate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    # Publish only on loopback. Put your TLS-terminating load balancer or
+    # reverse proxy in front; never expose 3200 directly to the internet.
+    ports:
+      - "127.0.0.1:${STEWARD_API_HOST_PORT:-3200}:3200"
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const r=await fetch('http://127.0.0.1:3200/ready');process.exit(r.ok?0:1)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 45s
+      retries: 8
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+          pids: 512
+    networks:
+      steward-backend:
+        gw_priority: 1
+      steward-data: {}
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redis-data:
+
+networks:
+  # Egress-capable: the API reaches chain RPCs, KMS, and identity providers.
+  steward-backend:
+    driver: bridge
+  # Data plane: postgres/redis publish no ports and have no egress.
+  steward-data:
+    driver: bridge
+    internal: true

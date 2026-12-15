@@ -33,13 +33,17 @@ import {
   generateApiKey,
   getProviderConfig,
   hashSha256Hex,
+  hasRecentOwnMfaStepUp,
   isBuiltInProvider,
   isValidE164,
   MemoryBackend,
   NamespacedStoreBackend,
   OAuthClient,
+  REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
+  readOwnStringClaim,
   revocationStore,
   type StoreBackend,
+  stripTenantScopedSessionClaims,
   type TelegramLoginPayload,
   uint8ArrayToBase64url,
   verifyFarcasterLogin,
@@ -47,14 +51,24 @@ import {
 } from "@stwd/auth";
 import {
   accounts,
+  acquireOrderedLocks,
   agentSigners,
   agents,
   agentWallets,
+  appendRequiredAuditOnTransaction,
   auditEvents,
   authenticators,
   getDb,
+  LockClass,
+  LockOrderViolation,
+  noteRowLock,
+  type OrderedLockPlan,
+  type OrderedLocks,
   policies,
+  pregeneratedWalletClaimLifecycles,
   refreshTokens,
+  rowLockKey,
+  runInRequestLockOrderScope,
   tenantAppClients,
   tenantConfigs,
   tenantInvitations,
@@ -66,7 +80,11 @@ import {
   users,
   userTenants,
   userWalletAppConsents,
+  vaultSigningFreezes,
+  withOrderedAuditedTransaction,
+  withOrderedMutation,
 } from "@stwd/db";
+import { shouldUsePGLite } from "@stwd/db/pglite";
 import { PolicyEngine } from "@stwd/policy-engine";
 import {
   type AgentBalance,
@@ -77,41 +95,65 @@ import {
   redactedThrownDiagnostics,
   type SignRequest,
   type TenantAuthAbuseConfig,
+  type TenantFeatureFlags,
 } from "@stwd/shared";
+import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import {
+  AgentChangedError,
   applyUserWalletDefaults,
+  buildUserWalletDefaultPolicies,
   generateMnemonic,
   getUserWallet,
+  isNonExportableUserWallet,
   isValidMnemonic,
+  linkedTransactionsLockKey,
+  lockedRowIsAuthoritative,
   normalizeUserWalletIndex,
+  ProtectedAgentCustodyError,
   provisionRecoverableUserWallet,
   provisionUserWallet,
   restoreRecoverableUserWallet,
-  USER_WALLET_DEFAULT_POLICIES,
   Vault,
 } from "@stwd/vault";
 import bs58 from "bs58";
 import { and, desc, eq, gte, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { type Context, Hono, type Next } from "hono";
 import { getAddress, verifyMessage as viemVerifyMessage } from "viem";
-import { writeAuditEvent } from "../services/audit";
+import {
+  type AuditEventInput,
+  withTenantAuditedTransaction,
+  writeAuditEvent,
+} from "../services/audit";
 import {
   continueWithTenantDatabase,
   priceOracle,
+  redactRpcMessage,
   sanitizeErrorMessage,
   setNoStoreHeaders,
   verifySessionToken,
+  withAuthenticatedTenantDatabase,
 } from "../services/context";
+import { resolveRuntimeChainId, runtimeCustodyValue } from "../services/custody-runtime";
 import {
   publicGasSponsorshipState,
   readTenantGasSponsorshipConfig,
 } from "../services/gas-sponsorship";
 import { plaintextKeyExportResponseGateError } from "../services/key-export-plaintext-gate";
-import { isRecentMfaTimestamp } from "../services/recent-mfa";
-import { lockUserSession } from "../services/session-lock";
+import { commitPreflightAudit, runCommittedAuditedUnit } from "../services/ordered-audit";
+import { lockPlatformUserAccount, lockUserSession } from "../services/session-lock";
 import { createSignerCredentialHash, verifySignerCredential } from "../services/signer-credentials";
 import { getConfiguredVault } from "../services/vault-factory";
 import { redactWalletMetadataSecrets } from "../services/wallet-metadata";
+import {
+  computeCalldataHash,
+  computeStepUpActionDigest,
+  createDigestBoundStepUpChallenge,
+  initWebAuthnStepUpStore,
+  type StepUpActionKind,
+  tryConsumeDigestBoundStepUpToken,
+  verifyDigestBoundStepUpAssertion,
+  WebAuthnStepUpError,
+} from "../services/webauthn-step-up";
 import { dispatchWebhook } from "../services/webhook-dispatch";
 import {
   assertAllowedOAuthRedirectUri,
@@ -125,6 +167,8 @@ import {
   getImportSessionBackend,
   getPhoneAuth,
   releaseUnattemptedSmsVerifyClaim,
+  tenantSwitchLoginPolicyError,
+  tenantSwitchSamlIssuer,
 } from "./auth";
 
 // ─── Session payload types ────────────────────────────────────────────────────
@@ -145,6 +189,7 @@ interface UserSessionPayload {
 type UserVariables = {
   userId: string;
   userSession: UserSessionPayload;
+  switchSaml?: { tenantId: string; issuer: string | null };
   authType?: "session-jwt" | "user-wallet-signer";
   userWalletSignerAuth?: {
     signerId: string;
@@ -155,17 +200,6 @@ type UserVariables = {
   sessionMfaVerifiedAt?: number;
   sessionMfaMethod?: string;
   requestId?: string;
-};
-
-type UserAccountRow = typeof accounts.$inferSelect;
-type UserAuthenticatorRow = typeof authenticators.$inferSelect;
-type UserRefreshTokenRow = typeof refreshTokens.$inferSelect;
-
-type UserAccountUnlinkMutation = {
-  accountId: string;
-  deletedAccount?: UserAccountRow;
-  deletedPasskey?: UserAuthenticatorRow;
-  deletedRefreshTokens: UserRefreshTokenRow[];
 };
 
 type UserWalletSignResult =
@@ -223,6 +257,7 @@ export function initUserLinkChallengeStores(backend: StoreBackend): void {
     backend: new NamespacedStoreBackend(backend, "user-link-oauth"),
     ttlMs: OAUTH_LINK_CHALLENGE_TTL_MS,
   });
+  initWebAuthnStepUpStore(backend);
   if (supersededBackend instanceof MemoryBackend && supersededBackend !== backend) {
     supersededBackend.destroy();
   }
@@ -248,6 +283,7 @@ const PREGENERATED_USER_WALLET_TYPE = "pregenerated_user";
 const PREGENERATED_CLAIM_PREFIX = "pregenerated:";
 const CLAIMED_PREGENERATED_CLAIM_PREFIX = "claimed:";
 const EXPIRED_PREGENERATED_CLAIM_PREFIX = "expired:";
+const PREGENERATED_CLAIM_LEASE_MS = 2 * 60_000;
 const EMBEDDED_WALLET_CREATE_ON_LOGIN = ["off", "users-without-wallets", "all-users"] as const;
 const USER_WALLET_SIGNER_STATUSES = new Set(["active", "paused", "revoked"]);
 const USER_WALLET_SIGNER_SUBJECT_TYPES = new Set(["user", "wallet", "external"]);
@@ -302,6 +338,76 @@ function parsePregeneratedClaimPlatformId(
   const expiresAtMs = Number(platformId.slice(prefix.length + 1));
   if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0) return null;
   return { hash: claimTokenHash, expiresAt: new Date(expiresAtMs) };
+}
+
+type PregeneratedClaimLifecycle = typeof pregeneratedWalletClaimLifecycles.$inferSelect;
+
+class PregeneratedClaimConflict extends Error {
+  constructor(
+    message: string,
+    readonly status: 404 | 409 | 410 = 409,
+    readonly expiredSource?: {
+      tenantId: string;
+      agentId: string;
+      originalPlatformId: string;
+      tokenHash: string;
+    },
+  ) {
+    super(message);
+  }
+}
+
+function assertPregeneratedClaimBinding(
+  lifecycle: PregeneratedClaimLifecycle,
+  expected: {
+    sourceTenantId: string;
+    targetTenantId: string;
+    targetAgentId: string;
+    userId: string;
+    walletIndex: number;
+  },
+): void {
+  if (
+    lifecycle.sourceTenantId !== expected.sourceTenantId ||
+    lifecycle.targetTenantId !== expected.targetTenantId ||
+    lifecycle.targetAgentId !== expected.targetAgentId ||
+    lifecycle.userId !== expected.userId ||
+    lifecycle.walletIndex !== expected.walletIndex
+  ) {
+    throw new PregeneratedClaimConflict("Claim token is already bound to another wallet");
+  }
+}
+
+function pregeneratedClaimAuditEvent(
+  c: Context<{ Variables: UserVariables }>,
+  input: {
+    tenantId: string;
+    userId: string;
+    action: string;
+    targetAgentId: string;
+    sourceTenantId: string;
+    sourceAgentId: string;
+    walletIndex: number;
+    lifecycleId: string;
+  },
+) {
+  return {
+    tenantId: input.tenantId,
+    actorType: "user" as const,
+    actorId: input.userId,
+    action: input.action,
+    resourceType: "wallet",
+    resourceId: input.targetAgentId,
+    metadata: {
+      sourceTenantId: input.sourceTenantId,
+      sourceAgentId: input.sourceAgentId,
+      walletIndex: input.walletIndex,
+      lifecycleId: input.lifecycleId,
+    },
+    ipAddress: c.req.header("x-forwarded-for") ?? null,
+    userAgent: c.req.header("user-agent") ?? null,
+    requestId: c.get("requestId") ?? null,
+  };
 }
 
 type PushProvider = (typeof PUSH_PROVIDERS)[number];
@@ -931,7 +1037,7 @@ function slugifyTenantId(value: string): string {
 }
 
 function userTenantCreationAllowed(): boolean {
-  return process.env.ALLOW_USER_TENANT_CREATION === "true";
+  return runtimeEnvironmentValue("ALLOW_USER_TENANT_CREATION") === "true";
 }
 
 async function writeUserAudit(
@@ -946,12 +1052,49 @@ async function writeUserAudit(
     metadata?: Record<string, unknown>;
   },
 ): Promise<void> {
-  await writeAuditEvent({
+  await writeAuditEvent(userAuditEvent(c, event));
+}
+
+function userAuditEvent(
+  c: Context<{ Variables: UserVariables }>,
+  event: {
+    tenantId: string;
+    actorType: "user";
+    actorId?: string | null;
+    action: string;
+    resourceType?: string | null;
+    resourceId?: string | null;
+    metadata?: Record<string, unknown>;
+  },
+): AuditEventInput {
+  return {
     ...event,
     ipAddress: c.req.header("x-forwarded-for") ?? null,
     userAgent: c.req.header("user-agent") ?? null,
     requestId: c.get("requestId") ?? null,
-  });
+  };
+}
+
+/** Canonical authority plan (#966) for a user wallet's signer writers:
+ * tenant parent key share (child inserts take it implicitly via their FK),
+ * the shared authority key, then the agent row FOR UPDATE. */
+function userWalletSignerPlan(agentId: string): OrderedLockPlan {
+  return {
+    tenantParent: "key share",
+    authorities: [agentId],
+    agentRows: { ids: [agentId], mode: "update" },
+  };
+}
+
+/** Protected posture is read from the row the plan locked. */
+function userWalletSignerState(
+  locks: OrderedLocks,
+  agentId: string,
+): "present" | "missing" | "protected" {
+  if (!locks.tenantPresent) return "missing";
+  const agent = locks.agents.get(agentId);
+  if (!agent) return "missing";
+  return agent.isProtected ? "protected" : "present";
 }
 
 async function writeInvalidUserWalletIndexAudit(
@@ -988,25 +1131,11 @@ async function writeInvalidUserWalletIndexAudit(
   }
 }
 
-async function restoreUserAccountUnlinkMutation(
-  mutation: UserAccountUnlinkMutation,
-): Promise<void> {
-  const db = getDb();
-  await db.transaction(async (tx) => {
-    if (mutation.deletedAccount) {
-      await tx.insert(accounts).values(mutation.deletedAccount).onConflictDoNothing();
-    }
-    if (mutation.deletedPasskey) {
-      await tx.insert(authenticators).values(mutation.deletedPasskey).onConflictDoNothing();
-    }
-    if (mutation.deletedRefreshTokens.length > 0) {
-      await tx.insert(refreshTokens).values(mutation.deletedRefreshTokens).onConflictDoNothing();
-    }
-  });
-}
-
-function hasRecentMfaStepUp(session: UserSessionPayload, maxAgeMs = 5 * 60_000): boolean {
-  return isRecentMfaTimestamp(session.mfaVerifiedAt, maxAgeMs);
+function hasRecentMfaStepUp(
+  session: UserSessionPayload,
+  maxAgeMs = REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
+): boolean {
+  return hasRecentOwnMfaStepUp(session as Record<string, unknown>, maxAgeMs);
 }
 
 async function readPersonalTenantMfaPolicy(tenantId: string): Promise<TenantMfaPolicyConfig> {
@@ -1015,6 +1144,54 @@ async function readPersonalTenantMfaPolicy(tenantId: string): Promise<TenantMfaP
     .from(tenantConfigs)
     .where(eq(tenantConfigs.tenantId, tenantId));
   return (row?.authAbuseConfig as TenantAuthAbuseConfigWithMfa | undefined)?.mfa ?? {};
+}
+
+async function readEffectiveHostedWalletFeatureFlags(
+  userPersonalTenantId: string,
+  sessionTenantId?: string,
+): Promise<TenantFeatureFlags> {
+  const tenantIds = [
+    ...new Set([userPersonalTenantId, ...(sessionTenantId ? [sessionTenantId] : [])]),
+  ];
+  const rows = await getDb()
+    .select({ featureFlags: tenantConfigs.featureFlags })
+    .from(tenantConfigs)
+    .where(inArray(tenantConfigs.tenantId, tenantIds));
+
+  let walletExportPolicy: TenantFeatureFlags["walletExportPolicy"];
+  let requireDigestBoundStepUp = false;
+  let stepUpValueThresholdWei: string | undefined;
+
+  for (const row of rows) {
+    const flags = (row.featureFlags ?? {}) as TenantFeatureFlags;
+    if (flags.walletExportPolicy === "deny") {
+      walletExportPolicy = "deny";
+    } else if (flags.walletExportPolicy === "audited-step-up" && walletExportPolicy !== "deny") {
+      walletExportPolicy = "audited-step-up";
+    } else if (flags.walletExportPolicy === "allow" && walletExportPolicy === undefined) {
+      walletExportPolicy = "allow";
+    }
+    if (flags.requireDigestBoundStepUp === true) {
+      requireDigestBoundStepUp = true;
+    }
+    if (
+      typeof flags.stepUpValueThresholdWei === "string" &&
+      /^\d+$/.test(flags.stepUpValueThresholdWei)
+    ) {
+      if (
+        stepUpValueThresholdWei === undefined ||
+        BigInt(flags.stepUpValueThresholdWei) < BigInt(stepUpValueThresholdWei)
+      ) {
+        stepUpValueThresholdWei = flags.stepUpValueThresholdWei;
+      }
+    }
+  }
+
+  return {
+    ...(walletExportPolicy ? { walletExportPolicy } : {}),
+    ...(requireDigestBoundStepUp ? { requireDigestBoundStepUp } : {}),
+    ...(stepUpValueThresholdWei !== undefined ? { stepUpValueThresholdWei } : {}),
+  };
 }
 
 function tenantMfaMaxAgeMs(
@@ -1117,9 +1294,31 @@ async function lockTenantOwnerLifecycle(
   tx: Pick<ReturnType<typeof getDb>, "execute">,
   tenantId: string,
 ): Promise<void> {
+  if (shouldUsePGLite()) return;
   await tx.execute(
     sql`select pg_advisory_xact_lock(hashtextextended(${tenantOwnerLifecycleLockKey(tenantId)}, 0))`,
   );
+}
+
+class TenantAdminAuthorityChangedError extends Error {
+  constructor() {
+    super("Tenant admin access required");
+  }
+}
+
+async function requireLockedTenantAdmin(
+  tx: Pick<ReturnType<typeof getDb>, "select" | "execute">,
+  tenantId: string,
+  userId: string,
+): Promise<string> {
+  await lockTenantOwnerLifecycle(tx, tenantId);
+  const [membership] = await tx
+    .select({ role: userTenants.role })
+    .from(userTenants)
+    .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)))
+    .limit(1);
+  if (!isTenantAdminRole(membership?.role)) throw new TenantAdminAuthorityChangedError();
+  return membership.role;
 }
 
 function clampLimit(value: string | null, fallback = 50): number {
@@ -1169,10 +1368,13 @@ async function requireTenantUserDirectoryReader(
 async function ensurePersonalTenant(userId: string, displayName: string): Promise<string> {
   const tenantId = `personal-${userId}`;
   const { hash } = generateApiKey();
-  await getDb()
-    .insert(tenants)
-    .values({ id: tenantId, name: displayName, apiKeyHash: hash })
-    .onConflictDoNothing();
+  await getDb().transaction(async (tx) => {
+    await tx
+      .insert(tenants)
+      .values({ id: tenantId, name: displayName, apiKeyHash: hash })
+      .onConflictDoNothing();
+    await tx.insert(userTenants).values({ userId, tenantId, role: "owner" }).onConflictDoNothing();
+  });
   return tenantId;
 }
 
@@ -1558,7 +1760,10 @@ function userWalletRowsToAccountWallets(
 }
 
 async function withAgentSpendLock<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
-  if (process.env.STEWARD_DB_MODE === "pglite" || process.env.STEWARD_PGLITE_MEMORY === "true") {
+  if (
+    runtimeEnvironmentValue("STEWARD_DB_MODE") === "pglite" ||
+    runtimeEnvironmentValue("STEWARD_PGLITE_MEMORY") === "true"
+  ) {
     return fn();
   }
   const db = getDb();
@@ -1738,25 +1943,71 @@ export async function userSessionAuth(
   if (!payload.tenantId) {
     return c.json<ApiResponse>({ ok: false, error: "Session token missing tenantId claim" }, 401);
   }
+  // Joining by invitation or open enrollment is the only user-session flow
+  // allowed to move from the personal session tenant into a different tenant.
+  // Do not bind the personal transaction around those two exact routes: each handler
+  // validates the target and token, then opens its own target-tenant RLS
+  // transaction with the verified user id as the non-forgeable authority.
+  const isInvitationTransition = isUserTenantTransitionRequest(c.req.method, c.req.path);
+  if (isInvitationTransition) {
+    await next();
+    return undefined;
+  }
+  // Like refresh, read SAML trust before binding the source RLS transaction.
+  // Bind the result to the parsed destination, never to a caller-supplied issuer.
+  if (
+    c.req.method === "POST" &&
+    /^\/(?:user\/)?me\/tenants\/switch$/.test(c.req.path) &&
+    payload.tenantId === personalTenantId(userId) &&
+    readOwnStringClaim(payload, "authMethod") === "saml" &&
+    hasRecentMfaStepUp(payload)
+  ) {
+    const body = await safeJsonParse<{ tenantId?: string }>(c);
+    if (isValidTenantId(body?.tenantId)) {
+      c.set("switchSaml", {
+        tenantId: body.tenantId,
+        issuer: await tenantSwitchSamlIssuer(body.tenantId),
+      });
+    }
+  }
   await continueWithTenantDatabase(payload.tenantId, "user-session-jwt", userId, next, userId);
+}
+
+export function isUserTenantTransitionRequest(method: string, path: string): boolean {
+  return (
+    method === "POST" &&
+    /^\/(?:user\/)?me\/tenants\/[A-Za-z0-9_.:-]{1,64}\/(?:join|invitations\/accept)$/.test(path)
+  );
 }
 
 // ─── Route group ──────────────────────────────────────────────────────────────
 
 const user = new Hono<{ Variables: UserVariables }>();
+// Lock-order checker under request scope (#966): outside production every
+// request on this router is one transaction for the order assertion, so an
+// audit append followed by an earlier-class lock throws in mounted tests.
+user.use("*", (_c, next) => runInRequestLockOrderScope(next));
 const allowPrivateKeyExport = (): boolean =>
-  process.env.STEWARD_ALLOW_KEY_EXPORT !== "false" &&
-  process.env.STEWARD_ALLOW_PRIVATE_KEY_EXPORT === "true";
+  runtimeCustodyValue("STEWARD_ALLOW_KEY_EXPORT") !== "false" &&
+  runtimeCustodyValue("STEWARD_ALLOW_PRIVATE_KEY_EXPORT") === "true";
 const allowPrivateKeyImport = (): boolean =>
-  process.env.STEWARD_ALLOW_PRIVATE_KEY_IMPORT === "true";
+  runtimeCustodyValue("STEWARD_ALLOW_PRIVATE_KEY_IMPORT") === "true";
 const allowUnsafeMessageSigning = (): boolean =>
-  process.env.STEWARD_ALLOW_UNSAFE_MESSAGE_SIGNING === "true";
+  runtimeCustodyValue("STEWARD_ALLOW_UNSAFE_MESSAGE_SIGNING") === "true";
 const allowUserPrivateKeyExport = (): boolean =>
-  process.env.STEWARD_ALLOW_USER_PRIVATE_KEY_EXPORT === "true";
+  runtimeCustodyValue("STEWARD_ALLOW_USER_PRIVATE_KEY_EXPORT") === "true";
 const allowUserPrivateKeyImport = (): boolean =>
-  process.env.STEWARD_ALLOW_USER_PRIVATE_KEY_IMPORT === "true";
+  runtimeCustodyValue("STEWARD_ALLOW_USER_PRIVATE_KEY_IMPORT") === "true";
 const allowUserUnsafeMessageSigning = (): boolean =>
-  process.env.STEWARD_ALLOW_USER_UNSAFE_MESSAGE_SIGNING === "true";
+  runtimeCustodyValue("STEWARD_ALLOW_USER_UNSAFE_MESSAGE_SIGNING") === "true";
+
+// Key export responses are secret-bearing even when authentication, feature
+// gates, validation, auditing, or the vault fails. Apply the cache policy before
+// auth so every response variant is non-cacheable.
+user.use("/me/wallet/export", async (c, next) => {
+  setNoStoreHeaders(c);
+  await next();
+});
 
 // Apply session auth to all routes in this group
 user.use("*", userSessionAuth);
@@ -2038,7 +2289,7 @@ function farcasterProviderAccountId(address: string): string {
 }
 
 function userFarcasterAllowedDomains(): string[] | undefined {
-  const raw = process.env.SIWE_ALLOWED_DOMAINS?.trim();
+  const raw = runtimeEnvironmentValue("SIWE_ALLOWED_DOMAINS")?.trim();
   if (!raw) return undefined;
   const domains = raw
     .split(",")
@@ -2192,19 +2443,27 @@ user.get("/me", async (c) => {
     if (!wallet && embeddedWalletConfig.createOnLogin !== "off") {
       const displayName = (session.address as string | undefined) ?? userId;
       const walletId = `user-wallet-${userId}`;
-      await writeUserAudit(c, {
-        tenantId: personalTenantId(userId),
-        actorType: "user",
-        actorId: userId,
-        action: "user.wallet.create_on_login.authorized",
-        resourceType: "wallet",
-        resourceId: walletId,
-        metadata: {
-          configuredTenantId: embeddedWalletConfig.tenantId,
-          configuredClientId: embeddedWalletConfig.clientId,
-          createOnLogin: embeddedWalletConfig.createOnLogin,
-        },
-      });
+      // Canonical order (#966): the authorization evidence commits as its own
+      // unit before provisioning takes the tenant parent, authority, custody
+      // and agent locks, so the request never holds the audit chain (class
+      // 10) while the vault requests the tenant parent (class 3). The
+      // completion audit below is appended after provisioning.
+      await commitPreflightAudit(
+        userAuditEvent(c, {
+          tenantId: await ensurePersonalTenant(userId, displayName),
+          actorType: "user",
+          actorId: userId,
+          action: "user.wallet.create_on_login.authorized",
+          resourceType: "wallet",
+          resourceId: walletId,
+          metadata: {
+            configuredTenantId: embeddedWalletConfig.tenantId,
+            configuredClientId: embeddedWalletConfig.clientId,
+            createOnLogin: embeddedWalletConfig.createOnLogin,
+          },
+        }),
+        { authType: c.get("authType"), userId },
+      );
       wallet = await provisionEmbeddedUserWallet(
         vault,
         userId,
@@ -2234,8 +2493,16 @@ user.get("/me", async (c) => {
     if (wallet) {
       walletInfo = { address: wallet.walletAddress, agentId: wallet.id };
     }
-  } catch {
-    // Non-fatal — wallet may not be provisioned yet
+  } catch (error) {
+    // A lock-order violation is a programming error in this request's
+    // acquisition order: surface it instead of reporting "no wallet".
+    if (error instanceof LockOrderViolation) throw error;
+    // Wallet lookup and create-on-login stay best-effort for the session
+    // bootstrap, but a failure is logged (class and code only, no raw text).
+    console.error(
+      "[user] create-on-login wallet bootstrap failed",
+      redactedThrownDiagnostics(error),
+    );
   }
 
   return c.json<
@@ -2383,13 +2650,18 @@ user.post("/me/push-subscriptions", async (c) => {
     .returning();
 
   await writeAuditEvent({
-    tenantId: tenantId ?? personalTenantId(userId),
+    tenantId: personalTenantId(userId),
     actorType: "user",
     actorId: userId,
     action: "user.push_subscription.registered",
     resourceType: "user_push_subscription",
     resourceId: row.id,
-    metadata: { provider: row.provider, platform: row.platform, appId: row.appId },
+    metadata: {
+      provider: row.provider,
+      platform: row.platform,
+      appId: row.appId,
+      ...(tenantId ? { targetTenantId: tenantId } : {}),
+    },
   });
 
   return c.json<ApiResponse<{ subscription: ReturnType<typeof publicPushSubscription> }>>({
@@ -2420,13 +2692,18 @@ user.delete("/me/push-subscriptions/:subscriptionId", async (c) => {
   if (!row) return c.json<ApiResponse>({ ok: false, error: "Push subscription not found" }, 404);
 
   await writeAuditEvent({
-    tenantId: row.tenantId ?? personalTenantId(userId),
+    tenantId: personalTenantId(userId),
     actorType: "user",
     actorId: userId,
     action: "user.push_subscription.revoked",
     resourceType: "user_push_subscription",
     resourceId: row.id,
-    metadata: { provider: row.provider, platform: row.platform, appId: row.appId },
+    metadata: {
+      provider: row.provider,
+      platform: row.platform,
+      appId: row.appId,
+      ...(row.tenantId ? { targetTenantId: row.tenantId } : {}),
+    },
   });
 
   return c.json<ApiResponse<{ subscription: ReturnType<typeof publicPushSubscription> }>>({
@@ -3105,7 +3382,7 @@ for (const channel of ["sms", "whatsapp"] as const) {
   user.post(`/me/accounts/phone/${channel}/send`, async (c) => {
     const personalSessionResponse = requirePersonalUserSession(c);
     if (personalSessionResponse) return personalSessionResponse;
-    if (channel === "whatsapp" && process.env.WHATSAPP_OTP_ENABLED !== "true") {
+    if (channel === "whatsapp" && runtimeEnvironmentValue("WHATSAPP_OTP_ENABLED") !== "true") {
       return c.json<ApiResponse>({ ok: false, error: "WhatsApp OTP is not configured" }, 503);
     }
     const session = c.get("userSession");
@@ -3154,7 +3431,7 @@ for (const channel of ["sms", "whatsapp"] as const) {
   user.post(`/me/accounts/phone/${channel}/verify`, async (c) => {
     const personalSessionResponse = requirePersonalUserSession(c);
     if (personalSessionResponse) return personalSessionResponse;
-    if (channel === "whatsapp" && process.env.WHATSAPP_OTP_ENABLED !== "true") {
+    if (channel === "whatsapp" && runtimeEnvironmentValue("WHATSAPP_OTP_ENABLED") !== "true") {
       return c.json<ApiResponse>({ ok: false, error: "WhatsApp OTP is not configured" }, 503);
     }
     const session = c.get("userSession");
@@ -3177,9 +3454,11 @@ for (const channel of ["sms", "whatsapp"] as const) {
     const linkPurpose = phoneLinkPurpose(channel, userId);
     const attemptClaim = await claimSmsVerifyAttempt(body.phone, linkPurpose);
     if (!attemptClaim) {
-      return c.json<ApiResponse>(
+      // Same policy and code as /auth/sms/verify; the counter is scoped to this link purpose.
+      return c.json<ApiResponse & { code: "mfa_code_attempts_exhausted" }>(
         {
           ok: false,
+          code: "mfa_code_attempts_exhausted",
           error: "Too many invalid codes. Request a new code and try again later.",
         },
         429,
@@ -3287,7 +3566,7 @@ user.post("/me/accounts/telegram/challenge", async (c) => {
     );
   }
 
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const botToken = runtimeEnvironmentValue("TELEGRAM_BOT_TOKEN")?.trim();
   if (!botToken) {
     return c.json<ApiResponse>({ ok: false, error: "Telegram login is not configured" }, 503);
   }
@@ -3314,7 +3593,7 @@ user.post("/me/accounts/telegram", async (c) => {
     );
   }
 
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const botToken = runtimeEnvironmentValue("TELEGRAM_BOT_TOKEN")?.trim();
   if (!botToken) {
     return c.json<ApiResponse>({ ok: false, error: "Telegram login is not configured" }, 503);
   }
@@ -3412,7 +3691,7 @@ user.post("/me/accounts/farcaster/nonce", async (c) => {
       403,
     );
   }
-  if (process.env.FARCASTER_LOGIN_ENABLED !== "true") {
+  if (runtimeEnvironmentValue("FARCASTER_LOGIN_ENABLED") !== "true") {
     return c.json<ApiResponse>({ ok: false, error: "Farcaster login is not configured" }, 503);
   }
 
@@ -3441,7 +3720,7 @@ user.post("/me/accounts/farcaster", async (c) => {
     );
   }
 
-  if (process.env.FARCASTER_LOGIN_ENABLED !== "true") {
+  if (runtimeEnvironmentValue("FARCASTER_LOGIN_ENABLED") !== "true") {
     return c.json<ApiResponse>({ ok: false, error: "Farcaster login is not configured" }, 503);
   }
   const body = await safeJsonParse<Parameters<typeof verifyFarcasterLogin>[0]>(c);
@@ -3596,12 +3875,19 @@ user.delete("/me/accounts/:provider/:providerAccountId", async (c) => {
     },
   });
 
-  let mutation: UserAccountUnlinkMutation;
+  // The shared revocation line is intentionally irreversible. Establish it
+  // before touching account rows so every token issued before this request is
+  // fail-closed even if PostgreSQL or the required completion audit later
+  // fails. Post-cutoff errors below return explicit evidence of that split
+  // outcome: the account mutation did not commit, but old sessions stay
+  // revoked and the caller must authenticate again before retrying.
+  await revocationStore.revokeUserTokens(userId, issuedBefore);
+
+  let accountId: string;
   try {
-    mutation = await db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${`user_session_${userId}`}, 0))`,
-      );
+    accountId = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      await lockUserSession(tx, userId);
       const [userRow] = await tx
         .select({
           id: users.id,
@@ -3632,11 +3918,6 @@ user.delete("/me/accounts/:provider/:providerAccountId", async (c) => {
         throw new Error("Cannot unlink the user's last login method");
       }
 
-      const refreshTokenSnapshot = await tx
-        .select()
-        .from(refreshTokens)
-        .where(eq(refreshTokens.userId, userId));
-      await revocationStore.revokeUserTokens(userId, issuedBefore);
       const [deleted] = account
         ? await tx
             .delete(accounts)
@@ -3661,57 +3942,55 @@ user.delete("/me/accounts/:provider/:providerAccountId", async (c) => {
             .returning();
       if (!deleted) throw new Error("Linked account changed during unlink");
       await tx.delete(refreshTokens).where(eq(refreshTokens.userId, userId));
-      return {
-        accountId: deleted.id,
-        deletedAccount: account ? (deleted as UserAccountRow) : undefined,
-        deletedPasskey: passkey ? (deleted as UserAuthenticatorRow) : undefined,
-        deletedRefreshTokens: refreshTokenSnapshot,
-      };
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "user.account.unlink",
+        resourceType: "user",
+        resourceId: userId,
+        metadata: { provider, providerAccountId, accountId: deleted.id, issuedBefore },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      });
+      return deleted.id;
     });
   } catch (error) {
-    if (error instanceof Error) {
-      const status =
-        error.message === "User not found"
+    const message = error instanceof Error ? error.message : null;
+    const status =
+      message === "User not found"
+        ? 404
+        : message === "Linked account not found"
           ? 404
-          : error.message === "Linked account not found"
-            ? 404
-            : error.message === "Cannot unlink the user's last login method"
+          : message === "Cannot unlink the user's last login method"
+            ? 409
+            : message === "Linked account changed during unlink"
               ? 409
-              : error.message === "Linked account changed during unlink"
-                ? 409
-                : 500;
-      // SEC-210: known client-facing messages keep their detail; anything else
-      // is an internal failure and must not leak internals to the client.
-      return c.json<ApiResponse>(
-        {
-          ok: false,
-          error: status === 500 ? sanitizeErrorMessage(error) : error.message,
+              : 500;
+    // SEC-210: known client-facing messages keep their detail; anything else
+    // is an internal failure and must not leak internals to the client. Every
+    // post-cutoff failure, including a non-Error throw, carries the same
+    // irreversible-revocation evidence contract.
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error: status === 500 ? sanitizeErrorMessage(error) : (message ?? "Internal server error"),
+        data: {
+          accountUnlinked: false,
+          sessionsRevoked: true,
+          issuedBefore,
         },
-        status,
-      );
-    }
-    throw error;
+      },
+      status,
+    );
   }
 
-  try {
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "user.account.unlink",
-      resourceType: "user",
-      resourceId: userId,
-      metadata: { provider, providerAccountId, accountId: mutation.accountId, issuedBefore },
-    });
-  } catch (error) {
-    await restoreUserAccountUnlinkMutation(mutation);
-    throw error;
-  }
   dispatchWebhook(tenantId, userId, "user.unlinked_account", {
     userId,
     provider,
     providerAccountId,
-    accountId: mutation.accountId,
+    accountId,
   });
 
   return c.json<ApiResponse<{ deleted: boolean; issuedBefore: number }>>({
@@ -3830,13 +4109,15 @@ user.get("/me/account", async (c) => {
       getMonthlySpend(wallet.id),
       activeVault.getBalance(personalTenant, wallet.id, chainId).catch((error: unknown) => ({
         unavailable: true as const,
-        reason: error instanceof Error ? error.message : "Balance unavailable",
+        reason: redactRpcMessage(error instanceof Error ? error.message : "Balance unavailable"),
       })),
       activeVault
         .getTokenBalances(personalTenant, wallet.id, chainId, customTokens)
         .catch((error) => ({
           unavailable: true as const,
-          reason: error instanceof Error ? error.message : "Token balances unavailable",
+          reason: redactRpcMessage(
+            error instanceof Error ? error.message : "Token balances unavailable",
+          ),
         })),
       readTenantGasSponsorshipConfig(personalTenant),
     ]);
@@ -4161,155 +4442,442 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Vault not configured" }, 503);
   }
 
-  const existing = await getUserWallet(vault, userId, undefined, walletIndex.value);
-  if (existing) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "User already has an embedded wallet at the selected walletIndex" },
-      409,
-    );
-  }
-
   const claimTokenHash = hashSha256Hex(claimToken);
   const platformIdPrefix = pregeneratedClaimPlatformIdPrefix(claimTokenHash);
   const db = getDb();
-  const [claimable] = await db
-    .select()
-    .from(agents)
-    .where(
-      and(
-        eq(agents.tenantId, sourceTenantId),
-        eq(agents.walletType, PREGENERATED_USER_WALLET_TYPE),
-        or(
-          eq(agents.platformId, platformIdPrefix),
-          sql`${agents.platformId} like ${`${platformIdPrefix}:%`}`,
-        ),
-      ),
-    );
-  if (!claimable) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "Invalid or already claimed wallet token" },
-      404,
-    );
-  }
-  const claimablePlatformId = claimable.platformId;
-  const claimRecord = parsePregeneratedClaimPlatformId(claimablePlatformId, claimTokenHash);
-  if (!claimablePlatformId || !claimRecord) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "Invalid or already claimed wallet token" },
-      404,
-    );
-  }
-  if (claimRecord.expiresAt && claimRecord.expiresAt.getTime() <= Date.now()) {
-    await db
-      .update(agents)
-      .set({
-        platformId: `${EXPIRED_PREGENERATED_CLAIM_PREFIX}${claimTokenHash}`,
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(agents.id, claimable.id),
-          eq(agents.tenantId, sourceTenantId),
-          eq(agents.walletType, PREGENERATED_USER_WALLET_TYPE),
-          eq(agents.platformId, claimablePlatformId),
-        ),
-      );
-    return c.json<ApiResponse>({ ok: false, error: "Wallet claim token expired" }, 410);
-  }
-
   const displayName = (session.address as string | undefined) ?? session.email ?? userId;
   const personalTenant = await ensurePersonalTenant(userId, displayName);
   const targetAgentId =
     walletIndex.value === 0
       ? `user-wallet-${userId}`
       : `user-wallet-${userId}-${walletIndex.value}`;
+  const binding = {
+    sourceTenantId,
+    targetTenantId: personalTenant,
+    targetAgentId,
+    userId,
+    walletIndex: walletIndex.value,
+  };
+  const leaseOwner = crypto.randomUUID();
+  const claimedPlatformId = `${CLAIMED_PREGENERATED_CLAIM_PREFIX}${claimTokenHash}`;
+
+  let lifecycle: PregeneratedClaimLifecycle | undefined;
+  let solanaImportedThisAttempt = false;
 
   try {
-    await writeUserAudit(c, {
-      tenantId: personalTenant,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.pregenerated_claim.authorized",
-      resourceType: "wallet",
-      resourceId: targetAgentId,
-      metadata: { sourceTenantId, sourceAgentId: claimable.id, walletIndex: walletIndex.value },
-    });
+    // The reservation and its audit commit before the vault's ordered custody
+    // locks, so the request never holds the chain across them (#966).
+    lifecycle = await runCommittedAuditedUnit(
+      personalTenant,
+      { authType: c.get("authType"), userId },
+      async (txRaw, appendRequiredAudit) => {
+        const tx = txRaw as typeof db;
+        // Deferred, ordered unit (#966): the target tenant parent the agent
+        // insert's FK needs (3) and the target authority key (5) come first,
+        // then the source and target agent rows (7), then the lifecycle and
+        // freeze child rows (9). The audit chain (10) is taken by the append
+        // at the end, so no resource lock is requested while it is held.
+        const reservationLocks = await acquireOrderedLocks(
+          txRaw as Parameters<typeof acquireOrderedLocks>[0],
+          personalTenant,
+          { tenantParent: "key share", authorities: [targetAgentId] },
+        );
+        if (!reservationLocks.tenantPresent) {
+          throw new PregeneratedClaimConflict("Invalid or already claimed wallet token", 404);
+        }
+        const [current] = await tx
+          .select()
+          .from(pregeneratedWalletClaimLifecycles)
+          .where(eq(pregeneratedWalletClaimLifecycles.claimTokenHash, claimTokenHash));
+        if (current) {
+          noteRowLock(tx, LockClass.childRows);
+          assertPregeneratedClaimBinding(current, binding);
+          if (current.state === "completed") return current;
+          if (
+            current.ownerToken &&
+            current.leaseExpiresAt &&
+            current.leaseExpiresAt.getTime() > Date.now() &&
+            current.state !== "recoverable"
+          ) {
+            throw new PregeneratedClaimConflict("Wallet claim is already in progress");
+          }
+          const [leased] = await tx
+            .update(pregeneratedWalletClaimLifecycles)
+            .set({
+              state: current.targetAdopted ? "adopted" : "importing",
+              ownerToken: leaseOwner,
+              leaseExpiresAt: new Date(Date.now() + PREGENERATED_CLAIM_LEASE_MS),
+              lastError: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(pregeneratedWalletClaimLifecycles.id, current.id))
+            .returning();
+          if (!leased) throw new PregeneratedClaimConflict("Wallet claim lease was lost");
+          return leased;
+        }
 
-    const [claimed] = await db
-      .update(agents)
-      .set({
-        platformId: `${CLAIMED_PREGENERATED_CLAIM_PREFIX}${claimTokenHash}`,
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(agents.id, claimable.id),
-          eq(agents.tenantId, sourceTenantId),
-          eq(agents.walletType, PREGENERATED_USER_WALLET_TYPE),
-          eq(agents.platformId, claimablePlatformId),
-        ),
-      )
-      .returning({ id: agents.id });
-    if (!claimed) {
-      return c.json<ApiResponse>(
-        { ok: false, error: "Invalid or already claimed wallet token" },
-        409,
-      );
+        const [claimable] = await tx
+          .select()
+          .from(agents)
+          .where(
+            and(
+              eq(agents.tenantId, sourceTenantId),
+              eq(agents.walletType, PREGENERATED_USER_WALLET_TYPE),
+              or(
+                eq(agents.platformId, platformIdPrefix),
+                sql`${agents.platformId} like ${`${platformIdPrefix}:%`}`,
+              ),
+            ),
+          );
+        const originalClaimPlatformId = claimable?.platformId;
+        const claimRecord = parsePregeneratedClaimPlatformId(
+          originalClaimPlatformId ?? null,
+          claimTokenHash,
+        );
+        if (!claimable || !originalClaimPlatformId || !claimRecord) {
+          throw new PregeneratedClaimConflict("Invalid or already claimed wallet token", 404);
+        }
+        if (claimRecord.expiresAt && claimRecord.expiresAt.getTime() <= Date.now()) {
+          throw new PregeneratedClaimConflict("Wallet claim token expired", 410, {
+            tenantId: sourceTenantId,
+            agentId: claimable.id,
+            originalPlatformId: originalClaimPlatformId,
+            tokenHash: claimTokenHash,
+          });
+        }
+
+        // Class 7: the source row (UPDATE row lock), then the target insert.
+        noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(sourceTenantId, claimable.id));
+        const [claimed] = await tx
+          .update(agents)
+          .set({ platformId: claimedPlatformId, updatedAt: new Date() })
+          .where(
+            and(
+              eq(agents.id, claimable.id),
+              eq(agents.tenantId, sourceTenantId),
+              eq(agents.walletType, PREGENERATED_USER_WALLET_TYPE),
+              eq(agents.platformId, originalClaimPlatformId),
+            ),
+          )
+          .returning({ id: agents.id });
+        if (!claimed) {
+          throw new PregeneratedClaimConflict("Invalid or already claimed wallet token");
+        }
+
+        const lifecycleId = crypto.randomUUID();
+        noteRowLock(tx, LockClass.agentRow, rowLockKey.agent(personalTenant, targetAgentId));
+        await tx.insert(agents).values({
+          id: targetAgentId,
+          tenantId: personalTenant,
+          name: `${displayName}'s Wallet`,
+          walletAddress: claimable.walletAddress,
+          platformId: `claiming:${lifecycleId}`,
+          walletType: "claim_pending",
+        });
+        noteRowLock(tx, LockClass.childRows);
+        const [reserved] = await tx
+          .insert(pregeneratedWalletClaimLifecycles)
+          .values({
+            id: lifecycleId,
+            claimTokenHash,
+            originalClaimPlatformId,
+            sourceTenantId,
+            sourceAgentId: claimable.id,
+            targetTenantId: personalTenant,
+            targetAgentId,
+            userId,
+            walletIndex: walletIndex.value,
+            state: "importing",
+            ownerToken: leaseOwner,
+            leaseExpiresAt: new Date(Date.now() + PREGENERATED_CLAIM_LEASE_MS),
+          })
+          .returning();
+        if (!reserved) throw new Error("Failed to reserve wallet claim lifecycle");
+        await tx.insert(vaultSigningFreezes).values({
+          tenantId: personalTenant,
+          scopeType: "agent",
+          agentId: targetAgentId,
+          reason: "Pregenerated wallet custody transfer is incomplete",
+          createdByType: "system",
+          createdById: lifecycleId,
+        });
+        await appendRequiredAudit(
+          pregeneratedClaimAuditEvent(c, {
+            tenantId: personalTenant,
+            userId,
+            action: "user.wallet.pregenerated_claim.authorized",
+            targetAgentId,
+            sourceTenantId,
+            sourceAgentId: claimable.id,
+            walletIndex: walletIndex.value,
+            lifecycleId,
+          }),
+        );
+        return reserved;
+      },
+    );
+
+    if (!lifecycle) throw new Error("Wallet claim lifecycle was not reserved");
+    if (lifecycle.state === "completed") {
+      const completedWallet = await getUserWallet(vault, userId, undefined, walletIndex.value);
+      if (!completedWallet) throw new Error("Completed claim target wallet is unavailable");
+      return c.json<
+        ApiResponse<{ agentId: string; walletAddress: string; walletIndex: number; claimed: true }>
+      >({
+        ok: true,
+        data: {
+          agentId: completedWallet.id,
+          walletAddress: completedWallet.walletAddress,
+          walletIndex: walletIndex.value,
+          claimed: true,
+        },
+      });
     }
+    let activeLifecycle = lifecycle;
 
-    try {
-      const keys = await vault.exportPrivateKey(sourceTenantId, claimable.id, {
+    // Lifecycle rows are canonical class 9: advance them inside each import's
+    // ordered custody unit, after its authority/custody/agent locks (#966).
+    const lockClaimSourceAgent = async (tx: typeof db) => {
+      noteRowLock(
+        tx,
+        LockClass.agentRow,
+        rowLockKey.agent(sourceTenantId, activeLifecycle.sourceAgentId),
+      );
+      await tx
+        .select({ id: agents.id })
+        .from(agents)
+        .where(
+          and(eq(agents.id, activeLifecycle.sourceAgentId), eq(agents.tenantId, sourceTenantId)),
+        )
+        .for("update");
+      // Retiring the source agent cascades to its linked transactions (class
+      // 8): lock them in id order now, before any lifecycle or freeze child.
+      noteRowLock(
+        tx,
+        LockClass.linkedTransaction,
+        linkedTransactionsLockKey(activeLifecycle.sourceAgentId),
+      );
+      await tx
+        .select({ id: transactions.id })
+        .from(transactions)
+        .where(eq(transactions.agentId, activeLifecycle.sourceAgentId))
+        .orderBy(transactions.id)
+        .for("update");
+    };
+    const advance = async (
+      updates: Partial<typeof pregeneratedWalletClaimLifecycles.$inferInsert>,
+      executor: Pick<typeof db, "update"> = db,
+    ) => {
+      const [advanced] = await executor
+        .update(pregeneratedWalletClaimLifecycles)
+        .set({
+          ...updates,
+          leaseExpiresAt: new Date(Date.now() + PREGENERATED_CLAIM_LEASE_MS),
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(pregeneratedWalletClaimLifecycles.id, activeLifecycle.id),
+            eq(pregeneratedWalletClaimLifecycles.ownerToken, leaseOwner),
+            eq(pregeneratedWalletClaimLifecycles.state, "importing"),
+          ),
+        )
+        .returning();
+      if (!advanced) throw new PregeneratedClaimConflict("Wallet claim lease was lost");
+      activeLifecycle = advanced;
+      lifecycle = advanced;
+    };
+
+    if (!activeLifecycle.targetAdopted) {
+      const keys = await vault.exportPrivateKey(sourceTenantId, activeLifecycle.sourceAgentId, {
         breakGlass: true,
         actorId: userId,
         reason: "claim pregenerated user wallet",
       });
-      if (!keys.evm?.privateKey) {
-        throw new Error("Pregenerated wallet is missing an EVM key");
+      if (!keys.evm?.privateKey) throw new Error("Pregenerated wallet is missing an EVM key");
+      if (!activeLifecycle.solanaImported) {
+        // The Solana key commits now; its lifecycle flag is recorded by the
+        // EVM unit below, or by the recoverable update if EVM import fails,
+        // so no lifecycle row lock is held across the next custody locks.
+        if (keys.solana?.privateKey) {
+          await vault.importKey(personalTenant, targetAgentId, keys.solana.privateKey, "solana", {
+            alsoLockFamilies: activeLifecycle.evmImported ? [] : ["evm"],
+            alsoLockAgents: [{ tenantId: sourceTenantId, agentId: activeLifecycle.sourceAgentId }],
+          });
+        }
+        solanaImportedThisAttempt = true;
+      }
+      if (!activeLifecycle.evmImported) {
+        await vault.importKey(personalTenant, targetAgentId, keys.evm.privateKey, "evm", {
+          alsoLockAgents: [{ tenantId: sourceTenantId, agentId: activeLifecycle.sourceAgentId }],
+          withinUnit: (tx) =>
+            advance(
+              { evmImported: true, ...(solanaImportedThisAttempt ? { solanaImported: true } : {}) },
+              tx as unknown as typeof db,
+            ),
+        });
+      } else if (solanaImportedThisAttempt) {
+        await advance({ solanaImported: true });
       }
 
-      if (keys.solana?.privateKey) {
-        await vault.importKey(personalTenant, targetAgentId, keys.solana.privateKey, "solana");
-      }
-      await vault.importKey(personalTenant, targetAgentId, keys.evm.privateKey, "evm");
-      await db
-        .update(agents)
-        .set({
-          name: `${displayName}'s Wallet`,
-          platformId: `user:${userId}`,
-          walletType: "claimed_user",
-          updatedAt: new Date(),
-        })
-        .where(and(eq(agents.id, targetAgentId), eq(agents.tenantId, personalTenant)));
-      await applyUserWalletDefaults(userId, personalTenant);
-      await db
-        .delete(agents)
-        .where(and(eq(agents.id, claimable.id), eq(agents.tenantId, sourceTenantId)));
-    } catch (claimError) {
-      await db
-        .update(agents)
-        .set({ platformId: claimablePlatformId, updatedAt: new Date() })
-        .where(
-          and(
-            eq(agents.id, claimable.id),
-            eq(agents.tenantId, sourceTenantId),
-            eq(agents.platformId, `${CLAIMED_PREGENERATED_CLAIM_PREFIX}${claimTokenHash}`),
-          ),
+      activeLifecycle = await withOrderedAuditedTransaction(personalTenant, async (txRaw) => {
+        const tx = txRaw as typeof db;
+        // The request keeps these row locks until it ends, so take the claim
+        // source agent (class 7) before lifecycle and freeze rows (class 9).
+        await lockClaimSourceAgent(tx);
+        noteRowLock(tx, LockClass.childRows);
+        const [owned] = await tx
+          .select()
+          .from(pregeneratedWalletClaimLifecycles)
+          .where(
+            and(
+              eq(pregeneratedWalletClaimLifecycles.id, activeLifecycle.id),
+              eq(pregeneratedWalletClaimLifecycles.ownerToken, leaseOwner),
+              eq(pregeneratedWalletClaimLifecycles.state, "importing"),
+              eq(pregeneratedWalletClaimLifecycles.evmImported, true),
+            ),
+          );
+        if (!owned) throw new PregeneratedClaimConflict("Wallet claim lease was lost");
+        const [adoptedAgent] = await tx
+          .update(agents)
+          .set({
+            name: `${displayName}'s Wallet`,
+            platformId: `user:${userId}`,
+            walletType: "claimed_user",
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(agents.id, targetAgentId),
+              eq(agents.tenantId, personalTenant),
+              eq(agents.platformId, `claiming:${activeLifecycle.id}`),
+            ),
+          )
+          .returning({ id: agents.id });
+        if (!adoptedAgent) throw new Error("Claim target authority no longer matches lifecycle");
+        await tx.delete(policies).where(eq(policies.agentId, targetAgentId));
+        await tx.insert(policies).values(
+          buildUserWalletDefaultPolicies().map((policy) => ({
+            id:
+              walletIndex.value === 0
+                ? `${policy.id}-${userId}`
+                : `${policy.id}-${userId}-${walletIndex.value}`,
+            agentId: targetAgentId,
+            type: policy.type,
+            enabled: policy.enabled,
+            config: policy.config,
+          })),
         );
-      throw claimError;
+        const [adopted] = await tx
+          .update(pregeneratedWalletClaimLifecycles)
+          .set({
+            state: "adopted",
+            targetAdopted: true,
+            leaseExpiresAt: new Date(Date.now() + PREGENERATED_CLAIM_LEASE_MS),
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(pregeneratedWalletClaimLifecycles.id, activeLifecycle.id),
+              eq(pregeneratedWalletClaimLifecycles.ownerToken, leaseOwner),
+            ),
+          )
+          .returning();
+        if (!adopted) throw new PregeneratedClaimConflict("Wallet claim lease was lost");
+        return adopted;
+      });
+      lifecycle = activeLifecycle;
     }
+
+    // Deferred chain (#966): lock the claim source agent row first, then the
+    // lifecycle and freeze child rows, then append on this same handle.
+    activeLifecycle = await withOrderedAuditedTransaction(
+      personalTenant,
+      async (txRaw, appendRequiredAudit) => {
+        const tx = txRaw as typeof db;
+        await lockClaimSourceAgent(tx);
+        noteRowLock(tx, LockClass.childRows);
+        const [owned] = await tx
+          .select()
+          .from(pregeneratedWalletClaimLifecycles)
+          .where(
+            and(
+              eq(pregeneratedWalletClaimLifecycles.id, activeLifecycle.id),
+              eq(pregeneratedWalletClaimLifecycles.ownerToken, leaseOwner),
+              eq(pregeneratedWalletClaimLifecycles.state, "adopted"),
+              eq(pregeneratedWalletClaimLifecycles.targetAdopted, true),
+            ),
+          );
+        if (!owned) throw new PregeneratedClaimConflict("Wallet claim lease was lost");
+        const retired = await tx
+          .delete(agents)
+          .where(
+            and(
+              eq(agents.id, activeLifecycle.sourceAgentId),
+              eq(agents.tenantId, sourceTenantId),
+              eq(agents.platformId, claimedPlatformId),
+              // Protected posture is immutable: never retire it (#966).
+              eq(agents.isProtected, false),
+            ),
+          )
+          .returning({ id: agents.id });
+        if (retired.length !== 1) throw new Error("Claim source authority could not be retired");
+        const lifted = await tx
+          .update(vaultSigningFreezes)
+          .set({
+            liftedAt: new Date(),
+            liftedByType: "system",
+            liftedById: activeLifecycle.id,
+          })
+          .where(
+            and(
+              eq(vaultSigningFreezes.tenantId, personalTenant),
+              eq(vaultSigningFreezes.scopeType, "agent"),
+              eq(vaultSigningFreezes.agentId, targetAgentId),
+              eq(vaultSigningFreezes.createdById, activeLifecycle.id),
+              isNull(vaultSigningFreezes.liftedAt),
+            ),
+          )
+          .returning({ id: vaultSigningFreezes.id });
+        if (lifted.length !== 1) throw new Error("Claim target signing fence could not be lifted");
+        const [completed] = await tx
+          .update(pregeneratedWalletClaimLifecycles)
+          .set({
+            state: "completed",
+            ownerToken: null,
+            leaseExpiresAt: null,
+            completedAt: new Date(),
+            lastError: null,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(pregeneratedWalletClaimLifecycles.id, activeLifecycle.id),
+              eq(pregeneratedWalletClaimLifecycles.ownerToken, leaseOwner),
+              eq(pregeneratedWalletClaimLifecycles.state, "adopted"),
+            ),
+          )
+          .returning();
+        if (!completed) throw new PregeneratedClaimConflict("Wallet claim lease was lost");
+        await appendRequiredAudit(
+          pregeneratedClaimAuditEvent(c, {
+            tenantId: personalTenant,
+            userId,
+            action: "user.wallet.pregenerated_claim",
+            targetAgentId,
+            sourceTenantId,
+            sourceAgentId: activeLifecycle.sourceAgentId,
+            walletIndex: walletIndex.value,
+            lifecycleId: activeLifecycle.id,
+          }),
+        );
+        return completed;
+      },
+    );
+    lifecycle = activeLifecycle;
 
     const wallet = await getUserWallet(vault, userId, undefined, walletIndex.value);
     if (!wallet) throw new Error("Claim succeeded but wallet could not be fetched");
-
-    await writeUserAudit(c, {
-      tenantId: personalTenant,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.pregenerated_claim",
-      resourceType: "wallet",
-      resourceId: wallet.id,
-      metadata: { sourceTenantId, sourceAgentId: claimable.id, walletIndex: walletIndex.value },
-    });
     dispatchWebhook(personalTenant, wallet.id, "user.wallet_created", {
       userId,
       walletId: wallet.id,
@@ -4333,6 +4901,47 @@ user.post("/me/wallet/claim-pregenerated", async (c) => {
       201,
     );
   } catch (e) {
+    if (typeof lifecycle !== "undefined" && lifecycle.state !== "completed") {
+      await db
+        .update(pregeneratedWalletClaimLifecycles)
+        .set({
+          state: "recoverable",
+          ownerToken: null,
+          leaseExpiresAt: new Date(),
+          ...(solanaImportedThisAttempt ? { solanaImported: true } : {}),
+          lastError: sanitizeErrorMessage(e).slice(0, 512),
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(pregeneratedWalletClaimLifecycles.id, lifecycle.id),
+            eq(pregeneratedWalletClaimLifecycles.ownerToken, leaseOwner),
+            ne(pregeneratedWalletClaimLifecycles.state, "completed"),
+          ),
+        );
+    }
+    if (e instanceof PregeneratedClaimConflict) {
+      if (e.status === 410 && e.expiredSource) {
+        await db
+          .update(agents)
+          .set({
+            platformId: `${EXPIRED_PREGENERATED_CLAIM_PREFIX}${e.expiredSource.tokenHash}`,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(agents.id, e.expiredSource.agentId),
+              eq(agents.tenantId, e.expiredSource.tenantId),
+              eq(agents.platformId, e.expiredSource.originalPlatformId),
+            ),
+          );
+        return c.json<ApiResponse>({ ok: false, error: e.message }, 410);
+      }
+      if (e.status === 404) {
+        return c.json<ApiResponse>({ ok: false, error: e.message }, 404);
+      }
+      return c.json<ApiResponse>({ ok: false, error: e.message }, 409);
+    }
     return c.json<ApiResponse>(
       { ok: false, error: `Failed to claim wallet: ${sanitizeErrorMessage(e)}` },
       500,
@@ -4398,19 +5007,23 @@ user.post("/me/wallet/recovery/setup", async (c) => {
 
   try {
     const tenantId = await ensurePersonalTenant(userId, displayName);
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.recovery_setup.authorized",
-      resourceType: "wallet",
-      resourceId:
-        walletIndex.value === 0
-          ? `user-wallet-${userId}`
-          : `user-wallet-${userId}-${walletIndex.value}`,
-      metadata: { method: "bip39", strength: 256, walletIndex: walletIndex.value },
-    });
+    await commitPreflightAudit(
+      userAuditEvent(c, {
+        tenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "user.wallet.recovery_setup.authorized",
+        resourceType: "wallet",
+        resourceId:
+          walletIndex.value === 0
+            ? `user-wallet-${userId}`
+            : `user-wallet-${userId}-${walletIndex.value}`,
+        metadata: { method: "bip39", strength: 256, walletIndex: walletIndex.value },
+      }),
+      { authType: c.get("authType"), userId },
+    );
 
+    // Creation, defaults and the completion audit commit together (#966).
     const wallet = await provisionRecoverableUserWallet(
       vault,
       userId,
@@ -4418,17 +5031,20 @@ user.post("/me/wallet/recovery/setup", async (c) => {
       mnemonic,
       tenantId,
       walletIndex.value,
+      (tx, createdAgentId) =>
+        appendRequiredAuditOnTransaction(
+          tx,
+          userAuditEvent(c, {
+            tenantId,
+            actorType: "user",
+            actorId: userId,
+            action: "user.wallet.recovery_setup",
+            resourceType: "wallet",
+            resourceId: createdAgentId,
+            metadata: { method: "bip39", strength: 256, walletIndex: walletIndex.value },
+          }),
+        ),
     );
-
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.recovery_setup",
-      resourceType: "wallet",
-      resourceId: wallet.agentId,
-      metadata: { method: "bip39", strength: 256, walletIndex: wallet.walletIndex },
-    });
     dispatchWebhook(tenantId, wallet.agentId, "user.wallet_created", {
       userId,
       walletId: wallet.agentId,
@@ -4529,19 +5145,24 @@ user.post("/me/wallet/recovery/restore", async (c) => {
   const tenantId = await ensurePersonalTenant(userId, displayName);
 
   try {
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.recovery_restore.authorized",
-      resourceType: "wallet",
-      resourceId:
-        walletIndex.value === 0
-          ? `user-wallet-${userId}`
-          : `user-wallet-${userId}-${walletIndex.value}`,
-      metadata: { method: "bip39", walletIndex: walletIndex.value },
-    });
+    await commitPreflightAudit(
+      userAuditEvent(c, {
+        tenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "user.wallet.recovery_restore.authorized",
+        resourceType: "wallet",
+        resourceId:
+          walletIndex.value === 0
+            ? `user-wallet-${userId}`
+            : `user-wallet-${userId}-${walletIndex.value}`,
+        metadata: { method: "bip39", walletIndex: walletIndex.value },
+      }),
+      { authType: c.get("authType"), userId },
+    );
 
+    // Keys, defaults and the completion audit commit or roll back together
+    // inside the vault's ordered custody unit (#966).
     const wallet = await restoreRecoverableUserWallet(
       vault,
       userId,
@@ -4549,21 +5170,24 @@ user.post("/me/wallet/recovery/restore", async (c) => {
       mnemonic,
       tenantId,
       walletIndex.value,
+      (tx, restoredAgentId, outcome) =>
+        appendRequiredAuditOnTransaction(
+          tx,
+          userAuditEvent(c, {
+            tenantId,
+            actorType: "user",
+            actorId: userId,
+            action: "user.wallet.recovered",
+            resourceType: "wallet",
+            resourceId: restoredAgentId,
+            metadata: {
+              method: "bip39",
+              walletIndex: walletIndex.value,
+              restoredExisting: outcome.restoredExisting === true,
+            },
+          }),
+        ),
     );
-
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.recovered",
-      resourceType: "wallet",
-      resourceId: wallet.agentId,
-      metadata: {
-        method: "bip39",
-        restoredExisting: wallet.restoredExisting,
-        walletIndex: wallet.walletIndex,
-      },
-    });
     dispatchWebhook(tenantId, wallet.agentId, "wallet.recovered", {
       userId,
       walletId: wallet.agentId,
@@ -4806,57 +5430,104 @@ user.post("/me/wallet/signers", async (c) => {
     );
   }
 
-  await writeUserAudit(c, {
-    tenantId,
-    actorType: "user",
-    actorId: userId,
-    action: "user.wallet.signer.create.authorized",
-    resourceType: "wallet",
-    resourceId: wallet.id,
-    metadata: { subjectType, subjectId, permissions, walletIndex: walletIndex.value },
-  });
-
   const credentialSecret = createUserWalletSignerSecret();
   try {
-    const [row] = await getDb()
-      .insert(agentSigners)
-      .values({
-        tenantId,
-        agentId: wallet.id,
-        signerType: "delegated",
-        subjectType,
-        subjectId,
-        keyType: "hmac",
-        publicKey: null,
-        address,
-        chainFamily,
-        label,
-        permissions,
-        policyIds: [],
-        metadata: {
-          ...metadata,
-          credentialHash: await createSignerCredentialHash(credentialSecret),
-          credentialCreatedAt: new Date().toISOString(),
-        },
-        status: "active",
-        createdBy: userId,
-      })
-      .returning();
-
-    try {
-      await writeUserAudit(c, {
-        tenantId,
-        actorType: "user",
-        actorId: userId,
-        action: "user.wallet.signer.create",
-        resourceType: "agent_signer",
-        resourceId: row.id,
-        metadata: { agentId: wallet.id, subjectType, subjectId, walletIndex: walletIndex.value },
-      });
-    } catch (error) {
-      await getDb().delete(agentSigners).where(eq(agentSigners.id, row.id));
-      throw error;
+    const credentialHash = await createSignerCredentialHash(credentialSecret);
+    const mutation = await withOrderedMutation(
+      tenantId,
+      userWalletSignerPlan(wallet.id),
+      async (txOrdered, locks, appendRequiredAudit) => {
+        const tx = txOrdered as unknown as ReturnType<typeof getDb>;
+        // Authorization evidence is queued; the chain is taken after the writes (#966).
+        const walletPresentLock = userWalletSignerState(locks, wallet.id);
+        const walletPresent = walletPresentLock === "present";
+        await appendRequiredAudit(
+          userAuditEvent(c, {
+            tenantId,
+            actorType: "user",
+            actorId: userId,
+            action: "user.wallet.signer.create.authorized",
+            resourceType: "wallet",
+            resourceId: wallet.id,
+            metadata: { subjectType, subjectId, permissions, walletIndex: walletIndex.value },
+          }),
+        );
+        if (walletPresentLock === "protected") return { kind: "protected-agent" as const };
+        if (!walletPresent) {
+          return { kind: "missing-wallet" as const };
+        }
+        const [duplicate] = await tx
+          .select({ id: agentSigners.id })
+          .from(agentSigners)
+          .where(
+            and(
+              eq(agentSigners.tenantId, tenantId),
+              eq(agentSigners.agentId, wallet.id),
+              eq(agentSigners.subjectType, subjectType),
+              eq(agentSigners.subjectId, subjectId),
+            ),
+          )
+          .for("update");
+        if (duplicate) return { kind: "duplicate" as const };
+        const [row] = await tx
+          .insert(agentSigners)
+          .values({
+            tenantId,
+            agentId: wallet.id,
+            signerType: "delegated",
+            subjectType,
+            subjectId,
+            keyType: "hmac",
+            publicKey: null,
+            address,
+            chainFamily,
+            label,
+            permissions,
+            policyIds: [],
+            metadata: {
+              ...metadata,
+              credentialHash,
+              credentialCreatedAt: new Date().toISOString(),
+            },
+            status: "active",
+            createdBy: userId,
+          })
+          .returning();
+        await appendRequiredAudit(
+          userAuditEvent(c, {
+            tenantId,
+            actorType: "user",
+            actorId: userId,
+            action: "user.wallet.signer.create",
+            resourceType: "agent_signer",
+            resourceId: row.id,
+            metadata: {
+              agentId: wallet.id,
+              subjectType,
+              subjectId,
+              walletIndex: walletIndex.value,
+            },
+          }),
+        );
+        return { kind: "created" as const, row };
+      },
+    );
+    if (mutation.kind === "protected-agent") {
+      return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+        { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+        403,
+      );
     }
+    if (mutation.kind === "missing-wallet") {
+      return c.json<ApiResponse>({ ok: false, error: "Wallet authority no longer exists" }, 404);
+    }
+    if (mutation.kind === "duplicate") {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Signer already exists for this wallet and subject" },
+        409,
+      );
+    }
+    const { row } = mutation;
 
     return c.json<
       ApiResponse<ReturnType<typeof toUserWalletSignerResponse> & { credentialSecret: string }>
@@ -4949,39 +5620,82 @@ user.delete("/me/wallet/signers/:signerId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Signer not found" }, 404);
   }
 
-  await writeUserAudit(c, {
+  const mutation = await withOrderedMutation(
     tenantId,
-    actorType: "user",
-    actorId: userId,
-    action: "user.wallet.signer.revoke.authorized",
-    resourceType: "agent_signer",
-    resourceId: signerId,
-    metadata: { agentId: wallet.id, walletIndex: walletIndex.value },
-  });
-
-  const [row] = await getDb()
-    .update(agentSigners)
-    .set({ status: "revoked" })
-    .where(
-      and(
-        eq(agentSigners.id, signerId),
-        eq(agentSigners.tenantId, tenantId),
-        eq(agentSigners.agentId, wallet.id),
-      ),
-    )
-    .returning();
-
-  if (!row) return c.json<ApiResponse>({ ok: false, error: "Signer not found" }, 404);
-
-  await writeUserAudit(c, {
-    tenantId,
-    actorType: "user",
-    actorId: userId,
-    action: "user.wallet.signer.revoke",
-    resourceType: "agent_signer",
-    resourceId: row.id,
-    metadata: { agentId: wallet.id, walletIndex: walletIndex.value },
-  });
+    userWalletSignerPlan(wallet.id),
+    async (txOrdered, locks, appendRequiredAudit) => {
+      const tx = txOrdered as unknown as ReturnType<typeof getDb>;
+      // Authorization evidence is queued; the chain is taken after the writes (#966).
+      const walletPresentLock = userWalletSignerState(locks, wallet.id);
+      const walletPresent = walletPresentLock === "present";
+      await appendRequiredAudit(
+        userAuditEvent(c, {
+          tenantId,
+          actorType: "user",
+          actorId: userId,
+          action: "user.wallet.signer.revoke.authorized",
+          resourceType: "agent_signer",
+          resourceId: signerId,
+          metadata: { agentId: wallet.id, walletIndex: walletIndex.value },
+        }),
+      );
+      if (walletPresentLock === "protected") return { kind: "protected-agent" as const };
+      if (!walletPresent) {
+        return { kind: "missing-wallet" as const };
+      }
+      const [locked] = await tx
+        .select()
+        .from(agentSigners)
+        .where(
+          and(
+            eq(agentSigners.id, signerId),
+            eq(agentSigners.tenantId, tenantId),
+            eq(agentSigners.agentId, wallet.id),
+          ),
+        )
+        .for("update");
+      if (!locked) return { kind: "missing" as const };
+      if (JSON.stringify(locked) !== JSON.stringify(existingSigner)) {
+        return { kind: "conflict" as const };
+      }
+      const [row] = await tx
+        .update(agentSigners)
+        .set({ status: "revoked" })
+        .where(eq(agentSigners.id, signerId))
+        .returning();
+      await appendRequiredAudit(
+        userAuditEvent(c, {
+          tenantId,
+          actorType: "user",
+          actorId: userId,
+          action: "user.wallet.signer.revoke",
+          resourceType: "agent_signer",
+          resourceId: row.id,
+          metadata: { agentId: wallet.id, walletIndex: walletIndex.value },
+        }),
+      );
+      return { kind: "revoked" as const, row };
+    },
+  );
+  if (mutation.kind === "protected-agent") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      { ok: false, code: "PROTECTED_AGENT_IMMUTABLE", error: "Protected agents are immutable" },
+      403,
+    );
+  }
+  if (mutation.kind === "missing-wallet") {
+    return c.json<ApiResponse>({ ok: false, error: "Wallet authority no longer exists" }, 404);
+  }
+  if (mutation.kind === "missing") {
+    return c.json<ApiResponse>({ ok: false, error: "Signer not found" }, 404);
+  }
+  if (mutation.kind === "conflict") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Signer changed concurrently; retry against the latest signer" },
+      409,
+    );
+  }
+  const { row } = mutation;
 
   return c.json<ApiResponse<ReturnType<typeof toUserWalletSignerResponse>>>({
     ok: true,
@@ -4992,6 +5706,7 @@ user.delete("/me/wallet/signers/:signerId", async (c) => {
 // ─── POST /me/wallet/sign ─────────────────────────────────────────────────────
 
 user.post("/me/wallet/sign", async (c) => {
+  setNoStoreHeaders(c);
   const personalSessionResponse = requirePersonalUserSession(c);
   if (personalSessionResponse) return personalSessionResponse;
   const userId = c.get("userId");
@@ -5114,7 +5829,55 @@ user.post("/me/wallet/sign", async (c) => {
 
   const tenantId = `personal-${userId}`;
   const agentId = wallet.id;
-  const chainId = signBody.chainId ?? parseInt(process.env.CHAIN_ID || "84532", 10);
+  const chainId = signBody.chainId ?? resolveRuntimeChainId(84532);
+
+  // Enforce digest-bound WebAuthn step-up when tenant institutional policy requires it.
+  const walletFlags = await readEffectiveHostedWalletFeatureFlags(tenantId, session.tenantId);
+  const thresholdTriggered =
+    walletFlags.stepUpValueThresholdWei !== undefined &&
+    BigInt(signBody.value) >= BigInt(walletFlags.stepUpValueThresholdWei);
+  if (walletFlags.requireDigestBoundStepUp || thresholdTriggered) {
+    const expectedActionDigest = computeStepUpActionDigest({
+      tenantId,
+      userId,
+      agentId,
+      action: "sign_transaction",
+      chainId,
+      target: getAddress(signBody.to),
+      amount: signBody.value,
+      dataHash: computeCalldataHash((signBody as { data?: string }).data),
+    });
+    const rawStepUpToken = (body as { stepUpToken?: unknown }).stepUpToken;
+    const stepUpToken =
+      c.req.header("X-Steward-Step-Up-Token") ??
+      (typeof rawStepUpToken === "string" ? rawStepUpToken : undefined);
+    const stepUpResult = await tryConsumeDigestBoundStepUpToken({
+      token: stepUpToken,
+      userId,
+      tenantId,
+      agentId,
+      expectedActionDigest,
+    });
+    if (!stepUpResult.ok) {
+      await writeUserAudit(c, {
+        tenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "user.wallet.sign.step_up_rejected",
+        resourceType: "wallet",
+        resourceId: agentId,
+        metadata: { code: stepUpResult.code, chainId, actionDigest: expectedActionDigest },
+      });
+      return c.json<ApiResponse<{ code: string; actionDigest: string }>>(
+        {
+          ok: false,
+          error: stepUpResult.message,
+          data: { code: stepUpResult.code, actionDigest: expectedActionDigest },
+        },
+        stepUpResult.status,
+      );
+    }
+  }
   let codeResponse: Awaited<ReturnType<Vault["rpcPassthrough"]>>;
   try {
     codeResponse = await vault.rpcPassthrough({
@@ -5175,7 +5938,7 @@ user.post("/me/wallet/sign", async (c) => {
   const storedPolicies = await db.select().from(policies).where(eq(policies.agentId, agentId));
 
   const policySet: PolicyRule[] =
-    storedPolicies.length > 0 ? storedPolicies.map(toPolicyRule) : USER_WALLET_DEFAULT_POLICIES;
+    storedPolicies.length > 0 ? storedPolicies.map(toPolicyRule) : buildUserWalletDefaultPolicies();
 
   let completedResult: { txId: string; txHash: string } | undefined;
 
@@ -5384,7 +6147,7 @@ user.get("/me/wallet/policies", async (c) => {
     // No wallet yet — return the defaults so the user can preview them
     return c.json<ApiResponse<PolicyRule[]>>({
       ok: true,
-      data: USER_WALLET_DEFAULT_POLICIES,
+      data: buildUserWalletDefaultPolicies(),
     });
   }
 
@@ -5392,7 +6155,7 @@ user.get("/me/wallet/policies", async (c) => {
   const storedPolicies = await db.select().from(policies).where(eq(policies.agentId, wallet.id));
 
   const activePolicies: PolicyRule[] =
-    storedPolicies.length > 0 ? storedPolicies.map(toPolicyRule) : USER_WALLET_DEFAULT_POLICIES;
+    storedPolicies.length > 0 ? storedPolicies.map(toPolicyRule) : buildUserWalletDefaultPolicies();
 
   return c.json<ApiResponse<PolicyRule[]>>({ ok: true, data: activePolicies });
 });
@@ -5400,6 +6163,7 @@ user.get("/me/wallet/policies", async (c) => {
 // ─── POST /me/wallet/sign-message ─────────────────────────────────────────────
 
 user.post("/me/wallet/sign-message", async (c) => {
+  setNoStoreHeaders(c);
   const personalSessionResponse = requirePersonalUserSession(c);
   if (personalSessionResponse) return personalSessionResponse;
   if (!allowUnsafeMessageSigning() || !allowUserUnsafeMessageSigning()) {
@@ -5727,49 +6491,74 @@ user.post("/me/wallet/import/submit", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: msg }, 400);
   }
 
+  // ONE observation decides existing versus absent (#966). The vault unit
+  // then enforces it on the row it locks: an observed wallet that is gone
+  // under the lock is a conflict (never a create), and an unobserved wallet
+  // that has appeared is a conflict (never an overwrite).
   const existingWallet = await getUserWallet(vault, userId, tenantId, importSession.walletIndex);
 
   try {
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.private_key_import.authorized",
-      resourceType: "wallet",
-      resourceId: importSession.agentId,
-      metadata: {
-        chain: importSession.chain,
-        walletIndex: importSession.walletIndex,
-        appClientId: importSession.appId,
-        importSessionId: importSession.id,
-        replacingExisting: Boolean(existingWallet),
+    await commitPreflightAudit(
+      userAuditEvent(c, {
+        tenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "user.wallet.private_key_import.authorized",
+        resourceType: "wallet",
+        resourceId: importSession.agentId,
+        metadata: {
+          chain: importSession.chain,
+          walletIndex: importSession.walletIndex,
+          appClientId: importSession.appId,
+          importSessionId: importSession.id,
+          replacingExisting: Boolean(existingWallet),
+        },
+      }),
+      {
+        authType: c.get("authType"),
+        userId,
       },
-    });
+    );
 
+    // Existing wallets are imported existing-only for the generation read
+    // above; key, defaults and completion audit share one ordered unit (#966).
     const imported = await vault.importKey(
       tenantId,
       importSession.agentId,
       privateKey,
       importSession.chain,
-    );
-    await applyUserWalletDefaults(userId, tenantId, importSession.walletIndex);
-
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "user.wallet.private_key_import",
-      resourceType: "wallet",
-      resourceId: importSession.agentId,
-      metadata: {
-        chain: importSession.chain,
-        walletIndex: importSession.walletIndex,
-        appClientId: importSession.appId,
-        importSessionId: importSession.id,
-        replacingExisting: Boolean(existingWallet),
-        walletAddress: imported.walletAddress,
+      {
+        // Existing, locked-first: the wallet id is derived from the session
+        // user and the personal tenant, so the locked row is the authority.
+        // Absent: authorized as a creation, refused if a row has appeared.
+        expectedGeneration: existingWallet
+          ? { kind: "existing", authorize: lockedRowIsAuthoritative() }
+          : { kind: "absent" },
+        withinUnit: async (tx, outcome) => {
+          await applyUserWalletDefaults(userId, tenantId, importSession.walletIndex, tx);
+          await appendRequiredAuditOnTransaction(
+            tx,
+            userAuditEvent(c, {
+              tenantId,
+              actorType: "user",
+              actorId: userId,
+              action: "user.wallet.private_key_import",
+              resourceType: "wallet",
+              resourceId: importSession.agentId,
+              metadata: {
+                chain: importSession.chain,
+                walletIndex: importSession.walletIndex,
+                appClientId: importSession.appId,
+                importSessionId: importSession.id,
+                replacingExisting: Boolean(existingWallet),
+                walletAddress: outcome.walletAddress,
+              },
+            }),
+          );
+        },
       },
-    });
+    );
+
     if (!existingWallet) {
       dispatchWebhook(tenantId, importSession.agentId, "user.wallet_created", {
         userId,
@@ -5808,11 +6597,172 @@ user.post("/me/wallet/import/submit", async (c) => {
       },
     });
   } catch (e) {
+    if (e instanceof AgentChangedError) {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Wallet changed concurrently; restart the import" },
+        409,
+      );
+    }
+    if (e instanceof ProtectedAgentCustodyError) {
+      return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+        {
+          ok: false,
+          code: "PROTECTED_AGENT_IMMUTABLE",
+          error: "Key import is forbidden for protected signer agents",
+        },
+        403,
+      );
+    }
     console.error(
       `[UserWallet] encrypted import failed for user "${userId}"`,
       redactedThrownDiagnostics(e),
     );
     return c.json<ApiResponse>({ ok: false, error: sanitizeErrorMessage(e) }, 500);
+  }
+});
+
+// ─── POST /me/wallet/step-up/challenge & /verify ──────────────────────────────
+
+const ALLOWED_STEP_UP_ACTIONS: ReadonlySet<StepUpActionKind> = new Set([
+  "sign_transaction",
+  "wallet_export",
+  "recovery_change",
+  "transfer",
+]);
+
+user.post("/me/wallet/step-up/challenge", async (c) => {
+  setNoStoreHeaders(c);
+  const personalSessionResponse = requirePersonalUserSession(c);
+  if (personalSessionResponse) return personalSessionResponse;
+
+  const userId = c.get("userId");
+  const body = await safeJsonParse<Record<string, unknown>>(c);
+  if (!body || typeof body !== "object") {
+    return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
+  }
+  const action = body.action;
+  if (typeof action !== "string" || !ALLOWED_STEP_UP_ACTIONS.has(action as StepUpActionKind)) {
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error: "action must be one of sign_transaction, wallet_export, recovery_change, transfer",
+      },
+      400,
+    );
+  }
+  const walletIndex = parseUserWalletIndexSelector(body.walletIndex, body.wallet_index);
+  if (!walletIndex.ok) {
+    return c.json<ApiResponse>({ ok: false, error: walletIndex.error }, 400);
+  }
+
+  let vault: Vault;
+  try {
+    vault = getVault();
+  } catch {
+    return c.json<ApiResponse>({ ok: false, error: "Vault not configured" }, 503);
+  }
+
+  const wallet = await getUserWallet(vault, userId, undefined, walletIndex.value);
+  if (!wallet) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "No wallet found — call POST /me/wallet first to provision" },
+      404,
+    );
+  }
+
+  const personalTenant = `personal-${userId}`;
+  const chainId =
+    typeof body.chainId === "number" && Number.isSafeInteger(body.chainId) && body.chainId > 0
+      ? body.chainId
+      : undefined;
+  const target =
+    typeof body.target === "string" && isValidAddress(body.target)
+      ? getAddress(body.target)
+      : undefined;
+  const asset = typeof body.asset === "string" && body.asset.trim() ? body.asset.trim() : undefined;
+  const amount =
+    typeof body.amount === "string" && /^\d+$/.test(body.amount) ? body.amount : undefined;
+  const dataHash =
+    typeof body.data === "string"
+      ? computeCalldataHash(body.data)
+      : typeof body.dataHash === "string" && /^[a-fA-F0-9]{64}$/.test(body.dataHash)
+        ? body.dataHash.toLowerCase()
+        : action === "sign_transaction"
+          ? computeCalldataHash(undefined)
+          : undefined;
+  const nonce = typeof body.nonce === "string" && body.nonce.trim() ? body.nonce.trim() : undefined;
+
+  try {
+    const challenge = await createDigestBoundStepUpChallenge({
+      binding: {
+        tenantId: personalTenant,
+        userId,
+        agentId: wallet.id,
+        action: action as StepUpActionKind,
+        chainId,
+        target,
+        asset,
+        amount,
+        dataHash,
+        nonce,
+      },
+      requestOrigin: c.req.header("origin") ?? undefined,
+    });
+    return c.json<ApiResponse<typeof challenge>>({ ok: true, data: challenge });
+  } catch (error) {
+    if (error instanceof WebAuthnStepUpError) {
+      return c.json<ApiResponse>({ ok: false, error: error.message }, error.status);
+    }
+    console.error("[UserWallet] step-up challenge failed", redactedThrownDiagnostics(error));
+    return c.json<ApiResponse>({ ok: false, error: "Internal server error" }, 500);
+  }
+});
+
+user.post("/me/wallet/step-up/verify", async (c) => {
+  setNoStoreHeaders(c);
+  const personalSessionResponse = requirePersonalUserSession(c);
+  if (personalSessionResponse) return personalSessionResponse;
+
+  const userId = c.get("userId");
+  const body = await safeJsonParse<{ challengeId?: unknown; response?: unknown }>(c);
+  if (!body || typeof body !== "object") {
+    return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
+  }
+  if (typeof body.challengeId !== "string" || !body.challengeId.trim()) {
+    return c.json<ApiResponse>({ ok: false, error: "challengeId is required" }, 400);
+  }
+  if (!body.response || typeof body.response !== "object" || Array.isArray(body.response)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "WebAuthn assertion response is required" },
+      400,
+    );
+  }
+
+  const personalTenant = `personal-${userId}`;
+  try {
+    const result = await verifyDigestBoundStepUpAssertion({
+      userId,
+      tenantId: personalTenant,
+      challengeId: body.challengeId,
+      response: body.response as { id?: unknown; [key: string]: unknown },
+      requestOrigin: c.req.header("origin") ?? undefined,
+    });
+    await writeUserAudit(c, {
+      tenantId: personalTenant,
+      actorType: "user",
+      actorId: userId,
+      action: "user.wallet.step_up.verified",
+      resourceType: "user",
+      resourceId: userId,
+      metadata: { actionDigest: result.actionDigest },
+    });
+    return c.json<ApiResponse<typeof result>>({ ok: true, data: result });
+  } catch (error) {
+    if (error instanceof WebAuthnStepUpError) {
+      return c.json<ApiResponse>({ ok: false, error: error.message }, error.status);
+    }
+    console.error("[UserWallet] step-up verify failed", redactedThrownDiagnostics(error));
+    return c.json<ApiResponse>({ ok: false, error: "Internal server error" }, 500);
   }
 });
 
@@ -5878,6 +6828,91 @@ user.post("/me/wallet/export", async (c) => {
   }
 
   const personalTenantId = `personal-${userId}`;
+  const session = c.get("userSession");
+  const walletFlags = await readEffectiveHostedWalletFeatureFlags(
+    personalTenantId,
+    session.tenantId,
+  );
+
+  // Enforce non-exportable institutional wallet custody tier BEFORE touching key material.
+  if (await isNonExportableUserWallet(wallet.id)) {
+    await writeUserAudit(c, {
+      tenantId: personalTenantId,
+      actorType: "user",
+      actorId: userId,
+      action: "user.wallet.private_key_export.blocked",
+      resourceType: "wallet",
+      resourceId: wallet.id,
+      metadata: { reason: "non_exportable_wallet_tier", walletIndex: walletIndex.value },
+    });
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error: "Private key export is disabled for this institutional non-exportable wallet tier",
+      },
+      403,
+    );
+  }
+
+  // Enforce per-tenant hosted wallet key-export policy BEFORE touching key material.
+  if (walletFlags.walletExportPolicy === "deny") {
+    await writeUserAudit(c, {
+      tenantId: personalTenantId,
+      actorType: "user",
+      actorId: userId,
+      action: "user.wallet.private_key_export.blocked",
+      resourceType: "wallet",
+      resourceId: wallet.id,
+      metadata: { reason: "tenant_export_policy_denied", walletIndex: walletIndex.value },
+    });
+    return c.json<ApiResponse>(
+      { ok: false, error: "Private key export is disabled by tenant wallet export policy" },
+      403,
+    );
+  }
+
+  if (walletFlags.walletExportPolicy === "audited-step-up") {
+    const expectedActionDigest = computeStepUpActionDigest({
+      tenantId: personalTenantId,
+      userId,
+      agentId: wallet.id,
+      action: "wallet_export",
+    });
+    const stepUpToken =
+      c.req.header("X-Steward-Step-Up-Token") ??
+      (typeof body?.stepUpToken === "string" ? body.stepUpToken : undefined);
+    const stepUpResult = await tryConsumeDigestBoundStepUpToken({
+      token: stepUpToken,
+      userId,
+      tenantId: personalTenantId,
+      agentId: wallet.id,
+      expectedActionDigest,
+    });
+    if (!stepUpResult.ok) {
+      await writeUserAudit(c, {
+        tenantId: personalTenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "user.wallet.private_key_export.blocked",
+        resourceType: "wallet",
+        resourceId: wallet.id,
+        metadata: {
+          reason: "tenant_export_step_up_failed",
+          code: stepUpResult.code,
+          actionDigest: expectedActionDigest,
+          walletIndex: walletIndex.value,
+        },
+      });
+      return c.json<ApiResponse<{ code: string; actionDigest: string }>>(
+        {
+          ok: false,
+          error: stepUpResult.message,
+          data: { code: stepUpResult.code, actionDigest: expectedActionDigest },
+        },
+        stepUpResult.status,
+      );
+    }
+  }
 
   try {
     await writeUserAudit(c, {
@@ -5910,9 +6945,6 @@ user.post("/me/wallet/export", async (c) => {
       walletIndex: walletIndex.value,
     });
 
-    c.header("Cache-Control", "no-store, max-age=0");
-    c.header("Pragma", "no-cache");
-    c.header("Expires", "0");
     return c.json<
       ApiResponse<{
         evm?: { privateKey: string; address: string };
@@ -6018,24 +7050,25 @@ user.post("/me/tenants", async (c) => {
 
   const apiKeyPair = generateApiKey();
 
+  const auditTenantId = personalTenantId(userId);
   try {
     await writeUserAudit(c, {
-      tenantId,
+      tenantId: auditTenantId,
       actorType: "user",
       actorId: userId,
       action: "tenant.create.authorized",
       resourceType: "tenant",
       resourceId: tenantId,
-      metadata: { name: body.name.trim(), selfServe: true },
+      metadata: { name: body.name.trim(), selfServe: true, targetTenantId: tenantId },
     });
     await writeUserAudit(c, {
-      tenantId,
+      tenantId: auditTenantId,
       actorType: "user",
       actorId: userId,
       action: "tenant.api_key.create.authorized",
       resourceType: "tenant",
       resourceId: tenantId,
-      metadata: { selfServe: true },
+      metadata: { selfServe: true, targetTenantId: tenantId },
     });
 
     const [tenant] = await db
@@ -6059,22 +7092,22 @@ user.post("/me/tenants", async (c) => {
 
     try {
       await writeUserAudit(c, {
-        tenantId: tenant.id,
+        tenantId: auditTenantId,
         actorType: "user",
         actorId: userId,
         action: "tenant.create",
         resourceType: "tenant",
         resourceId: tenant.id,
-        metadata: { name: tenant.name, selfServe: true },
+        metadata: { name: tenant.name, selfServe: true, targetTenantId: tenant.id },
       });
       await writeUserAudit(c, {
-        tenantId: tenant.id,
+        tenantId: auditTenantId,
         actorType: "user",
         actorId: userId,
         action: "tenant.api_key.create",
         resourceType: "tenant",
         resourceId: tenant.id,
-        metadata: { selfServe: true },
+        metadata: { selfServe: true, targetTenantId: tenant.id },
       });
     } catch (auditErr) {
       await db.delete(tenants).where(eq(tenants.id, tenant.id));
@@ -6130,6 +7163,10 @@ user.post("/me/tenants/switch", async (c) => {
 
   const userId = c.get("userId");
   const session = c.get("userSession");
+  const sourceTenantId = session.tenantId;
+  if (typeof sourceTenantId !== "string" || sourceTenantId.length === 0) {
+    return c.json<ApiResponse>({ ok: false, error: "Session tenant is required" }, 401);
+  }
   if (!hasRecentMfaStepUp(session)) {
     return c.json<ApiResponse>(
       { ok: false, error: "Tenant switching requires a recent MFA step-up session" },
@@ -6139,12 +7176,24 @@ user.post("/me/tenants/switch", async (c) => {
   const db = getDb();
 
   const [membership] = await db
-    .select({ tenantId: userTenants.tenantId, role: userTenants.role })
+    .select({ tenantId: userTenants.tenantId, role: userTenants.role, email: users.email })
     .from(userTenants)
+    .innerJoin(users, eq(users.id, userTenants.userId))
     .where(and(eq(userTenants.userId, userId), eq(userTenants.tenantId, body.tenantId)));
 
   if (!membership) {
     return c.json<ApiResponse>({ ok: false, error: "Not a member of this tenant" }, 403);
+  }
+
+  const saml = c.get("switchSaml");
+  const policyError = await tenantSwitchLoginPolicyError(
+    membership.tenantId,
+    session,
+    membership.email ?? undefined,
+    saml?.tenantId === membership.tenantId ? saml.issuer : null,
+  );
+  if (policyError) {
+    return c.json({ ok: false, code: "login_method_not_allowed", error: policyError }, 403);
   }
 
   if (typeof session.exp !== "number" || !Number.isFinite(session.exp)) {
@@ -6161,13 +7210,8 @@ user.post("/me/tenants/switch", async (c) => {
     jti: _jti,
     iss: _iss,
     aud: _aud,
-    tenantId: _tenantId,
-    activeTenantId: _activeTenantId,
-    mfaVerifiedAt: _mfaVerifiedAt,
-    mfaMethod: _mfaMethod,
-    factorEnrollmentVerifiedAt: _factorEnrollmentVerifiedAt,
     ...sessionClaims
-  } = session;
+  } = stripTenantScopedSessionClaims(session);
   // MFA freshness is scoped to the tenant where it was performed. A switched
   // tenant token must perform its own step-up before sensitive tenant actions.
   const token = await createSessionToken(
@@ -6183,12 +7227,13 @@ user.post("/me/tenants/switch", async (c) => {
   );
 
   await writeUserAudit(c, {
-    tenantId: membership.tenantId,
+    tenantId: sourceTenantId,
     actorType: "user",
     actorId: userId,
     action: "tenant.switch",
     resourceType: "tenant",
     resourceId: membership.tenantId,
+    metadata: { targetTenantId: membership.tenantId },
   });
   dispatchWebhook(membership.tenantId, userId, "user.authenticated", {
     userId,
@@ -6310,6 +7355,7 @@ type TenantWalletPolicyBulkRemediationResult =
       accountId: string;
       status: number;
       error: string;
+      evidence?: { accountUnlinked: false; sessionsRevoked: true; issuedBefore: number };
     };
 
 function tenantAdminUserSelection() {
@@ -6382,7 +7428,12 @@ async function remediateTenantWalletPolicyAccount(
   params: { tenantId: string; targetUserId: string; accountId: string; adminUserId: string },
 ): Promise<
   | { ok: true; data: TenantWalletPolicyRemediationSuccess }
-  | { ok: false; status: number; error: string }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+      evidence?: { accountUnlinked: false; sessionsRevoked: true; issuedBefore: number };
+    }
 > {
   const { tenantId, targetUserId, accountId, adminUserId } = params;
   const db = getDb();
@@ -6443,60 +7494,96 @@ async function remediateTenantWalletPolicyAccount(
     },
   });
 
-  const refreshTokenSnapshot = await db
-    .select()
-    .from(refreshTokens)
-    .where(eq(refreshTokens.userId, targetUserId));
-  const [deleted] = await db
-    .delete(accounts)
-    .where(
-      and(
-        eq(accounts.id, accountId),
-        eq(accounts.userId, targetUserId),
-        or(eq(accounts.provider, "wallet:ethereum"), eq(accounts.provider, "wallet:solana")),
-      ),
-    )
-    .returning();
-  if (!deleted) {
-    return { ok: false, status: 409, error: "Linked wallet account changed" };
-  }
-
+  // This cutoff is external to PostgreSQL and intentionally irreversible. It
+  // is established only after authorization/preflight, before the atomic DB
+  // unit. If that unit fails, callers receive explicit split-outcome evidence.
+  await revocationStore.revokeUserTokens(targetUserId, issuedBefore);
+  let deleted: typeof accounts.$inferSelect;
   try {
-    await revocationStore.revokeUserTokens(targetUserId, issuedBefore);
-    await db.delete(refreshTokens).where(eq(refreshTokens.userId, targetUserId));
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: adminUserId,
-      action: "tenant.wallet_policy.remediation",
-      resourceType: "user",
-      resourceId: targetUserId,
-      metadata: {
-        accountId: deleted.id,
-        provider: deleted.provider,
-        providerAccountId: deleted.providerAccountId,
-        issuedBefore,
-      },
+    deleted = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      await lockUserSession(tx, targetUserId);
+      const [membership] = await tx
+        .select({ userId: userTenants.userId })
+        .from(userTenants)
+        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)));
+      if (!membership) throw new Error("Tenant user not found");
+      const [currentAccount] = await tx
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.id, accountId), eq(accounts.userId, targetUserId)));
+      if (
+        !currentAccount ||
+        (currentAccount.provider !== "wallet:ethereum" &&
+          currentAccount.provider !== "wallet:solana")
+      ) {
+        throw new Error("Linked wallet account changed");
+      }
+      const [currentUser] = await tx
+        .select({ id: users.id, email: users.email, walletAddress: users.walletAddress })
+        .from(users)
+        .where(eq(users.id, targetUserId));
+      if (!currentUser) throw new Error("Tenant user not found");
+      const currentAccounts = await tx
+        .select({ id: accounts.id })
+        .from(accounts)
+        .where(eq(accounts.userId, targetUserId));
+      const currentPasskeys = await tx
+        .select({ id: authenticators.id })
+        .from(authenticators)
+        .where(eq(authenticators.userId, targetUserId));
+      if (
+        primaryLoginMethods(currentUser).length + currentAccounts.length + currentPasskeys.length <=
+        1
+      ) {
+        throw new Error("Cannot unlink the user's last login method");
+      }
+      const [removed] = await tx
+        .delete(accounts)
+        .where(
+          and(
+            eq(accounts.id, accountId),
+            eq(accounts.userId, targetUserId),
+            or(eq(accounts.provider, "wallet:ethereum"), eq(accounts.provider, "wallet:solana")),
+          ),
+        )
+        .returning();
+      if (!removed) throw new Error("Linked wallet account changed");
+      await tx.delete(refreshTokens).where(eq(refreshTokens.userId, targetUserId));
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "user",
+        actorId: adminUserId,
+        action: "tenant.wallet_policy.remediation",
+        resourceType: "user",
+        resourceId: targetUserId,
+        metadata: {
+          accountId: removed.id,
+          provider: removed.provider,
+          providerAccountId: removed.providerAccountId,
+          issuedBefore,
+        },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      });
+      return removed;
     });
   } catch (error) {
-    await db.insert(accounts).values({
-      id: deleted.id,
-      userId: deleted.userId,
-      provider: deleted.provider,
-      providerAccountId: deleted.providerAccountId,
-      accessTokenEncrypted: deleted.accessTokenEncrypted,
-      accessTokenIv: deleted.accessTokenIv,
-      accessTokenTag: deleted.accessTokenTag,
-      accessTokenSalt: deleted.accessTokenSalt,
-      refreshTokenEncrypted: deleted.refreshTokenEncrypted,
-      refreshTokenIv: deleted.refreshTokenIv,
-      refreshTokenTag: deleted.refreshTokenTag,
-      refreshTokenSalt: deleted.refreshTokenSalt,
-      expiresAt: deleted.expiresAt,
-    });
-    if (refreshTokenSnapshot.length > 0)
-      await db.insert(refreshTokens).values(refreshTokenSnapshot);
-    throw error;
+    const message = error instanceof Error ? error.message : "Internal server error";
+    const status =
+      message === "Tenant user not found"
+        ? 404
+        : message === "Linked wallet account changed" ||
+            message === "Cannot unlink the user's last login method"
+          ? 409
+          : 500;
+    return {
+      ok: false,
+      status,
+      error: status === 500 ? sanitizeErrorMessage(error) : message,
+      evidence: { accountUnlinked: false, sessionsRevoked: true, issuedBefore },
+    };
   }
 
   dispatchWebhook(tenantId, targetUserId, "user.unlinked_account", {
@@ -6605,12 +7692,19 @@ user.post("/me/tenants/:tenantId/invitations", async (c) => {
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
   }
+  if (isReservedTenantId(tenantId)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Personal and reserved tenant membership is immutable" },
+      409,
+    );
+  }
   const admin = await requireTenantAdminMfa(
     c,
     tenantId,
     "Tenant invitation creation requires recent MFA verification",
   );
   if (!admin.ok) return admin.response;
+  setNoStoreHeaders(c);
 
   const body = await safeJsonParse<{
     email?: unknown;
@@ -6644,34 +7738,49 @@ user.post("/me/tenants/:tenantId/invitations", async (c) => {
   });
 
   const db = getDb();
-  const invitation = await db.transaction(async (tx) => {
-    const now = new Date();
-    await tx
-      .update(tenantInvitations)
-      .set({ status: "revoked", revokedAt: now, updatedAt: now })
-      .where(
-        and(
-          eq(tenantInvitations.tenantId, tenantId),
-          eq(tenantInvitations.email, email),
-          eq(tenantInvitations.status, "pending"),
-        ),
-      );
-    const [created] = await tx
-      .insert(tenantInvitations)
-      .values({ tenantId, email, role, tokenHash, invitedByUserId: admin.userId, expiresAt })
-      .returning(tenantAdminInvitationSelection());
-    return created;
-  });
-
-  await writeUserAudit(c, {
-    tenantId,
-    actorType: "user",
-    actorId: admin.userId,
-    action: "tenant.invitation.create",
-    resourceType: "tenant_invitation",
-    resourceId: invitation.id,
-    metadata: { email, role, expiresAt: expiresAt.toISOString() },
-  });
+  let invitation: TenantAdminInvitationRow;
+  try {
+    invitation = await withTenantAuditedTransaction(
+      tenantId,
+      async (txRaw, appendRequiredAudit) => {
+        const tx = txRaw as typeof db;
+        await requireLockedTenantAdmin(tx, tenantId, admin.userId);
+        const now = new Date();
+        await tx
+          .update(tenantInvitations)
+          .set({ status: "revoked", revokedAt: now, updatedAt: now })
+          .where(
+            and(
+              eq(tenantInvitations.tenantId, tenantId),
+              eq(tenantInvitations.email, email),
+              eq(tenantInvitations.status, "pending"),
+            ),
+          );
+        const [created] = await tx
+          .insert(tenantInvitations)
+          .values({ tenantId, email, role, tokenHash, invitedByUserId: admin.userId, expiresAt })
+          .returning(tenantAdminInvitationSelection());
+        await appendRequiredAudit({
+          tenantId,
+          actorType: "user",
+          actorId: admin.userId,
+          action: "tenant.invitation.create",
+          resourceType: "tenant_invitation",
+          resourceId: created.id,
+          metadata: { email, role, expiresAt: expiresAt.toISOString() },
+          ipAddress: c.req.header("x-forwarded-for") ?? null,
+          userAgent: c.req.header("user-agent") ?? null,
+          requestId: c.get("requestId") ?? null,
+        });
+        return created;
+      },
+    );
+  } catch (error) {
+    if (error instanceof TenantAdminAuthorityChangedError) {
+      return c.json<ApiResponse>({ ok: false, error: error.message }, 403);
+    }
+    throw error;
+  }
 
   let emailSent = false;
   if (body?.sendEmail === true) {
@@ -6699,6 +7808,12 @@ user.delete("/me/tenants/:tenantId/invitations/:invitationId", async (c) => {
   const invitationId = c.req.param("invitationId");
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
+  }
+  if (isReservedTenantId(tenantId)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Personal and reserved tenant membership is immutable" },
+      409,
+    );
   }
   if (!isValidUserId(invitationId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid invitation id format" }, 400);
@@ -6743,41 +7858,48 @@ user.delete("/me/tenants/:tenantId/invitations/:invitationId", async (c) => {
     metadata: { email: candidate.email, role: candidate.role },
   });
 
-  const [invitation] = await db
-    .update(tenantInvitations)
-    .set({ status: "revoked", revokedAt: new Date(), updatedAt: new Date() })
-    .where(
-      and(
-        eq(tenantInvitations.tenantId, tenantId),
-        eq(tenantInvitations.id, invitationId),
-        eq(tenantInvitations.status, "pending"),
-      ),
-    )
-    .returning(tenantAdminInvitationSelection());
+  let invitation: TenantAdminInvitationRow | undefined;
+  try {
+    invitation = await withTenantAuditedTransaction(
+      tenantId,
+      async (txRaw, appendRequiredAudit) => {
+        const tx = txRaw as typeof db;
+        await requireLockedTenantAdmin(tx, tenantId, admin.userId);
+        const [revoked] = await tx
+          .update(tenantInvitations)
+          .set({ status: "revoked", revokedAt: new Date(), updatedAt: new Date() })
+          .where(
+            and(
+              eq(tenantInvitations.tenantId, tenantId),
+              eq(tenantInvitations.id, invitationId),
+              eq(tenantInvitations.status, "pending"),
+            ),
+          )
+          .returning(tenantAdminInvitationSelection());
+        if (!revoked) return undefined;
+        await appendRequiredAudit({
+          tenantId,
+          actorType: "user",
+          actorId: admin.userId,
+          action: "tenant.invitation.revoke",
+          resourceType: "tenant_invitation",
+          resourceId: revoked.id,
+          metadata: { email: revoked.email, role: revoked.role },
+          ipAddress: c.req.header("x-forwarded-for") ?? null,
+          userAgent: c.req.header("user-agent") ?? null,
+          requestId: c.get("requestId") ?? null,
+        });
+        return revoked;
+      },
+    );
+  } catch (error) {
+    if (error instanceof TenantAdminAuthorityChangedError) {
+      return c.json<ApiResponse>({ ok: false, error: error.message }, 403);
+    }
+    throw error;
+  }
   if (!invitation) {
     return c.json<ApiResponse>({ ok: false, error: "Pending invitation not found" }, 404);
-  }
-
-  try {
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: admin.userId,
-      action: "tenant.invitation.revoke",
-      resourceType: "tenant_invitation",
-      resourceId: invitation.id,
-      metadata: { email: invitation.email, role: invitation.role },
-    });
-  } catch (error) {
-    await db
-      .update(tenantInvitations)
-      .set({
-        status: candidate.status,
-        revokedAt: candidate.revokedAt,
-        updatedAt: candidate.updatedAt,
-      })
-      .where(and(eq(tenantInvitations.tenantId, tenantId), eq(tenantInvitations.id, invitationId)));
-    throw error;
   }
 
   return c.json<ApiResponse>({ ok: true });
@@ -7003,6 +8125,7 @@ user.post("/me/tenants/:tenantId/users/wallet-policy/remediations", async (c) =>
         accountId,
         status: result.status,
         error: result.error,
+        evidence: result.evidence,
       });
     }
   }
@@ -7052,7 +8175,10 @@ user.delete(
       adminUserId: admin.userId,
     });
     if (!result.ok) {
-      return c.json<ApiResponse>({ ok: false, error: result.error }, result.status as 400);
+      return c.json<ApiResponse>(
+        { ok: false, error: result.error, data: result.evidence },
+        result.status as 400,
+      );
     }
 
     return c.json<ApiResponse<TenantWalletPolicyRemediationSuccess>>({
@@ -7281,6 +8407,12 @@ user.patch("/me/tenants/:tenantId/users/:targetUserId/role", async (c) => {
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
   }
+  if (isReservedTenantId(tenantId)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Personal tenant members cannot be modified" },
+      403,
+    );
+  }
   if (!isValidUserId(targetUserId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid user id" }, 400);
   }
@@ -7314,17 +8446,33 @@ user.patch("/me/tenants/:tenantId/users/:targetUserId/role", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Only owners can grant owner role" }, 403);
   }
 
+  await writeUserAudit(c, {
+    tenantId,
+    actorType: "user",
+    actorId: requesterId,
+    action: "tenant.member.role.update.authorized",
+    resourceType: "user",
+    resourceId: targetUserId,
+    metadata: { nextRole },
+  });
+
   const db = getDb();
   let updated: { row: TenantAdminUserRow; previousRole: string } | null = null;
   try {
-    updated = await db.transaction(async (tx) => {
-      await lockTenantOwnerLifecycle(tx, tenantId);
+    updated = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      await lockPlatformUserAccount(tx, targetUserId);
+      await lockUserSession(tx, targetUserId);
+      const lockedRequesterRole = await requireLockedTenantAdmin(tx, tenantId, requesterId);
+      if (nextRole === "owner" && lockedRequesterRole !== "owner") {
+        throw new Error("Only owners can grant owner role");
+      }
       const [membership] = await tx
         .select({ role: userTenants.role })
         .from(userTenants)
         .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)));
       if (!membership) return null;
-      if (membership.role === "owner" && requesterRole !== "owner" && nextRole !== "owner") {
+      if (membership.role === "owner" && lockedRequesterRole !== "owner" && nextRole !== "owner") {
         throw new Error("Only owners can modify owner role");
       }
       if (membership.role === "owner" && nextRole !== "owner") {
@@ -7333,15 +8481,14 @@ user.patch("/me/tenants/:tenantId/users/:targetUserId/role", async (c) => {
         }
       }
 
-      await writeUserAudit(c, {
-        tenantId,
-        actorType: "user",
-        actorId: requesterId,
-        action: "tenant.member.role.update.authorized",
-        resourceType: "user",
-        resourceId: targetUserId,
-        metadata: { previousRole: membership.role, nextRole },
-      });
+      const revokedUserTokensIssuedBefore =
+        membership.role === nextRole ? null : Math.floor(Date.now() / 1000) + 1;
+      if (revokedUserTokensIssuedBefore !== null) {
+        await revocationStore.revokeUserTokens(targetUserId, revokedUserTokensIssuedBefore);
+        await tx
+          .delete(refreshTokens)
+          .where(and(eq(refreshTokens.tenantId, tenantId), eq(refreshTokens.userId, targetUserId)));
+      }
 
       await tx
         .update(userTenants)
@@ -7353,10 +8500,33 @@ user.patch("/me/tenants/:tenantId/users/:targetUserId/role", async (c) => {
         .from(userTenants)
         .innerJoin(users, eq(userTenants.userId, users.id))
         .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)));
-      return row ? { row, previousRole: membership.role } : null;
+      if (!row) return null;
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "user",
+        actorId: requesterId,
+        action: "tenant.member.role.update",
+        resourceType: "user",
+        resourceId: targetUserId,
+        metadata: {
+          previousRole: membership.role,
+          role: row.role,
+          revokedUserTokensIssuedBefore,
+        },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      });
+      return { row, previousRole: membership.role };
     });
   } catch (err) {
+    if (err instanceof TenantAdminAuthorityChangedError) {
+      return c.json<ApiResponse>({ ok: false, error: err.message }, 403);
+    }
     if (err instanceof Error && err.message === "Only owners can modify owner role") {
+      return c.json<ApiResponse>({ ok: false, error: err.message }, 403);
+    }
+    if (err instanceof Error && err.message === "Only owners can grant owner role") {
       return c.json<ApiResponse>({ ok: false, error: err.message }, 403);
     }
     if (err instanceof Error && err.message === "Cannot demote the sole owner") {
@@ -7366,24 +8536,6 @@ user.patch("/me/tenants/:tenantId/users/:targetUserId/role", async (c) => {
   }
 
   if (!updated) return c.json<ApiResponse>({ ok: false, error: "User not found in tenant" }, 404);
-
-  try {
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: requesterId,
-      action: "tenant.member.role.update",
-      resourceType: "user",
-      resourceId: targetUserId,
-      metadata: { previousRole: updated.previousRole, role: updated.row.role },
-    });
-  } catch (error) {
-    await db
-      .update(userTenants)
-      .set({ role: updated.previousRole })
-      .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)));
-    throw error;
-  }
 
   return c.json<ApiResponse<TenantAdminUserRow>>({ ok: true, data: updated.row });
 });
@@ -7435,41 +8587,50 @@ user.patch("/me/tenants/:tenantId/users/:targetUserId/metadata", async (c) => {
     metadata: { updatedTenant: true },
   });
 
-  await db
-    .update(userTenants)
-    .set({ customMetadata: body.tenantCustomMetadata })
-    .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)));
-
-  const [row] = await db
-    .select(tenantAdminUserSelection())
-    .from(userTenants)
-    .innerJoin(users, eq(userTenants.userId, users.id))
-    .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)));
-
+  let row: TenantAdminUserRow | undefined;
   try {
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: admin.userId,
-      action: "tenant.member.metadata.update",
-      resourceType: "user",
-      resourceId: targetUserId,
-      metadata: { updatedTenant: true },
+    row = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      await requireLockedTenantAdmin(tx, tenantId, admin.userId);
+      const [updated] = await tx
+        .update(userTenants)
+        .set({ customMetadata: body.tenantCustomMetadata })
+        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)))
+        .returning({ id: userTenants.id });
+      if (!updated) return undefined;
+      const [result] = await tx
+        .select(tenantAdminUserSelection())
+        .from(userTenants)
+        .innerJoin(users, eq(userTenants.userId, users.id))
+        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)));
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "user",
+        actorId: admin.userId,
+        action: "tenant.member.metadata.update",
+        resourceType: "user",
+        resourceId: targetUserId,
+        metadata: { updatedTenant: true },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      });
+      return result;
     });
   } catch (error) {
-    await db
-      .update(userTenants)
-      .set({ customMetadata: existing.customMetadata })
-      .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)));
+    if (error instanceof TenantAdminAuthorityChangedError) {
+      return c.json<ApiResponse>({ ok: false, error: error.message }, 403);
+    }
     throw error;
   }
+  if (!row) return c.json<ApiResponse>({ ok: false, error: "User not found in tenant" }, 404);
 
   dispatchWebhook(tenantId, targetUserId, "user.updated_account", {
     userId: targetUserId,
     scope: "tenant",
     field: "tenantCustomMetadata",
   });
-  return c.json<ApiResponse<TenantAdminUserRow>>({ ok: true, data: row as TenantAdminUserRow });
+  return c.json<ApiResponse<TenantAdminUserRow>>({ ok: true, data: row });
 });
 
 /**
@@ -7483,6 +8644,12 @@ user.patch("/me/tenants/:tenantId/users/:targetUserId/deactivate", async (c) => 
   const targetUserId = c.req.param("targetUserId");
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
+  }
+  if (isReservedTenantId(tenantId)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Personal tenant members cannot be deactivated" },
+      403,
+    );
   }
   if (!isValidUserId(targetUserId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid user id" }, 400);
@@ -7510,9 +8677,14 @@ user.patch("/me/tenants/:tenantId/users/:targetUserId/deactivate", async (c) => 
     resourceId: targetUserId,
   });
 
-  const result = await db
-    .transaction(async (tx) => {
+  const result = await withTenantAuditedTransaction(
+    tenantId,
+    async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      await lockPlatformUserAccount(tx, targetUserId);
+      await lockUserSession(tx, targetUserId);
       await lockTenantOwnerLifecycle(tx, tenantId);
+      await requireLockedTenantAdmin(tx, tenantId, admin.userId);
       const [membership] = await tx
         .select({ role: userTenants.role })
         .from(userTenants)
@@ -7541,18 +8713,22 @@ user.patch("/me/tenants/:tenantId/users/:targetUserId/deactivate", async (c) => 
         );
       }
 
-      const [previous] = await tx
-        .select({ deactivatedAt: users.deactivatedAt, updatedAt: users.updatedAt })
+      const [target] = await tx
+        .select({ id: users.id })
         .from(users)
         .where(eq(users.id, targetUserId))
         .limit(1);
-      if (!previous) return null;
+      if (!target) return null;
 
-      const issuedBefore = await revocationStore.revokeUserTokens(targetUserId);
-      await tx
-        .update(users)
-        .set({ deactivatedAt: deactivated ? new Date() : null, updatedAt: new Date() })
-        .where(eq(users.id, targetUserId));
+      const [lifecycle] = await tx.execute(sql<{ tokensRevokedBefore: number | string }>`
+        SELECT tokens_revoked_before AS "tokensRevokedBefore"
+        FROM steward_bootstrap.tenant_set_user_deactivation(
+          ${tenantId}, ${admin.userId}::uuid, ${targetUserId}::uuid, ${deactivated}
+        )
+      `);
+      if (!lifecycle) throw new Error("Tenant lifecycle target disappeared");
+      const issuedBefore = Number(lifecycle.tokensRevokedBefore);
+      await revocationStore.revokeUserTokens(targetUserId, issuedBefore);
       await tx
         .delete(refreshTokens)
         .where(and(eq(refreshTokens.tenantId, tenantId), eq(refreshTokens.userId, targetUserId)));
@@ -7562,42 +8738,37 @@ user.patch("/me/tenants/:tenantId/users/:targetUserId/deactivate", async (c) => 
         .from(userTenants)
         .innerJoin(users, eq(userTenants.userId, users.id))
         .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)));
-      return { row, previous, issuedBefore };
-    })
-    .catch((err: unknown) => {
-      if (err instanceof Error) {
-        if (err.message === "Cannot deactivate the sole owner") return err.message;
-        if (err.message.startsWith("Tenant dashboard lifecycle changes")) return err.message;
-      }
-      throw err;
-    });
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "user",
+        actorId: admin.userId,
+        action: deactivated ? "tenant.member.deactivate" : "tenant.member.reactivate",
+        resourceType: "user",
+        resourceId: targetUserId,
+        metadata: { issuedBefore },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      });
+      return { row, issuedBefore };
+    },
+  ).catch((err: unknown) => {
+    if (err instanceof Error) {
+      if (err instanceof TenantAdminAuthorityChangedError) return err.message;
+      if (err.message === "Cannot deactivate the sole owner") return err.message;
+      if (err.message.startsWith("Tenant dashboard lifecycle changes")) return err.message;
+    }
+    throw err;
+  });
 
+  if (result === "Tenant admin access required") {
+    return c.json<ApiResponse>({ ok: false, error: result }, 403);
+  }
   if (typeof result === "string") {
     return c.json<ApiResponse>({ ok: false, error: result }, 409);
   }
   if (result === null || !result.row) {
     return c.json<ApiResponse>({ ok: false, error: "User not found in tenant" }, 404);
-  }
-
-  try {
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: admin.userId,
-      action: deactivated ? "tenant.member.deactivate" : "tenant.member.reactivate",
-      resourceType: "user",
-      resourceId: targetUserId,
-      metadata: { issuedBefore: result.issuedBefore },
-    });
-  } catch (error) {
-    await db
-      .update(users)
-      .set({
-        deactivatedAt: result.previous.deactivatedAt,
-        updatedAt: result.previous.updatedAt,
-      })
-      .where(eq(users.id, targetUserId));
-    throw error;
   }
 
   dispatchWebhook(tenantId, targetUserId, "user.updated_account", {
@@ -7619,6 +8790,12 @@ user.delete("/me/tenants/:tenantId/users/:targetUserId", async (c) => {
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
   }
+  if (isReservedTenantId(tenantId)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Personal tenant members cannot be removed" },
+      403,
+    );
+  }
   if (!isValidUserId(targetUserId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid user id" }, 400);
   }
@@ -7636,29 +8813,16 @@ user.delete("/me/tenants/:tenantId/users/:targetUserId", async (c) => {
   }
 
   const db = getDb();
-  let member: { role: string } | null = null;
-  try {
-    member = await db.transaction(async (tx) => {
-      await lockTenantOwnerLifecycle(tx, tenantId);
-      const [current] = await tx
-        .select({ role: userTenants.role })
-        .from(userTenants)
-        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)));
-      if (!current) return null;
-      if (current.role === "owner") {
-        if ((await activeTenantOwnerCount(tx, tenantId, targetUserId)) < 1) {
-          throw new Error("Cannot remove the sole owner");
-        }
-      }
-      return current;
-    });
-  } catch (err) {
-    if (err instanceof Error && err.message === "Cannot remove the sole owner") {
-      return c.json<ApiResponse>({ ok: false, error: err.message }, 409);
-    }
-    throw err;
-  }
+  const [member] = await db
+    .select({ role: userTenants.role })
+    .from(userTenants)
+    .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, targetUserId)));
   if (!member) return c.json<ApiResponse>({ ok: false, error: "User not found in tenant" }, 404);
+  if (member.role === "owner") {
+    if ((await activeTenantOwnerCount(db, tenantId, targetUserId)) < 1) {
+      return c.json<ApiResponse>({ ok: false, error: "Cannot remove the sole owner" }, 409);
+    }
+  }
 
   await writeUserAudit(c, {
     tenantId,
@@ -7689,8 +8853,12 @@ user.delete("/me/tenants/:tenantId/users/:targetUserId", async (c) => {
     }>;
   } | null = null;
   try {
-    deleted = await db.transaction(async (tx) => {
+    deleted = await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      await lockPlatformUserAccount(tx, targetUserId);
+      await lockUserSession(tx, targetUserId);
       await lockTenantOwnerLifecycle(tx, tenantId);
+      await requireLockedTenantAdmin(tx, tenantId, admin.userId);
       const [current] = await tx
         .select({
           id: userTenants.id,
@@ -7708,6 +8876,8 @@ user.delete("/me/tenants/:tenantId/users/:targetUserId", async (c) => {
           throw new Error("Cannot remove the sole owner");
         }
       }
+      const revokedBefore = Math.floor(Date.now() / 1000) + 1;
+      await revocationStore.revokeUserTokens(targetUserId, revokedBefore);
       const tokenSnapshot = await tx
         .select({
           id: refreshTokens.id,
@@ -7726,42 +8896,30 @@ user.delete("/me/tenants/:tenantId/users/:targetUserId", async (c) => {
       await tx
         .delete(refreshTokens)
         .where(and(eq(refreshTokens.tenantId, tenantId), eq(refreshTokens.userId, targetUserId)));
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "user",
+        actorId: admin.userId,
+        action: "tenant.member.remove",
+        resourceType: "user",
+        resourceId: targetUserId,
+        metadata: { role: current.role, revokedUserTokensIssuedBefore: revokedBefore },
+        ipAddress: c.req.header("x-forwarded-for") ?? null,
+        userAgent: c.req.header("user-agent") ?? null,
+        requestId: c.get("requestId") ?? null,
+      });
       return { membership: current, refreshTokens: tokenSnapshot };
     });
   } catch (err) {
+    if (err instanceof TenantAdminAuthorityChangedError) {
+      return c.json<ApiResponse>({ ok: false, error: err.message }, 403);
+    }
     if (err instanceof Error && err.message === "Cannot remove the sole owner") {
       return c.json<ApiResponse>({ ok: false, error: err.message }, 409);
     }
     throw err;
   }
   if (!deleted) return c.json<ApiResponse>({ ok: false, error: "User not found in tenant" }, 404);
-
-  const revokedBefore = await revocationStore.revokeUserTokens(targetUserId);
-  try {
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: admin.userId,
-      action: "tenant.member.remove",
-      resourceType: "user",
-      resourceId: targetUserId,
-      metadata: { role: deleted.membership.role, revokedUserTokensIssuedBefore: revokedBefore },
-    });
-  } catch (error) {
-    await db.transaction(async (tx) => {
-      await tx
-        .insert(userTenants)
-        .values(deleted.membership)
-        .onConflictDoNothing({ target: [userTenants.userId, userTenants.tenantId] });
-      if (deleted.refreshTokens.length > 0) {
-        await tx
-          .insert(refreshTokens)
-          .values(deleted.refreshTokens)
-          .onConflictDoNothing({ target: refreshTokens.tokenHash });
-      }
-    });
-    throw error;
-  }
 
   dispatchWebhook(tenantId, targetUserId, "user.updated_account", {
     userId: targetUserId,
@@ -7795,106 +8953,127 @@ user.post("/me/tenants/:tenantId/invitations/accept", async (c) => {
   if (!body?.token || typeof body.token !== "string" || !/^[a-f0-9]{64}$/i.test(body.token)) {
     return c.json<ApiResponse>({ ok: false, error: "token is required" }, 400);
   }
+  const invitationToken = body.token;
 
-  const db = getDb();
-  const [userRecord] = await db
-    .select({ email: users.email, emailVerified: users.emailVerified })
-    .from(users)
-    .where(eq(users.id, userId));
-  const email = userRecord?.email?.toLowerCase().trim();
-  if (!email || !userRecord?.emailVerified) {
-    return c.json<ApiResponse>(
-      { ok: false, error: "Invitation acceptance requires a verified email session" },
-      403,
-    );
-  }
-
-  const tokenHash = hashSha256Hex(body.token);
-  const [candidate] = await db
-    .select({ id: tenantInvitations.id, role: tenantInvitations.role })
-    .from(tenantInvitations)
-    .where(
-      and(
-        eq(tenantInvitations.tenantId, tenantId),
-        eq(tenantInvitations.email, email),
-        eq(tenantInvitations.tokenHash, tokenHash),
-        eq(tenantInvitations.status, "pending"),
-        gte(tenantInvitations.expiresAt, new Date()),
-      ),
-    );
-  if (!candidate) {
-    return c.json<ApiResponse>({ ok: false, error: "Invalid or expired invitation" }, 404);
-  }
-
-  await writeUserAudit(c, {
+  return withAuthenticatedTenantDatabase(
     tenantId,
-    actorType: "user",
-    actorId: userId,
-    action: "tenant.invitation.accept.authorized",
-    resourceType: "tenant_invitation",
-    resourceId: candidate.id,
-    metadata: { email, role: candidate.role },
-  });
+    "user-invitation-accept",
+    userId,
+    async () => {
+      const db = getDb();
+      const tokenHash = hashSha256Hex(invitationToken);
+      const [candidate] = await db
+        .select({
+          id: tenantInvitations.id,
+          email: tenantInvitations.email,
+          role: tenantInvitations.role,
+        })
+        .from(tenantInvitations)
+        .where(
+          and(
+            eq(tenantInvitations.tenantId, tenantId),
+            eq(tenantInvitations.tokenHash, tokenHash),
+            eq(tenantInvitations.status, "pending"),
+            gte(tenantInvitations.expiresAt, new Date()),
+          ),
+        );
+      if (!candidate) {
+        return c.json<ApiResponse>({ ok: false, error: "Invalid or expired invitation" }, 404);
+      }
 
-  const accepted = await db.transaction(async (tx) => {
-    const [existingMembership] = await tx
-      .select({ role: userTenants.role })
-      .from(userTenants)
-      .where(and(eq(userTenants.userId, userId), eq(userTenants.tenantId, tenantId)))
-      .limit(1);
-    if (existingMembership) {
-      return {
-        id: candidate.id,
-        role: existingMembership.role,
-        alreadyMember: true,
-      };
-    }
-    const [invitation] = await tx
-      .update(tenantInvitations)
-      .set({
-        status: "accepted",
-        acceptedByUserId: userId,
-        acceptedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(tenantInvitations.id, candidate.id),
-          eq(tenantInvitations.tenantId, tenantId),
-          eq(tenantInvitations.email, email),
-          eq(tenantInvitations.tokenHash, tokenHash),
-          eq(tenantInvitations.status, "pending"),
-          gte(tenantInvitations.expiresAt, new Date()),
-        ),
-      )
-      .returning({ id: tenantInvitations.id, role: tenantInvitations.role });
-    if (!invitation) return null;
-    await tx
-      .insert(userTenants)
-      .values({ userId, tenantId, role: invitation.role })
-      .onConflictDoNothing();
-    return { ...invitation, alreadyMember: false };
-  });
-  if (!accepted) {
-    return c.json<ApiResponse>({ ok: false, error: "Invalid or expired invitation" }, 404);
-  }
+      await writeUserAudit(c, {
+        tenantId,
+        actorType: "user",
+        actorId: userId,
+        action: "tenant.invitation.accept.authorized",
+        resourceType: "tenant_invitation",
+        resourceId: candidate.id,
+        metadata: { email: candidate.email, role: candidate.role },
+      });
 
-  await writeUserAudit(c, {
-    tenantId,
-    actorType: "user",
-    actorId: userId,
-    action: "tenant.invitation.accept",
-    resourceType: "tenant_invitation",
-    resourceId: accepted.id,
-    metadata: { email, role: accepted.role },
-  });
-  return c.json({
-    ok: true,
-    tenantId,
-    role: accepted.role,
-    invitationId: accepted.id,
-    ...(accepted.alreadyMember ? { alreadyMember: true } : {}),
-  });
+      const accepted = await withTenantAuditedTransaction(
+        tenantId,
+        async (txRaw, appendRequiredAudit) => {
+          const tx = txRaw as typeof db;
+          const [lockedUser] = await tx
+            .select({ email: users.email, emailVerified: users.emailVerified })
+            .from(users)
+            .where(eq(users.id, userId))
+            .for("update");
+          const email = lockedUser?.email?.toLowerCase().trim();
+          if (
+            !email ||
+            !lockedUser?.emailVerified ||
+            email !== candidate.email.toLowerCase().trim()
+          ) {
+            return null;
+          }
+          await lockTenantOwnerLifecycle(tx, tenantId);
+          const [invitation] = await tx
+            .update(tenantInvitations)
+            .set({
+              status: "accepted",
+              acceptedByUserId: userId,
+              acceptedAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(tenantInvitations.id, candidate.id),
+                eq(tenantInvitations.tenantId, tenantId),
+                eq(tenantInvitations.email, email),
+                eq(tenantInvitations.tokenHash, tokenHash),
+                eq(tenantInvitations.status, "pending"),
+                gte(tenantInvitations.expiresAt, new Date()),
+              ),
+            )
+            .returning({ id: tenantInvitations.id, role: tenantInvitations.role });
+          if (!invitation) return null;
+          const [existingMembership] = await tx
+            .select({ role: userTenants.role })
+            .from(userTenants)
+            .where(and(eq(userTenants.userId, userId), eq(userTenants.tenantId, tenantId)))
+            .limit(1);
+          if (!existingMembership) {
+            await tx
+              .insert(userTenants)
+              .values({ userId, tenantId, role: invitation.role })
+              .onConflictDoNothing();
+          }
+          const result = {
+            ...invitation,
+            role: existingMembership?.role ?? invitation.role,
+            alreadyMember: Boolean(existingMembership),
+          };
+          await appendRequiredAudit({
+            tenantId,
+            actorType: "user",
+            actorId: userId,
+            action: "tenant.invitation.accept",
+            resourceType: "tenant_invitation",
+            resourceId: result.id,
+            metadata: { email, role: result.role, alreadyMember: result.alreadyMember },
+            ipAddress: c.req.header("x-forwarded-for") ?? null,
+            userAgent: c.req.header("user-agent") ?? null,
+            requestId: c.get("requestId") ?? null,
+          });
+          return result;
+        },
+      );
+      if (!accepted) {
+        return c.json<ApiResponse>({ ok: false, error: "Invalid or expired invitation" }, 404);
+      }
+
+      return c.json({
+        ok: true,
+        tenantId,
+        role: accepted.role,
+        invitationId: accepted.id,
+        ...(accepted.alreadyMember ? { alreadyMember: true } : {}),
+      });
+    },
+    userId,
+  );
 });
 
 /**
@@ -7906,7 +9085,6 @@ user.post("/me/tenants/:tenantId/join", async (c) => {
   if (personalSessionResponse) return personalSessionResponse;
   const userId = c.get("userId");
   const tenantId = c.req.param("tenantId");
-  const db = getDb();
 
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
@@ -7915,157 +9093,224 @@ user.post("/me/tenants/:tenantId/join", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Personal tenants cannot be self-joined" }, 403);
   }
 
-  // 1. Verify tenant exists
-  const [tenant] = await db
-    .select({ id: tenants.id })
-    .from(tenants)
-    .where(eq(tenants.id, tenantId));
-
-  if (!tenant) {
-    return c.json<ApiResponse>({ ok: false, error: "Tenant not found" }, 404);
-  }
-
-  // 2. Check if already a member
-  const [existing] = await db
-    .select({ id: userTenants.id })
-    .from(userTenants)
-    .where(and(eq(userTenants.userId, userId), eq(userTenants.tenantId, tenantId)));
-
-  if (existing) {
-    return c.json({ ok: true, tenantId, role: "member", alreadyMember: true });
-  }
-
-  // 3. Check join_mode
-  const [config] = await db
-    .select({ joinMode: tenantConfigs.joinMode })
-    .from(tenantConfigs)
-    .where(eq(tenantConfigs.tenantId, tenantId));
-
-  const joinMode = config?.joinMode;
-
-  if (joinMode === "invite") {
-    const body = await safeJsonParse<{ token?: string }>(c);
-    if (!body?.token || typeof body.token !== "string" || !/^[a-f0-9]{64}$/i.test(body.token)) {
-      return c.json<ApiResponse>(
-        { ok: false, error: "Tenant invitation token is required to join" },
-        403,
-      );
-    }
-
-    const [userRecord] = await db
-      .select({ email: users.email, emailVerified: users.emailVerified })
-      .from(users)
-      .where(eq(users.id, userId));
-    const email = userRecord?.email?.toLowerCase().trim();
-    if (!email || !userRecord?.emailVerified) {
-      return c.json<ApiResponse>(
-        { ok: false, error: "Tenant invitation acceptance requires a verified email session" },
-        403,
-      );
-    }
-
-    const tokenHash = hashSha256Hex(body.token);
-    const [candidate] = await db
-      .select({ id: tenantInvitations.id, role: tenantInvitations.role })
-      .from(tenantInvitations)
-      .where(
-        and(
-          eq(tenantInvitations.tenantId, tenantId),
-          eq(tenantInvitations.email, email),
-          eq(tenantInvitations.tokenHash, tokenHash),
-          eq(tenantInvitations.status, "pending"),
-          gte(tenantInvitations.expiresAt, new Date()),
-        ),
-      );
-    if (!candidate) {
-      return c.json<ApiResponse>(
-        { ok: false, error: `Tenant '${tenantId}' requires an invitation to join` },
-        403,
-      );
-    }
-
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "tenant.member.accept_invite.authorized",
-      resourceType: "tenant_invitation",
-      resourceId: candidate.id,
-      metadata: { email, role: candidate.role },
-    });
-
-    const accepted = await db.transaction(async (tx) => {
-      const [invitation] = await tx
-        .update(tenantInvitations)
-        .set({
-          status: "accepted",
-          acceptedByUserId: userId,
-          acceptedAt: new Date(),
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(tenantInvitations.id, candidate.id),
-            eq(tenantInvitations.tenantId, tenantId),
-            eq(tenantInvitations.email, email),
-            eq(tenantInvitations.tokenHash, tokenHash),
-            eq(tenantInvitations.status, "pending"),
-            gte(tenantInvitations.expiresAt, new Date()),
-          ),
-        )
-        .returning({ id: tenantInvitations.id, role: tenantInvitations.role });
-      if (!invitation) return null;
-      await tx
-        .insert(userTenants)
-        .values({ userId, tenantId, role: invitation.role })
-        .onConflictDoNothing();
-      return invitation;
-    });
-    if (!accepted) {
-      return c.json<ApiResponse>(
-        { ok: false, error: `Tenant '${tenantId}' requires an invitation to join` },
-        403,
-      );
-    }
-
-    await writeUserAudit(c, {
-      tenantId,
-      actorType: "user",
-      actorId: userId,
-      action: "tenant.member.accept_invite",
-      resourceType: "tenant_invitation",
-      resourceId: accepted.id,
-      metadata: { email, role: accepted.role },
-    });
-
-    return c.json({ ok: true, tenantId, role: accepted.role });
-  }
-
-  if (joinMode !== "open") {
-    return c.json<ApiResponse>(
-      {
-        ok: false,
-        error: joinMode
-          ? `Tenant is not open for joining (mode: ${joinMode})`
-          : "Tenant is not configured for self-join",
-      },
-      403,
-    );
-  }
-
-  await writeUserAudit(c, {
+  return withAuthenticatedTenantDatabase(
     tenantId,
-    actorType: "user",
-    actorId: userId,
-    action: "tenant.member.join",
-    resourceType: "tenant",
-    resourceId: tenantId,
-    metadata: { role: "member" },
-  });
-  // 4. Create membership
-  await db.insert(userTenants).values({ userId, tenantId, role: "member" }).onConflictDoNothing();
+    "user-tenant-join",
+    userId,
+    async () => {
+      const db = getDb();
+      // 1. Verify tenant exists
+      const [tenant] = await db
+        .select({ id: tenants.id })
+        .from(tenants)
+        .where(eq(tenants.id, tenantId));
 
-  return c.json({ ok: true, tenantId, role: "member" });
+      if (!tenant) {
+        return c.json<ApiResponse>({ ok: false, error: "Tenant not found" }, 404);
+      }
+
+      // 2. Check join_mode. Invite-mode requests must consume their token before
+      // returning an existing membership; otherwise that token can be replayed
+      // after the membership is later removed.
+      const [config] = await db
+        .select({ joinMode: tenantConfigs.joinMode })
+        .from(tenantConfigs)
+        .where(eq(tenantConfigs.tenantId, tenantId));
+
+      const joinMode = config?.joinMode;
+
+      if (joinMode === "invite") {
+        const body = await safeJsonParse<{ token?: string }>(c);
+        if (!body?.token || typeof body.token !== "string" || !/^[a-f0-9]{64}$/i.test(body.token)) {
+          return c.json<ApiResponse>(
+            { ok: false, error: "Tenant invitation token is required to join" },
+            403,
+          );
+        }
+
+        const tokenHash = hashSha256Hex(body.token);
+        const [candidate] = await db
+          .select({
+            id: tenantInvitations.id,
+            email: tenantInvitations.email,
+            role: tenantInvitations.role,
+          })
+          .from(tenantInvitations)
+          .where(
+            and(
+              eq(tenantInvitations.tenantId, tenantId),
+              eq(tenantInvitations.tokenHash, tokenHash),
+              eq(tenantInvitations.status, "pending"),
+              gte(tenantInvitations.expiresAt, new Date()),
+            ),
+          );
+        if (!candidate) {
+          return c.json<ApiResponse>(
+            { ok: false, error: `Tenant '${tenantId}' requires an invitation to join` },
+            403,
+          );
+        }
+
+        await writeUserAudit(c, {
+          tenantId,
+          actorType: "user",
+          actorId: userId,
+          action: "tenant.member.accept_invite.authorized",
+          resourceType: "tenant_invitation",
+          resourceId: candidate.id,
+          metadata: { email: candidate.email, role: candidate.role },
+        });
+
+        const accepted = await withTenantAuditedTransaction(
+          tenantId,
+          async (txRaw, appendRequiredAudit) => {
+            const tx = txRaw as typeof db;
+            const [lockedUser] = await tx
+              .select({ email: users.email, emailVerified: users.emailVerified })
+              .from(users)
+              .where(eq(users.id, userId))
+              .for("update");
+            const email = lockedUser?.email?.toLowerCase().trim();
+            if (
+              !email ||
+              !lockedUser?.emailVerified ||
+              email !== candidate.email.toLowerCase().trim()
+            ) {
+              return null;
+            }
+            await lockTenantOwnerLifecycle(tx, tenantId);
+            const [invitation] = await tx
+              .update(tenantInvitations)
+              .set({
+                status: "accepted",
+                acceptedByUserId: userId,
+                acceptedAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(tenantInvitations.id, candidate.id),
+                  eq(tenantInvitations.tenantId, tenantId),
+                  eq(tenantInvitations.email, email),
+                  eq(tenantInvitations.tokenHash, tokenHash),
+                  eq(tenantInvitations.status, "pending"),
+                  gte(tenantInvitations.expiresAt, new Date()),
+                ),
+              )
+              .returning({ id: tenantInvitations.id, role: tenantInvitations.role });
+            if (!invitation) return null;
+            const [existingMembership] = await tx
+              .select({ role: userTenants.role })
+              .from(userTenants)
+              .where(and(eq(userTenants.userId, userId), eq(userTenants.tenantId, tenantId)));
+            if (!existingMembership) {
+              await tx.insert(userTenants).values({ userId, tenantId, role: invitation.role });
+            }
+            const actualRole = existingMembership?.role ?? invitation.role;
+            await appendRequiredAudit({
+              tenantId,
+              actorType: "user",
+              actorId: userId,
+              action: "tenant.member.accept_invite",
+              resourceType: "tenant_invitation",
+              resourceId: invitation.id,
+              metadata: { email, role: actualRole, requestedRole: invitation.role },
+              ipAddress: c.req.header("x-forwarded-for") ?? null,
+              userAgent: c.req.header("user-agent") ?? null,
+              requestId: c.get("requestId") ?? null,
+            });
+            return { id: invitation.id, role: actualRole };
+          },
+        );
+        if (!accepted) {
+          return c.json<ApiResponse>(
+            { ok: false, error: `Tenant '${tenantId}' requires an invitation to join` },
+            403,
+          );
+        }
+
+        return c.json({ ok: true, tenantId, role: accepted.role });
+      }
+
+      const [existing] = await db
+        .select({ role: userTenants.role })
+        .from(userTenants)
+        .where(and(eq(userTenants.userId, userId), eq(userTenants.tenantId, tenantId)));
+      if (existing) {
+        return c.json({ ok: true, tenantId, role: existing.role, alreadyMember: true });
+      }
+
+      if (joinMode !== "open") {
+        return c.json<ApiResponse>(
+          {
+            ok: false,
+            error: joinMode
+              ? `Tenant is not open for joining (mode: ${joinMode})`
+              : "Tenant is not configured for self-join",
+          },
+          403,
+        );
+      }
+
+      const joined = await withTenantAuditedTransaction(
+        tenantId,
+        async (txRaw, appendRequiredAudit) => {
+          const tx = txRaw as typeof db;
+          await lockTenantOwnerLifecycle(tx, tenantId);
+          const [lockedConfig] = await tx
+            .select({ joinMode: tenantConfigs.joinMode })
+            .from(tenantConfigs)
+            .where(eq(tenantConfigs.tenantId, tenantId));
+          if (lockedConfig?.joinMode !== "open") {
+            return false;
+          }
+          const [insertedMembership] = await tx
+            .insert(userTenants)
+            .values({ userId, tenantId, role: "member" })
+            .onConflictDoNothing()
+            .returning({ role: userTenants.role });
+          const [committedMembership] = insertedMembership
+            ? [insertedMembership]
+            : await tx
+                .select({ role: userTenants.role })
+                .from(userTenants)
+                .where(and(eq(userTenants.userId, userId), eq(userTenants.tenantId, tenantId)))
+                .limit(1);
+          if (!committedMembership) {
+            throw new Error("Tenant membership changed during open join");
+          }
+          await appendRequiredAudit({
+            tenantId,
+            actorType: "user",
+            actorId: userId,
+            action: "tenant.member.join",
+            resourceType: "tenant",
+            resourceId: tenantId,
+            metadata: {
+              role: committedMembership.role,
+              alreadyMember: !insertedMembership,
+            },
+            ipAddress: c.req.header("x-forwarded-for") ?? null,
+            userAgent: c.req.header("user-agent") ?? null,
+            requestId: c.get("requestId") ?? null,
+          });
+          return {
+            role: committedMembership.role,
+            alreadyMember: !insertedMembership,
+          };
+        },
+      );
+      if (!joined) {
+        return c.json<ApiResponse>(
+          { ok: false, error: "Tenant is no longer open for joining" },
+          409,
+        );
+      }
+
+      return c.json({ ok: true, tenantId, ...joined });
+    },
+    userId,
+  );
 });
 
 /**
@@ -8102,39 +9347,47 @@ user.delete("/me/tenants/:tenantId/leave", async (c) => {
   const db = getDb();
   let deletedMembership: { role: string } | null | undefined;
   try {
-    deletedMembership = await db.transaction(async (tx) => {
-      await lockTenantOwnerLifecycle(tx, tenantId);
-      await lockUserSession(tx, userId);
-      const [membership] = await tx
-        .select({ role: userTenants.role })
-        .from(userTenants)
-        .where(and(eq(userTenants.userId, userId), eq(userTenants.tenantId, tenantId)));
+    deletedMembership = await withTenantAuditedTransaction(
+      tenantId,
+      async (txRaw, appendRequiredAudit) => {
+        const tx = txRaw as typeof db;
+        await lockPlatformUserAccount(tx, userId);
+        await lockUserSession(tx, userId);
+        await lockTenantOwnerLifecycle(tx, tenantId);
+        const [membership] = await tx
+          .select({ role: userTenants.role })
+          .from(userTenants)
+          .where(and(eq(userTenants.userId, userId), eq(userTenants.tenantId, tenantId)));
 
-      if (!membership) return null;
-      if (membership.role === "owner") {
-        if ((await activeTenantOwnerCount(tx, tenantId, userId)) < 1) {
-          throw new Error("Cannot leave tenant as the sole owner");
+        if (!membership) return null;
+        if (membership.role === "owner") {
+          if ((await activeTenantOwnerCount(tx, tenantId, userId)) < 1) {
+            throw new Error("Cannot leave tenant as the sole owner");
+          }
         }
-      }
 
-      await writeUserAudit(c, {
-        tenantId,
-        actorType: "user",
-        actorId: userId,
-        action: "tenant.member.leave",
-        resourceType: "tenant",
-        resourceId: tenantId,
-      });
+        await appendRequiredAudit({
+          tenantId,
+          actorType: "user",
+          actorId: userId,
+          action: "tenant.member.leave",
+          resourceType: "tenant",
+          resourceId: tenantId,
+          ipAddress: c.req.header("x-forwarded-for") ?? null,
+          userAgent: c.req.header("user-agent") ?? null,
+          requestId: c.get("requestId") ?? null,
+        });
 
-      const [deleted] = await tx
-        .delete(userTenants)
-        .where(and(eq(userTenants.userId, userId), eq(userTenants.tenantId, tenantId)))
-        .returning({ role: userTenants.role });
-      await tx
-        .delete(refreshTokens)
-        .where(and(eq(refreshTokens.tenantId, tenantId), eq(refreshTokens.userId, userId)));
-      return deleted ?? null;
-    });
+        const [deleted] = await tx
+          .delete(userTenants)
+          .where(and(eq(userTenants.userId, userId), eq(userTenants.tenantId, tenantId)))
+          .returning({ role: userTenants.role });
+        await tx
+          .delete(refreshTokens)
+          .where(and(eq(refreshTokens.tenantId, tenantId), eq(refreshTokens.userId, userId)));
+        return deleted ?? null;
+      },
+    );
   } catch (err) {
     if (err instanceof Error && err.message === "Cannot leave tenant as the sole owner") {
       return c.json<ApiResponse>({ ok: false, error: err.message }, 409);

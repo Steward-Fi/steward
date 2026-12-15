@@ -30,24 +30,22 @@ describe("user push subscriptions", () => {
     userId = userRow.id;
     personalTenantId = `personal-${userId}`;
 
-    await getDb()
-      .insert(tenants)
-      .values({
+    await getDb().transaction(async (tx) => {
+      await tx.insert(tenants).values({
         id: personalTenantId,
         name: "Push Personal",
         apiKeyHash: `${personalTenantId}-hash`,
       });
-    await getDb().insert(tenants).values({
-      id: "push-tenant",
-      name: "Push Tenant",
-      apiKeyHash: "push-tenant-hash",
-    });
-    await getDb()
-      .insert(userTenants)
-      .values([
+      await tx.insert(tenants).values({
+        id: "push-tenant",
+        name: "Push Tenant",
+        apiKeyHash: "push-tenant-hash",
+      });
+      await tx.insert(userTenants).values([
         { userId, tenantId: personalTenantId, role: "owner" },
         { userId, tenantId: "push-tenant", role: "member" },
       ]);
+    });
 
     ({ createSessionToken } = await import("../routes/auth"));
     ({ userRoutes } = await import("../routes/user"));

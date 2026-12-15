@@ -51,7 +51,7 @@ curl http://127.0.0.1:3200/ready
 curl http://127.0.0.1:8080/health
 ```
 
-`/health` is a liveness check. `/ready` verifies migrations have completed, the database is reachable, and `STEWARD_MASTER_PASSWORD` is set. Unauthenticated `/ready` responses contain only the status code and per-check `ok` flags; set `STEWARD_READY_PROBE_TOKEN` and send it as the `X-Steward-Probe-Token` header to receive the full diagnostic detail (migration tags, backend identity, clock skew).
+`/health` is a liveness check. `/ready` verifies migrations have completed, the database is reachable, and `STEWARD_MASTER_PASSWORD` is set. When the capabilities plugin is enabled it also verifies the capability rate-limit backend: healthy configured Redis, or an actual tenant-bound, forced-RLS PostgreSQL DML exercise (including the bucket writer trigger, tenant-deletion lock function, and parent-agent lookup) when Redis is absent. The exercise rolls back inside a PL/pgSQL exception subtransaction and leaves no readiness row. Process memory is reported as ready only for explicit `NODE_ENV=development|test`; configured-but-unavailable Redis and a missing, inaccessible, or incorrectly protected production bucket are not ready. Unauthenticated `/ready` responses contain only the status code and per-check `ok` flags; set `STEWARD_READY_PROBE_TOKEN` and send it as the `X-Steward-Probe-Token` header to receive the full diagnostic detail (migration tags, backend identity, clock skew).
 
 Create a platform key by generating a random value and putting it in `STEWARD_PLATFORM_KEYS` before startup. Multiple platform keys can be configured as a comma-separated list.
 
@@ -145,8 +145,8 @@ repo configuration. To use them on your own fork/instance, set these GitHub repo
 | name | kind | meaning |
 | --- | --- | --- |
 | `RAILWAY_TOKEN` | secret | Railway API token for your project |
-| `STAGING_RAILWAY_SERVICE_ID` / `_ENV_ID` / `_HEALTH_URL` | vars | your staging service/env/health URL |
-| `PRODUCTION_RAILWAY_SERVICE_ID` / `_ENV_ID` / `_HEALTH_URL` | vars | your production service/env/health URL |
+| `STAGING_RAILWAY_SERVICE_ID` / `_ENV_ID` / `_HEALTH_URL` | vars | your staging service/env and public HTTPS root origin (no path/query/userinfo) |
+| `PRODUCTION_RAILWAY_SERVICE_ID` / `_ENV_ID` / `_HEALTH_URL` | vars | your production service/env and public HTTPS root origin (no path/query/userinfo) |
 
 Branch model the workflows assume: `develop` auto-deploys to **staging** (after a
 green Docker build); `main` is promoted to **production** manually via the gated
@@ -171,24 +171,43 @@ Steward backup.
 | --- | --- | --- | --- |
 | `PORT` | API listen port | `3200` | Must parse as a positive integer. |
 | `STEWARD_BIND_HOST` | API bind address | `127.0.0.1` | Use `0.0.0.0` only behind a firewall/reverse proxy. Compose sets this to `0.0.0.0` inside the container. |
-| `DATABASE_URL` | PostgreSQL connection string | none; PGLite selected when absent/forced in embedded paths | Required by the normal API entry point because `context.ts` calls `requireEnv("DATABASE_URL")`; embedded mode supplies `pglite://embedded` internally. |
+| `DATABASE_URL` | Restricted application PostgreSQL connection | none; PGLite selected when absent/forced in embedded paths | Production requires the non-owner `steward_app` login; never use a migrator, operator, superuser, or `BYPASSRLS` login. |
+| `STEWARD_APP_DATABASE_ROLE` | Exact application database role | none | Required in production and verified at startup. |
+| `STEWARD_PLATFORM_DATABASE_URL` | Restricted platform-authority connection | none | Required for destructive global platform operations; never reuse `DATABASE_URL`. |
+| `STEWARD_PLATFORM_DATABASE_ROLE` | Exact platform database role | `steward_platform` | Must match the login on `STEWARD_PLATFORM_DATABASE_URL`. |
+| `STEWARD_MIGRATION_DATABASE_URL` | Release-job migration connection | none | Keep out of the API environment; applies core/plugin migrations and activates RLS. |
+| `STEWARD_MIGRATION_CONNECT_TIMEOUT_SECONDS` | Migrator connection deadline | `15` | Positive integer; applies to core and plugin migration clients. |
+| `STEWARD_MIGRATION_LOCK_TIMEOUT_MS` | Migrator advisory-lock deadline | `60000` | Positive integer no greater than the overall deadline. |
+| `STEWARD_MIGRATION_STATEMENT_TIMEOUT_MS` | Per-statement migration deadline | `300000` | Positive integer no greater than the overall deadline. |
+| `STEWARD_MIGRATION_OVERALL_TIMEOUT_MS` | Complete core or plugin migration deadline | `600000` | Positive integer; timed-out clients are terminated instead of serving indefinitely. |
+| `STEWARD_OPERATOR_DATABASE_URL` | Bootstrap operator connection | none | Keep out of the API environment; requires provider-superuser-equivalent authority. |
 | `STEWARD_DB_MODE` | Force database backend | auto | Set to `pglite` to force PGLite. |
 | `STEWARD_PGLITE_PATH` | PGLite persistence directory | `~/.steward/data` | Used only by PGLite. |
 | `STEWARD_PGLITE_MEMORY` | Use in-memory PGLite | `false` | Set exactly `true`; data is discarded on restart. |
 | `STEWARD_MASTER_PASSWORD` | Root secret for vault encryption and JWT fallback | none | Required by normal API startup; production throws without it. Use a long random value and keep it stable. |
-| `STEWARD_KDF_SALT` | Deployment salt for scrypt master-key derivation | legacy built-in salt | Hex string; at least 32 hex chars recommended. Production warns when absent. |
+| `STEWARD_KDF_SALT` | Deployment salt for scrypt master-key derivation | legacy built-in salt outside production | Required in production; must be valid hex encoding at least 16 bytes (32 hex characters). Back it up with the encrypted vault data. |
 | `STEWARD_JWT_SECRET` | Canonical JWT signing/verification secret used by API, proxy, auth routes, user sessions, agent-scoped tokens | falls back to `STEWARD_SESSION_SECRET` (deprecated) then `STEWARD_MASTER_PASSWORD` in embedded/dev mode | Required in production; must be ≥32 characters. Set separately from master password. |
 | `STEWARD_SESSION_SECRET` | Deprecated. Backward-compatibility fallback for `STEWARD_JWT_SECRET` | none | Deployments should rename to `STEWARD_JWT_SECRET`. Will be removed in a future release. |
 | `AGENT_TOKEN_EXPIRY` | Expiry for agent-scoped JWTs | API context: `30d`; `.env.example`/Compose set `24h` | Must be accepted by `jose` `setExpirationTime`, e.g. `24h`, `7d`. |
 | `STEWARD_PLATFORM_KEYS` | Comma-separated platform operator keys for `/platform/*` | none | Required to use platform routes. Each request sends one key in `X-Steward-Platform-Key`. |
 | `STEWARD_DEFAULT_TENANT_KEY` | API key hash/plain value field for the default tenant bootstrap path | empty string | Only useful for single/default tenant setups. Platform-created tenants return generated API keys. |
+| `STEWARD_DEFAULT_TENANT_ID` | Tenant used by auth routes when a request supplies neither `X-Steward-Tenant` nor a body `tenantId` | `default` | The tenant must already exist. Workers resolve this from the active request binding, so configure it per deployment/environment. |
 | `RPC_URL` | Default EVM RPC URL | `https://sepolia.base.org` in API/vault code; Compose sets Base mainnet | Must be reachable for balance/broadcast operations. |
+| `STEWARD_EVM_RPC_URL_<chainId>` | Explicit EVM RPC endpoint for one chain id | none | Wins over the built-in public default and `RPC_URL` for that chain. Must be `https://` for chains in `STEWARD_REQUIRE_EXPLICIT_RPC_CHAIN_IDS`. Values usually carry a provider key: never logged and redacted from API errors. |
+| `STEWARD_REQUIRE_EXPLICIT_RPC_CHAIN_IDS` | Comma list of EVM chain ids (or `*`) that require an explicit endpoint | empty | Listed chains never fall back to a public endpoint or `RPC_URL`. Sign, approve and RPC passthrough fail closed with 503 before any key is decrypted or approval claimed. A malformed value is treated as `*`. Recommended in production. |
+| `STEWARD_USER_WALLET_MAX_TX_PER_HOUR` | Default user-wallet rate limit per hour | `10` | Positive integer; invalid values fall back to the default with a warning. Applies to newly provisioned wallets; re-apply to existing wallets with `bun packages/vault/scripts/reapply-user-wallet-ratelimit.ts --tenants <id>[,<id>] [--apply]` (dry-run by default). |
+| `STEWARD_USER_WALLET_MAX_TX_PER_DAY` | Default user-wallet rate limit per day | `50` | Same rules as `STEWARD_USER_WALLET_MAX_TX_PER_HOUR`. |
 | `CHAIN_ID` | Default EVM chain id | `84532` in auth/platform context, `8453` in some vault routes; Compose sets `8453` | Must parse as an integer. Prefer setting explicitly. |
+| `STEWARD_NATIVE_PRICE_FALLBACK_USD` | Conservative USD price per native EVM token when the price oracle is unavailable during spend recording | `10000` | Must be a positive finite number. Workers resolve it from the active request binding. |
 | `STEWARD_PLUGINS` | Comma-separated optional API plugins | none | Add `wxmr` to enable the Monero-on-Solana bridge provider, for example `wxmr` or `trading,wxmr`. Unknown names fail startup. |
 | `WXMR_SOLANA_RPC_URL` | Solana mainnet RPC used to verify the wxmr bridge's global and connected-wallet withdrawal fees | `SOLANA_RPC_URL`, then Solana's public mainnet endpoint | Optional; use a reliable operator-controlled HTTPS RPC in production. Plain HTTP is accepted only on loopback. Only used when the `wxmr` plugin is enabled. |
-| `REDIS_URL` | Redis for rate limiting, token/challenge stores, proxy spend tracking/cache | none | Optional when Postgres is available; production fails startup if auth stores cannot initialize on Redis or Postgres. |
+| `REDIS_URL` | Redis for the production global limiter, token/challenge stores, proxy and adapter spend tracking/cache | none | Required for production global request limiting unless a guaranteed single-instance Bun deployment uses the explicit acknowledgement below. Production adapter daily-cap checks deny without available Redis. API auth stores may use Postgres; the production proxy has its own fail-closed/soft-fail contract. |
+| `STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT` | Explicit single-instance acknowledgement for restart-resetting global request limits | none | Exact `true` permits production Bun to use bounded process memory when Redis is absent. Never enable for multi-replica deployments; Workers ignore it. |
+| `STEWARD_ADAPTER_PER_OP_CAP_USD` | Per-operation USD cap for unsigned adapter swap/earn/bridge intents | `10000` | Must be a positive finite number. |
+| `STEWARD_ADAPTER_DAILY_CAP_USD` | Rolling daily potential-spend cap for unsigned adapter swap/earn/bridge issuance | `50000` | Production atomically reserves each canonical request by `Idempotency-Key` in durable Redis before returning an artifact and denies when Redis is absent or down; explicit development/test posture remains permissive without Redis. |
 | `STEWARD_ALLOW_MEMORY_AUTH_STORES` | Explicit single-instance acknowledgement for restart-unsafe auth state | none | Never recommended for multi-instance production. Exact `true` is required before production/Workers may use memory-backed challenge, token, nonce, MFA, or import-session state. |
 | `STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY` | Explicit single-instance acknowledgement for restart-unsafe trading idempotency | none | Never enable for multi-instance production. Exact `true` is required when production has no Redis-backed atomic claims. |
+| `STEWARD_ALLOW_MEMORY_TRADING_RATE_LIMITS` | Explicit single-instance acknowledgement for process-local trading order and operator-transfer limits | none | Never enable for multi-instance production. Without Redis, production trading submissions and operator transfers fail closed unless exact `true` is set. |
 | `RESEND_API_KEY` | Email magic-link delivery | none | If absent, email auth logs/dev-returns tokens instead of sending mail. |
 | `EMAIL_FROM` | Magic-link sender | `login@localhost` in `.env.example`/Compose; code fallback is `login@steward.fi` | Must be accepted by your mail provider when email delivery is enabled. |
 | `APP_URL` | Public base URL for auth links/callbacks | `http://localhost:3200` in `.env.example`/Compose; production OAuth requires an explicit public value | Set to your app/API-facing URL for magic links. |
@@ -209,7 +228,7 @@ Steward backup.
 | `STEWARD_PROXY_URL` | Proxy URL used by API invoke paths and web/server-side app code | `http://steward-proxy:8080` in root Compose (`http://localhost:8080` for host-side clients) | Use the compose-internal URL inside containers and the published URL outside containers. |
 | `STEWARD_PROXY_REQUEST_SIGNING_SECRET` / `_SECRETS` | HMAC root used by API invoke paths/clients to sign proxy requests and by the proxy to verify them | none | Required for the full API+proxy Compose stack; generate a value distinct from JWT/audit/master secrets. Use plural `_SECRETS` for rotation where supported. |
 | `STEWARD_AGENT_TOKEN` | Agent token for web/server-side routes | none | Required only by app paths that call Steward as an agent. |
-| `SKIP_MIGRATIONS` | Disable API startup migrations | false | Set `true` or `1` only when another process applies migrations. |
+| `SKIP_MIGRATIONS` | Disable API startup migrations | false | Required as `true` or `1` for production Postgres after the release gate completes. |
 | `STEWARD_MONERO_WALLET_RPC_URL` | monero-wallet-rpc sidecar endpoint | none | Empty disables Monero: every Monero endpoint fails closed with 503. In Compose use `http://monero-wallet-rpc:18083/json_rpc`. |
 | `MONERO_WALLET_RPC_PASSWORD` | Password for the sidecar's `--rpc-login` (username `steward`) | none | Required when the `monero` Compose profile is enabled; Compose mounts it into the sidecar as a secret and derives `STEWARD_MONERO_WALLET_RPC_LOGIN` from it. |
 | `STEWARD_MONERO_DAEMON_URL` | Explicit Monero daemon URL used for chain height at wallet creation | — (required when Monero is enabled) | Use HTTPS for remote daemons. Prefer a daemon you operate; a third-party node can correlate your IP with wallet activity. |
@@ -241,13 +260,23 @@ sidecar there); the API fails closed with 503 for Monero endpoints.
 
 ## Migration behavior
 
-Migrations run automatically on startup unless `SKIP_MIGRATIONS=true` or `SKIP_MIGRATIONS=1`.
+Production PostgreSQL API processes set `SKIP_MIGRATIONS=true`. Before rollout,
+a separate job with the same plugin selection runs:
 
-- Normal PostgreSQL mode calls the Drizzle migrator from `packages/db/src/migrate.ts` against `packages/db/drizzle` before the API serves traffic.
+```bash
+DATABASE_URL="$STEWARD_MIGRATION_DATABASE_URL" bun run --cwd packages/api migrate
+```
+
+It applies the core journal and all enabled-plugin journals. The
+provider-superuser-equivalent operator then runs `rls-bootstrap.sql`, followed
+by `rls-activate.sql` through the direct migration login. Neither privileged URL
+may be present in the API environment. The `STEWARD_MIGRATION_*_TIMEOUT_*`
+settings bound connection establishment, advisory-lock acquisition, individual
+statements, and each complete migration attempt.
+
+- Development PostgreSQL may retain startup migrations with a suitably privileged local login.
 - PGLite mode does not run the Postgres migrator in `index.ts`. Instead, `packages/db/src/pglite.ts` replays `.sql` files from `packages/db/drizzle` in lexicographic order and tracks applied files in `__steward_migrations`.
 - If a PostgreSQL migration fails at startup, the API exits instead of serving with a partially migrated schema.
-
-Only set `SKIP_MIGRATIONS` when you have a separate migration job and can guarantee it completed before the API starts.
 
 ## Upgrades
 
@@ -267,4 +296,5 @@ docker compose build
 docker compose up -d
 ```
 
-Database migrations auto-apply during API startup. Back up Postgres before upgrades, especially before schema changes that affect vault, auth, or tenant tables.
+Back up Postgres, complete the migration/bootstrap/activation release gate, and
+only then roll out the production API. Do not rely on production API startup to migrate.

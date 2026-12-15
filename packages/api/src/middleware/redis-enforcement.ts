@@ -6,7 +6,8 @@
  * for policy definitions; Redis provides fast, sliding-window enforcement.
  */
 
-import { createPriceOracle, type PolicyRule } from "@stwd/shared";
+import { createPriceOracle, getNativeDecimalsStrict, type PolicyRule } from "@stwd/shared";
+import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import {
   checkAgentRateLimit,
   isRedisAvailable,
@@ -114,6 +115,23 @@ export function formatRateLimitHeaders(input: RateLimitHeaderInput): Record<stri
   return headers;
 }
 
+/** Resolve the conservative oracle-outage valuation from the active request binding. */
+export function nativePriceFallbackUsd(): number {
+  const parsed = Number(runtimeEnvironmentValue("STEWARD_NATIVE_PRICE_FALLBACK_USD"));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 10_000;
+}
+
+export function conservativeNativeSpendUsd(valueBaseUnits: bigint, chainId: number): number {
+  const decimals = getNativeDecimalsStrict(chainId);
+  if (decimals === null) {
+    throw new Error(`Native-token decimals are not configured for chain ${chainId}`);
+  }
+  const divisor = 10n ** BigInt(decimals);
+  const tokenAmount =
+    Number(valueBaseUnits / divisor) + Number(valueBaseUnits % divisor) / Number(divisor);
+  return tokenAmount * nativePriceFallbackUsd();
+}
+
 /**
  * Run Redis-backed rate limit checks before signing.
  *
@@ -126,7 +144,9 @@ export async function enforceRateLimit(
   const rlParams = extractRateLimitPolicy(policies);
   if (!rlParams) return { allowed: true };
   if (!isRedisAvailable()) {
-    if (!isRedisConfigured() && process.env.NODE_ENV !== "production") return { allowed: true };
+    if (!isRedisConfigured() && runtimeEnvironmentValue("NODE_ENV") !== "production") {
+      return { allowed: true };
+    }
     return {
       allowed: false,
       reason: "Rate limit enforcement is unavailable",
@@ -206,24 +226,55 @@ export async function recordVaultSpend(
   tenantId: string,
   valueWei: string,
   chainId: number,
+  options: {
+    eventId?: string;
+    occurredAt?: Date | number;
+    throwOnError?: boolean;
+    /** SPL/token mint. When present, native-price fallback is forbidden. */
+    tokenAddress?: string;
+  } = {},
 ): Promise<void> {
-  if (!isRedisAvailable()) return;
+  if (!isRedisAvailable()) {
+    if (options.throwOnError && isRedisConfigured()) {
+      throw new Error("Configured Redis spend backend is unavailable");
+    }
+    return;
+  }
 
   // Skip zero/empty values without touching the oracle.
   let wei: bigint;
   try {
     wei = BigInt(valueWei);
-  } catch {
+  } catch (error) {
+    if (options.throwOnError) throw error;
     return;
   }
-  if (wei <= 0n) return;
+  if (wei < 0n) {
+    if (options.throwOnError) throw new Error("invalid negative vault spend amount");
+    return;
+  }
+  if (wei === 0n) return;
 
   // Convert native wei → USD using the oracle. weiToUsd does bigint-safe scaling
   // (no Number(BigInt) precision loss) and applies the per-chain native price.
-  const usdValue = await priceOracle.weiToUsd(valueWei, chainId);
+  const tokenAddress =
+    options.tokenAddress && options.tokenAddress !== "native" ? options.tokenAddress : undefined;
+  const usdValue = await priceOracle.weiToUsd(valueWei, chainId, tokenAddress);
 
   if (usdValue !== null && usdValue > 0) {
-    await recordAgentSpend(agentId, tenantId, usdValue, `chain:${chainId}`);
+    await recordAgentSpend(agentId, tenantId, usdValue, `chain:${chainId}`, options);
+    return;
+  }
+
+  // A native conservative-price floor cannot value SPL base units: decimals
+  // and market price are mint-specific. Keep the durable recovery effect
+  // pending so a retry can succeed after oracle support/availability returns.
+  if (tokenAddress) {
+    if (options.throwOnError) {
+      throw new Error(
+        `exact token valuation unavailable for chain ${chainId} token ${tokenAddress}`,
+      );
+    }
     return;
   }
 
@@ -233,13 +284,12 @@ export async function recordVaultSpend(
   // the spend with a deliberately HIGH conservative native-price floor so the spend still
   // counts against the same `chain:${chainId}` USD cap and can trip it. Over-counting during
   // an oracle outage is the safe direction; the priced path above is unaffected.
-  const decimals = 18; // EVM native tokens use 18 decimals
-  const divisor = 10n ** BigInt(decimals);
-  const tokenAmount = Number(wei / divisor) + Number(wei % divisor) / Number(divisor);
-  const fallbackNativePriceUsd = (() => {
-    const parsed = Number(process.env.STEWARD_NATIVE_PRICE_FALLBACK_USD);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 10_000;
-  })();
-  const conservativeUsd = tokenAmount * fallbackNativePriceUsd;
-  await recordAgentSpend(agentId, tenantId, conservativeUsd, `chain:${chainId}`);
+  let conservativeUsd: number;
+  try {
+    conservativeUsd = conservativeNativeSpendUsd(wei, chainId);
+  } catch (error) {
+    if (options.throwOnError) throw error;
+    return;
+  }
+  await recordAgentSpend(agentId, tenantId, conservativeUsd, `chain:${chainId}`, options);
 }

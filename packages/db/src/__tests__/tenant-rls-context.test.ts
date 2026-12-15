@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import {
   assertTenantRlsDriver,
+  deferUntilTenantTransactionsEnd,
   tenantContextForInternalJob,
   tenantContextFromAuthenticatedPrincipal,
   withTenantRlsTransaction,
@@ -214,5 +215,109 @@ describe("tenant RLS transaction context", () => {
     expect(JSON.stringify(calls[0])).toContain(
       "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
     );
+  });
+});
+
+describe("side effects deferred until tenant transactions end", () => {
+  // A fake unit that reports the tenant binding the helper verifies.
+  function fakeDb(events: string[], name: string) {
+    return {
+      async transaction<T>(
+        callback: (tx: { execute(): Promise<unknown[]> }) => Promise<T>,
+      ): Promise<T> {
+        let calls = 0;
+        try {
+          const result = await callback({
+            async execute() {
+              calls += 1;
+              return calls === 4 ? [{ tenant_id: "tenant-a", user_id: null }] : [];
+            },
+          });
+          events.push(`${name}:commit`);
+          return result;
+        } catch (error) {
+          events.push(`${name}:rollback`);
+          throw error;
+        }
+      },
+    };
+  }
+  const context = () => tenantContextForInternalJob({ tenantId: "tenant-a", job: "defer-proof" });
+  const unit = <T>(events: string[], name: string, body: () => Promise<T>) =>
+    withTenantRlsTransaction(fakeDb(events, name), "postgres-js", context(), body);
+
+  test("no active unit: nothing is deferred", () => {
+    expect(deferUntilTenantTransactionsEnd(() => {})).toBe(false);
+  });
+
+  test("a task runs once, after the commit, and is awaited by the owner", async () => {
+    const events: string[] = [];
+    const value = await unit(events, "outer", async () => {
+      expect(
+        deferUntilTenantTransactionsEnd(async () => {
+          await Promise.resolve();
+          events.push("task");
+        }),
+      ).toBe(true);
+      events.push("body");
+      return 7;
+    });
+    expect(value).toBe(7);
+    expect(events).toEqual(["body", "outer:commit", "task"]);
+  });
+
+  test("a rolled-back unit drops its tasks", async () => {
+    const events: string[] = [];
+    await expect(
+      unit(events, "outer", async () => {
+        deferUntilTenantTransactionsEnd(() => {
+          events.push("task");
+        });
+        throw new Error("rollback");
+      }),
+    ).rejects.toThrow("rollback");
+    expect(events).toEqual(["outer:rollback"]);
+  });
+
+  test("a nested committed unit hands its tasks to the outermost unit, even if that one rolls back", async () => {
+    const events: string[] = [];
+    await expect(
+      unit(events, "outer", async () => {
+        await unit(events, "inner", async () => {
+          deferUntilTenantTransactionsEnd(() => {
+            events.push("inner-task");
+          });
+        });
+        events.push("after-inner");
+        deferUntilTenantTransactionsEnd(() => {
+          events.push("outer-task");
+        });
+        throw new Error("outer rollback");
+      }),
+    ).rejects.toThrow("outer rollback");
+    // The inner commit is durable, so its task still runs; never before the
+    // outer transaction has ended.
+    expect(events).toEqual(["inner:commit", "after-inner", "outer:rollback", "inner-task"]);
+  });
+
+  test("a nested rolled-back unit drops only its own tasks, and a throwing task changes nothing", async () => {
+    const events: string[] = [];
+    const value = await unit(events, "outer", async () => {
+      await unit(events, "inner", async () => {
+        deferUntilTenantTransactionsEnd(() => {
+          events.push("inner-task");
+        });
+        throw new Error("inner rollback");
+      }).catch(() => undefined);
+      deferUntilTenantTransactionsEnd(() => {
+        throw new Error("task failure");
+      });
+      deferUntilTenantTransactionsEnd(() => {
+        events.push("outer-task");
+      });
+      return "ok";
+    });
+    expect(value).toBe("ok");
+    expect(events).toEqual(["inner:rollback", "outer:commit", "outer-task"]);
   });
 });

@@ -83,8 +83,10 @@ describe("sign-solana — parser-derived policy wiring", () => {
     const route = routeSlice();
     expect(route).toContain("could not be decoded for policy evaluation and was rejected");
     // The catch around parseSolanaTransaction must gate on the blind flag too.
-    const tryParse = route.indexOf("try {\n    const summary = parseSolanaTransaction");
-    expect(tryParse).toBeGreaterThanOrEqual(0);
+    const tryBlock = route.indexOf("try {");
+    const parseCall = route.indexOf("parseSolanaTransaction(body.transaction", tryBlock);
+    expect(tryBlock).toBeGreaterThanOrEqual(0);
+    expect(parseCall).toBeGreaterThan(tryBlock);
   });
 
   it("enforces the parsed priority-fee cap before signing", () => {
@@ -99,23 +101,35 @@ describe("sign-solana — parser-derived policy wiring", () => {
 
   it("defines the blind-sign flag default-off, mirroring other unsafe flags", () => {
     expect(vaultSource).toContain(
-      'const allowUnsafeSolanaBlindSigning = (): boolean =>\n  process.env.STEWARD_ALLOW_UNSAFE_SOLANA_BLIND_SIGNING === "true"',
+      'const allowUnsafeSolanaBlindSigning = (): boolean =>\n  runtimeCustodyValue("STEWARD_ALLOW_UNSAFE_SOLANA_BLIND_SIGNING") === "true"',
     );
   });
 
-  it("only passes the legacy single-transfer envelope for a single native SOL transfer", () => {
+  it("only uses the raw legacy envelope for a single native SOL transfer", () => {
     const route = routeSlice();
     const guard = route.indexOf("const isSingleNativeTransfer =");
     expect(guard).toBeGreaterThanOrEqual(0);
     // Whitespace-normalized so formatter rewrapping does not break the wiring
-    // assertion: the envelope stays conditioned on the guard, and (SEC-163)
-    // every other shape must carry the explicit blind-sign attestation.
+    // assertion: the envelope stays conditioned on the guard, while every
+    // other parsed shape must pass through the durable governed gateway.
     const normalized = route.replace(/\s+/g, " ");
-    const envelopeSpread = normalized.indexOf(
-      "isSingleNativeTransfer ? { expectedTo: toAddress, expectedValue: txValue } : { allowBlindSign: true }",
+    expect(normalized).toContain(
+      "const result = isSingleNativeTransfer ? await vault.signSolanaTransaction(",
     );
-    expect(envelopeSpread).toBeGreaterThanOrEqual(0);
+    expect(normalized).toContain(".signSolanaParsedTransactionAuthorized(");
+    expect(vaultSource).not.toContain("allowParsedSign");
     expect(route).toContain('instructionType === "system:Transfer"');
+  });
+
+  it("binds parsed signing to message, effects, policy revision, tx id, and execution token", () => {
+    const route = routeSlice();
+    const normalized = route.replace(/\s+/g, " ");
+    expect(normalized).toContain("messageDigest = normalizedSolanaMessageDigest(body.transaction)");
+    expect(normalized).toContain("parsedEffects = solanaParsedEffects(derived)");
+    expect(normalized).toContain("policyRevisionHashForPolicySet(policySet)");
+    expect(normalized).toContain("executionToken: ownerToken");
+    expect(normalized).toContain("txId,");
+    expect(normalized).toContain("consumeExecutionClaim: consumeParsedSolanaExecutionClaim");
   });
 
   it("preserves the existing policy-evaluation, rate-limit, audit, and webhook gates", () => {
@@ -131,9 +145,10 @@ describe("sign-solana — parser-derived policy wiring", () => {
   it("records the spend using the authoritative parsed value", () => {
     const route = routeSlice();
     const evalCall = route.indexOf("await policyEngine.evaluate(policySet");
-    const recordSpend = route.indexOf("recordVaultSpend(agentId, tenantId, txValue, chainId)");
+    const recordSpend = route.indexOf("await tryCompleteSolanaRecoveryEffects({", evalCall);
     expect(evalCall).toBeGreaterThanOrEqual(0);
     expect(recordSpend).toBeGreaterThan(evalCall);
+    expect(route.slice(recordSpend, recordSpend + 180)).toContain("signature: result.signature");
   });
 
   it("requires idempotency for broadcast requests before signing", () => {
@@ -176,7 +191,35 @@ describe("sign-solana — blind signing fallback", () => {
     const end = vaultSource.indexOf('vaultRoutes.post("/:agentId/sign-solana"', start);
     const helper = vaultSource.slice(start, end);
     expect(helper).toContain("Broadcast Solana signing requests");
-    expect(helper).toContain("completedResult = { txId, ...result }");
+    expect(helper).toMatch(/completedResult\s*=\s*\{\s*txId,\s*signature:\s*result\.signature,/);
     expect(helper).toContain("returning completed result to prevent duplicate retry");
+  });
+});
+
+describe("sign-solana — v0 ALT & Jupiter swap wiring", () => {
+  it("resolves v0 address lookup tables exclusively server-side before parsing", () => {
+    const route = routeSlice();
+    const resolveCall = route.indexOf(
+      "const lookupTables = await resolveServerSolanaLookupTables(body.transaction, chainId)",
+    );
+    const parseCall = route.indexOf("parseSolanaTransaction(body.transaction, { lookupTables })");
+    expect(resolveCall).toBeGreaterThanOrEqual(0);
+    expect(parseCall).toBeGreaterThan(resolveCall);
+    // Caller payloads must never supply lookup tables directly.
+    expect(route).not.toContain("body.lookupTables");
+  });
+
+  it("re-resolves server-side lookup tables before validating queued parsed Solana approvals", () => {
+    expect(vaultSource).toContain("resolveServerSolanaLookupTables(\n        transactionRow.data");
+    expect(vaultSource).toContain("lookupTables?: Readonly<Record<string, readonly string[]>>");
+  });
+
+  it("binds decoded swap effects into GovernedSolanaParsedEffects", () => {
+    const start = vaultSource.indexOf("function solanaParsedEffects(");
+    const end = vaultSource.indexOf("function assertQueuedParsedSolanaIntent(", start);
+    const helper = vaultSource.slice(start, end);
+    expect(helper).toContain("derived.summary.swaps.length > 0");
+    expect(helper).toContain("minimumOutput: swap.minimumOutput");
+    expect(helper).toContain("slippageBps: swap.slippageBps");
   });
 });

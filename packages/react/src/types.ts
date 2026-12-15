@@ -543,13 +543,16 @@ export interface StewardAuthContextValue {
 
 // ─── Auth Component Props ───
 
+/** Verification errors may include a machine-readable code from the API. */
+type AuthError = Error & { readonly code?: string };
+
 export interface StewardLoginProps {
   onSuccess?: (
     result:
       | { token: string; user: import("@stwd/sdk").StewardUser }
       | import("@stwd/sdk").StewardMfaRequiredResult,
   ) => void;
-  onError?: (error: Error) => void;
+  onError?: (error: AuthError) => void;
   showPasskey?: boolean;
   showEmail?: boolean;
   showSms?: boolean;
@@ -659,14 +662,14 @@ export interface StewardOAuthCallbackProps {
 export interface StewardMfaChallengeProps {
   challenge: import("@stwd/sdk").StewardMfaRequiredResult["mfa"];
   onSuccess?: (result: import("@stwd/sdk").StewardAuthResult) => void;
-  onError?: (error: Error) => void;
+  onError?: (error: AuthError) => void;
   allowRecoveryCode?: boolean;
   className?: string;
 }
 
 export interface StewardMfaSettingsProps {
   onRecoveryCodes?: (codes: string[]) => void;
-  onError?: (error: Error) => void;
+  onError?: (error: AuthError) => void;
   className?: string;
 }
 

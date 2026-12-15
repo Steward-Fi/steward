@@ -25,6 +25,7 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { types as nodeTypes } from "node:util";
 import { sql } from "drizzle-orm";
 import { drizzle as drizzleNeon, type NeonHttpDatabase } from "drizzle-orm/neon-http";
 import { drizzle as drizzleNeonWebSocket, type NeonDatabase } from "drizzle-orm/neon-serverless";
@@ -152,11 +153,36 @@ export function assertDatabaseUrlTls(
   );
 }
 
-export function createPostgresClient(connectionString = getDatabaseUrl()) {
+export interface PostgresClientTimeoutOptions {
+  max?: number;
+  connectTimeoutSeconds?: number;
+  statementTimeoutMs?: number;
+  lockTimeoutMs?: number;
+  idleInTransactionTimeoutMs?: number;
+}
+
+export function createPostgresClient(
+  connectionString = getDatabaseUrl(),
+  options: PostgresClientTimeoutOptions = {},
+) {
   assertDatabaseUrlTls(connectionString);
   return postgres(connectionString, {
-    max: 10,
+    max: options.max ?? 10,
     prepare: false,
+    ...(options.connectTimeoutSeconds ? { connect_timeout: options.connectTimeoutSeconds } : {}),
+    ...(options.statementTimeoutMs || options.lockTimeoutMs || options.idleInTransactionTimeoutMs
+      ? {
+          connection: {
+            ...(options.statementTimeoutMs
+              ? { statement_timeout: options.statementTimeoutMs }
+              : {}),
+            ...(options.lockTimeoutMs ? { lock_timeout: options.lockTimeoutMs } : {}),
+            ...(options.idleInTransactionTimeoutMs
+              ? { idle_in_transaction_session_timeout: options.idleInTransactionTimeoutMs }
+              : {}),
+          },
+        }
+      : {}),
   });
 }
 
@@ -296,8 +322,11 @@ export async function withDatabaseDeadline<T>(
 
 // ─── postgres-js (Bun/Node) ───────────────────────────────────────────────────
 
-export function createDb(connectionString = getDatabaseUrl()) {
-  const client = createPostgresClient(connectionString);
+export function createDb(
+  connectionString = getDatabaseUrl(),
+  options: PostgresClientTimeoutOptions = {},
+) {
+  const client = createPostgresClient(connectionString, options);
   const db = drizzlePostgres(client, { schema: FULL_SCHEMA });
 
   return { client, db };
@@ -347,7 +376,7 @@ interface NeonTransactionRequestEnv extends DatabaseSecurityEnv {
 
 interface NeonTransactionPoolConfig {
   connectionString: string;
-  max: 1;
+  max: 2;
   connectionTimeoutMillis: number;
   idleTimeoutMillis: number;
   query_timeout: number;
@@ -383,7 +412,10 @@ export function __buildNeonTransactionPoolConfigForTests(
   const serverMs = NEON_TRANSACTION_DEADLINE_MS - DATABASE_DEADLINE_CLEANUP_GRACE_MS;
   return {
     connectionString: withServerDeadlineInUrl(connectionString, NEON_TRANSACTION_DEADLINE_MS),
-    max: 1,
+    // One connection remains pinned to tenantAuth's request transaction. A
+    // second bounded connection is required for durable pre-I/O checkpoints
+    // that must commit before the request transaction can return.
+    max: 2,
     connectionTimeoutMillis: NEON_TRANSACTION_CONNECT_TIMEOUT_MS,
     idleTimeoutMillis: NEON_TRANSACTION_DEADLINE_MS,
     query_timeout: NEON_TRANSACTION_DEADLINE_MS,
@@ -481,6 +513,11 @@ export function setPGLiteOverride(
   pgliteOverride = { db, close };
 }
 
+/** Whether getDb() is currently backed by the embedded PGLite override. */
+export function hasPGLiteOverride(): boolean {
+  return pgliteOverride !== undefined;
+}
+
 // ─── Request-scoped database propagation ────────────────────────────────────
 
 type RequestDatabase = ReturnType<typeof createDb>["db"];
@@ -493,10 +530,18 @@ interface RequestDatabaseContext {
   isolationLevel?: "repeatable read";
   readOnly?: boolean;
   pendingTasks: Set<Promise<unknown>>;
+  afterCommitTasks?: Array<() => void | Promise<void>>;
   guardedObjects: WeakMap<object, object>;
 }
 const requestDatabaseStorage = new AsyncLocalStorage<RequestDatabaseContext>();
 const tenantTransactionDatabaseStorage = new AsyncLocalStorage<RequestDatabaseContext>();
+
+/** Identity of the current tenant PostgreSQL transaction, if any. Savepoints
+ * opened inside it share this scope. */
+export function currentTenantTransactionScope(): object | undefined {
+  const context = tenantTransactionDatabaseStorage.getStore();
+  return context?.active ? context : undefined;
+}
 
 export function hasTenantTransactionDatabase(expected?: {
   tenantId: string;
@@ -507,6 +552,12 @@ export function hasTenantTransactionDatabase(expected?: {
 }): boolean {
   const context = tenantTransactionDatabaseStorage.getStore();
   if (!context?.active || !context.db) return false;
+  // An explicitly supplied, distinct executor is an independent authority
+  // connection, not an attempt to reuse the request-bound tenant capability.
+  // Classify it before comparing tenant identity so platform maintenance can
+  // open its own audited transaction without weakening or replacing the
+  // authenticated request context.
+  if (expected?.db !== undefined && expected.db !== context.db) return false;
   if (
     expected &&
     (context.tenantId !== expected.tenantId ||
@@ -522,8 +573,30 @@ export function hasTenantTransactionDatabase(expected?: {
   ) {
     throw new Error("RLS_TENANT_DATABASE_CHARACTERISTICS_MISMATCH");
   }
-  if (expected?.db !== undefined && expected.db !== context.db) return false;
   return true;
+}
+
+/**
+ * Run a bounded database operation outside the active tenant transaction while
+ * retaining the request-owned database capability. Callers must bind their own
+ * explicit tenant-RLS transaction before accessing tenant data.
+ *
+ * postgres-js uses another pooled connection. The shipped neon-websocket
+ * request pool reserves a second connection for this exact purpose. PGLite has
+ * no independent connection/commit boundary, so an attempted escape from an
+ * active tenant transaction fails closed instead of masquerading a savepoint
+ * as durable state.
+ */
+export async function withIndependentDatabase<T>(
+  callback: (db: RequestDatabase) => Promise<T>,
+): Promise<T> {
+  const tenantContext = tenantTransactionDatabaseStorage.getStore();
+  if (!tenantContext) return callback(getDb());
+  assertRequestDatabaseContextActive(tenantContext);
+  if (pgliteOverride) {
+    throw new Error("RLS_INDEPENDENT_TRANSACTION_UNSUPPORTED_PGLITE");
+  }
+  return tenantTransactionDatabaseStorage.exit(() => callback(getDb()));
 }
 
 /**
@@ -668,6 +741,7 @@ export async function withTenantTransactionDatabase<T>(
   identity: { tenantId: string; userId?: string },
   callback: () => Promise<T>,
   characteristics?: { isolationLevel?: "repeatable read"; readOnly?: boolean },
+  afterCommitTasks?: Array<() => void | Promise<void>>,
 ): Promise<T> {
   if (tenantTransactionDatabaseStorage.getStore()) {
     throw new Error("RLS_TENANT_DATABASE_CONTEXT_NESTED");
@@ -681,6 +755,7 @@ export async function withTenantTransactionDatabase<T>(
     isolationLevel: characteristics?.isolationLevel,
     readOnly: characteristics?.readOnly,
     pendingTasks: new Set(),
+    afterCommitTasks,
     guardedObjects: new WeakMap(),
   };
   context.db = guardRequestDatabaseValue(transactionDb, context);
@@ -693,6 +768,50 @@ export async function withTenantTransactionDatabase<T>(
   } finally {
     context.active = false;
     context.db = undefined;
+  }
+}
+
+/**
+ * Defer a side effect until the owner of the active tenant transaction has
+ * observed a successful outer commit. Returns false when no commit owner is
+ * present so callers can perform the side effect immediately.
+ */
+export function afterTenantTransactionCommit(task: () => void | Promise<void>): boolean {
+  const context = tenantTransactionDatabaseStorage.getStore();
+  if (!context?.active || !context.afterCommitTasks) return false;
+  context.afterCommitTasks.push(task);
+  return true;
+}
+
+const INERT_REQUEST_DATABASE_VALUE_MAX_DEPTH = 8;
+
+/**
+ * Whether a value carries no capability: a primitive, or deeply frozen plain
+ * data (Object/Array/null prototype, data properties only). Reflection
+ * failures classify as capability-bearing so the caller fails closed.
+ */
+function isInertRequestDatabaseValue(value: unknown, depth = 0): boolean {
+  if (typeof value === "function") return false;
+  if (typeof value !== "object" || value === null) return true;
+  if (depth >= INERT_REQUEST_DATABASE_VALUE_MAX_DEPTH) return false;
+  try {
+    // A Proxy answers every reflection below through its own traps (frozen,
+    // plain prototype, no keys) while any later [[Get]] can still return a
+    // capability. Its shape proves nothing, so it is never inert.
+    if (nodeTypes.isProxy(value)) return false;
+    if (!Object.isFrozen(value)) return false;
+    const prototype = Reflect.getPrototypeOf(value);
+    if (prototype !== null && prototype !== Object.prototype && prototype !== Array.prototype) {
+      return false;
+    }
+    for (const key of Reflect.ownKeys(value)) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !("value" in descriptor)) return false;
+      if (!isInertRequestDatabaseValue(descriptor.value, depth + 1)) return false;
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -787,7 +906,18 @@ function guardRequestDatabaseValue<T>(value: T, context: RequestDatabaseContext)
   const guarded = new Proxy(objectValue, {
     get(target, property) {
       assertRequestDatabaseContextActive(context);
+      // Proxy invariants require a non-configurable, non-writable own data
+      // property to read back as its exact value. Only inert data may cross
+      // the membrane raw; anything else fails closed instead of tripping the
+      // engine invariant with a guarded replacement.
       const member = Reflect.get(target, property, target);
+      if ((typeof member === "object" && member !== null) || typeof member === "function") {
+        const own = Reflect.getOwnPropertyDescriptor(target, property);
+        if (own && !own.configurable && "value" in own && !own.writable) {
+          if (isInertRequestDatabaseValue(own.value)) return own.value;
+          throw new Error("REQUEST_DATABASE_REFLECTION_UNAVAILABLE");
+        }
+      }
       return guardMember(target, member, property);
     },
     set() {
@@ -811,6 +941,21 @@ function guardRequestDatabaseValue<T>(value: T, context: RequestDatabaseContext)
       const descriptor = Reflect.getOwnPropertyDescriptor(target, property);
       if (!descriptor) return undefined;
       if (!descriptor.configurable) {
+        // Proxy invariants constrain what a non-configurable descriptor may
+        // report. The engine also reaches this trap when a membrane wraps
+        // another membrane (tenantAuth opens its RLS transaction on the
+        // request-owned handle): the outer [[Get]] invariant check reads the
+        // inner target's own descriptor, for example an Array's `length`.
+        // A writable data slot (Array `length`, a function's `prototype`) may
+        // legally report a substitute value, so it keeps the guarded member.
+        // A non-writable one must report the exact value, so it is disclosed
+        // only when inert. Accessors and raw capabilities still fail closed.
+        if ("value" in descriptor) {
+          if (descriptor.writable) {
+            return { ...descriptor, value: guardMember(target, descriptor.value, property) };
+          }
+          if (isInertRequestDatabaseValue(descriptor.value)) return descriptor;
+        }
         throw new Error("REQUEST_DATABASE_REFLECTION_UNAVAILABLE");
       }
       if ("value" in descriptor) {
@@ -979,6 +1124,28 @@ function buildGlobalDb(): GlobalDbHandle {
   }
   const { client, db } = createDb();
   return { driver: "postgres-js", client, db };
+}
+
+const databaseIdentityTokens = new WeakMap<object, object>();
+
+/**
+ * Return an opaque WeakMap key identifying the active root database handle
+ * (request-owned transport, PGLite override, or process pool) across nested
+ * tenant-RLS transactions without exposing any queryable capability.
+ */
+export function getDatabaseIdentity(): object {
+  const requestContext = requestDatabaseStorage.getStore();
+  if (requestContext) {
+    assertRequestDatabaseContextActive(requestContext);
+  }
+  const root: object =
+    requestContext?.sourceDb ?? pgliteOverride?.db ?? (globalDb ??= buildGlobalDb()).db;
+  let token = databaseIdentityTokens.get(root);
+  if (!token) {
+    token = {};
+    databaseIdentityTokens.set(root, token);
+  }
+  return token;
 }
 
 export function getDb() {

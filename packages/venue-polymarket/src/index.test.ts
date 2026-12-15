@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import type { EthersSignerLike, PolymarketAccount } from "./credentials";
-import { listPositions } from "./data";
-import { normalizeGammaMarket } from "./discovery";
-import { sdkEffectiveSize } from "./execution";
+import type { EthersSignerLike, PolymarketAccount } from "./credentials.js";
+import { listPositions } from "./data.js";
+import { normalizeGammaMarket } from "./discovery.js";
+import { POLYMARKET_POST_ORDER_TIMEOUT_MS, sdkEffectiveSize } from "./execution.js";
 import {
   createPolymarketBuilderConfig,
   deriveActualFill,
@@ -10,6 +10,7 @@ import {
   getOutcomePrices,
   getOutcomes,
   isBuilderEnabled,
+  isPolymarketPostNotAttempted,
   isPolymarketUnauthorized,
   PolymarketExecutionAdapter,
   parseMaybeJsonArray,
@@ -17,14 +18,14 @@ import {
   roundOrderSize,
   signEndpointUrl,
   toClobCompatibleSigner,
-} from "./index";
+} from "./index.js";
 import {
   getBatchPriceHistory,
   getMarketByToken,
   getOrderbooks,
   getPriceHistory,
   getPrices,
-} from "./marketdata";
+} from "./marketdata.js";
 
 // ---------------------------------------------------------------------------
 // Test fixtures — a fake signer + account. NO network.
@@ -544,6 +545,52 @@ describe("PolymarketExecutionAdapter order build", () => {
     expect(res.errorMsg).toBe("not enough balance");
   });
 
+  test("a stalled order POST is bounded and surfaces as an ambiguous post error", async () => {
+    // clob-client posts through axios with no timeout and no retry, so the
+    // adapter bound is the whole budget against the 30 s submission lease.
+    expect(POLYMARKET_POST_ORDER_TIMEOUT_MS).toBeLessThan(30_000);
+    const ceiling = new PolymarketExecutionAdapter(account, { postOrderTimeoutMs: 120_000 });
+    // @ts-expect-error private read for test
+    expect(ceiling.postOrderTimeoutMs).toBe(POLYMARKET_POST_ORDER_TIMEOUT_MS);
+    const adapter = new PolymarketExecutionAdapter(account, {
+      fetch: notFetch(),
+      postOrderTimeoutMs: 20,
+    });
+    let posts = 0;
+    const stub = {
+      async createOrder() {
+        return { signed: true };
+      },
+      postOrder() {
+        posts += 1;
+        return new Promise<never>(() => {});
+      },
+    };
+    // @ts-expect-error private override for test
+    adapter.createClobClient = async () => ({
+      client: stub,
+      OrderType: { FOK: "FOK", GTC: "GTC" },
+      Side: { BUY: "BUY", SELL: "SELL" },
+    });
+    const err = await adapter
+      .submitSignedOrder(
+        { signed: true },
+        {
+          tokenId: bigToken,
+          side: "buy",
+          amount: 10,
+          price: 0.5,
+          tickSize: "0.01",
+          negRisk: false,
+        },
+      )
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toMatch(/timed out/);
+    expect(isPolymarketPostNotAttempted(err)).toBe(false);
+    expect(posts).toBe(1);
+  });
+
   test("submitOrder checks every response field for ambiguous post errors", async () => {
     const ambiguousResponses = [
       { response: { error: "socket hang up" }, message: "socket hang up" },
@@ -706,13 +753,19 @@ describe("credential helpers", () => {
 // Marketdata batch — mocked network, cap enforcement, parsing
 // ---------------------------------------------------------------------------
 
+function mockFetch(
+  handler: (...args: Parameters<typeof fetch>) => Promise<Response>,
+): typeof fetch {
+  return Object.assign(handler, { preconnect() {} });
+}
+
 describe("marketdata batch", () => {
   test("getMarketByToken returns only an authoritative response containing the requested token", async () => {
     const tokenId = "7".repeat(72);
     const sibling = "8".repeat(72);
     const conditionId = `0x${"a".repeat(64)}`;
     let requestedUrl = "";
-    const fetchMock = (async (input: string | URL | Request, init?: RequestInit) => {
+    const fetchMock = mockFetch(async (input: string | URL | Request, init?: RequestInit) => {
       requestedUrl = String(input);
       expect(init?.redirect).toBe("error");
       expect(init?.signal).toBeInstanceOf(AbortSignal);
@@ -724,7 +777,7 @@ describe("marketdata batch", () => {
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
-    }) as typeof fetch;
+    });
 
     expect(
       await getMarketByToken(tokenId, {
@@ -737,15 +790,17 @@ describe("marketdata batch", () => {
 
   test("getMarketByToken rejects a response that does not contain the requested token", async () => {
     const tokenId = "7".repeat(72);
-    const fetchMock = (async () =>
-      new Response(
-        JSON.stringify({
-          condition_id: `0x${"a".repeat(64)}`,
-          primary_token_id: "8".repeat(72),
-          secondary_token_id: "9".repeat(72),
-        }),
-        { status: 200 },
-      )) as typeof fetch;
+    const fetchMock = mockFetch(
+      async () =>
+        new Response(
+          JSON.stringify({
+            condition_id: `0x${"a".repeat(64)}`,
+            primary_token_id: "8".repeat(72),
+            secondary_token_id: "9".repeat(72),
+          }),
+          { status: 200 },
+        ),
+    );
     await expect(getMarketByToken(tokenId, { fetch: fetchMock })).rejects.toThrow(
       "does not contain the requested token",
     );
@@ -753,39 +808,45 @@ describe("marketdata batch", () => {
 
   test("getMarketByToken rejects malformed and oversized responses", async () => {
     const tokenId = "7".repeat(72);
-    const malformed = (async () =>
-      new Response(
-        JSON.stringify({
-          condition_id: "0xabc",
-          primary_token_id: tokenId,
-          secondary_token_id: "8".repeat(72),
-        }),
-        { status: 200 },
-      )) as typeof fetch;
+    const malformed = mockFetch(
+      async () =>
+        new Response(
+          JSON.stringify({
+            condition_id: "0xabc",
+            primary_token_id: tokenId,
+            secondary_token_id: "8".repeat(72),
+          }),
+          { status: 200 },
+        ),
+    );
     await expect(getMarketByToken(tokenId, { fetch: malformed })).rejects.toThrow(
       "response is invalid",
     );
 
     let canceled = false;
-    const oversized = (async () =>
-      new Response(
-        new ReadableStream({
-          cancel() {
-            canceled = true;
-          },
-        }),
-        { status: 200, headers: { "Content-Length": "20000" } },
-      )) as typeof fetch;
+    const oversized = mockFetch(
+      async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              canceled = true;
+            },
+          }),
+          { status: 200, headers: { "Content-Length": "20000" } },
+        ),
+    );
     await expect(getMarketByToken(tokenId, { fetch: oversized })).rejects.toThrow(
       "response is too large",
     );
     expect(canceled).toBe(true);
 
-    const duplicateKey = (async () =>
-      new Response(
-        `{"condition_id":"0x${"a".repeat(64)}","condition_id":"0x${"b".repeat(64)}","primary_token_id":"${tokenId}","secondary_token_id":"${"8".repeat(72)}"}`,
-        { status: 200 },
-      )) as typeof fetch;
+    const duplicateKey = mockFetch(
+      async () =>
+        new Response(
+          `{"condition_id":"0x${"a".repeat(64)}","condition_id":"0x${"b".repeat(64)}","primary_token_id":"${tokenId}","secondary_token_id":"${"8".repeat(72)}"}`,
+          { status: 200 },
+        ),
+    );
     await expect(getMarketByToken(tokenId, { fetch: duplicateKey })).rejects.toThrow(
       "not valid JSON",
     );
@@ -804,28 +865,32 @@ describe("marketdata batch", () => {
 
   test("getMarketByToken bounds stalled bodies and never awaits hostile cancellation", async () => {
     const tokenId = "7".repeat(72);
-    const stalled = (async () =>
-      new Response(
-        new ReadableStream({
-          start() {
-            // Intentionally never enqueue or close.
-          },
-        }),
-        { status: 200 },
-      )) as typeof fetch;
+    const stalled = mockFetch(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start() {
+              // Intentionally never enqueue or close.
+            },
+          }),
+          { status: 200 },
+        ),
+    );
     await expect(
       getMarketByToken(tokenId, { fetch: stalled, signal: AbortSignal.timeout(20) }),
     ).rejects.toThrow("request was aborted");
 
-    const hostileDeclaredOverflow = (async () =>
-      new Response(
-        new ReadableStream({
-          cancel() {
-            return new Promise<void>(() => {});
-          },
-        }),
-        { status: 200, headers: { "Content-Length": "20000" } },
-      )) as typeof fetch;
+    const hostileDeclaredOverflow = mockFetch(
+      async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              return new Promise<void>(() => {});
+            },
+          }),
+          { status: 200, headers: { "Content-Length": "20000" } },
+        ),
+    );
     await expect(
       Promise.race([
         getMarketByToken(tokenId, { fetch: hostileDeclaredOverflow }),
@@ -835,18 +900,20 @@ describe("marketdata batch", () => {
       ]),
     ).rejects.toThrow("response is too large");
 
-    const hostileStreamOverflow = (async () =>
-      new Response(
-        new ReadableStream({
-          start(controller) {
-            controller.enqueue(new Uint8Array(17 * 1024));
-          },
-          cancel() {
-            return new Promise<void>(() => {});
-          },
-        }),
-        { status: 200 },
-      )) as typeof fetch;
+    const hostileStreamOverflow = mockFetch(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(17 * 1024));
+            },
+            cancel() {
+              return new Promise<void>(() => {});
+            },
+          }),
+          { status: 200 },
+        ),
+    );
     await expect(
       Promise.race([
         getMarketByToken(tokenId, { fetch: hostileStreamOverflow }),

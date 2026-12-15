@@ -169,7 +169,7 @@ export function startStubSteward(kp: Keypair): StubSteward {
             tx.signatures[1].signature[0] ^= 1;
           }
           if (mode === "injected-cosigner" && tx.signatures[1]) {
-            tx.signatures[1].signature = new Uint8Array(64).fill(1);
+            tx.signatures[1].signature = Buffer.alloc(64, 1);
           }
           signed = new Uint8Array(
             tx.serialize({ requireAllSignatures: false, verifySignatures: false }),

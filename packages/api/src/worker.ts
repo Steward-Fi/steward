@@ -14,8 +14,8 @@
  *   - Does NOT have any top-level `await` that hits the network at module init.
  *
  * Global rate limiting on this entry is provided by the shared Redis-backed
- * sliding-window limiter that app.ts mounts when it detects the Workers
- * runtime (SEC-068, see middleware/global-rate-limit.ts).
+ * sliding-window limiter that app.ts mounts for every runtime (SEC-068, see
+ * middleware/global-rate-limit.ts).
  *
  * Required bindings (set via `wrangler secret put` or `vars` in wrangler.toml):
  *   - DATABASE_URL                  Neon HTTP connection string
@@ -52,19 +52,26 @@ import {
   withJwtRuntimeAuthority,
 } from "@stwd/auth/jwt";
 import {
+  assertRlsDeploymentSafety,
   createDbForRequest,
   createNeonTransactionDbForRequest,
   getDb,
   type NeonTransactionDbHandle,
   withRequestDatabase,
 } from "@stwd/db";
-import { withRuntimeEnvironment } from "@stwd/shared/runtime-env";
+import { runtimeEnvironmentValue, withRuntimeEnvironment } from "@stwd/shared/runtime-env";
 import { initRedis } from "./middleware/redis";
 
 export interface Env {
   DATABASE_URL: string;
   DATABASE_DRIVER?: string;
   NODE_ENV?: string;
+  STEWARD_ENV?: string;
+  STEWARD_APP_DATABASE_ROLE?: string;
+  STEWARD_BOOTSTRAP_DATABASE_ROLE?: string;
+  STEWARD_MIGRATION_DATABASE_ROLE?: string;
+  STEWARD_PLATFORM_DATABASE_URL?: string;
+  STEWARD_PLATFORM_DATABASE_ROLE?: string;
   STEWARD_ALLOW_INSECURE_DB?: string;
   STEWARD_ALLOW_UNVERIFIED_DB_TLS?: string;
   REDIS_DRIVER?: string;
@@ -75,6 +82,66 @@ export interface Env {
   /** Deprecated compatibility fallback for existing Worker deployments. */
   STEWARD_SESSION_SECRET?: string;
   STEWARD_MASTER_PASSWORD?: string;
+  /** Break-glass local/test override. Never configure on a production Worker. */
+  STEWARD_ALLOW_INSECURE_WEBHOOK_URLS?: string;
+  /** Break-glass local/test override. Never configure on a production Worker. */
+  STEWARD_ALLOW_PRIVATE_WEBHOOK_NETWORKS?: string;
+  STEWARD_KDF_SALT?: string;
+  STEWARD_KMS_PROVIDER?: string;
+  STEWARD_KMS_KEY_ID?: string;
+  STEWARD_AWS_KMS_KEY_ARN?: string;
+  STEWARD_AWS_REGION?: string;
+  AWS_REGION?: string;
+  AWS_ACCESS_KEY_ID?: string;
+  AWS_SECRET_ACCESS_KEY?: string;
+  AWS_SESSION_TOKEN?: string;
+  STEWARD_PKCS11_MODULE?: string;
+  STEWARD_PKCS11_PIN?: string;
+  STEWARD_PKCS11_KEY_LABEL?: string;
+  STEWARD_EXTERNAL_CUSTODY_PROVIDER?: string;
+  STEWARD_EXTERNAL_CUSTODY_AWS_REGION?: string;
+  STEWARD_EXTERNAL_CUSTODY_AWS_MAX_GAS_LIMIT?: string;
+  STEWARD_EXTERNAL_CUSTODY_AWS_MAX_GAS_PRICE_WEI?: string;
+  STEWARD_EXTERNAL_CUSTODY_AWS_MAX_TOTAL_FEE_WEI?: string;
+  STEWARD_ACK_LOCAL_CUSTODY?: string;
+  RPC_URL?: string;
+  CHAIN_ID?: string;
+  STEWARD_SOLANA_PRIORITY_FEES?: string;
+  STEWARD_VAULT_RPC_ALLOWLIST?: string;
+  STEWARD_ALLOW_KEY_EXPORT?: string;
+  STEWARD_ALLOW_PRIVATE_KEY_EXPORT?: string;
+  STEWARD_ALLOW_VAULT_PRIVATE_KEY_EXPORT?: string;
+  STEWARD_ALLOW_USER_PRIVATE_KEY_EXPORT?: string;
+  STEWARD_ALLOW_UNSAFE_MESSAGE_SIGNING?: string;
+  STEWARD_ALLOW_VAULT_UNSAFE_MESSAGE_SIGNING?: string;
+  STEWARD_ALLOW_USER_UNSAFE_MESSAGE_SIGNING?: string;
+  STEWARD_ALLOW_UNSAFE_TYPED_DATA_SIGNING?: string;
+  STEWARD_ALLOW_VAULT_UNSAFE_TYPED_DATA_SIGNING?: string;
+  STEWARD_ALLOW_UNSAFE_RAW_SIGNING?: string;
+  STEWARD_ALLOW_VAULT_UNSAFE_RAW_SIGNING?: string;
+  STEWARD_ALLOW_UNSAFE_CONTRACT_CALL_SIGNING?: string;
+  STEWARD_ALLOW_UNSAFE_USER_OPERATION_SIGNING?: string;
+  STEWARD_ALLOW_UNSAFE_AUTHORIZATION_SIGNING?: string;
+  STEWARD_ALLOW_UNSAFE_SOLANA_BLIND_SIGNING?: string;
+  STEWARD_ALLOW_PRIVATE_KEY_IMPORT?: string;
+  STEWARD_ALLOW_VAULT_PRIVATE_KEY_IMPORT?: string;
+  STEWARD_ALLOW_USER_PRIVATE_KEY_IMPORT?: string;
+  STEWARD_ALLOW_PLAINTEXT_KEY_EXPORT_IN_PRODUCTION?: string;
+  STEWARD_MAX_BITCOIN_PSBT_FEE_SATS?: string;
+  STEWARD_MAX_MONERO_FEE_PICONERO?: string;
+  POLYMARKET_CLOB_API_URL?: string;
+  STEWARD_PM_TEST_CREDS?: string;
+  STEWARD_ALLOW_LEGACY_KEYSTORE_DECRYPT_FALLBACK?: string;
+  STEWARD_SECRET_VAULT_LEGACY_ROOT_FALLBACK?: string;
+  STEWARD_ALLOW_BROAD_SECRET_ROUTES?: string;
+  STEWARD_ALLOW_COOKIE_INJECTION?: string;
+  STEWARD_SECRET_ROUTE_ALLOWED_HOSTS?: string;
+  STEWARD_MONERO_WALLET_RPC_URL?: string;
+  STEWARD_MONERO_WALLET_RPC_LOGIN?: string;
+  STEWARD_MONERO_DAEMON_URL?: string;
+  STEWARD_MONERO_NETWORK?: string;
+  STEWARD_WEBHOOK_SECRET_ENCRYPTION_KEY?: string;
+  STEWARD_WEBHOOK_SECRET_KDF_SALT?: string;
   STEWARD_EMBEDDED?: string;
   STEWARD_EMBEDDED_MODE?: string;
   STEWARD_DB_MODE?: string;
@@ -86,8 +153,11 @@ export interface Env {
   STEWARD_IDENTITY_JWT_KID?: string;
   STEWARD_IDENTITY_JWT_ISSUER?: string;
   STEWARD_IDENTITY_JWT_AUDIENCE?: string;
+  STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS?: string;
+  STEWARD_OIDC_CLIENTS?: string;
   RESEND_API_KEY?: string;
   EMAIL_FROM?: string;
+  STEWARD_EMAIL_CODE_SECRET?: string;
   APP_URL?: string;
   EMAIL_AUTH_REDIRECT_BASE_URL?: string;
   GOOGLE_CLIENT_ID?: string;
@@ -243,8 +313,8 @@ export async function runWorkerGoogleCredentialLifecycleSweep(
   hydrateProcessEnv(env);
   if (
     process.env.STEWARD_GOOGLE_LIFECYCLE_SWEEPER === "false" ||
-    !process.env.GOOGLE_PROVIDER_CLIENT_ID ||
-    !process.env.GOOGLE_PROVIDER_CLIENT_SECRET
+    !env.GOOGLE_PROVIDER_CLIENT_ID ||
+    !env.GOOGLE_PROVIDER_CLIENT_SECRET
   ) {
     return null;
   }
@@ -262,9 +332,9 @@ export async function runWorkerXCredentialLifecycleSweep(
   hydrateProcessEnv(env);
   if (
     process.env.STEWARD_X_LIFECYCLE_SWEEPER === "false" ||
-    !process.env.X_CLIENT_ID ||
-    !process.env.X_CLIENT_SECRET ||
-    !process.env.STEWARD_MASTER_PASSWORD
+    !env.X_CLIENT_ID ||
+    !env.X_CLIENT_SECRET ||
+    !env.STEWARD_MASTER_PASSWORD
   ) {
     return null;
   }
@@ -272,6 +342,46 @@ export async function runWorkerXCredentialLifecycleSweep(
     options?.sweep ??
     (await import("./services/provider-x-lifecycle-scheduler"))
       .runXCredentialLifecycleRecoverySweep;
+  return sweep();
+}
+
+export async function runWorkerProviderActionRecoverySweep(
+  env: Env,
+  options?: {
+    sweep?: () => Promise<{
+      auditsDelivered: number;
+      reservationsReconciled: number;
+      failures: Array<{ error: unknown }>;
+    }>;
+  },
+): Promise<unknown | null> {
+  hydrateProcessEnv(env);
+  if (runtimeEnvironmentValue("STEWARD_PROVIDER_RESERVATION_SWEEPER") === "false") return null;
+  const sweep =
+    options?.sweep ??
+    (await import("./services/provider-reservation-reconciliation-scheduler"))
+      .runProviderActionRecoverySweep;
+  const result = await sweep();
+  if (result.failures.length > 0) {
+    throw new Error(
+      `provider action recovery completed with ${result.failures.length} failed tenant domain(s)`,
+    );
+  }
+  return result;
+}
+
+export async function runWorkerTenantDeletionRevocationSweep(
+  env: Env,
+  options?: { sweep?: () => Promise<unknown> },
+): Promise<unknown | null> {
+  hydrateProcessEnv(env);
+  if (runtimeEnvironmentValue("STEWARD_TENANT_DELETION_REVOCATION_SWEEPER") === "false") {
+    return null;
+  }
+  const sweep =
+    options?.sweep ??
+    (await import("./services/tenant-deletion-revocation-scheduler"))
+      .runTenantDeletionRevocationSweep;
   return sweep();
 }
 
@@ -319,6 +429,60 @@ export function hydrateProcessEnv(env: Env): void {
 }
 
 let workerInit: Promise<void> | null = null;
+const workerRlsReadyByDatabase = new Map<string, Promise<void>>();
+const MAX_WORKER_RLS_AUTHORITIES = 8;
+
+export function __resetWorkerRlsReadinessForTests(): void {
+  workerRlsReadyByDatabase.clear();
+}
+
+export async function ensureWorkerRlsReady(
+  env: Env,
+  assertReady: typeof assertRlsDeploymentSafety = assertRlsDeploymentSafety,
+): Promise<void> {
+  if (env.NODE_ENV === "development" || env.NODE_ENV === "test") return;
+  const databaseUrl = env.DATABASE_URL?.trim();
+  const expectedRole = env.STEWARD_APP_DATABASE_ROLE?.trim();
+  const expectedPlatformRole = env.STEWARD_PLATFORM_DATABASE_ROLE?.trim();
+  const expectedBootstrapRole = env.STEWARD_BOOTSTRAP_DATABASE_ROLE?.trim();
+  const expectedMigrationRole = env.STEWARD_MIGRATION_DATABASE_ROLE?.trim();
+  if (
+    !databaseUrl ||
+    !expectedRole ||
+    !expectedPlatformRole ||
+    !expectedBootstrapRole ||
+    !expectedMigrationRole
+  ) {
+    throw new Error("WORKER_RLS_DATABASE_AUTHORITY_REQUIRED");
+  }
+  const key = `${env.DATABASE_DRIVER?.trim().toLowerCase() ?? ""}\n${databaseUrl}\n${expectedRole}\n${expectedPlatformRole}\n${expectedBootstrapRole}\n${expectedMigrationRole}`;
+  let ready = workerRlsReadyByDatabase.get(key);
+  if (!ready) {
+    if (workerRlsReadyByDatabase.size >= MAX_WORKER_RLS_AUTHORITIES) {
+      throw new Error("WORKER_RLS_AUTHORITY_CACHE_EXHAUSTED");
+    }
+    ready = assertReady(getDb(), {
+      expectedRole,
+      expectedPlatformRole,
+      expectedBootstrapRole,
+      expectedMigrationRole,
+    }).catch((error) => {
+      workerRlsReadyByDatabase.delete(key);
+      throw error;
+    });
+    workerRlsReadyByDatabase.set(key, ready);
+  }
+  await ready;
+}
+
+export async function runWorkerRlsGuardedTask<T>(
+  env: Env,
+  task: () => Promise<T>,
+  assertReady: typeof assertRlsDeploymentSafety = assertRlsDeploymentSafety,
+): Promise<T> {
+  await ensureWorkerRlsReady(env, assertReady);
+  return task();
+}
 
 function workerJwtEnvironment(env: Env): Readonly<JwtRuntimeEnvironment> {
   return Object.freeze({
@@ -341,6 +505,7 @@ function workerJwtEnvironment(env: Env): Readonly<JwtRuntimeEnvironment> {
     STEWARD_IDENTITY_JWT_KID: env.STEWARD_IDENTITY_JWT_KID,
     STEWARD_IDENTITY_JWT_ISSUER: env.STEWARD_IDENTITY_JWT_ISSUER,
     STEWARD_IDENTITY_JWT_AUDIENCE: env.STEWARD_IDENTITY_JWT_AUDIENCE,
+    STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS: env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS,
     APP_URL: env.APP_URL,
   });
 }
@@ -355,6 +520,11 @@ export function withWorkerJwtAuthority<T>(env: Env, callback: () => T): T {
   return withJwtRuntimeAuthority(authority, callback);
 }
 
+/** Bind the complete immutable Worker environment before custody resolution. */
+export function withWorkerRuntimeAuthority<T>(env: Env, callback: () => T): T {
+  return withRuntimeEnvironment({ ...env, STEWARD_RUNTIME: "workers" }, callback);
+}
+
 function validateWorkerSecurityEnv(): void {
   // The request authority was resolved synchronously from this invocation's
   // bindings. This validation never consults the process.env compatibility
@@ -362,66 +532,118 @@ function validateWorkerSecurityEnv(): void {
   validateJwtSecretEnv();
 }
 
-async function ensureWorkerInit(env: Env): Promise<void> {
+export async function assertWorkerMigrationReadiness(
+  pluginMigrationSources?: import("./migration-readiness").EnabledPluginMigrationSource[],
+): Promise<void> {
+  const { readMigrationReadiness } = await import("./migration-readiness");
+  const enabledSources =
+    pluginMigrationSources ?? (await import("./compose")).getComposedPluginMigrationSources();
+  const migrationReadiness = await readMigrationReadiness({
+    db: getDb(),
+    migrationsRan: true,
+    pluginMigrationSources: await enabledSources,
+    pglite: false,
+  });
+  if (
+    !migrationReadiness.database.ok ||
+    !migrationReadiness.migrations.ok ||
+    !migrationReadiness.pluginMigrations.ok
+  ) {
+    throw new Error("WORKER_MIGRATION_READINESS_FAILED");
+  }
+}
+
+export function assertWorkerRedisReady(redisOk: boolean): void {
+  if (!redisOk) {
+    throw new Error("Durable Redis is required on Workers");
+  }
+}
+
+async function initializeWorker(env: Env): Promise<void> {
+  // Workers bindings are only available inside fetch(). Hydrate process.env
+  // before importing app modules that read required env at module init.
+  hydrateProcessEnv(env);
+  // SEC-134: the Bun entry (index.ts) runs validateJwtSecretEnv() at startup;
+  // run the same validation on the Workers boot path so a bad/missing JWT
+  // secret or malformed AGENT_TOKEN_EXPIRY fails closed at cold start instead
+  // of surfacing at first token sign/verify.
+  validateWorkerSecurityEnv();
+  const expectedRole = env.STEWARD_APP_DATABASE_ROLE?.trim();
+  const expectedPlatformRole = env.STEWARD_PLATFORM_DATABASE_ROLE?.trim();
+  const expectedBootstrapRole = env.STEWARD_BOOTSTRAP_DATABASE_ROLE?.trim();
+  const expectedMigrationRole = env.STEWARD_MIGRATION_DATABASE_ROLE?.trim();
+  if (!expectedRole || !expectedPlatformRole || !expectedBootstrapRole || !expectedMigrationRole) {
+    throw new Error("STEWARD database role expectations are required on Workers");
+  }
+  await assertRlsDeploymentSafety(getDb(), {
+    expectedRole,
+    expectedPlatformRole,
+    expectedBootstrapRole,
+    expectedMigrationRole,
+    migrationReadinessMode: "drizzle",
+  });
+  await assertWorkerMigrationReadiness();
+  const redisOk = await initRedis(env);
+  assertWorkerRedisReady(redisOk);
+  // Auth stores (passkey challenges, magic-link tokens, SIWE/SIWS nonces)
+  // must be initialized too — without this they stay on the lazy memory
+  // backend and one-time state is lost across isolates / cold starts.
+  const { trackAuditEvent } = await import("./services/audit");
+  const { isHstsEnabled } = await import("./middleware/security-headers");
+  const dbUrl = (env.DATABASE_URL || "").toLowerCase();
+  // Best-effort boot telemetry (a one-time observability breadcrumb of the
+  // TLS/HSTS posture at cold start) — NOT a security mutation or a tamper-
+  // evident control event, and there is no client action to deny. A write
+  // failure here must not abort worker init. Security/compliance events use
+  // awaited writeAuditEvent.
+  // Await even this best-effort breadcrumb before releasing a request-owned
+  // WebSocket handle. trackAuditEvent absorbs/logs its own failure, so boot
+  // still proceeds without leaving background DB work on a closed handle.
+  await trackAuditEvent({
+    tenantId: "system",
+    actorType: "system",
+    action: "system.tls.config",
+    metadata: {
+      dbTlsEnforced:
+        dbUrl.includes("sslmode=require") ||
+        dbUrl.includes("sslmode=verify-ca") ||
+        dbUrl.includes("sslmode=verify-full"),
+      hstsEnabled: isHstsEnabled(),
+      insecureDbAllowed: env.STEWARD_ALLOW_INSECURE_DB === "true",
+      runtime: "workers",
+    },
+  });
+  const { assertAuthStoresAreSafe, initAuthStores } = await import("./routes/auth");
+  // usePostgres=false: Workers deployments do not run migrations on startup
+  // (SKIP_MIGRATIONS=1 in wrangler.toml) so auth_kv_store may not exist;
+  // Redis is the canonical store on Workers.
+  await initAuthStores(false);
+  assertAuthStoresAreSafe();
+  const { getAuthStoreSources } = await import("./routes/auth");
+  const { importSession } = getAuthStoreSources();
+  if (importSession === "memory") {
+    console.warn(
+      "[steward:workers] encrypted import sessions are using memory storage; configure Redis for durable one-time import sessions across isolates",
+    );
+  }
+}
+
+async function ensureWorkerInit(
+  env: Env,
+  initialize: (env: Env) => Promise<void> = initializeWorker,
+): Promise<void> {
   if (workerInit) return workerInit;
-  workerInit = (async () => {
-    // Workers bindings are only available inside fetch(). Hydrate process.env
-    // before importing app modules that read required env at module init.
-    hydrateProcessEnv(env);
-    // SEC-134: the Bun entry (index.ts) runs validateJwtSecretEnv() at startup;
-    // run the same validation on the Workers boot path so a bad/missing JWT
-    // secret or malformed AGENT_TOKEN_EXPIRY fails closed at cold start instead
-    // of surfacing at first token sign/verify.
-    validateWorkerSecurityEnv();
-    const redisOk = await initRedis(env);
-    // Auth stores (passkey challenges, magic-link tokens, SIWE/SIWS nonces)
-    // must be initialized too — without this they stay on the lazy memory
-    // backend and one-time state is lost across isolates / cold starts.
-    const { trackAuditEvent } = await import("./services/audit");
-    const { isHstsEnabled } = await import("./middleware/security-headers");
-    const dbUrl = (env.DATABASE_URL || "").toLowerCase();
-    // Best-effort boot telemetry (a one-time observability breadcrumb of the
-    // TLS/HSTS posture at cold start) — NOT a security mutation or a tamper-
-    // evident control event, and there is no client action to deny. A write
-    // failure here must not abort worker init. Security/compliance events use
-    // awaited writeAuditEvent.
-    // Await even this best-effort breadcrumb before releasing a request-owned
-    // WebSocket handle. trackAuditEvent absorbs/logs its own failure, so boot
-    // still proceeds without leaving background DB work on a closed handle.
-    await trackAuditEvent({
-      tenantId: "system",
-      actorType: "system",
-      action: "system.tls.config",
-      metadata: {
-        dbTlsEnforced:
-          dbUrl.includes("sslmode=require") ||
-          dbUrl.includes("sslmode=verify-ca") ||
-          dbUrl.includes("sslmode=verify-full"),
-        hstsEnabled: isHstsEnabled(),
-        insecureDbAllowed: process.env.STEWARD_ALLOW_INSECURE_DB === "true",
-        runtime: "workers",
-      },
-    });
-    const { assertAuthStoresAreSafe, initAuthStores } = await import("./routes/auth");
-    // usePostgres=false: Workers deployments do not run migrations on startup
-    // (SKIP_MIGRATIONS=1 in wrangler.toml) so auth_kv_store may not exist;
-    // Redis is the canonical store on Workers.
-    await initAuthStores(false);
-    assertAuthStoresAreSafe();
-    const { getAuthStoreSources } = await import("./routes/auth");
-    const { importSession } = getAuthStoreSources();
-    if (importSession === "memory") {
-      console.warn(
-        "[steward:workers] encrypted import sessions are using memory storage; configure Redis for durable one-time import sessions across isolates",
-      );
-    }
-    if (!redisOk) {
-      console.warn(
-        "[steward:workers] Redis not initialized — passkey/magic-link/SIWE flows will use in-memory backend per isolate",
-      );
-    }
-  })();
-  return workerInit;
+  const attempt = initialize(env);
+  workerInit = attempt;
+  try {
+    await attempt;
+  } catch (error) {
+    // A transient missing/down binding must fail this invocation closed, but
+    // must not poison the isolate forever. Keep concurrent callers on the same
+    // attempt and clear only if no newer test/runtime authority replaced it.
+    if (workerInit === attempt) workerInit = null;
+    throw error;
+  }
 }
 
 // Compose the deployable app once per isolate: lean core + this repo's opt-in
@@ -429,6 +651,14 @@ async function ensureWorkerInit(env: Env): Promise<void> {
 // composeApp() dynamically imports the trading plugin so the lean core graph
 // never statically references the trading stack.
 let composedApp: Awaited<ReturnType<typeof import("./compose").composeApp>> | null = null;
+
+export function __setWorkerInitForTests(value: Promise<void> | null): void {
+  workerInit = value;
+}
+
+export function __ensureWorkerInitForTests(initialize: () => Promise<void>): Promise<void> {
+  return ensureWorkerInit({ DATABASE_URL: "test://worker-init" }, initialize);
+}
 
 async function getComposedApp() {
   if (composedApp) return composedApp;
@@ -439,7 +669,7 @@ async function getComposedApp() {
 
 export default {
   async fetch(request: Request, env: Env, ctx: unknown): Promise<Response> {
-    return withRuntimeEnvironment({ ...env, STEWARD_RUNTIME: "workers" }, async () => {
+    return withWorkerRuntimeAuthority(env, async () => {
       // Keep the legacy bridge for modules not yet migrated to request-local
       // configuration. Security-sensitive OIDC settings use the immutable
       // snapshot above and cannot be replaced by an overlapping request.
@@ -454,9 +684,15 @@ export default {
         return withWorkerRequestDatabase(
           env,
           async () => {
-            await ensureWorkerInit(env);
-            const app = await getComposedApp();
-            return app.fetch(request, env, ctx as never);
+            // Redis authority is request-generation scoped. Rebind before every
+            // invocation so rotated/removed bindings cannot inherit the first
+            // isolate request's client through workerInit.
+            assertWorkerRedisReady(await initRedis(env));
+            return runWorkerRlsGuardedTask(env, async () => {
+              await ensureWorkerInit(env);
+              const app = await getComposedApp();
+              return app.fetch(request, env, ctx as never);
+            });
           },
           waitUntil ? { waitUntil } : undefined,
         );
@@ -468,17 +704,27 @@ export default {
     env: Env,
     ctx: { waitUntil(promise: Promise<unknown>): void },
   ) {
-    withRuntimeEnvironment({ ...env, STEWARD_RUNTIME: "workers" }, () => {
+    withWorkerRuntimeAuthority(env, () => {
       return withWorkerJwtAuthority(env, () => {
         hydrateProcessEnv(env);
         validateWorkerSecurityEnv();
-        ctx.waitUntil(
-          Promise.all([
+        const scheduledWork = withWorkerRequestDatabase(env, async () => {
+          assertWorkerRedisReady(await initRedis(env));
+          await runWorkerRlsGuardedTask(env, () => ensureWorkerInit(env));
+        }).then(async () => {
+          const sweepResults = await Promise.allSettled([
+            withWorkerRequestDatabase(env, () => runWorkerProviderActionRecoverySweep(env)),
             withWorkerRequestDatabase(env, () => runWorkerUpstreamCredentialLeaseSweep(env)),
             withWorkerRequestDatabase(env, () => runWorkerGoogleCredentialLifecycleSweep(env)),
             withWorkerRequestDatabase(env, () => runWorkerXCredentialLifecycleSweep(env)),
-          ]),
-        );
+            withWorkerRequestDatabase(env, () => runWorkerTenantDeletionRevocationSweep(env)),
+          ]);
+          const failedSweep = sweepResults.find(
+            (result): result is PromiseRejectedResult => result.status === "rejected",
+          );
+          if (failedSweep) throw failedSweep.reason;
+        });
+        ctx.waitUntil(scheduledWork);
       });
     });
   },

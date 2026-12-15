@@ -1,5 +1,8 @@
 import { describe, expect, mock, test } from "bun:test";
+import type { StewardClient } from "@stwd/sdk";
 import { getAllPendingApprovals } from "../utils/approvals.js";
+
+type ListApprovalsOptions = NonNullable<Parameters<StewardClient["listApprovals"]>[0]>;
 
 function approval(index: number) {
   const id = `approval-${String(index).padStart(3, "0")}`;
@@ -16,7 +19,7 @@ describe("getAllPendingApprovals", () => {
   test("exhausts agent-filtered 200-row pages before returning", async () => {
     const first = Array.from({ length: 200 }, (_, index) => approval(index));
     const second = [approval(200)];
-    const listApprovals = mock(async (opts: { cursorId?: string }) =>
+    const listApprovals = mock(async (opts: ListApprovalsOptions) =>
       opts.cursorId === undefined ? first : second,
     );
 
@@ -40,7 +43,7 @@ describe("getAllPendingApprovals", () => {
   test("does not skip ID 200 or duplicate rows after a status change and deletion", async () => {
     const first = Array.from({ length: 200 }, (_, index) => approval(index));
     let calls = 0;
-    const listApprovals = mock(async (opts: { cursorId?: string }) => {
+    const listApprovals = mock(async (opts: ListApprovalsOptions) => {
       calls += 1;
       if (calls === 1) return first;
       // Between pages, one page-1 row changes status and another is deleted.

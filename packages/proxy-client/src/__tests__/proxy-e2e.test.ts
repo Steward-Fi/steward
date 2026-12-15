@@ -18,13 +18,14 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import type { LookupAddress, LookupAllOptions, LookupOneOptions, LookupOptions } from "node:dns";
 import { signAgentToken } from "@stwd/auth";
 import { __resetAuditHmacKeyCacheForTests, agents, closeDb, getDb, tenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { PROXY_SCOPE } from "@stwd/proxy/src/config";
 import { SecretVault } from "@stwd/vault";
 import { Hono } from "hono";
-import { StewardProxyClient } from "../index";
+import { StewardProxyClient } from "../index.js";
 
 setDefaultTimeout(30000);
 
@@ -50,6 +51,21 @@ interface ForwardedCapture {
   headers: Headers;
 }
 let lastForwarded: ForwardedCapture | null = null;
+function resetForwarded() {
+  lastForwarded = null;
+}
+
+function lookupFixture(host: string, options: LookupAllOptions): Promise<LookupAddress[]>;
+function lookupFixture(host: string, options?: number | LookupOneOptions): Promise<LookupAddress>;
+function lookupFixture(
+  host: string,
+  options: LookupOptions,
+): Promise<LookupAddress | LookupAddress[]>;
+async function lookupFixture(_host: string, options?: number | LookupOptions) {
+  const record = { address: "93.184.216.34", family: 4 };
+  return typeof options === "object" && options.all ? [record] : record;
+}
+
 // Controls whether the stubbed upstream reflects the secret back (leak sim).
 let reflectSecretInResponse = false;
 
@@ -111,7 +127,7 @@ beforeAll(async () => {
   // scrubbing without a shared Redis service. Keep the production default-deny
   // enforcement intact outside this fixture and restore every exact handler
   // dependency after the test.
-  setCheckProxyRateLimitForTests(async () => ({ allowed: true, resetMs: 0 }));
+  setCheckProxyRateLimitForTests(async () => ({ allowed: true, remaining: 1, resetMs: 0 }));
   setCheckProxySpendLimitForTests(async () => ({
     allowed: true,
     configured: false,
@@ -125,7 +141,7 @@ beforeAll(async () => {
   // "Unable to resolve proxy target host". Stub the resolver to a deterministic
   // PUBLIC ip so route match -> decrypt -> inject -> forward is exercised with
   // no third-party network.
-  setResolveProxyHostForTests(async () => [{ address: "93.184.216.34", family: 4 }]);
+  setResolveProxyHostForTests(lookupFixture);
 
   // Replace the real outbound forwarder. Assert-friendly stub: capture the
   // outbound (already credential-injected) request and synthesize a response.
@@ -178,7 +194,6 @@ function makeAppFetch(app: ReturnType<typeof buildProxyApp>): {
   }> = [];
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    const path = new URL(url).pathname + new URL(url).search;
     const bodyStr = typeof init?.body === "string" ? init.body : null;
     agentRequests.push({
       url,
@@ -186,7 +201,7 @@ function makeAppFetch(app: ReturnType<typeof buildProxyApp>): {
       headers: new Headers(init?.headers),
       body: bodyStr,
     });
-    return app.request(path, init as RequestInit);
+    return app.request(url, init as RequestInit);
   }) as typeof fetch;
   return { fetch: fetchImpl, agentRequests };
 }
@@ -221,7 +236,7 @@ async function seedTenantAgentSecretRoute() {
 
 describe("proxy-client e2e: injection + scrub on the openai alias", () => {
   it("injects the seeded secret upstream, never exposes it to the agent, passes clean responses", async () => {
-    lastForwarded = null;
+    resetForwarded();
     reflectSecretInResponse = false;
     const { tenantId, agentId } = await seedTenantAgentSecretRoute();
 
@@ -277,7 +292,7 @@ describe("proxy-client e2e: injection + scrub on the openai alias", () => {
 
     // 3b. The real client attached the proof-of-possession signature +
     //     idempotency key that the proxy required.
-    expect(agentReq.headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
+    expect(agentReq.headers.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
     expect(agentReq.headers.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
     expect(agentReq.headers.get("idempotency-key")).toMatch(/^[0-9a-f-]{36}$/);
 
@@ -288,7 +303,7 @@ describe("proxy-client e2e: injection + scrub on the openai alias", () => {
   });
 
   it("blocks the response (502) if the upstream reflects the injected secret", async () => {
-    lastForwarded = null;
+    resetForwarded();
     reflectSecretInResponse = true;
     const { tenantId, agentId } = await seedTenantAgentSecretRoute();
 

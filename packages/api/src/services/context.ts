@@ -16,10 +16,13 @@ import {
   verifyToken,
 } from "@stwd/auth";
 import {
+  type AuditEventInput,
   agents,
+  approvalQueue,
   conditionSetItems,
   conditionSets,
   getDatabaseDriver,
+  getDatabaseIdentity,
   getDb,
   hasTenantTransactionDatabase,
   inArray,
@@ -31,6 +34,7 @@ import {
   toPolicyRule,
   transactions,
   users,
+  withOrderedMutation,
   withTenantRlsTransaction,
   withTenantTransactionDatabase,
 } from "@stwd/db";
@@ -55,9 +59,9 @@ import {
 } from "@stwd/shared";
 import type { Vault } from "@stwd/vault";
 import { WebhookDispatcher } from "@stwd/webhooks";
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Context, Next } from "hono";
-import { sanitizePublicError } from "./public-error";
+import { redactPublicRpcText, sanitizePublicError } from "./public-error";
 import { getConfiguredVault } from "./vault-factory";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -67,26 +71,12 @@ import { getConfiguredVault } from "./vault-factory";
 export { API_VERSION } from "./version";
 export const DEFAULT_TENANT_ID = "default";
 
-/**
- * Read a positive-integer env override, falling back to a safe default when the
- * variable is unset or malformed. Used for operator-tunable limits so a bad
- * value can never silently disable a guard — it just reverts to the default.
- */
-function positiveIntEnv(name: string, fallback: number): number {
-  const raw = process.env[name]?.trim();
-  if (!raw) return fallback;
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed <= 0) return fallback;
-  return parsed;
-}
-
-// Global in-memory request rate limit (Bun entry only). Operator-tunable via env
-// so load tests and local e2e suites — which hammer a single socket IP far harder
-// than any real client — can raise the ceiling without changing the production
-// default (100 requests / 60s per client IP). A missing or invalid override
-// falls back to that default, so this can never weaken the guard unintentionally.
-export const RATE_LIMIT_WINDOW_MS = positiveIntEnv("STEWARD_RATE_LIMIT_WINDOW_MS", 60_000);
-export const RATE_LIMIT_MAX_REQUESTS = positiveIntEnv("STEWARD_RATE_LIMIT_MAX_REQUESTS", 100);
+// Global request-rate defaults. The mounted limiter resolves the same overrides
+// from each immutable Worker request snapshot. These literals must never
+// capture process.env at module initialization because a later Worker binding
+// generation that omits an override must return to the documented defaults.
+export const RATE_LIMIT_WINDOW_MS = 60_000;
+export const RATE_LIMIT_MAX_REQUESTS = 100;
 export const isWorkersRuntime =
   process.env.STEWARD_RUNTIME === "workers" ||
   (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers");
@@ -164,22 +154,75 @@ export async function createAgentToken(
   );
 }
 
-/** Mint while holding the same agent-row lock used by deletion. */
+/** Thrown by the mint unit when the caller forbids protected agents and the
+ * row it locked is protected. Nothing is signed; the attempt evidence is kept. */
+export class ProtectedAgentTokenRefused extends Error {
+  constructor() {
+    super("Agent token creation is forbidden for protected signer agents");
+    this.name = "ProtectedAgentTokenRefused";
+  }
+}
+
+/**
+ * Mint inside the ordered agent-row unit (#966): the shared authority key (5)
+ * and the agent row FOR UPDATE (7), the same locks deletion holds, are taken
+ * first; the token is signed under them; the authorization and completion
+ * evidence take the tenant audit chain (10) LAST on the same handle. A failed
+ * append rolls the unit back and the token is never returned. Returns null
+ * when the agent does not exist (the queued authorization is still recorded).
+ *
+ * `posture` is REQUIRED so no caller can forget the decision. It is applied
+ * to the row actually locked:
+ *  - "refuse-protected": a protected row (including one that became
+ *    protected, or replaced an unprotected one, after the caller's unlocked
+ *    precheck) throws `ProtectedAgentTokenRefused` before anything is signed.
+ *  - "allow-protected": the caller's policy does not forbid protected agents.
+ */
+export type AgentTokenMintPosture = "refuse-protected" | "allow-protected";
+
 export async function createAgentTokenForExistingAgent(
   agentId: string,
   tenantId: string,
-  expiresIn?: string,
-  scopes?: string[],
+  expiresIn: string | undefined,
+  scopes: string[] | undefined,
+  evidence: {
+    posture: AgentTokenMintPosture;
+    authorization?: AuditEventInput;
+    completion?: AuditEventInput;
+  },
 ): Promise<string | null> {
-  return getDb().transaction(async (tx) => {
-    const [agent] = await tx
-      .select({ id: agents.id })
-      .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
-      .for("update");
-    if (!agent) return null;
-    return createAgentToken(agentId, tenantId, expiresIn, scopes);
-  });
+  let refusedProtected = false;
+  const token = await withOrderedMutation<string | null>(
+    tenantId,
+    { authorities: [agentId], agentRows: { ids: [agentId], mode: "update" } },
+    async (_tx, locks, queueAudit) => {
+      if (evidence.authorization) await queueAudit(evidence.authorization);
+      const locked = locks.agents.get(agentId);
+      if (!locked) return null;
+      await agentTokenMintUnderLockForTests?.();
+      // Posture is read from the row this unit locked. The refusal RETURNS,
+      // so the queued attempt evidence commits and no completion is written.
+      if (evidence.posture === "refuse-protected" && locked.isProtected) {
+        refusedProtected = true;
+        return null;
+      }
+      return createAgentToken(agentId, tenantId, expiresIn, scopes);
+    },
+    (minted) => (minted && evidence.completion ? evidence.completion : null),
+  );
+  if (refusedProtected) throw new ProtectedAgentTokenRefused();
+  return token;
+}
+
+let agentTokenMintUnderLockForTests: (() => Promise<void>) | null = null;
+
+/** Test-only barrier while the REAL mint holds the agent row lock. Refused
+ * outside an explicit test runtime. */
+export function __setAgentTokenMintUnderLockForTests(hook: (() => Promise<void>) | null): void {
+  if (hook !== null && process.env.NODE_ENV !== "test") {
+    throw new Error("Test barriers can only be installed when NODE_ENV is test");
+  }
+  agentTokenMintUnderLockForTests = hook;
 }
 
 export async function verifySessionToken(token: string) {
@@ -198,12 +241,31 @@ export async function verifySessionToken(token: string) {
       mfaMethod?: string;
       jti?: string;
       exp?: number;
+      iat?: number;
     };
     if (payload.typ === "identity") return null;
     // Never accept a refresh JWT as an access token (SEC-055).
     if (payload.tokenType === "refresh") return null;
     await assertTokenNotRevoked(payload);
     if (payload.userId) {
+      const [revocationSubject] = rowsFromDbResult<{
+        tokens_revoked_before: number | string | null;
+      }>(
+        await getDb().execute(sql`
+          SELECT steward_bootstrap.user_token_revocation_subject(
+            ${payload.userId}::uuid
+          ) AS tokens_revoked_before
+        `),
+      );
+      const tokensRevokedBefore = Number(revocationSubject?.tokens_revoked_before);
+      if (
+        revocationSubject?.tokens_revoked_before === null ||
+        !Number.isSafeInteger(tokensRevokedBefore) ||
+        typeof payload.iat !== "number" ||
+        payload.iat <= tokensRevokedBefore
+      ) {
+        return null;
+      }
       const [user] = payload.tenantId
         ? rowsFromDbResult<{
             deactivated_at: Date | string | null;
@@ -243,22 +305,6 @@ export async function verifySessionToken(token: string) {
     return null;
   }
 }
-
-// ─── SIWE nonce store ─────────────────────────────────────────────────────────
-
-export const nonceStore = new Map<string, { nonce: string; expiresAt: number }>();
-
-export const nonceCleanupTimer = isWorkersRuntime
-  ? undefined
-  : setInterval(
-      () => {
-        const now = Date.now();
-        for (const [key, entry] of nonceStore.entries()) {
-          if (entry.expiresAt <= now) nonceStore.delete(key);
-        }
-      },
-      5 * 60 * 1000,
-    );
 
 // ─── Input validation helpers ─────────────────────────────────────────────────
 
@@ -302,7 +348,25 @@ export function sanitizeErrorMessage(error: unknown): string {
   return sanitizePublicError(error);
 }
 
-export { PublicApiError } from "./public-error";
+export {
+  PublicApiError,
+  publicChainRpcNotConfiguredMessage,
+} from "./public-error";
+
+/**
+ * Redact every RPC endpoint the active vault may use (RPC_URL,
+ * STEWARD_EVM_RPC_URL_<chainId>, built-in defaults) plus any remaining URL by
+ * pattern. If the vault cannot be resolved, pattern-only redaction still runs.
+ */
+export function redactRpcMessage(text: string): string {
+  let urls: string[] = [];
+  try {
+    urls = vault.configuredRpcUrls();
+  } catch {
+    urls = [];
+  }
+  return redactPublicRpcText(text, urls);
+}
 export { extractRpcErrorMessage, isRpcError } from "./rpc-error";
 
 // ─── Environment ──────────────────────────────────────────────────────────────
@@ -318,7 +382,6 @@ const isPGLiteRuntime =
 
 export const DATABASE_URL =
   process.env.DATABASE_URL?.trim() || (isPGLiteRuntime ? "" : requireEnv("DATABASE_URL"));
-export const MASTER_PASSWORD = requireEnv("STEWARD_MASTER_PASSWORD");
 
 if (process.env.DATABASE_URL) {
   process.env.DATABASE_URL = DATABASE_URL;
@@ -351,39 +414,66 @@ export const db: DbHandle = new Proxy({} as DbHandle, {
   },
 });
 
-// `vault` is a late-bound Proxy resolving the Vault for the CURRENT master
-// password, memoized per password. In production STEWARD_MASTER_PASSWORD is
-// fixed before this module loads, so exactly one Vault is ever built and every
-// access returns it — behaviorally identical to `const vault = new Vault(...)`.
-//
-// In the single-process api test suite, individual files set their own
-// STEWARD_MASTER_PASSWORD in beforeAll, and a few construct their OWN Vault with
-// that password to seal keys directly into their per-file PGLite db. A captured
-// singleton would have frozen the first (preload) password, so the route-level
-// vault could not decrypt keys those files sealed under a different password —
-// surfacing as AES-GCM "Unsupported state or unable to authenticate data". A
-// per-password memo keeps the route vault in lockstep with whatever password
-// sealed each key. MASTER_PASSWORD (captured at import) is the fallback when the
-// env var is transiently unset (e.g. another file's afterAll deleted it).
+// `vault` is a late-bound Proxy resolving the Vault for the current immutable
+// custody authority. Worker requests therefore cannot retain or borrow another
+// request's password/KDF/provider tuple; Bun resolves the same tuple from env.
 function activeVault(): Vault {
-  return getConfiguredVault({ fallbackPassword: MASTER_PASSWORD });
+  return getConfiguredVault();
 }
+// Test method replacements must follow the active database boundary rather
+// than a custody instance. Custody instances are deliberately request-local,
+// so forwarding an assignment to one freshly-created Vault would make the
+// next request see another instance (and unexpectedly reach a live provider).
+// A WeakMap keeps these explicit test replacements isolated between PGLite/
+// Postgres harnesses without caching any authority or Vault in production.
+const vaultMethodOverrides = new WeakMap<object, Map<PropertyKey, unknown>>();
+const vaultInstanceOverrides = new WeakMap<object, Vault>();
+
+/**
+ * Bind a complete Vault replacement to the active test database for one
+ * callback. This is intentionally explicit and scoped: production request
+ * resolution never populates this map, and the replacement is always removed
+ * even when the callback fails.
+ */
+export async function _withVaultOverrideForTests<T>(
+  replacement: Vault,
+  callback: () => T | Promise<T>,
+): Promise<T> {
+  const database = getDatabaseIdentity();
+  vaultInstanceOverrides.set(database, replacement);
+  try {
+    return await callback();
+  } finally {
+    vaultInstanceOverrides.delete(database);
+  }
+}
+
 export const vault: Vault = new Proxy({} as Vault, {
   get(_target, property) {
-    const active = activeVault() as unknown as Record<PropertyKey, unknown>;
+    const database = getDatabaseIdentity();
+    const overrides = vaultMethodOverrides.get(database);
+    if (overrides?.has(property)) return overrides.get(property);
+    const active = (vaultInstanceOverrides.get(database) ?? activeVault()) as unknown as Record<
+      PropertyKey,
+      unknown
+    >;
     const value = active[property];
     return typeof value === "function"
       ? (value as (...args: unknown[]) => unknown).bind(active)
       : value;
   },
-  // Forward assignments to the live instance. Production never mutates the
-  // vault; this exists so tests that monkeypatch a method (e.g.
-  // `context.vault.getBalance = mock`) and restore it in a `finally` land on
-  // the same per-password instance the get trap resolves — without a set trap
-  // the assignment would silently write to the empty Proxy target and the get
-  // trap would keep returning the real method.
+  // Production never mutates the vault. Tests monkeypatch methods through this
+  // trap; keying replacements to their database handle makes the override
+  // request-safe and prevents one suite from lending provider authority to
+  // another suite.
   set(_target, property, value) {
-    (activeVault() as unknown as Record<PropertyKey, unknown>)[property] = value;
+    const database = getDatabaseIdentity();
+    let overrides = vaultMethodOverrides.get(database);
+    if (!overrides) {
+      overrides = new Map();
+      vaultMethodOverrides.set(database, overrides);
+    }
+    overrides.set(property, value);
     return true;
   },
 });
@@ -405,9 +495,32 @@ export const tenantConfigs = new Map<string, TenantConfig>([
   [defaultTenantConfig.id, defaultTenantConfig],
 ]);
 
-export const defaultTenantReady = db.execute(sql`
-  SELECT steward_bootstrap.ensure_default_tenant(${process.env.STEWARD_DEFAULT_TENANT_KEY || ""})
-`);
+let defaultTenantDb: ReturnType<typeof getDb> | null = null;
+let defaultTenantReady: Promise<void> | null = null;
+
+/** Run tenant bootstrap only after the entry point has completed migrations. */
+export function ensureDefaultTenantReady(): Promise<void> {
+  const activeDb = getDb();
+  if (activeDb !== defaultTenantDb) {
+    defaultTenantDb = activeDb;
+    defaultTenantReady = null;
+  }
+  if (!defaultTenantReady) {
+    const pending = activeDb
+      .execute(sql`
+        SELECT steward_bootstrap.ensure_default_tenant(${process.env.STEWARD_DEFAULT_TENANT_KEY || ""})
+      `)
+      .then(() => undefined)
+      .catch((error) => {
+        if (defaultTenantDb === activeDb && defaultTenantReady === pending) {
+          defaultTenantReady = null;
+        }
+        throw error;
+      });
+    defaultTenantReady = pending;
+  }
+  return defaultTenantReady;
+}
 
 // ─── App variable types ───────────────────────────────────────────────────────
 
@@ -432,13 +545,11 @@ export type { AppVariables };
 // ─── Shared query helpers ─────────────────────────────────────────────────────
 
 export function getTenantPayload(tenant: Tenant): Omit<Tenant, "apiKeyHash"> & TenantConfig {
-  const config = tenantConfigs.get(tenant.id);
   const { apiKeyHash: _apiKeyHash, ...safeTenant } = tenant;
   return {
     ...safeTenant,
-    name: config?.name || tenant.name,
-    webhookUrl: config?.webhookUrl,
-    defaultPolicies: config?.defaultPolicies,
+    id: tenant.id,
+    name: tenant.name,
   };
 }
 
@@ -525,27 +636,62 @@ export async function ensureAgentForTenant(
   return vault.getAgent(tenantId, agentId);
 }
 
-export async function getPolicySet(tenantId: string, agentId: string): Promise<PolicyRule[]> {
-  const storedPolicies = await db.select().from(policies).where(eq(policies.agentId, agentId));
+export async function getPolicySet(
+  tenantId: string,
+  agentId: string,
+  query: Pick<DbHandle, "select"> = db,
+): Promise<PolicyRule[]> {
+  const storedPolicies = await query
+    .select({
+      id: policies.id,
+      agentId: policies.agentId,
+      type: policies.type,
+      enabled: policies.enabled,
+      config: policies.config,
+      createdAt: policies.createdAt,
+      updatedAt: policies.updatedAt,
+    })
+    .from(policies)
+    .innerJoin(agents, eq(policies.agentId, agents.id))
+    .where(and(eq(agents.tenantId, tenantId), eq(policies.agentId, agentId)));
 
   if (storedPolicies.length > 0) return storedPolicies.map(toPolicyRule);
-  return tenantConfigs.get(tenantId)?.defaultPolicies || [];
+  // Tenant-level defaults were process-local and could diverge across replicas
+  // or vanish on restart. Policy authority is now exclusively durable,
+  // agent-scoped rows; a missing assignment is an explicit empty policy set.
+  return [];
 }
 
 export async function getScopedPolicySet(
   tenantId: string,
   agentId: string,
   policyIds: readonly string[] | undefined,
+  query: Pick<DbHandle, "select"> = db,
 ): Promise<PolicyRule[]> {
-  if (!policyIds || policyIds.length === 0) return getPolicySet(tenantId, agentId);
+  if (!policyIds || policyIds.length === 0) return getPolicySet(tenantId, agentId, query);
 
   const uniquePolicyIds = [...new Set(policyIds.filter((id) => typeof id === "string" && id))];
   if (uniquePolicyIds.length === 0) return [];
 
-  const storedPolicies = await db
-    .select()
+  const storedPolicies = await query
+    .select({
+      id: policies.id,
+      agentId: policies.agentId,
+      type: policies.type,
+      enabled: policies.enabled,
+      config: policies.config,
+      createdAt: policies.createdAt,
+      updatedAt: policies.updatedAt,
+    })
     .from(policies)
-    .where(and(eq(policies.agentId, agentId), inArray(policies.id, uniquePolicyIds)));
+    .innerJoin(agents, eq(policies.agentId, agents.id))
+    .where(
+      and(
+        eq(agents.tenantId, tenantId),
+        eq(policies.agentId, agentId),
+        inArray(policies.id, uniquePolicyIds),
+      ),
+    );
 
   return storedPolicies.map(toPolicyRule);
 }
@@ -553,12 +699,13 @@ export async function getScopedPolicySet(
 export async function loadConditionSetsForPolicies(
   tenantId: string,
   policySet: PolicyRule[],
+  query: Pick<DbHandle, "select"> = db,
 ): Promise<Record<string, string[]>> {
   const ids = getConditionSetIdsFromPolicies(policySet);
 
   if (ids.length === 0) return {};
 
-  const existingSets = await db
+  const existingSets = await query
     .select({ id: conditionSets.id })
     .from(conditionSets)
     .where(and(eq(conditionSets.tenantId, tenantId), inArray(conditionSets.id, ids)));
@@ -566,7 +713,7 @@ export async function loadConditionSetsForPolicies(
 
   if (existingIds.length === 0) return {};
 
-  const rows = await db
+  const rows = await query
     .select({
       conditionSetId: conditionSetItems.conditionSetId,
       value: conditionSetItems.value,
@@ -659,7 +806,11 @@ export async function loadAggregationsForPolicies(
   return aggregationLookupFromMap(snapshots);
 }
 
-export async function getTransactionStats(agentId: string, chainId?: number) {
+export async function getTransactionStats(
+  agentId: string,
+  chainId?: number,
+  query: Pick<DbHandle, "select"> = db,
+) {
   const now = new Date();
   const oneHourAgo = new Date(now.getTime() - 3600_000);
   const oneDayAgo = new Date(now.getTime() - 86400_000);
@@ -671,17 +822,65 @@ export async function getTransactionStats(agentId: string, chainId?: number) {
   // Spend caps for native value are denominated in a single chain's base unit
   // (wei for EVM, lamports/SPL base units for Solana). The `value` column holds
   // raw per-chain base units, so summing across chains and re-pricing the total
-  // at one chain's native price corrupts the cap (issue #110). When a chainId is
+  // at one chain's native price corrupts the cap. When a chainId is
   // supplied, scope the spend aggregates to that chain so the counters stay in a
   // single consistent unit. When omitted, the fragment is empty and the result
   // is byte-for-byte the prior cross-chain sum (used by display-only callers).
-  const chainFilter =
-    chainId === undefined ? sql`` : sql` and ${transactions.chainId} = ${chainId}`;
-
-  const [stats] = await db
+  // Aggregate once per linked row. This avoids running a correlated queue
+  // lookup for each window/metric, and a duplicate cannot double-charge.
+  const claimed = query
     .select({
-      recentTxCount1h: sql<number>`count(*) filter (where ${transactions.createdAt} >= ${oneHourAgoStr}::timestamptz)`,
-      recentTxCount24h: sql<number>`count(*) filter (where ${transactions.createdAt} >= ${oneDayAgoStr}::timestamptz)`,
+      txId: approvalQueue.txId,
+      agentId: approvalQueue.agentId,
+      at: sql<Date>`max(${approvalQueue.consumedAt})`.as("protected_claim_time"),
+    })
+    .from(approvalQueue)
+    .where(
+      and(
+        eq(approvalQueue.agentId, agentId),
+        eq(approvalQueue.approvalKind, "transaction"),
+        eq(approvalQueue.status, "approved"),
+        eq(approvalQueue.consumedBy, "steward-protected-signer"),
+      ),
+    )
+    .groupBy(approvalQueue.txId, approvalQueue.agentId)
+    .as("claimed_proposal");
+  const claimTime = claimed.at;
+  const reservation = sql`${transactions.actionPayload}->'protectedSpendReservation'`;
+  const chargeValue = sql`case when ${claimTime} is not null then coalesce(${reservation}->>'amount',${transactions.value}) else ${transactions.value} end`;
+  const chargeChain = sql`case when ${claimTime} is not null then coalesce((${reservation}->>'chainId')::int,${transactions.chainId}) else ${transactions.chainId} end`;
+  const chainFilter = chainId === undefined ? sql`` : sql` and ${chargeChain}=${chainId}`;
+  const solana = chainId === 101 || chainId === 102;
+  const solanaWindow = (daily: boolean) => {
+    if (!solana) return sql`null`;
+    const window = sql`where true${chainFilter}${daily ? sql` and ${transactions.createdAt} >= ${oneDayAgoStr}::timestamptz` : sql``}`;
+    // Group by mint before quoting. Unattributed or malformed history is never zero.
+    const debit = sql`${transactions.actionPayload}->'solanaDebits'`;
+    const debits = sql`case
+      when jsonb_typeof(${debit}) = 'object' and (${debit}) ? 'native' then ${debit}
+      else '{"unknown": null}'::jsonb end`;
+    const valid = sql`e.value ~ '^[0-9]{1,32}$'`;
+    return sql`(
+      select coalesce(jsonb_object_agg(asset, amount), '{}'::jsonb) from (
+        select e.key as asset, case when bool_and(coalesce(${valid}, false))
+          then sum(case when ${valid} then e.value::numeric end)::text end as amount
+        from jsonb_array_elements(jsonb_agg(${debits}) filter (${window})) as r(debits)
+        cross join lateral jsonb_each_text(r.debits) e
+        group by e.key
+      ) sums
+    )`;
+  };
+  // A protected claim is the spend reservation. Keep unresolved attempts in
+  // every window even if the proposal predates that window; a lost result is
+  // not evidence that the value was never broadcast. The joined claim aggregate counts a tx once.
+  const chargeAt = sql`coalesce(${claimTime},${transactions.createdAt})`;
+  const reserved = sql`(${claimTime} is not null and (${reservation}->>'state'='held' or ${transactions.status} in ('pending','outcome_unknown')))`;
+  const [stats] = await query
+    .select({
+      solanaDay: sql<Record<string, string | null>>`${solanaWindow(true)}`,
+      solanaWeek: sql<Record<string, string | null>>`${solanaWindow(false)}`,
+      recentTxCount1h: sql<number>`count(*) filter (where ${reserved} or ${chargeAt} >= ${oneHourAgoStr}::timestamptz)`,
+      recentTxCount24h: sql<number>`count(*) filter (where ${reserved} or ${chargeAt} >= ${oneDayAgoStr}::timestamptz)`,
       operatorTxCount1h: sql<number>`
         (select count(*)
          from ${operatorTransferReservations}
@@ -700,14 +899,25 @@ export async function getTransactionStats(agentId: string, chainId?: number) {
         coalesce(
           sum(
             case
-              when ${transactions.createdAt} >= ${oneDayAgoStr}::timestamptz${chainFilter} then (${transactions.value})::numeric
+              when (${reserved} or ${chargeAt} >= ${oneDayAgoStr}::timestamptz)${chainFilter}
+                and not (
+                  coalesce(${transactions.actionPayload}->>'type', '') = 'transfer'
+                  and coalesce(${transactions.actionPayload}->>'token', 'native') <> 'native'
+                )
+              then (${chargeValue})::numeric
               else 0
             end
           ),
           0
         )::text
       `,
-      spentThisWeek: sql<string>`coalesce(sum((${transactions.value})::numeric) filter (where true${chainFilter}), 0)::text`,
+      spentThisWeek: sql<string>`coalesce(sum((${chargeValue})::numeric) filter (
+        where true${chainFilter}
+          and not (
+            coalesce(${transactions.actionPayload}->>'type', '') = 'transfer'
+            and coalesce(${transactions.actionPayload}->>'token', 'native') <> 'native'
+          )
+      ), 0)::text`,
       additionalUsdSpentTodayMicros: sql<string>`
         coalesce((
           select sum((${operatorTransferReservations.amountBaseUnits})::numeric)
@@ -728,13 +938,17 @@ export async function getTransactionStats(agentId: string, chainId?: number) {
       `,
     })
     .from(transactions)
+    .leftJoin(
+      claimed,
+      and(eq(claimed.txId, transactions.id), eq(claimed.agentId, transactions.agentId)),
+    )
     .where(
       and(
         eq(transactions.agentId, agentId),
-        gte(transactions.createdAt, oneWeekAgo),
+        sql`(${reserved} or ${chargeAt} >= ${oneWeekAgo.toISOString()}::timestamptz)`,
         // An ambiguous broadcast may already have spent funds. Count it until
         // receipt reconciliation proves the final chain outcome.
-        sql`${transactions.status} in ('signed', 'broadcast', 'confirmed', 'outcome_unknown')`,
+        sql`(${reserved} or ${transactions.status} in ('approved', 'signed', 'broadcast', 'confirmed', 'outcome_unknown'))`,
       ),
     );
 
@@ -743,6 +957,7 @@ export async function getTransactionStats(agentId: string, chainId?: number) {
     recentTxCount24h: Number(stats?.recentTxCount24h ?? 0) + Number(stats?.operatorTxCount24h ?? 0),
     spentToday: BigInt(stats?.spentToday ?? "0"),
     spentThisWeek: BigInt(stats?.spentThisWeek ?? "0"),
+    solanaUsdHistory: solana ? { day: stats?.solanaDay, week: stats?.solanaWeek } : undefined,
     additionalUsdSpentTodayMicros: BigInt(stats?.additionalUsdSpentTodayMicros ?? "0"),
     additionalUsdSpentThisWeekMicros: BigInt(stats?.additionalUsdSpentThisWeekMicros ?? "0"),
   };
@@ -761,15 +976,32 @@ export async function withAuthenticatedTenantDatabase<T>(
   if (hasTenantTransactionDatabase({ tenantId, userId, ...characteristics })) return callback();
   const context = tenantContextFromAuthenticatedPrincipal({ tenantId, method, subject, userId });
   const driver = isPGLiteRuntime ? "pglite" : getDatabaseDriver();
-  return withTenantRlsTransaction(
+  const afterCommitTasks: Array<() => void | Promise<void>> = [];
+  const result = await withTenantRlsTransaction(
     getDb() as never,
     driver,
     context,
     async (tx) =>
-      withTenantTransactionDatabase(tx as never, { tenantId, userId }, callback, characteristics),
+      withTenantTransactionDatabase(
+        tx as never,
+        { tenantId, userId },
+        callback,
+        characteristics,
+        afterCommitTasks,
+      ),
     characteristics,
   );
+  for (const task of afterCommitTasks) await task();
+  return result;
 }
+
+/**
+ * Commit an autonomous tenant-RLS unit while tenantAuth's request transaction
+ * remains open. Security-sensitive pre-I/O checkpoints use this boundary so a
+ * later request rollback cannot erase a non-replayable execution fence or
+ * evidence after an external side effect.
+ */
+export { withIndependentAuthenticatedTenantDatabase } from "@stwd/db";
 
 export async function continueWithTenantDatabase(
   tenantId: string,
@@ -786,9 +1018,27 @@ export async function tenantAuth(
   next: Next,
   options?: { requireTenantMatch?: string; bindTenantDatabase?: boolean },
 ) {
-  await defaultTenantReady;
+  await ensureDefaultTenantReady();
 
+  // Fail closed: proposal-only `apk_` application principal credentials are
+  // restricted to `/application/*` routes and must never authenticate against
+  // general tenant, vault, agent, approval, or admin surfaces.
   const authHeader = c.req.header("Authorization");
+  const stewardKeyHeader = c.req.header("X-Steward-Key");
+  if (
+    c.req.header("X-Steward-Application-Key") ||
+    (authHeader?.startsWith("Bearer ") && authHeader.slice(7).trim().startsWith("apk_")) ||
+    stewardKeyHeader?.trim().startsWith("apk_")
+  ) {
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error: "Application principal credentials are restricted to /application proposal routes",
+      },
+      403,
+    );
+  }
+
   if (authHeader?.startsWith("Bearer ")) {
     const token = authHeader.slice(7);
     const payload = await verifySessionToken(token);

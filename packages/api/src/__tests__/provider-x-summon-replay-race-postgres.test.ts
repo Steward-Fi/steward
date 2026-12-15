@@ -26,7 +26,6 @@ import {
   secretRoutes,
   secrets,
   tenants,
-  users,
   userTenants,
   workspaces,
 } from "@stwd/db";
@@ -104,9 +103,6 @@ async function wipe() {
   await db.delete(secrets).where(inArray(secrets.tenantId, tenantIds));
   await db.delete(workspaces).where(inArray(workspaces.tenantId, tenantIds));
   await db.delete(userTenants).where(inArray(userTenants.tenantId, tenantIds));
-  await db
-    .delete(users)
-    .where(inArray(users.id, [F.GRANTOR, F.AGENT_OWNER, F.APPROVER, F.APPROVER_2, F.APPROVER_3]));
   await db.delete(tenants).where(inArray(tenants.id, tenantIds));
 }
 

@@ -4,6 +4,7 @@ import type {
   PolicyResult,
   PolicyTemplate,
   SecretRoutePreset,
+  SignedArtifactEvidence,
   TenantAppClientEmbeddedWalletConfig,
   TenantAuthAbuseConfig,
   TenantFeatureFlags,
@@ -162,6 +163,10 @@ export const transactionStatusEnum = pgEnum("transaction_status", [
   "confirmed",
   "failed",
   "outcome_unknown",
+  // A signed artifact may only enter this state through the dedicated,
+  // chain-authoritative retirement lifecycle. Generic provider failures must
+  // never use it.
+  "retired",
 ]);
 
 export const approvalQueueStatusEnum = pgEnum("approval_queue_status", [
@@ -442,6 +447,22 @@ export const tenantSamlAssertionReplays = pgTable(
 export type TenantSsoDomainRow = typeof tenantSsoDomains.$inferSelect;
 export type NewTenantSsoDomainRow = typeof tenantSsoDomains.$inferInsert;
 
+/** Persisted protected signer governance posture (migration 0126). */
+export interface AgentProtectedConfig {
+  version: 1;
+  pinnedAdminByChain: Record<string, string>;
+  officerUserIds: string[];
+  requiredApprovals: number;
+  reviewDigestPolicy: "required";
+}
+
+/** One distinct officer vote on a protected agent approval (migration 0126). */
+export interface AgentProtectedOfficerApproval {
+  userId: string;
+  approvedAt: string;
+  reviewDigest: string;
+}
+
 export const agents = pgTable(
   "agents",
   {
@@ -455,6 +476,21 @@ export const agents = pgTable(
     erc8004TokenId: varchar("erc8004_token_id", { length: 255 }),
     ownerUserId: uuid("owner_user_id"),
     walletType: varchar("wallet_type", { length: 32 }).default("agent"),
+    // Migration 0126 protected signer. A protected agent is approval-gated and
+    // carries an immutable governance posture (pinned per-chain admins, officer
+    // set, M-of-N threshold). The CHECK constraint
+    // `agents_protected_config_shape` (raw SQL) requires protected_config to be
+    // a JSON object exactly when is_protected is true.
+    isProtected: boolean("is_protected").notNull().default(false),
+    protectedConfig: jsonb("protected_config").$type<AgentProtectedConfig | null>(),
+    // Migration 0131. Assigned by the database from agents_generation_seq on
+    // every INSERT and every UPDATE (trigger agents_assign_generation), so it
+    // is unique per row version and never reused by a recreated row. READ
+    // ONLY for the application: a value supplied in an INSERT or UPDATE is
+    // overwritten by the trigger. Compare it; never write it.
+    generation: bigint("generation", { mode: "number" })
+      .notNull()
+      .default(sql`nextval('agents_generation_seq'::regclass)`),
     ...timestamps,
   },
   (table) => ({
@@ -782,6 +818,95 @@ export const digitalAssetAccountAggregations = pgTable(
 );
 
 /**
+ * Durable ownership record for wallet agents provisioned while creating or
+ * updating a digital-asset account.  Vault provisioning cannot participate in
+ * the account transaction, so the authority is first fenced here and is only
+ * marked `adopted` in the same audited transaction as its account membership.
+ * Failed attempts remain discoverable (`recoverable`) and may only retire the
+ * authority while their lease still owns it and no account membership exists.
+ */
+export const digitalAssetAccountWalletLifecycles = pgTable(
+  "digital_asset_account_wallet_lifecycles",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    accountId: varchar("account_id", { length: 64 }).notNull(),
+    walletAgentId: varchar("wallet_agent_id", { length: 64 }).notNull(),
+    chainFamily: chainFamilyEnum("chain_family").notNull(),
+    state: varchar("state", { length: 24 }).notNull().default("staging"),
+    ownerToken: uuid("owner_token").notNull(),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }).notNull(),
+    lastError: text("last_error"),
+    provisionedAt: timestamp("provisioned_at", { withTimezone: true }),
+    adoptedAt: timestamp("adopted_at", { withTimezone: true }),
+    retiredAt: timestamp("retired_at", { withTimezone: true }),
+    ...timestamps,
+  },
+  (table) => ({
+    tenantWalletUniqueIdx: uniqueIndex("digital_asset_account_wallet_lifecycle_wallet_uniq").on(
+      table.tenantId,
+      table.walletAgentId,
+    ),
+    accountIdx: index("digital_asset_account_wallet_lifecycle_account_idx").on(
+      table.tenantId,
+      table.accountId,
+      table.createdAt,
+    ),
+    recoveryIdx: index("digital_asset_account_wallet_lifecycle_recovery_idx").on(
+      table.state,
+      table.leaseExpiresAt,
+    ),
+  }),
+);
+
+/**
+ * Cross-tenant, resumable custody-transfer journal for pregenerated wallets.
+ * It contains bindings and progress only; plaintext key material is never
+ * persisted.  The token hash and target authority are both globally unique so
+ * a retry cannot redirect a consumed token or race a second target.
+ */
+export const pregeneratedWalletClaimLifecycles = pgTable(
+  "pregenerated_wallet_claim_lifecycles",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    claimTokenHash: varchar("claim_token_hash", { length: 64 }).notNull(),
+    originalClaimPlatformId: varchar("original_claim_platform_id", { length: 255 }).notNull(),
+    sourceTenantId: varchar("source_tenant_id", { length: 64 }).notNull(),
+    sourceAgentId: varchar("source_agent_id", { length: 64 }).notNull(),
+    targetTenantId: varchar("target_tenant_id", { length: 64 }).notNull(),
+    targetAgentId: varchar("target_agent_id", { length: 64 }).notNull(),
+    userId: uuid("user_id").notNull(),
+    walletIndex: integer("wallet_index").notNull(),
+    state: varchar("state", { length: 24 }).notNull().default("reserved"),
+    ownerToken: uuid("owner_token"),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+    solanaImported: boolean("solana_imported").notNull().default(false),
+    evmImported: boolean("evm_imported").notNull().default(false),
+    targetAdopted: boolean("target_adopted").notNull().default(false),
+    lastError: text("last_error"),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    ...timestamps,
+  },
+  (table) => ({
+    tokenUniqueIdx: uniqueIndex("pregenerated_wallet_claim_token_uniq").on(table.claimTokenHash),
+    targetUniqueIdx: uniqueIndex("pregenerated_wallet_claim_target_uniq").on(
+      table.targetTenantId,
+      table.targetAgentId,
+    ),
+    sourceUniqueIdx: uniqueIndex("pregenerated_wallet_claim_source_uniq").on(
+      table.sourceTenantId,
+      table.sourceAgentId,
+    ),
+    recoveryIdx: index("pregenerated_wallet_claim_recovery_idx").on(
+      table.state,
+      table.leaseExpiresAt,
+    ),
+  }),
+);
+
+/**
  * Wallet ownership and delegated signer metadata for an agent wallet/account.
  * This is an authorization graph, not private-key material: signing routes can
  * use it to expose owners, service signers, quorum members, and scoped
@@ -989,6 +1114,7 @@ export const transactions = pgTable(
     agentId: varchar("agent_id", { length: 64 })
       .notNull()
       .references(() => agents.id, { onDelete: "cascade" }),
+    executionRef: varchar("execution_ref", { length: 128 }),
     status: transactionStatusEnum("status").notNull(),
     toAddress: varchar("to_address", { length: 128 }).notNull(),
     value: text("value").notNull(),
@@ -997,6 +1123,8 @@ export const transactions = pgTable(
     txHash: varchar("tx_hash", { length: 128 }),
     actionType: varchar("action_type", { length: 64 }),
     actionPayload: jsonb("action_payload").$type<Record<string, unknown>>(),
+    signedArtifactEvidence: jsonb("signed_artifact_evidence").$type<SignedArtifactEvidence>(),
+    signedArtifactEvidenceDigest: varchar("signed_artifact_evidence_digest", { length: 64 }),
     executionPayloadDigest: varchar("execution_payload_digest", { length: 64 }),
     executionPolicyRevisionHash: varchar("execution_policy_revision_hash", { length: 64 }),
     executionBackend: varchar("execution_backend", { length: 32 }),
@@ -1008,6 +1136,13 @@ export const transactions = pgTable(
     receiptPolledAt: timestamp("receipt_polled_at", { withTimezone: true }),
   },
   (table) => ({
+    executionRefUnique: uniqueIndex("transactions_agent_execution_ref_uidx")
+      .on(table.agentId, table.executionRef)
+      .where(sql`${table.executionRef} IS NOT NULL`),
+    executionRefFormat: check(
+      "transactions_execution_ref_format_chk",
+      sql`char_length(${table.executionRef}) BETWEEN 1 AND 128 AND ${table.executionRef} COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9_.:@-]*$'`,
+    ),
     agentIdIdx: index("transactions_agent_id_idx").on(table.agentId),
     // `value` is a wei amount: must be a non-empty decimal digit string.
     valueIsWei: check("transactions_value_wei_chk", sql`${table.value} ~ '^[0-9]+$'`),
@@ -1254,6 +1389,15 @@ export const approvalQueue = pgTable(
     quorumThreshold: integer("quorum_threshold"),
     quorumEligibleUserIds: uuid("quorum_eligible_user_ids").array().notNull().default([]),
     quorumApprovalsCount: integer("quorum_approvals_count").notNull().default(0),
+    // ── Migration 0126 protected signer arm ──
+    // `review_digest` binds the exact call parameters an officer reviewed
+    // (tenant, agent, chain, to, value, data). `officer_approvals` is the
+    // append-only list of distinct officer votes cast against that digest.
+    reviewDigest: text("review_digest"),
+    officerApprovals: jsonb("officer_approvals")
+      .$type<AgentProtectedOfficerApproval[]>()
+      .notNull()
+      .default([]),
   },
   (table) => ({
     txIdUniqueIdx: uniqueIndex("approval_queue_tx_id_idx").on(table.txId),
@@ -1616,6 +1760,10 @@ export const webhookDeliveries = pgTable(
     }),
     agentId: text("agent_id"),
     eventType: text("event_type").notNull(),
+    // Optional durable dependency used when two externally visible effects
+    // must be delivered in order. The SQL migration owns the self-referencing
+    // FK because declaring the circular table reference here is not type-safe.
+    predecessorDeliveryId: uuid("predecessor_delivery_id"),
     replayedFromDeliveryId: uuid("replayed_from_delivery_id"),
     payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
     url: text("url").notNull(),
@@ -1625,6 +1773,9 @@ export const webhookDeliveries = pgTable(
     attempts: integer("attempts").notNull().default(0),
     maxAttempts: integer("max_attempts").notNull().default(5),
     nextRetryAt: timestamp("next_retry_at", { withTimezone: true }),
+    // Rotated every time a worker claims/reclaims a delivery. Outcome writes
+    // compare this token so an expired worker cannot overwrite a newer claim.
+    claimToken: uuid("claim_token"),
     lastError: text("last_error"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     deliveredAt: timestamp("delivered_at", { withTimezone: true }),
@@ -1634,6 +1785,7 @@ export const webhookDeliveries = pgTable(
     nextRetryIdx: index("webhook_deliveries_next_retry_idx").on(table.nextRetryAt),
     tenantIdx: index("webhook_deliveries_tenant_idx").on(table.tenantId),
     webhookConfigIdx: index("webhook_deliveries_webhook_config_idx").on(table.webhookConfigId),
+    predecessorIdx: index("webhook_deliveries_predecessor_idx").on(table.predecessorDeliveryId),
     replayedFromIdx: index("webhook_deliveries_replayed_from_idx").on(table.replayedFromDeliveryId),
   }),
 );
@@ -2794,6 +2946,8 @@ export const providerActionAuditOutbox = pgTable(
     resourceId: varchar("resource_id", { length: 255 }).notNull(),
     metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
     deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+    claimToken: uuid("claim_token"),
+    claimedAt: timestamp("claimed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({
@@ -2802,10 +2956,12 @@ export const providerActionAuditOutbox = pgTable(
       foreignColumns: [intents.tenantId, intents.id],
       name: "provider_action_audit_outbox_intent_fk",
     }).onDelete("cascade"),
-    undeliveredIdx: index("provider_action_audit_outbox_undelivered_idx").on(
-      table.tenantId,
-      table.createdAt,
-    ),
+    undeliveredIdx: index("provider_action_audit_outbox_undelivered_idx")
+      .on(table.tenantId, table.createdAt)
+      .where(sql`${table.deliveredAt} IS NULL`),
+    claimDueIdx: index("provider_action_audit_outbox_claim_due_idx")
+      .on(table.claimedAt, table.tenantId, table.createdAt, table.id)
+      .where(sql`${table.deliveredAt} IS NULL`),
   }),
 );
 
@@ -2955,6 +3111,321 @@ export const tradeSessions = pgTable(
 export type TradeSessionRow = typeof tradeSessions.$inferSelect;
 export type NewTradeSessionRow = typeof tradeSessions.$inferInsert;
 
+/**
+ * Durable recovery journal for venue order submission.
+ *
+ * A row is created before the irreversible venue call.  `venueIdentity` is
+ * populated before submission with a venue-queryable client identity (HL
+ * cloid or Polymarket order hash), while `responseEnvelope` checkpoints the
+ * exact externally observed result before required completion effects run.
+ * The claim columns fence both concurrent request replay and stale-worker
+ * takeover; no recovery owner is allowed to submit a second venue order.
+ */
+export const tradeOrderRecoveries = pgTable(
+  "trade_order_recoveries",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 64 }).notNull(),
+    agentId: varchar("agent_id", { length: 64 }).notNull(),
+    sessionId: varchar("session_id", { length: 128 }).notNull(),
+    venue: varchar("venue", { length: 32 }).notNull(),
+    idempotencyKeyHash: varchar("idempotency_key_hash", { length: 64 }).notNull(),
+    bodyHash: varchar("body_hash", { length: 64 }).notNull(),
+    state: varchar("state", { length: 32 }).notNull().default("prepared"),
+    venueIdentity: varchar("venue_identity", { length: 255 }),
+    venueResult: jsonb("venue_result").$type<Record<string, unknown>>(),
+    responseEnvelope: jsonb("response_envelope").$type<Record<string, unknown>>(),
+    occurrenceAt: timestamp("occurrence_at", { withTimezone: true }).notNull().defaultNow(),
+    submitStartedAt: timestamp("submit_started_at", { withTimezone: true }),
+    auditDeliveredAt: timestamp("audit_delivered_at", { withTimezone: true }),
+    claimToken: uuid("claim_token").notNull(),
+    claimedAt: timestamp("claimed_at", { withTimezone: true }).notNull().defaultNow(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    replayUnique: uniqueIndex("trade_order_recoveries_replay_uidx").on(
+      table.tenantId,
+      table.agentId,
+      table.venue,
+      table.idempotencyKeyHash,
+    ),
+    pendingEffectsIdx: index("trade_order_recoveries_pending_effects_idx")
+      .on(table.claimedAt, table.createdAt, table.id)
+      .where(sql`${table.auditDeliveredAt} IS NULL`),
+    stateCheck: check(
+      "trade_order_recoveries_state_chk",
+      sql`${table.state} IN ('prepared','submitting','ambiguous','submitted','rejected','completed')`,
+    ),
+  }),
+);
+
+export type TradeOrderRecoveryRow = typeof tradeOrderRecoveries.$inferSelect;
+export type NewTradeOrderRecoveryRow = typeof tradeOrderRecoveries.$inferInsert;
+
+/**
+ * Safe (v1.4.1+) multisig accounts orchestrated for a tenant. `owners` mirrors
+ * the on-chain owner set; `signerRoles` carries the custody / role / physical
+ * signer map the signer-independence policy evaluates; `policyConfig` holds
+ * that policy's configuration.
+ */
+export type SafeAccountOwnerRow = {
+  address: string;
+  custody: "steward" | "external";
+  signerKind: string;
+  roles: string[];
+  physicalSignerId?: string;
+  label?: string;
+};
+
+export const safeAccounts = pgTable(
+  "safe_accounts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    safeAddress: varchar("safe_address", { length: 42 }).notNull(),
+    chainId: integer("chain_id").notNull(),
+    version: varchar("version", { length: 32 }).notNull(),
+    threshold: integer("threshold").notNull(),
+    owners: jsonb("owners").$type<string[]>().notNull(),
+    signerRoles: jsonb("signer_roles").$type<SafeAccountOwnerRow[]>().notNull().default([]),
+    policyConfig: jsonb("policy_config").$type<Record<string, unknown>>().notNull().default({}),
+    ...timestamps,
+  },
+  (table) => ({
+    tenantSafeUnique: uniqueIndex("safe_accounts_tenant_chain_address_uidx").on(
+      table.tenantId,
+      table.chainId,
+      table.safeAddress,
+    ),
+    tenantIdUnique: uniqueIndex("safe_accounts_tenant_id_uidx").on(table.tenantId, table.id),
+    thresholdCheck: check("safe_accounts_threshold_chk", sql`${table.threshold} >= 1`),
+    chainCheck: check("safe_accounts_chain_id_chk", sql`${table.chainId} > 0`),
+  }),
+);
+
+export type SafeAccountRow = typeof safeAccounts.$inferSelect;
+export type NewSafeAccountRow = typeof safeAccounts.$inferInsert;
+
+export type SafeProposalSignatureRow = {
+  owner: string;
+  kind: "eip712" | "eth_sign" | "contract";
+  signature: string;
+  source: "steward" | "external";
+  signerKind: string;
+  physicalSignerId?: string;
+  addedAt: string;
+};
+
+export const safeProposals = pgTable(
+  "safe_proposals",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    safeAccountId: uuid("safe_account_id").notNull(),
+    safeTxHash: varchar("safe_tx_hash", { length: 66 }).notNull(),
+    nonce: numeric("nonce", { precision: 78, scale: 0 }).notNull(),
+    toAddress: varchar("to_address", { length: 42 }).notNull(),
+    value: numeric("value", { precision: 78, scale: 0 }).notNull(),
+    data: text("data").notNull(),
+    operation: integer("operation").notNull(),
+    safeTxGas: numeric("safe_tx_gas", { precision: 78, scale: 0 }).notNull(),
+    baseGas: numeric("base_gas", { precision: 78, scale: 0 }).notNull(),
+    gasPrice: numeric("gas_price", { precision: 78, scale: 0 }).notNull(),
+    gasToken: varchar("gas_token", { length: 42 }).notNull(),
+    refundReceiver: varchar("refund_receiver", { length: 42 }).notNull(),
+    decodedSummary: jsonb("decoded_summary").$type<Record<string, unknown>>().notNull().default({}),
+    signatures: jsonb("signatures").$type<SafeProposalSignatureRow[]>().notNull().default([]),
+    requiredThreshold: integer("required_threshold").notNull(),
+    status: varchar("status", { length: 16 }).notNull().default("pending"),
+    proposedBy: varchar("proposed_by", { length: 255 }).notNull(),
+    executionTxHash: varchar("execution_tx_hash", { length: 66 }),
+    ...timestamps,
+  },
+  (table) => ({
+    safeAccountFk: foreignKey({
+      columns: [table.tenantId, table.safeAccountId],
+      foreignColumns: [safeAccounts.tenantId, safeAccounts.id],
+      name: "safe_proposals_safe_account_fk",
+    }).onDelete("cascade"),
+    proposalUnique: uniqueIndex("safe_proposals_tenant_account_hash_uidx").on(
+      table.tenantId,
+      table.safeAccountId,
+      table.safeTxHash,
+    ),
+    accountStatusIdx: index("safe_proposals_account_status_idx").on(
+      table.safeAccountId,
+      table.status,
+      table.createdAt,
+    ),
+    statusCheck: check(
+      "safe_proposals_status_chk",
+      sql`${table.status} IN ('pending','ready','executed','cancelled','rejected')`,
+    ),
+    operationCheck: check("safe_proposals_operation_chk", sql`${table.operation} IN (0, 1)`),
+    thresholdCheck: check("safe_proposals_threshold_chk", sql`${table.requiredThreshold} >= 1`),
+  }),
+);
+
+export type SafeProposalRow = typeof safeProposals.$inferSelect;
+export type NewSafeProposalRow = typeof safeProposals.$inferInsert;
+
+/** Resource scope carried by a delegation grant. Children must be subsets. */
+export type DelegationResourceScopeColumn = {
+  operations: string[];
+  resources: string[];
+  hosts?: string[];
+  chains?: number[];
+};
+
+/** Principal types that may issue a delegation grant (migration 0132). */
+export const DELEGATION_GRANTOR_TYPES = ["agent", "api-key", "user", "system"] as const;
+export type DelegationGrantorType = (typeof DELEGATION_GRANTOR_TYPES)[number];
+
+/**
+ * Hierarchical delegation grants (Pillar 3-A). A child grant is a monotonic
+ * attenuation of its parent: scope, expiry, budget, and depth can only narrow,
+ * while approval obligations are the union over every ancestor. Budget columns
+ * are non-negative integer strings in atomic units (wei / minor units).
+ */
+export const delegationGrants = pgTable(
+  "delegation_grants",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    parentGrantId: uuid("parent_grant_id"),
+    rootGrantId: uuid("root_grant_id").notNull(),
+    grantorId: varchar("grantor_id", { length: 255 }).notNull(),
+    // Migration 0132. Principal type of grantorId; ids are only comparable
+    // together with their type ('api-key' is also a valid agent id string).
+    grantorType: varchar("grantor_type", { length: 16 }).$type<DelegationGrantorType>().notNull(),
+    granteeId: varchar("grantee_id", { length: 255 }).notNull(),
+    beneficiaryId: varchar("beneficiary_id", { length: 255 }).notNull(),
+    resourceScope: jsonb("resource_scope").$type<DelegationResourceScopeColumn>().notNull(),
+    budgetLimitAtomic: text("budget_limit_atomic"),
+    budgetSpentAtomic: text("budget_spent_atomic").notNull().default("0"),
+    budgetReservedAtomic: text("budget_reserved_atomic").notNull().default("0"),
+    canDelegate: boolean("can_delegate").notNull().default(false),
+    depth: integer("depth").notNull().default(0),
+    maxDepth: integer("max_depth").notNull().default(3),
+    approvalRequired: boolean("approval_required").notNull().default(false),
+    approvalQuorum: integer("approval_quorum").notNull().default(0),
+    status: varchar("status", { length: 16 }).notNull().default("active"),
+    reason: text("reason"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    revokedBy: text("revoked_by"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantIdUnique: uniqueIndex("delegation_grants_tenant_id_uidx").on(table.tenantId, table.id),
+    parentFk: foreignKey({
+      columns: [table.tenantId, table.parentGrantId],
+      foreignColumns: [table.tenantId, table.id],
+      name: "delegation_grants_parent_fk",
+    }).onDelete("cascade"),
+    parentIdx: index("delegation_grants_parent_idx").on(table.tenantId, table.parentGrantId),
+    rootIdx: index("delegation_grants_root_idx").on(table.tenantId, table.rootGrantId),
+    granteeIdx: index("delegation_grants_grantee_idx").on(
+      table.tenantId,
+      table.granteeId,
+      table.status,
+    ),
+    grantorTypeCheck: check(
+      "delegation_grants_grantor_type_chk",
+      sql`${table.grantorType} IN ('agent', 'api-key', 'user', 'system')`,
+    ),
+    statusCheck: check(
+      "delegation_grants_status_chk",
+      sql`${table.status} IN ('active','revoked','expired')`,
+    ),
+    budgetCheck: check(
+      "delegation_grants_budget_chk",
+      sql`(${table.budgetLimitAtomic} IS NULL OR ${table.budgetLimitAtomic} ~ '^(0|[1-9][0-9]{0,77})$') AND ${table.budgetSpentAtomic} ~ '^(0|[1-9][0-9]{0,77})$' AND ${table.budgetReservedAtomic} ~ '^(0|[1-9][0-9]{0,77})$'`,
+    ),
+    depthCheck: check(
+      "delegation_grants_depth_chk",
+      sql`${table.depth} >= 0 AND ${table.maxDepth} >= 0 AND ${table.maxDepth} <= 8 AND ${table.depth} <= ${table.maxDepth}`,
+    ),
+    quorumCheck: check(
+      "delegation_grants_quorum_chk",
+      sql`${table.approvalQuorum} >= 0 AND ${table.approvalQuorum} <= 64`,
+    ),
+    rootCheck: check(
+      "delegation_grants_root_chk",
+      sql`(${table.parentGrantId} IS NULL AND ${table.rootGrantId} = ${table.id} AND ${table.depth} = 0) OR (${table.parentGrantId} IS NOT NULL AND ${table.parentGrantId} <> ${table.id} AND ${table.depth} > 0)`,
+    ),
+  }),
+);
+
+export type DelegationGrantRow = typeof delegationGrants.$inferSelect;
+export type NewDelegationGrantRow = typeof delegationGrants.$inferInsert;
+
+/**
+ * Idempotent budget reservations against a delegation chain. A reservation
+ * increments `budget_reserved_atomic` on the leaf grant AND every ancestor
+ * listed in `ancestor_grant_ids`, so sibling sub-grants share the parent cap.
+ */
+export const delegationBudgetReservations = pgTable(
+  "delegation_budget_reservations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    grantId: uuid("grant_id").notNull(),
+    ancestorGrantIds: jsonb("ancestor_grant_ids").$type<string[]>().notNull().default([]),
+    amountAtomic: text("amount_atomic").notNull(),
+    executionRef: text("execution_ref").notNull(),
+    status: varchar("status", { length: 16 }).notNull().default("reserved"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    grantFk: foreignKey({
+      columns: [table.tenantId, table.grantId],
+      foreignColumns: [delegationGrants.tenantId, delegationGrants.id],
+      name: "delegation_budget_reservations_grant_fk",
+    }).onDelete("cascade"),
+    executionRefUnique: uniqueIndex("delegation_budget_reservations_execution_ref_uidx").on(
+      table.tenantId,
+      table.executionRef,
+    ),
+    grantStatusIdx: index("delegation_budget_reservations_grant_status_idx").on(
+      table.tenantId,
+      table.grantId,
+      table.status,
+    ),
+    statusCheck: check(
+      "delegation_budget_reservations_status_chk",
+      sql`${table.status} IN ('reserved','settled','released')`,
+    ),
+    amountCheck: check(
+      "delegation_budget_reservations_amount_chk",
+      sql`${table.amountAtomic} ~ '^[1-9][0-9]{0,77}$'`,
+    ),
+    refCheck: check(
+      "delegation_budget_reservations_ref_chk",
+      sql`length(${table.executionRef}) BETWEEN 1 AND 255`,
+    ),
+    ancestorsCheck: check(
+      "delegation_budget_reservations_ancestors_chk",
+      sql`jsonb_typeof(${table.ancestorGrantIds}) = 'array'`,
+    ),
+  }),
+);
+
+export type DelegationBudgetReservationRow = typeof delegationBudgetReservations.$inferSelect;
+export type NewDelegationBudgetReservationRow = typeof delegationBudgetReservations.$inferInsert;
+
 export const agentPolicies = pgTable(
   "agent_policies",
   {
@@ -3015,6 +3486,12 @@ export const auditEvents = pgTable(
     tenantCreatedIdx: index("audit_events_tenant_created_idx").on(table.tenantId, table.createdAt),
     actionIdx: index("audit_events_action_idx").on(table.action),
     actorIdx: index("audit_events_actor_idx").on(table.actorType, table.actorId),
+    requiredOutboxIdentityIdx: uniqueIndex("audit_events_required_outbox_identity_uidx")
+      .on(table.tenantId, sql`(${table.metadata}->>'requiredOutboxId')`)
+      .where(sql`${table.metadata} ? 'requiredOutboxId'`),
+    tradeRecoveryIdentityIdx: uniqueIndex("audit_events_trade_recovery_identity_uidx")
+      .on(table.tenantId, sql`(${table.metadata}->>'tradeRecoveryId')`)
+      .where(sql`${table.metadata} ? 'tradeRecoveryId'`),
   }),
 );
 
@@ -3232,3 +3709,84 @@ export const auditArchiveChunks = pgTable(
 export type AuditRetentionPolicy = typeof auditRetentionPolicies.$inferSelect;
 export type AuditArchive = typeof auditArchives.$inferSelect;
 export type AuditArchiveChunk = typeof auditArchiveChunks.$inferSelect;
+
+// ─── Application principals (proposal-only machine credentials) ─────────────
+//
+// An application principal is a tenant-scoped `apk_` credential that can ONLY
+// submit and read its own transaction proposals. It never signs, never reads
+// vault material, and never reaches agent/approval/platform routes. A tenant
+// human approves a proposal; execution is a separate MFA-gated step that runs
+// through the normal signing/policy path.
+
+export const applicationPrincipals = pgTable(
+  "application_principals",
+  {
+    id: varchar("id", { length: 64 }).primaryKey(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    name: varchar("name", { length: 255 }).notNull(),
+    keyHash: varchar("key_hash", { length: 128 }).notNull(),
+    allowedAgentIds: jsonb("allowed_agent_ids").$type<string[]>().notNull().default([]),
+    allowedChainIds: jsonb("allowed_chain_ids").$type<number[]>().notNull().default([]),
+    status: varchar("status", { length: 16 }).notNull().default("active"),
+    createdBy: varchar("created_by", { length: 255 }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    tenantIdx: index("application_principals_tenant_idx").on(table.tenantId),
+    statusCheck: check(
+      "application_principals_status_chk",
+      sql`${table.status} IN ('active','revoked')`,
+    ),
+  }),
+);
+
+export type ApplicationPrincipalRow = typeof applicationPrincipals.$inferSelect;
+
+export const applicationProposals = pgTable(
+  "application_proposals",
+  {
+    id: varchar("id", { length: 64 }).primaryKey(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    principalId: varchar("principal_id", { length: 64 })
+      .notNull()
+      .references(() => applicationPrincipals.id, { onDelete: "cascade" }),
+    agentId: varchar("agent_id", { length: 64 }).notNull(),
+    chainId: integer("chain_id").notNull(),
+    toAddress: varchar("to_address", { length: 64 }).notNull(),
+    value: varchar("value", { length: 78 }).notNull().default("0"),
+    data: text("data").notNull().default("0x"),
+    idempotencyKey: varchar("idempotency_key", { length: 255 }).notNull(),
+    proposalDigest: varchar("proposal_digest", { length: 80 }).notNull(),
+    status: varchar("status", { length: 16 }).notNull().default("pending"),
+    approvedBy: varchar("approved_by", { length: 255 }),
+    approvedAt: timestamp("approved_at", { withTimezone: true }),
+    executedBy: varchar("executed_by", { length: 255 }),
+    executedAt: timestamp("executed_at", { withTimezone: true }),
+    executionTxHash: varchar("execution_tx_hash", { length: 128 }),
+    executionError: text("execution_error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    idempotencyUnique: uniqueIndex("application_proposals_idempotency_uidx").on(
+      table.tenantId,
+      table.principalId,
+      table.idempotencyKey,
+    ),
+    tenantStatusIdx: index("application_proposals_tenant_status_idx").on(
+      table.tenantId,
+      table.status,
+    ),
+    statusCheck: check(
+      "application_proposals_status_chk",
+      sql`${table.status} IN ('pending','approved','rejected','executing','executed','failed')`,
+    ),
+  }),
+);
+
+export type ApplicationProposalRow = typeof applicationProposals.$inferSelect;

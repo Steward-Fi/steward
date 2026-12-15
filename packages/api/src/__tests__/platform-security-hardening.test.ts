@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 const apiRoot = join(import.meta.dir, "..");
 const platformSource = readFileSync(join(apiRoot, "routes", "platform.ts"), "utf8");
+const sessionLockSource = readFileSync(join(apiRoot, "services", "session-lock.ts"), "utf8");
 const tenantRoutesSource = readFileSync(join(apiRoot, "routes", "tenants.ts"), "utf8");
 const platformAuthSource = readFileSync(
   join(apiRoot, "..", "..", "auth", "src", "platform.ts"),
@@ -17,7 +18,10 @@ const rlsMigrationSource = readFileSync(
   join(apiRoot, "..", "..", "db", "drizzle", "0111_tenant_rls_policy_install.sql"),
   "utf8",
 );
-
+const personalLifecycleMigrationSource = readFileSync(
+  join(apiRoot, "..", "..", "db", "drizzle", "0123_personal_lifecycle_invariants.sql"),
+  "utf8",
+);
 function expectBefore(first: string, second: string) {
   const firstIndex = platformSource.indexOf(first);
   const secondIndex = platformSource.indexOf(second, firstIndex);
@@ -91,6 +95,7 @@ describe("platform security hardening", () => {
     expect(platformSource.indexOf("isReservedTenantId(body.id)", tenantCreateStart)).toBeLessThan(
       platformSource.indexOf(".insert(tenants)", tenantCreateStart),
     );
+    expect(platformSource).toContain('return tenantId.toLowerCase().startsWith("personal-")');
   });
 
   it("prevents tenant id reuse when retained tenant-scoped state exists", () => {
@@ -106,11 +111,11 @@ describe("platform security hardening", () => {
       tenantCreateStart,
       platformSource.indexOf('platform.get("/tenants"', tenantCreateStart),
     );
-    expect(tenantCreateRoute).toContain("tenantIdHasRetainedState(body.id)");
+    expect(tenantCreateRoute).toContain("tenantIdHasRetainedState(body.id, tx)");
     expect(tenantCreateRoute).toContain(
       "Tenant id has retained historical state and cannot be reused",
     );
-    expect(tenantCreateRoute.indexOf("tenantIdHasRetainedState(body.id)")).toBeLessThan(
+    expect(tenantCreateRoute.indexOf("tenantIdHasRetainedState(body.id, tx)")).toBeLessThan(
       tenantCreateRoute.indexOf('action: "tenant.create.authorized"'),
     );
 
@@ -122,11 +127,11 @@ describe("platform security hardening", () => {
       legacyTenantCreateStart,
       tenantRoutesSource.indexOf('tenantRoutes.get("/:id"', legacyTenantCreateStart),
     );
-    expect(legacyTenantCreateRoute).toContain("tenantIdHasRetainedState(body.id)");
+    expect(legacyTenantCreateRoute).toContain("tenantIdHasRetainedState(body.id, tx)");
     expect(legacyTenantCreateRoute).toContain(
       "Tenant id has retained historical state and cannot be reused",
     );
-    expect(legacyTenantCreateRoute.indexOf("tenantIdHasRetainedState(body.id)")).toBeLessThan(
+    expect(legacyTenantCreateRoute.indexOf("tenantIdHasRetainedState(body.id, tx)")).toBeLessThan(
       legacyTenantCreateRoute.indexOf('action: "tenant.create.authorized"'),
     );
   });
@@ -250,14 +255,9 @@ describe("platform security hardening", () => {
   it("writes authorization audit events before sensitive platform mutations", () => {
     expectBefore('action: "tenant.create.authorized"', ".insert(tenants)");
     expectBefore('action: "tenant.api_key.create.authorized"', ".insert(tenants)");
-    expectBefore('action: "tenant.email_config.update.authorized"', ".set({ emailConfig");
-    expectBefore('action: "tenant.oidc_providers.update.authorized"', ".set({ oidcProviders");
-    expectBefore('action: "tenant.test_account.enable.authorized"', ".set({ testAccount");
-    expectBefore(
-      'action: "tenant.test_account.disable.authorized"',
-      ".set({ testAccount: disabled",
-    );
-    expectBefore('action: "tenant.email_config.delete.authorized"', ".set({ emailConfig: null");
+    // Authorization-before-mutation for the platform tenant-config routes is
+    // enforced by a tenant_configs trigger against mounted routes in
+    // platform-tenant-config-audit-atomicity.test.ts (#716).
     expectBefore('action: "tenant.delete.authorized"', "revocationStore.revokeAgentTokens");
     expectBefore('action: "tenant.delete.authorized"', "revocationStore.revokeUserTokens");
     expectBefore(
@@ -268,17 +268,19 @@ describe("platform security hardening", () => {
     expectBefore('action: "user.metadata.update.authorized"', ".update(users)");
   });
 
-  it("restores platform-managed tenant config when final audit events fail", () => {
-    expect(platformSource).toContain(
-      "type PlatformTenantConfigRow = typeof tenantConfigs.$inferSelect",
-    );
-    expect(platformSource).toContain("async function snapshotPlatformTenantConfigRow");
-    expect(platformSource).toContain("async function restorePlatformTenantConfigRow");
-    expect(platformSource).toContain("tx.delete(tenantConfigs)");
-    expect(platformSource).toContain("tx.insert(tenantConfigs).values(snapshot)");
-
+  // Commit-or-rollback atomicity of these routes with their required audits is
+  // proven behaviorally against mounted routes with database triggers in
+  // platform-tenant-config-audit-atomicity.test.ts (#716). PGLite is a single
+  // connection and cannot observe row locks, so this is a source check only: it
+  // asserts that each route's source contains a FOR UPDATE clause and that the
+  // retired compensation helpers are absent. It does not prove that the lock
+  // blocks a concurrent writer; that needs a multi-connection Postgres test.
+  it("declares FOR UPDATE in each platform tenant-config route source and keeps compensation helpers retired", () => {
+    expect(platformSource).not.toContain("snapshotPlatformTenantConfigRow");
+    expect(platformSource).not.toContain("restorePlatformTenantConfigRow");
     for (const marker of [
       'platform.patch("/tenants/:tenantId/email-config"',
+      'platform.patch("/tenants/:tenantId/join-mode"',
       'platform.put("/tenants/:tenantId/oidc-providers"',
       'platform.post("/tenants/:tenantId/test-account"',
       'platform.delete("/tenants/:tenantId/test-account"',
@@ -288,18 +290,15 @@ describe("platform security hardening", () => {
       expect(start).toBeGreaterThanOrEqual(0);
       const nextRoute = platformSource.indexOf("\nplatform.", start + marker.length);
       const route = platformSource.slice(start, nextRoute === -1 ? undefined : nextRoute);
-      expect(route).toContain("snapshotPlatformTenantConfigRow(tenantId)");
-      expect(route).toContain("try {");
-      expect(route).toContain("restorePlatformTenantConfigRow(tenantId, previousConfigRow)");
+      expect(route).toContain('.for("update")');
     }
   });
 
-  it("rolls back platform tenant and agent creation when final audit events fail", () => {
-    expect(platformSource).toContain("async function deletePlatformCreatedTenant");
-    expect(platformSource).toContain("async function deletePlatformCreatedAgent");
-    expect(platformSource).toContain("tx.delete(encryptedChainKeys)");
-    expect(platformSource).toContain("tx.delete(encryptedKeys)");
-    expect(platformSource).toContain("tx.delete(agentWallets)");
+  it("atomically creates tenants and compensates non-atomic agent creation", () => {
+    // #966: agent creation is one committed ordered vault unit whose
+    // completion audit shares the creation's rollback boundary, so there is
+    // no compensating delete helper to keep in sync with the schema.
+    expect(platformSource).not.toContain("deletePlatformCreatedAgent");
 
     const tenantCreateStart = platformSource.indexOf('platform.post("/tenants"');
     const tenantCreateRoute = platformSource.slice(
@@ -308,10 +307,13 @@ describe("platform security hardening", () => {
     );
     const tenantInsert = tenantCreateRoute.indexOf(".insert(tenants)");
     const finalTenantAudit = tenantCreateRoute.indexOf('action: "tenant.create"', tenantInsert);
-    const tenantRollback = tenantCreateRoute.indexOf("deletePlatformCreatedTenant(tenant.id)");
+    const auditedTransaction = tenantCreateRoute.indexOf("withTenantAuditedTransaction(body.id");
+    const requiredAudit = tenantCreateRoute.indexOf("await appendAudit({");
+    expect(auditedTransaction).toBeGreaterThanOrEqual(0);
+    expect(requiredAudit).toBeGreaterThan(auditedTransaction);
     expect(tenantInsert).toBeGreaterThanOrEqual(0);
     expect(finalTenantAudit).toBeGreaterThan(tenantInsert);
-    expect(tenantRollback).toBeGreaterThan(finalTenantAudit);
+    expect(tenantCreateRoute).not.toContain("deletePlatformCreatedTenant");
 
     const agentCreateStart = platformSource.indexOf('platform.post("/tenants/:id/agents"');
     const agentCreateRoute = platformSource.slice(
@@ -320,28 +322,36 @@ describe("platform security hardening", () => {
     );
     const createAgent = agentCreateRoute.indexOf("vault().createAgent");
     const finalAgentAudit = agentCreateRoute.indexOf('action: "agent.create"', createAgent);
-    const agentRollback = agentCreateRoute.indexOf("deletePlatformCreatedAgent(body.id, tenantId)");
-    expect(createAgent).toBeGreaterThanOrEqual(0);
-    expect(finalAgentAudit).toBeGreaterThan(createAgent);
-    expect(agentRollback).toBeGreaterThan(finalAgentAudit);
+    const committedUnit = agentCreateRoute.indexOf("runCommittedUnit(tenantId");
+    const withinUnit = agentCreateRoute.indexOf("withinUnit:", createAgent);
+    const unitAppend = agentCreateRoute.indexOf("appendRequiredAuditOnTransaction(tx", withinUnit);
+    expect(committedUnit).toBeGreaterThanOrEqual(0);
+    expect(createAgent).toBeGreaterThan(committedUnit);
+    // The completion audit is appended inside the vault unit, on its tx.
+    expect(withinUnit).toBeGreaterThan(createAgent);
+    expect(unitAppend).toBeGreaterThan(withinUnit);
+    expect(finalAgentAudit).toBeGreaterThan(unitAppend);
+    expect(agentCreateRoute).not.toContain("writeAuditEvent(");
   });
 
-  it("restores platform user and membership mutations when final audit events fail", () => {
-    for (const [marker, rollback] of [
-      ['platform.patch("/users/:userId/metadata"', "customMetadata: existing.customMetadata"],
-      [
-        'platform.post("/users/:userId/accounts/:provider/:providerAccountId/transfer"',
-        "set({ userId: fromUserId })",
-      ],
-      ['platform.patch("/tenants/:id/members/:userId"', "set({ role: updated.previousRole })"],
-    ] as const) {
-      const start = platformSource.indexOf(marker);
-      expect(start).toBeGreaterThanOrEqual(0);
-      const nextRoute = platformSource.indexOf("\nplatform.", start + marker.length);
-      const route = platformSource.slice(start, nextRoute === -1 ? undefined : nextRoute);
-      expect(route).toContain("try {");
-      expect(route).toContain(rollback);
-    }
+  it("keeps membership role and linked-account transfer updates audit-atomic", () => {
+    const roleStart = platformSource.indexOf('platform.patch("/tenants/:id/members/:userId"');
+    const roleRoute = platformSource.slice(roleStart);
+    // Deferred-chain audited unit (#966): same atomicity, chain lock last.
+    expect(roleRoute).toContain("withOrderedAuditedTransaction(");
+    expect(roleRoute).toContain("appendRequiredAudit");
+    expect(roleRoute).not.toContain("set({ role: updated.previousRole })");
+    const transferStart = platformSource.indexOf(
+      'platform.post("/users/:userId/accounts/:provider/:providerAccountId/transfer"',
+    );
+    const transferRoute = platformSource.slice(
+      transferStart,
+      platformSource.indexOf("\nplatform.", transferStart + 1),
+    );
+    expect(transferRoute).toContain("withPlatformLinkedAccountTransaction(");
+    expect(transferRoute).toContain("appendRequiredAudit({");
+    expect(transferRoute).not.toContain("set({ userId: fromUserId })");
+
     const deactivateStart = platformSource.indexOf('platform.patch("/users/:userId/deactivate"');
     const deactivateRoute = platformSource.slice(
       deactivateStart,
@@ -351,7 +361,17 @@ describe("platform security hardening", () => {
     expect(platformSource).toContain("continueWithTenantDatabase");
   });
 
-  it("repairs invitation state when final invitation audit events fail", () => {
+  it("commits global metadata and its required audit in one platform transaction", () => {
+    const start = platformSource.indexOf('platform.patch("/users/:userId/metadata"');
+    const route = platformSource.slice(start, platformSource.indexOf("\nplatform.", start + 1));
+    expect(route).toContain("withPlatformAuthorityDatabase");
+    expect(route).toContain("withTenantAuditedTransactionOnDb");
+    expect(route).toContain("FOR UPDATE");
+    expect(route).toContain("appendRequiredAudit");
+    expect(route).not.toContain("customMetadata: existing.customMetadata");
+  });
+
+  it("commits invitation state and required audit events atomically", () => {
     const createStart = platformSource.indexOf('platform.post("/tenants/:id/invitations"');
     const createRoute = platformSource.slice(
       createStart,
@@ -360,12 +380,10 @@ describe("platform security hardening", () => {
         createStart,
       ),
     );
-    expect(createRoute).toContain("previousPendingInvitations");
+    expect(createRoute).toContain("withTenantAuditedTransaction(");
+    expect(createRoute).toContain("appendRequiredAudit");
     expect(createRoute).toContain('action: "tenant.invitation.create"');
-    expect(createRoute).toContain(
-      "delete(tenantInvitations).where(eq(tenantInvitations.id, invitation.id))",
-    );
-    expect(createRoute).toContain("status: previous.status");
+    expect(createRoute).not.toContain("previousPendingInvitations");
 
     const revokeStart = platformSource.indexOf(
       'platform.delete("/tenants/:id/invitations/:invitationId"',
@@ -378,13 +396,27 @@ describe("platform security hardening", () => {
     expect(revokeRoute.indexOf('action: "tenant.invitation.revoke"')).toBeGreaterThan(
       revokeRoute.indexOf(".update(tenantInvitations)"),
     );
-    expect(revokeRoute).toContain("status: candidate.status");
-    expect(revokeRoute).toContain("revokedAt: candidate.revokedAt");
+    expect(revokeRoute).toContain("appendRequiredAudit");
+    expect(revokeRoute).not.toContain("status: candidate.status");
+  });
+
+  it("serializes join-mode authorization with self-service membership creation", () => {
+    const joinModeStart = platformSource.indexOf('platform.patch("/tenants/:tenantId/join-mode"');
+    const joinModeRoute = platformSource.slice(
+      joinModeStart,
+      platformSource.indexOf("\nplatform.", joinModeStart + 1),
+    );
+    expect(joinModeRoute).toContain("withTenantAuditedTransaction(");
+    expect(joinModeRoute).toContain("lockTenantOwnerLifecycle(tx, tenantId)");
+    expect(joinModeRoute).toContain('action: "tenant.join_mode.update"');
+    expect(joinModeRoute).not.toContain("restorePlatformTenantConfigRow");
   });
 
   it("locks account unlink and transfer last-login checks through mutation", () => {
-    expect(platformSource).toContain("platform_user_account_");
-    expect(platformSource).toContain("pg_advisory_xact_lock");
+    expect(platformSource).toContain("lockPlatformUserAccount(tx, userId)");
+    expect(platformSource).toContain("lockPlatformUserAccount(tx, lockedUserId)");
+    expect(sessionLockSource).toContain("platform_user_account_");
+    expect(sessionLockSource).toContain("pg_advisory_xact_lock");
     expect(platformSource).toContain("lockUserSession(tx, userId)");
     expect(platformSource).toContain("lockUserSessions(tx, [fromUserId, toUserId])");
     expect(platformSource).toContain('action: "user.delete.authorized"');
@@ -442,7 +474,7 @@ describe("platform security hardening", () => {
     );
   });
 
-  it("revokes user access tokens for tenant membership removal and tenant deletion", () => {
+  it("revokes user access tokens conservatively before tenant membership removal", () => {
     const memberDeleteStart = platformSource.indexOf(
       'platform.delete("/tenants/:id/members/:userId"',
     );
@@ -463,13 +495,17 @@ describe("platform security hardening", () => {
       tenantDeleteStart,
       platformSource.indexOf('platform.put("/tenants/:id/policies"', tenantDeleteStart),
     );
-    expect(tenantDeleteRoute.indexOf("tx.delete(tenants)")).toBeLessThan(
-      tenantDeleteRoute.indexOf("revocationStore.revokeAgentTokens(agentId)"),
-    );
-    expect(tenantDeleteRoute.indexOf("tx.delete(tenants)")).toBeLessThan(
-      tenantDeleteRoute.indexOf("revocationStore.revokeUserTokens(userId)"),
-    );
-    expect(tenantDeleteRoute).toContain('action: "tenant.delete.token_revocation_completed"');
+    expect(tenantDeleteRoute).not.toContain("revocationStore.revokeAgentTokens(agent.id)");
+    expect(tenantDeleteRoute).not.toContain("revocationStore.revokeUserTokens(member.userId)");
+    expect(tenantDeleteRoute).toContain("applyCommittedTenantDeletionRevocations");
+    expect(
+      tenantDeleteRoute.lastIndexOf("applyCommittedTenantDeletionRevocations"),
+    ).toBeGreaterThan(tenantDeleteRoute.indexOf("tx.delete(tenants)"));
+    expect(platformSource).toContain('action: "tenant.delete.token_revocation_completed"');
+    expect(platformSource).toContain("revocationJobId");
+    expect(platformSource).toContain("agentIds: tenantAgents.map");
+    expect(platformSource).toContain("if (failures > 0) return");
+    expect(platformSource).not.toContain('"tenant.delete.token_revocation_deferred"');
   });
 
   it("removes non-cascading tenant credential state during tenant deletion", () => {
@@ -518,6 +554,20 @@ describe("platform security hardening", () => {
     expect(rlsMigrationSource).toContain("u.deactivated_at IS NULL");
     expect(rlsMigrationSource).toContain("Cannot deactivate the sole active tenant owner");
     expect(rlsMigrationSource).toContain("Cannot delete the sole active tenant owner");
+    expect(personalLifecycleMigrationSource).toContain(
+      "personal_tenant_id text := 'personal-' || p_user_id::text",
+    );
+    expect(personalLifecycleMigrationSource).toContain("count(*) FILTER (");
+    expect(personalLifecycleMigrationSource).toContain(
+      "WHERE ut.user_id = p_user_id AND ut.role = 'owner'",
+    );
+    expect(personalLifecycleMigrationSource).toContain(
+      "Personal tenant membership invariant violated",
+    );
+    expect(personalLifecycleMigrationSource).toContain(
+      "owner_tenant.tenant_id = personal_tenant_id",
+    );
+    expect(personalLifecycleMigrationSource).toContain("CONTINUE;");
     expect(platformSource).not.toContain("platform_member_${tenantId}");
 
     for (const marker of [

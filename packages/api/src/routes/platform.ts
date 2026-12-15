@@ -11,31 +11,35 @@
  *   { ok: true, data: T }  |  { ok: false, error: string }
  */
 
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
+  emailCallbackConfigError,
   generateApiKey,
   hashSha256Hex,
   hasPlatformScope,
-  isDevSecretAllowed,
   isValidE164,
   platformAuthMiddleware,
   revocationStore,
 } from "@stwd/auth";
 import {
+  type AppendRequiredAudit,
   accounts,
+  afterTenantTransactionCommit,
   agents,
-  agentWallets,
-  approvalQueue,
+  appendRequiredAuditOnTransaction,
   auditEvents,
-  encryptedChainKeys,
-  encryptedKeys,
+  authenticators,
   getDb,
   intents,
   isPersistedPolicyType,
+  LockClass,
+  lockTenantDeletionFence,
+  noteRowLock,
   policies,
   providerActionBindings,
   proxyAuditLog,
   refreshTokens,
+  runInRequestLockOrderScope,
   secretRoutes,
   secrets,
   type TenantEmailConfig,
@@ -48,7 +52,10 @@ import {
   users,
   userTenants,
   vaultSigningFreezes,
+  withOrderedAuditedTransaction,
+  withTenantAuditedTransactionOnDb,
 } from "@stwd/db";
+import { shouldUsePGLite } from "@stwd/db/pglite";
 import {
   type AgentIdentity,
   type ApiResponse,
@@ -59,7 +66,8 @@ import {
   type TenantOidcProviderConfig,
   type TenantTestAccountConfig,
 } from "@stwd/shared";
-import { KeyStore, Vault } from "@stwd/vault";
+import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
+import { type KeyStore, Vault } from "@stwd/vault";
 import {
   and,
   count,
@@ -76,7 +84,12 @@ import {
 } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 import { deleteAgentAuthority } from "../services/agent-deletion";
-import { withTenantAuditedTransaction, writeAuditEvent } from "../services/audit";
+import { AGENT_ID_RESERVED_CODE, reservedAgentIdReason } from "../services/assignable-agent-id";
+import {
+  withDeletionAuditedTransaction,
+  withTenantAuditedTransaction,
+  writeAuditEvent,
+} from "../services/audit";
 import {
   type AppVariables,
   continueWithTenantDatabase,
@@ -87,16 +100,32 @@ import {
 } from "../services/context";
 import { normalizeGasSpendQuery, querySponsoredGasSpend } from "../services/gas-sponsorship";
 import { normalizeOidcProviders } from "../services/oidc-provider-config";
+import { commitPreflightAudit, runCommittedUnit } from "../services/ordered-audit";
+import {
+  withPlatformAuthorityDatabase,
+  withPlatformAuthorityTransaction,
+} from "../services/platform-authority-database";
 import { getPolicyRulesValidationError } from "../services/policy-validation";
-import { lockUserSession, lockUserSessions } from "../services/session-lock";
+import {
+  lockPlatformUserAccount,
+  lockUserSession,
+  lockUserSessions,
+} from "../services/session-lock";
+import { TENANT_DEFAULT_POLICIES_RETIREMENT } from "../services/tenant-policy-retirement";
 import {
   createTenantTestAccountConfig,
   publicTestAccount,
   redactedTestAccount,
 } from "../services/test-account-credentials";
-import { getConfiguredVault } from "../services/vault-factory";
+import { getConfiguredKeyStore, getConfiguredVault } from "../services/vault-factory";
 import { dispatchWebhook } from "../services/webhook-dispatch";
 import { getEmailAuthForTenant, invalidateEmailAuthForTenant } from "./auth";
+
+function invalidateEmailAuthAfterTenantCommit(tenantId: string): void {
+  if (!afterTenantTransactionCommit(() => invalidateEmailAuthForTenant(tenantId))) {
+    invalidateEmailAuthForTenant(tenantId);
+  }
+}
 
 const TENANT_MEMBER_ROLES = new Set(["owner", "admin", "member"]);
 const TENANT_INVITATION_ROLES = new Set(["admin", "developer", "billing", "viewer", "member"]);
@@ -109,12 +138,11 @@ const MAX_PLATFORM_METADATA_KEYS = 100;
 const MAX_PLATFORM_METADATA_STRING_BYTES = 4_096;
 const WALLET_EXTERNAL_ID_PROVIDER = "wallet_external_id";
 const MAX_WALLET_EXTERNAL_ID_LENGTH = 180;
-type PlatformTenantConfigRow = typeof tenantConfigs.$inferSelect;
-
 interface TenantCapabilityCleanup {
   activeGrantsRetired: number;
   terminalGrantsRemoved: number;
   capabilitiesRemoved: number;
+  rateLimitBucketsRemoved: number;
   invocationEvidenceRetained: number;
 }
 
@@ -128,12 +156,14 @@ async function cleanupOptionalTenantCapabilities(
 ): Promise<TenantCapabilityCleanup | null> {
   const [relations] = resultRows<{
     capabilities: string | null;
+    buckets: string | null;
     grants: string | null;
     invocations: string | null;
   }>(
     await tx.execute(sql`
       SELECT
         to_regclass('public.capabilities')::text AS capabilities,
+        to_regclass('public.capability_rate_limit_buckets')::text AS buckets,
         to_regclass('public.capability_grants')::text AS grants,
         to_regclass('public.capability_invocations')::text AS invocations
     `),
@@ -142,8 +172,20 @@ async function cleanupOptionalTenantCapabilities(
     activeGrantsRetired: 0,
     terminalGrantsRemoved: 0,
     capabilitiesRemoved: 0,
+    rateLimitBucketsRemoved: 0,
     invocationEvidenceRetained: 0,
   };
+
+  if (relations?.buckets) {
+    const removed = resultRows<{ tenant_id: string }>(
+      await tx.execute(sql`
+        DELETE FROM public.capability_rate_limit_buckets
+        WHERE tenant_id = ${tenantId}
+        RETURNING tenant_id
+      `),
+    );
+    cleanup.rateLimitBucketsRemoved = removed.length;
+  }
 
   let tenantCapabilityIds: string[] = [];
   if (relations?.capabilities) {
@@ -215,49 +257,10 @@ function parseDurationSeconds(value: string): number | null {
   return amount * multiplier;
 }
 
-async function snapshotPlatformTenantConfigRow(
+async function tenantIdHasRetainedState(
   tenantId: string,
-): Promise<PlatformTenantConfigRow | null> {
-  const db = getDb();
-  const [row] = await db.select().from(tenantConfigs).where(eq(tenantConfigs.tenantId, tenantId));
-  return row ?? null;
-}
-
-async function restorePlatformTenantConfigRow(
-  tenantId: string,
-  snapshot: PlatformTenantConfigRow | null,
-): Promise<void> {
-  const db = getDb();
-  await db.transaction(async (tx) => {
-    await tx.delete(tenantConfigs).where(eq(tenantConfigs.tenantId, tenantId));
-    if (snapshot) {
-      await tx.insert(tenantConfigs).values(snapshot);
-    }
-  });
-}
-
-async function deletePlatformCreatedTenant(tenantId: string): Promise<void> {
-  const db = getDb();
-  await db.transaction(async (tx) => {
-    await tx.delete(tenants).where(eq(tenants.id, tenantId));
-  });
-}
-
-async function deletePlatformCreatedAgent(agentId: string, tenantId: string): Promise<void> {
-  const db = getDb();
-  await db.transaction(async (tx) => {
-    await tx.delete(approvalQueue).where(eq(approvalQueue.agentId, agentId));
-    await tx.delete(transactions).where(eq(transactions.agentId, agentId));
-    await tx.delete(policies).where(eq(policies.agentId, agentId));
-    await tx.delete(encryptedChainKeys).where(eq(encryptedChainKeys.agentId, agentId));
-    await tx.delete(encryptedKeys).where(eq(encryptedKeys.agentId, agentId));
-    await tx.delete(agentWallets).where(eq(agentWallets.agentId, agentId));
-    await tx.delete(agents).where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)));
-  });
-}
-
-async function tenantIdHasRetainedState(tenantId: string): Promise<boolean> {
-  const db = getDb();
+  db: Pick<ReturnType<typeof getDb>, "select"> = getDb(),
+): Promise<boolean> {
   const [[secret], [secretRoute], [proxyAudit], [auditEvent]] = await Promise.all([
     db.select({ id: secrets.id }).from(secrets).where(eq(secrets.tenantId, tenantId)).limit(1),
     db
@@ -344,6 +347,7 @@ async function lockTenantOwnerLifecycle(
   tx: Pick<ReturnType<typeof getDb>, "execute">,
   tenantId: string,
 ): Promise<void> {
+  if (shouldUsePGLite()) return;
   await tx.execute(
     sql`select pg_advisory_xact_lock(hashtextextended(${tenantOwnerLifecycleLockKey(tenantId)}, 0))`,
   );
@@ -376,8 +380,86 @@ function auditCtx(c: {
   };
 }
 
+async function applyCommittedTenantDeletionRevocations(input: {
+  auditTenantId: string;
+  jobId: string;
+  tenantId: string;
+  agentIds: string[];
+  userIds: string[];
+  audit: ReturnType<typeof auditCtx>;
+}): Promise<void> {
+  const results = await Promise.allSettled([
+    ...input.agentIds.map((agentId) => revocationStore.revokeAgentTokens(agentId)),
+    ...input.userIds.map((userId) => revocationStore.revokeUserTokens(userId)),
+  ]);
+  const failures = results.filter((result) => result.status === "rejected").length;
+
+  // The transactionally committed tenant.delete event is the durable outbox.
+  // Only append the completion marker after every idempotent cache operation
+  // succeeds. A failure or crash leaves the source job discoverable by the
+  // autonomous retry sweep; no best-effort log is used as recovery state.
+  if (failures > 0) return;
+
+  // The committed database deletion is the authorization boundary: deleted
+  // agents and memberships cannot authenticate even if a cache refresh is
+  // delayed. Record the post-commit cache disposition on the retained platform
+  // audit chain without turning a committed deletion into a false retry.
+  await writeAuditEvent({
+    tenantId: input.auditTenantId,
+    actorType: "platform",
+    action: "tenant.delete.token_revocation_completed",
+    resourceType: "tenant",
+    resourceId: input.tenantId,
+    metadata: {
+      targetTenantId: input.tenantId,
+      revocationJobId: input.jobId,
+      agentTokenRevocationTargets: input.agentIds.length,
+      userTokenRevocationTargets: input.userIds.length,
+      failures: 0,
+    },
+    ...input.audit,
+  }).catch((error) => {
+    // The source tenant.delete event remains the durable pending job. Surface
+    // the deferred completion without returning a false deletion retry to the
+    // caller; the autonomous sweep will append the completion later.
+    console.error(
+      "[tenant-deletion-revocation] completion audit deferred; durable job remains pending",
+      redactedThrownDiagnostics(error),
+    );
+  });
+}
+
+/**
+ * The platform identity graph is global, so its authoritative mutations use
+ * the dedicated platform-role connection. The tenant audit lock is acquired
+ * before user-session locks, and the completion audit shares the exact
+ * transaction that changes account ownership/credentials.
+ */
+async function withPlatformLinkedAccountTransaction<T>(
+  auditTenantId: string,
+  fn: (tx: ReturnType<typeof getDb>, appendRequiredAudit: AppendRequiredAudit) => Promise<T>,
+): Promise<T> {
+  return withPlatformAuthorityDatabase((platformDb) =>
+    withTenantAuditedTransactionOnDb(platformDb, auditTenantId, async (txRaw, append) => {
+      const tx = txRaw as ReturnType<typeof getDb>;
+      await tx.execute(sql`SELECT set_config('steward.tenant_id', 'platform', true)`);
+      return fn(tx, append);
+    }),
+  );
+}
+
+async function lockLinkedAccountIdentity(
+  tx: Pick<ReturnType<typeof getDb>, "execute">,
+  provider: string,
+  providerAccountId: string,
+): Promise<void> {
+  await tx.execute(
+    sql`select pg_advisory_xact_lock(hashtextextended(${`linked_account_${provider}:${providerAccountId}`}, 0))`,
+  );
+}
+
 function platformIdentityMigrationAllowed(): boolean {
-  return process.env.STEWARD_ALLOW_PLATFORM_IDENTITY_MIGRATION === "true";
+  return runtimeEnvironmentValue("STEWARD_ALLOW_PLATFORM_IDENTITY_MIGRATION") === "true";
 }
 
 function platformIdentityMigrationDisabledResponse(c: Context) {
@@ -402,25 +484,8 @@ function vault(): Vault {
   return getVault();
 }
 
-let _platformKeyStore: KeyStore | undefined;
 function platformKeyStore(): KeyStore {
-  if (_platformKeyStore) return _platformKeyStore;
-
-  const masterPassword = process.env.STEWARD_MASTER_PASSWORD;
-  if (!masterPassword) {
-    if (!isDevSecretAllowed()) {
-      throw new Error(
-        "⛔ STEWARD_MASTER_PASSWORD must be set. For local development only, opt in to the " +
-          "insecure dev fallback with STEWARD_ALLOW_DEV_SECRETS=true.",
-      );
-    }
-    console.warn(
-      "⚠️  [DEV ONLY] Using insecure 'dev-secret' as vault master password. Set STEWARD_MASTER_PASSWORD before going to production!",
-    );
-  }
-
-  _platformKeyStore = new KeyStore(masterPassword || "dev-secret");
-  return _platformKeyStore;
+  return getConfiguredKeyStore(undefined, { allowDevSecretFallback: true });
 }
 
 // ─── Validation helpers ───────────────────────────────────────────────────────
@@ -467,8 +532,11 @@ function isThirdPartyWalletProvider(provider: string): boolean {
   return provider === "wallet:ethereum" || provider === "wallet:solana";
 }
 
-async function userHasLinkedThirdPartyWallet(userId: string): Promise<boolean> {
-  const [linkedWallet] = await getDb()
+async function userHasLinkedThirdPartyWallet(
+  userId: string,
+  db: ReturnType<typeof getDb> = getDb(),
+): Promise<boolean> {
+  const [linkedWallet] = await db
     .select({ id: accounts.id })
     .from(accounts)
     .where(
@@ -481,9 +549,13 @@ async function userHasLinkedThirdPartyWallet(userId: string): Promise<boolean> {
   return Boolean(linkedWallet);
 }
 
-async function tenantIdsForWalletPolicy(userId: string, tenantId?: string): Promise<string[]> {
+async function tenantIdsForWalletPolicy(
+  userId: string,
+  tenantId?: string,
+  db: ReturnType<typeof getDb> = getDb(),
+): Promise<string[]> {
   const memberships = rowsFromExecute<{ tenant_id: string }>(
-    await getDb().execute(
+    await db.execute(
       sql`SELECT * FROM steward_bootstrap.platform_user_tenant_ids(${userId}::uuid)`,
     ),
   );
@@ -494,11 +566,12 @@ async function tenantIdsForWalletPolicy(userId: string, tenantId?: string): Prom
 async function restrictedWalletPolicyTenantIds(
   userId: string,
   tenantId?: string,
+  db: ReturnType<typeof getDb> = getDb(),
 ): Promise<string[]> {
-  const tenantIds = await tenantIdsForWalletPolicy(userId, tenantId);
+  const tenantIds = await tenantIdsForWalletPolicy(userId, tenantId, db);
   if (tenantId && tenantIds.length === 0) return [];
   if (tenantIds.length === 0) return [];
-  const configs = await getDb()
+  const configs = await db
     .select({ tenantId: tenantConfigs.tenantId, authAbuseConfig: tenantConfigs.authAbuseConfig })
     .from(tenantConfigs)
     .where(inArray(tenantConfigs.tenantId, tenantIds));
@@ -547,7 +620,7 @@ function isOptionalString(value: unknown): value is string | undefined {
 function isOptionalEmailBrandName(value: unknown): value is string | undefined {
   return (
     value === undefined ||
-    (isNonEmptyString(value) && value.trim().length <= 100 && !/[\r\n]/.test(value))
+    (isNonEmptyString(value) && value.trim().length <= 100 && !/[\u0000-\u001f\u007f]/.test(value))
   );
 }
 
@@ -729,9 +802,33 @@ function rowsFromExecute<T>(result: unknown): T[] {
   return (Array.isArray(result) ? result : ((result as { rows?: unknown[] })?.rows ?? [])) as T[];
 }
 
+function errorChainHasExactMessage(error: unknown, expected: string): boolean {
+  const seen = new Set<unknown>();
+  let current = error;
+  for (let depth = 0; depth < 8 && current && !seen.has(current); depth += 1) {
+    seen.add(current);
+    if (current instanceof Error && current.message === expected) return true;
+    current =
+      typeof current === "object" && "cause" in current
+        ? (current as { cause?: unknown }).cause
+        : undefined;
+  }
+  return false;
+}
+
+function isPersonalTenantId(tenantId: string): boolean {
+  return tenantId.toLowerCase().startsWith("personal-");
+}
+
 // ─── Route group ─────────────────────────────────────────────────────────────
 
 const platform = new Hono<{ Variables: AppVariables }>();
+// Lock-order checker under request scope (#966); see routes/agents.ts.
+platform.use("*", (_c, next) => runInRequestLockOrderScope(next));
+
+/** RLS principal of a platform tenant operation's committed units; matches
+ * bindPlatformTenantDatabase. */
+const PLATFORM_UNIT_PRINCIPAL = { authType: "platform-tenant-operation", subject: "platform" };
 
 const PLATFORM_READ_ONLY_POST_PATHS = new Set([
   "/users/email/address",
@@ -843,7 +940,8 @@ export async function bindPlatformTenantDatabase(
   c: Context<{ Variables: AppVariables }>,
   next: () => Promise<void>,
 ) {
-  const match = new URL(c.req.url).pathname.match(/(?:^|\/platform)\/tenants\/([^/]+)(?:\/|$)/);
+  const pathname = new URL(c.req.url).pathname;
+  const match = pathname.match(/(?:^|\/platform)\/tenants\/([^/]+)(?:\/|$)/);
   let tenantId = "";
   try {
     tenantId = match ? decodeURIComponent(match[1]) : "";
@@ -851,6 +949,19 @@ export async function bindPlatformTenantDatabase(
     return next();
   }
   if (!tenantId || !isValidTenantId(tenantId)) return next();
+  // Personal deletion is implemented entirely through the distinct platform
+  // authority connection and records its required evidence in the platform
+  // audit chain. Bind the outer request to that same identity so the app-role
+  // request capability cannot be mistaken for personal-tenant authority.
+  const isRootTenantDelete = /(?:^|\/platform)\/tenants\/[^/]+\/?$/.test(pathname);
+  if (c.req.method === "DELETE" && isRootTenantDelete && isPersonalTenantId(tenantId)) {
+    return continueWithTenantDatabase(
+      PLATFORM_AUDIT_TENANT_ID,
+      "platform-personal-tenant-deletion",
+      "platform",
+      next,
+    );
+  }
   return continueWithTenantDatabase(tenantId, "platform-tenant-operation", "platform", next);
 }
 
@@ -897,7 +1008,9 @@ platform.get("/stats", async (c) => {
   const scopeResponse = requirePlatformRouteScope(c, "platform:stats:read");
   if (scopeResponse) return scopeResponse;
 
-  const result = await getDb().execute(sql`SELECT * FROM steward_bootstrap.platform_stats()`);
+  const result = await withPlatformAuthorityDatabase((platformDb) =>
+    platformDb.execute(sql`SELECT * FROM steward_bootstrap.platform_stats()`),
+  );
   const [stats] = (
     Array.isArray(result) ? result : ((result as { rows?: unknown[] }).rows ?? [])
   ) as Array<{ tenant_count: number; agent_count: number; transaction_count: number }> | [];
@@ -974,7 +1087,7 @@ platform.get("/apps/gas_spend", async (c) => {
 
 /**
  * POST /tenants
- * Body: { id: string; name: string; webhookUrl?: string; defaultPolicies?: PolicyRule[] }
+ * Body: { id: string; name: string; webhookUrl?: string }
  *
  * Creates a new tenant, auto-generates an API key, and returns the raw key
  * (once — it is never stored in plaintext and cannot be retrieved later).
@@ -984,12 +1097,13 @@ platform.post("/tenants", async (c) => {
   if (scopeResponse) return scopeResponse;
 
   const db = getDb();
-  const body = await safeJsonParse<{
-    id: string;
-    name: string;
-    webhookUrl?: string;
-    defaultPolicies?: PolicyRule[];
-  }>(c);
+  const body = await safeJsonParse<
+    {
+      id: string;
+      name: string;
+      webhookUrl?: string;
+    } & Record<string, unknown>
+  >(c);
 
   if (!body) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
@@ -1014,71 +1128,46 @@ platform.post("/tenants", async (c) => {
       400,
     );
   }
-  if (body.defaultPolicies !== undefined) {
+  if (body["defaultPolicies"] !== undefined) {
     return c.json<ApiResponse>(
-      {
-        ok: false,
-        error:
-          "defaultPolicies are not persisted by this endpoint; configure per-agent policies instead",
-      },
-      501,
-    );
-  }
-
-  // Check for duplicates
-  const [existing] = await db
-    .select({ id: tenants.id })
-    .from(tenants)
-    .where(eq(tenants.id, body.id));
-
-  if (existing) {
-    return c.json<ApiResponse>({ ok: false, error: "Tenant already exists" }, 409);
-  }
-  if (await tenantIdHasRetainedState(body.id)) {
-    return c.json<ApiResponse>(
-      {
-        ok: false,
-        error: "Tenant id has retained historical state and cannot be reused",
-      },
-      409,
+      { ok: false, error: TENANT_DEFAULT_POLICIES_RETIREMENT.error },
+      TENANT_DEFAULT_POLICIES_RETIREMENT.status,
     );
   }
 
   const apiKeyPair = generateApiKey();
+  const result = await withTenantAuditedTransaction(body.id, async (txRaw, appendAudit) => {
+    const tx = txRaw as typeof db;
+    const [existing] = await tx
+      .select({ id: tenants.id })
+      .from(tenants)
+      .where(eq(tenants.id, body.id));
+    if (existing) return { status: "exists" as const };
+    if (await tenantIdHasRetainedState(body.id, tx)) return { status: "retained" as const };
 
-  await writeAuditEvent({
-    tenantId: body.id,
-    actorType: "platform",
-    action: "tenant.create.authorized",
-    resourceType: "tenant",
-    resourceId: body.id,
-    metadata: { name: body.name, viaPlatform: true },
-    ...auditCtx(c),
-  });
-  await writeAuditEvent({
-    tenantId: body.id,
-    actorType: "platform",
-    action: "tenant.api_key.create.authorized",
-    resourceType: "tenant",
-    resourceId: body.id,
-    ...auditCtx(c),
-  });
-
-  const [tenant] = await db
-    .insert(tenants)
-    .values({
-      id: body.id,
-      name: body.name,
-      apiKeyHash: apiKeyPair.hash,
-    })
-    .returning();
-
-  if (!tenant) {
-    return c.json<ApiResponse>({ ok: false, error: "Failed to create tenant" }, 500);
-  }
-
-  try {
-    await writeAuditEvent({
+    await appendAudit({
+      tenantId: body.id,
+      actorType: "platform",
+      action: "tenant.create.authorized",
+      resourceType: "tenant",
+      resourceId: body.id,
+      metadata: { name: body.name, viaPlatform: true },
+      ...auditCtx(c),
+    });
+    await appendAudit({
+      tenantId: body.id,
+      actorType: "platform",
+      action: "tenant.api_key.create.authorized",
+      resourceType: "tenant",
+      resourceId: body.id,
+      ...auditCtx(c),
+    });
+    const [tenant] = await tx
+      .insert(tenants)
+      .values({ id: body.id, name: body.name, apiKeyHash: apiKeyPair.hash })
+      .returning();
+    if (!tenant) throw new Error("Failed to create tenant");
+    await appendAudit({
       tenantId: tenant.id,
       actorType: "platform",
       action: "tenant.create",
@@ -1087,7 +1176,7 @@ platform.post("/tenants", async (c) => {
       metadata: { name: tenant.name, viaPlatform: true },
       ...auditCtx(c),
     });
-    await writeAuditEvent({
+    await appendAudit({
       tenantId: tenant.id,
       actorType: "platform",
       action: "tenant.api_key.create",
@@ -1095,10 +1184,18 @@ platform.post("/tenants", async (c) => {
       resourceId: tenant.id,
       ...auditCtx(c),
     });
-  } catch (error) {
-    await deletePlatformCreatedTenant(tenant.id);
-    throw error;
+    return { status: "created" as const, tenant };
+  });
+  if (result.status === "exists") {
+    return c.json<ApiResponse>({ ok: false, error: "Tenant already exists" }, 409);
   }
+  if (result.status === "retained") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Tenant id has retained historical state and cannot be reused" },
+      409,
+    );
+  }
+  const { tenant } = result;
 
   return c.json<
     ApiResponse<{
@@ -1107,7 +1204,6 @@ platform.post("/tenants", async (c) => {
       createdAt: Date;
       apiKey: string;
       webhookUrl?: string;
-      defaultPolicies?: PolicyRule[];
     }>
   >(
     {
@@ -1135,8 +1231,8 @@ platform.get("/tenants", async (c) => {
 
   const limit = parseListLimit(c.req.query("limit"));
   const offset = parseListOffset(c.req.query("offset"));
-  const result = await getDb().execute(
-    sql`SELECT * FROM steward_bootstrap.platform_tenants(${limit}, ${offset})`,
+  const result = await withPlatformAuthorityDatabase((platformDb) =>
+    platformDb.execute(sql`SELECT * FROM steward_bootstrap.platform_tenants(${limit}, ${offset})`),
   );
   const rawRows = (
     Array.isArray(result) ? result : ((result as { rows?: unknown[] }).rows ?? [])
@@ -1175,7 +1271,6 @@ platform.post("/tenants/:id/freeze", async (c) => {
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
   }
-
   const [tenant] = await db
     .select({ id: tenants.id })
     .from(tenants)
@@ -1258,7 +1353,6 @@ platform.post("/tenants/:id/unfreeze", async (c) => {
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
   }
-
   const lifted = await db
     .update(vaultSigningFreezes)
     .set({ liftedAt: sql`now()`, liftedByType: "platform", liftedById: "platform" })
@@ -1356,6 +1450,8 @@ platform.get("/tenants/:id", async (c) => {
  * {{placeholder}} substitution (see TenantEmailConfig.templates); pass
  * `templates: null` to clear them.
  */
+class EmailCallbackConfigRejected extends Error {}
+
 platform.patch("/tenants/:tenantId/email-config", async (c) => {
   const scopeResponse = requirePlatformRouteScope(c, "platform:tenant-email-config:write");
   if (scopeResponse) return scopeResponse;
@@ -1447,31 +1543,16 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
     );
   }
 
-  if (body.magicLinkBaseUrl) {
-    try {
-      const url = new URL(body.magicLinkBaseUrl);
-      if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("protocol");
-    } catch {
-      return c.json<ApiResponse>(
-        { ok: false, error: "magicLinkBaseUrl must be an absolute HTTP(S) URL" },
-        400,
-      );
-    }
-  }
-  if (
-    body.magicLinkCallbackPath &&
-    (!body.magicLinkCallbackPath.startsWith("/") || body.magicLinkCallbackPath.startsWith("//"))
-  ) {
+  // One canonical check (shared with the send path in @stwd/auth): exact
+  // https origin, canonical root-relative path, resolved link stays on the
+  // origin. Values are validated exactly as they will be stored.
+  const callbackError = emailCallbackConfigError(body.magicLinkBaseUrl, body.magicLinkCallbackPath);
+  if (callbackError) {
     return c.json<ApiResponse>(
-      { ok: false, error: "magicLinkCallbackPath must be a root-relative path" },
+      { ok: false, error: `Invalid magic-link callback: ${callbackError}` },
       400,
     );
   }
-
-  const [existingRow] = await db
-    .select({ emailConfig: tenantConfigs.emailConfig })
-    .from(tenantConfigs)
-    .where(eq(tenantConfigs.tenantId, tenantId));
 
   // `templates: null` clears stored templates; undefined leaves them alone
   // (template-only merge) or omits them (full provider replace).
@@ -1482,21 +1563,8 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
         ? { templates: undefined }
         : { templates: body.templates };
 
-  const emailConfig = isTemplateOnly
-    ? {
-        // Merge branding fields over the existing config so a template-only
-        // PATCH can't clobber magic-link overrides or provider creds.
-        ...(existingRow?.emailConfig ?? {}),
-        ...(body.replyTo ? { replyTo: body.replyTo.trim() } : {}),
-        ...(body.brandName ? { brandName: body.brandName.trim() } : {}),
-        ...(body.templateId ? { templateId: body.templateId.trim() } : {}),
-        ...(body.subjectOverride ? { subjectOverride: body.subjectOverride.trim() } : {}),
-        ...(body.magicLinkBaseUrl ? { magicLinkBaseUrl: body.magicLinkBaseUrl.trim() } : {}),
-        ...(body.magicLinkCallbackPath
-          ? { magicLinkCallbackPath: body.magicLinkCallbackPath.trim() }
-          : {}),
-        ...templatesPatch,
-      }
+  const replacementEmailConfig = isTemplateOnly
+    ? null
     : {
         provider: "resend" as const,
         apiKeyEncrypted: JSON.stringify(platformKeyStore().encrypt(body.apiKey.trim())),
@@ -1505,9 +1573,9 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
         ...(body.brandName ? { brandName: body.brandName.trim() } : {}),
         ...(body.templateId ? { templateId: body.templateId.trim() } : {}),
         ...(body.subjectOverride ? { subjectOverride: body.subjectOverride.trim() } : {}),
-        ...(body.magicLinkBaseUrl ? { magicLinkBaseUrl: body.magicLinkBaseUrl.trim() } : {}),
+        ...(body.magicLinkBaseUrl ? { magicLinkBaseUrl: body.magicLinkBaseUrl } : {}),
         ...(body.magicLinkCallbackPath
-          ? { magicLinkCallbackPath: body.magicLinkCallbackPath.trim() }
+          ? { magicLinkCallbackPath: body.magicLinkCallbackPath }
           : {}),
         ...templatesPatch,
       };
@@ -1518,45 +1586,82 @@ platform.patch("/tenants/:tenantId/email-config", async (c) => {
     action: "tenant.email_config.update.authorized",
     resourceType: "tenant",
     resourceId: tenantId,
-    metadata: { from: emailConfig.from, hasReplyTo: !!emailConfig.replyTo },
+    metadata: {
+      from: replacementEmailConfig?.from,
+      hasReplyTo: Boolean(body.replyTo),
+    },
     ...auditCtx(c),
   });
 
-  const previousConfigRow = await snapshotPlatformTenantConfigRow(tenantId);
-  const [existingConfig] = await db
-    .select({ tenantId: tenantConfigs.tenantId })
-    .from(tenantConfigs)
-    .where(eq(tenantConfigs.tenantId, tenantId));
-
-  if (existingConfig) {
-    await db
-      .update(tenantConfigs)
-      .set({ emailConfig, updatedAt: new Date() })
-      .where(eq(tenantConfigs.tenantId, tenantId));
-  } else {
-    await db.insert(tenantConfigs).values({
-      tenantId,
-      emailConfig,
-    });
-  }
-
-  invalidateEmailAuthForTenant(tenantId);
-
+  let emailConfig: TenantEmailConfig;
   try {
-    await writeAuditEvent({
+    emailConfig = await withTenantAuditedTransaction(
       tenantId,
-      actorType: "platform",
-      action: "tenant.email_config.update",
-      resourceType: "tenant",
-      resourceId: tenantId,
-      metadata: { from: emailConfig.from, hasReplyTo: !!emailConfig.replyTo },
-      ...auditCtx(c),
-    });
+      async (txRaw, appendRequiredAudit) => {
+        const tx = txRaw as typeof db;
+        const [lockedConfig] = await tx
+          .select({ emailConfig: tenantConfigs.emailConfig })
+          .from(tenantConfigs)
+          .where(eq(tenantConfigs.tenantId, tenantId))
+          .for("update");
+        const nextEmailConfig = replacementEmailConfig ?? {
+          // Re-read while locked so a template-only PATCH merges over the
+          // authoritative committed config without clobbering concurrent fields.
+          ...(lockedConfig?.emailConfig ?? {}),
+          ...(body.replyTo ? { replyTo: body.replyTo.trim() } : {}),
+          ...(body.brandName ? { brandName: body.brandName.trim() } : {}),
+          ...(body.templateId ? { templateId: body.templateId.trim() } : {}),
+          ...(body.subjectOverride ? { subjectOverride: body.subjectOverride.trim() } : {}),
+          ...(body.magicLinkBaseUrl ? { magicLinkBaseUrl: body.magicLinkBaseUrl } : {}),
+          ...(body.magicLinkCallbackPath
+            ? { magicLinkCallbackPath: body.magicLinkCallbackPath }
+            : {}),
+          ...templatesPatch,
+        };
+        // The merged result is what links are built from; check the pair.
+        const mergedCallbackError = nextEmailConfig.magicLinkBaseUrl
+          ? emailCallbackConfigError(
+              nextEmailConfig.magicLinkBaseUrl,
+              nextEmailConfig.magicLinkCallbackPath ?? "/auth/email/verify",
+            )
+          : null;
+        if (mergedCallbackError) throw new EmailCallbackConfigRejected(mergedCallbackError);
+        const [updated] = await tx
+          .insert(tenantConfigs)
+          .values({ tenantId, emailConfig: nextEmailConfig })
+          .onConflictDoUpdate({
+            target: tenantConfigs.tenantId,
+            set: { emailConfig: nextEmailConfig, updatedAt: new Date() },
+          })
+          .returning({ emailConfig: tenantConfigs.emailConfig });
+        await appendRequiredAudit({
+          tenantId,
+          actorType: "platform",
+          action: "tenant.email_config.update",
+          resourceType: "tenant",
+          resourceId: tenantId,
+          metadata: {
+            from: nextEmailConfig.from,
+            hasReplyTo: Boolean(nextEmailConfig.replyTo),
+          },
+          ...auditCtx(c),
+        });
+        return updated?.emailConfig ?? nextEmailConfig;
+      },
+    );
   } catch (error) {
-    await restorePlatformTenantConfigRow(tenantId, previousConfigRow);
-    invalidateEmailAuthForTenant(tenantId);
+    if (error instanceof EmailCallbackConfigRejected) {
+      return c.json<ApiResponse>(
+        { ok: false, error: `Invalid magic-link callback: ${error.message}` },
+        400,
+      );
+    }
     throw error;
   }
+
+  // The audited helper may be a savepoint inside the middleware-owned tenant
+  // transaction. Retire request-local authority only after that outer commit.
+  invalidateEmailAuthAfterTenantCommit(tenantId);
 
   return c.json<
     ApiResponse<{
@@ -1684,9 +1789,9 @@ platform.get("/tenants/:tenantId/join-mode", async (c) => {
  * tenantId is auto-linked), 'invite' (existing user_tenants link required), or
  * 'closed' (no new members).
  *
- * This is the only application write surface for join_mode. It mirrors the
- * email-config mutation contract: scoped authorization, paired audits,
- * rollback on audit failure, and update-or-insert persistence.
+ * This is the only application write surface for join_mode. It shares the
+ * membership lifecycle lock and the email-config mutation contract, so the
+ * policy change and its required audit commit atomically.
  */
 platform.patch("/tenants/:tenantId/join-mode", async (c) => {
   const scopeResponse = requirePlatformRouteScope(c, "platform:tenant-join-mode:write");
@@ -1697,6 +1802,12 @@ platform.patch("/tenants/:tenantId/join-mode", async (c) => {
 
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
+  }
+  if (isReservedTenantId(tenantId)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Personal and reserved tenant membership is immutable" },
+      409,
+    );
   }
 
   if (!(await getTenantOr404(tenantId))) {
@@ -1726,23 +1837,23 @@ platform.patch("/tenants/:tenantId/join-mode", async (c) => {
     ...auditCtx(c),
   });
 
-  const previousConfigRow = await snapshotPlatformTenantConfigRow(tenantId);
-  const [existingConfig] = await db
-    .select({ tenantId: tenantConfigs.tenantId })
-    .from(tenantConfigs)
-    .where(eq(tenantConfigs.tenantId, tenantId));
-
-  if (existingConfig) {
-    await db
-      .update(tenantConfigs)
-      .set({ joinMode, updatedAt: new Date() })
-      .where(eq(tenantConfigs.tenantId, tenantId));
-  } else {
-    await db.insert(tenantConfigs).values({ tenantId, joinMode });
-  }
-
-  try {
-    await writeAuditEvent({
+  await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    const tx = txRaw as typeof db;
+    await lockTenantOwnerLifecycle(tx, tenantId);
+    const [existingConfig] = await tx
+      .select({ tenantId: tenantConfigs.tenantId })
+      .from(tenantConfigs)
+      .where(eq(tenantConfigs.tenantId, tenantId))
+      .for("update");
+    if (existingConfig) {
+      await tx
+        .update(tenantConfigs)
+        .set({ joinMode, updatedAt: new Date() })
+        .where(eq(tenantConfigs.tenantId, tenantId));
+    } else {
+      await tx.insert(tenantConfigs).values({ tenantId, joinMode });
+    }
+    await appendRequiredAudit({
       tenantId,
       actorType: "platform",
       action: "tenant.join_mode.update",
@@ -1751,10 +1862,7 @@ platform.patch("/tenants/:tenantId/join-mode", async (c) => {
       metadata: { joinMode },
       ...auditCtx(c),
     });
-  } catch (error) {
-    await restorePlatformTenantConfigRow(tenantId, previousConfigRow);
-    throw error;
-  }
+  });
 
   return c.json<ApiResponse<{ tenantId: string; joinMode: string }>>({
     ok: true,
@@ -1818,39 +1926,39 @@ platform.put("/tenants/:tenantId/oidc-providers", async (c) => {
     ...auditCtx(c),
   });
 
-  const previousConfigRow = await snapshotPlatformTenantConfigRow(tenantId);
-  const [existingConfig] = await db
-    .select({ tenantId: tenantConfigs.tenantId })
-    .from(tenantConfigs)
-    .where(eq(tenantConfigs.tenantId, tenantId));
-
-  if (existingConfig) {
-    await db
-      .update(tenantConfigs)
-      .set({ oidcProviders: providers, updatedAt: new Date() })
-      .where(eq(tenantConfigs.tenantId, tenantId));
-  } else {
-    await db.insert(tenantConfigs).values({ tenantId, oidcProviders: providers });
-  }
-
-  try {
-    await writeAuditEvent({
-      tenantId,
-      actorType: "platform",
-      action: "tenant.oidc_providers.update",
-      resourceType: "tenant",
-      resourceId: tenantId,
-      metadata: { providerIds: providers.map((provider) => provider.id) },
-      ...auditCtx(c),
-    });
-  } catch (error) {
-    await restorePlatformTenantConfigRow(tenantId, previousConfigRow);
-    throw error;
-  }
+  const persistedProviders = await withTenantAuditedTransaction(
+    tenantId,
+    async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      await tx
+        .select({ tenantId: tenantConfigs.tenantId })
+        .from(tenantConfigs)
+        .where(eq(tenantConfigs.tenantId, tenantId))
+        .for("update");
+      const [updated] = await tx
+        .insert(tenantConfigs)
+        .values({ tenantId, oidcProviders: providers })
+        .onConflictDoUpdate({
+          target: tenantConfigs.tenantId,
+          set: { oidcProviders: providers, updatedAt: new Date() },
+        })
+        .returning({ oidcProviders: tenantConfigs.oidcProviders });
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "platform",
+        action: "tenant.oidc_providers.update",
+        resourceType: "tenant",
+        resourceId: tenantId,
+        metadata: { providerIds: providers.map((provider) => provider.id) },
+        ...auditCtx(c),
+      });
+      return updated?.oidcProviders ?? providers;
+    },
+  );
 
   return c.json<ApiResponse<{ providers: TenantOidcProviderConfig[] }>>({
     ok: true,
-    data: { providers },
+    data: { providers: persistedProviders },
   });
 });
 
@@ -1904,39 +2012,39 @@ platform.post("/tenants/:tenantId/test-account", async (c) => {
     ...auditCtx(c),
   });
 
-  const previousConfigRow = await snapshotPlatformTenantConfigRow(tenantId);
-  const [existingConfig] = await db
-    .select({ tenantId: tenantConfigs.tenantId })
-    .from(tenantConfigs)
-    .where(eq(tenantConfigs.tenantId, tenantId));
-
-  if (existingConfig) {
-    await db
-      .update(tenantConfigs)
-      .set({ testAccount, updatedAt: new Date() })
-      .where(eq(tenantConfigs.tenantId, tenantId));
-  } else {
-    await db.insert(tenantConfigs).values({ tenantId, testAccount });
-  }
-
-  try {
-    await writeAuditEvent({
-      tenantId,
-      actorType: "platform",
-      action: "tenant.test_account.enable",
-      resourceType: "tenant",
-      resourceId: tenantId,
-      metadata: { email: testAccount.email, phone: testAccount.phone, rotated: true },
-      ...auditCtx(c),
-    });
-  } catch (error) {
-    await restorePlatformTenantConfigRow(tenantId, previousConfigRow);
-    throw error;
-  }
+  const persistedTestAccount = await withTenantAuditedTransaction(
+    tenantId,
+    async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      await tx
+        .select({ tenantId: tenantConfigs.tenantId })
+        .from(tenantConfigs)
+        .where(eq(tenantConfigs.tenantId, tenantId))
+        .for("update");
+      const [updated] = await tx
+        .insert(tenantConfigs)
+        .values({ tenantId, testAccount })
+        .onConflictDoUpdate({
+          target: tenantConfigs.tenantId,
+          set: { testAccount, updatedAt: new Date() },
+        })
+        .returning({ testAccount: tenantConfigs.testAccount });
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "platform",
+        action: "tenant.test_account.enable",
+        resourceType: "tenant",
+        resourceId: tenantId,
+        metadata: { email: testAccount.email, phone: testAccount.phone, rotated: true },
+        ...auditCtx(c),
+      });
+      return updated?.testAccount ?? testAccount;
+    },
+  );
 
   return c.json<ApiResponse<{ testAccount: TenantTestAccountConfig }>>({
     ok: true,
-    data: { testAccount: publicTestAccount(testAccount, otp) },
+    data: { testAccount: publicTestAccount(persistedTestAccount, otp) },
   });
 });
 
@@ -1965,23 +2073,21 @@ platform.delete("/tenants/:tenantId/test-account", async (c) => {
     ...auditCtx(c),
   });
 
-  const previousConfigRow = await snapshotPlatformTenantConfigRow(tenantId);
-  const [existingConfig] = await db
-    .select({ tenantId: tenantConfigs.tenantId })
-    .from(tenantConfigs)
-    .where(eq(tenantConfigs.tenantId, tenantId));
-
-  if (existingConfig) {
-    await db
-      .update(tenantConfigs)
-      .set({ testAccount: disabled, updatedAt: new Date() })
-      .where(eq(tenantConfigs.tenantId, tenantId));
-  } else {
-    await db.insert(tenantConfigs).values({ tenantId, testAccount: disabled });
-  }
-
-  try {
-    await writeAuditEvent({
+  await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    const tx = txRaw as typeof db;
+    await tx
+      .select({ tenantId: tenantConfigs.tenantId })
+      .from(tenantConfigs)
+      .where(eq(tenantConfigs.tenantId, tenantId))
+      .for("update");
+    await tx
+      .insert(tenantConfigs)
+      .values({ tenantId, testAccount: disabled })
+      .onConflictDoUpdate({
+        target: tenantConfigs.tenantId,
+        set: { testAccount: disabled, updatedAt: new Date() },
+      });
+    await appendRequiredAudit({
       tenantId,
       actorType: "platform",
       action: "tenant.test_account.disable",
@@ -1990,10 +2096,7 @@ platform.delete("/tenants/:tenantId/test-account", async (c) => {
       metadata: {},
       ...auditCtx(c),
     });
-  } catch (error) {
-    await restorePlatformTenantConfigRow(tenantId, previousConfigRow);
-    throw error;
-  }
+  });
 
   return c.json<ApiResponse<{ testAccount: TenantTestAccountConfig }>>({
     ok: true,
@@ -2020,11 +2123,6 @@ platform.delete("/tenants/:tenantId/email-config", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Tenant not found" }, 404);
   }
 
-  const [existingConfig] = await db
-    .select({ tenantId: tenantConfigs.tenantId })
-    .from(tenantConfigs)
-    .where(eq(tenantConfigs.tenantId, tenantId));
-
   await writeAuditEvent({
     tenantId,
     actorType: "platform",
@@ -2034,18 +2132,20 @@ platform.delete("/tenants/:tenantId/email-config", async (c) => {
     ...auditCtx(c),
   });
 
-  const previousConfigRow = await snapshotPlatformTenantConfigRow(tenantId);
-  if (existingConfig) {
-    await db
-      .update(tenantConfigs)
-      .set({ emailConfig: null, updatedAt: new Date() })
-      .where(eq(tenantConfigs.tenantId, tenantId));
-  }
-
-  invalidateEmailAuthForTenant(tenantId);
-
-  try {
-    await writeAuditEvent({
+  await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    const tx = txRaw as typeof db;
+    const [lockedConfig] = await tx
+      .select({ tenantId: tenantConfigs.tenantId })
+      .from(tenantConfigs)
+      .where(eq(tenantConfigs.tenantId, tenantId))
+      .for("update");
+    if (lockedConfig) {
+      await tx
+        .update(tenantConfigs)
+        .set({ emailConfig: null, updatedAt: new Date() })
+        .where(eq(tenantConfigs.tenantId, tenantId));
+    }
+    await appendRequiredAudit({
       tenantId,
       actorType: "platform",
       action: "tenant.email_config.delete",
@@ -2053,14 +2153,19 @@ platform.delete("/tenants/:tenantId/email-config", async (c) => {
       resourceId: tenantId,
       ...auditCtx(c),
     });
-  } catch (error) {
-    await restorePlatformTenantConfigRow(tenantId, previousConfigRow);
-    invalidateEmailAuthForTenant(tenantId);
-    throw error;
-  }
+  });
+
+  // Cache invalidation follows the durable mutation + completion audit commit.
+  invalidateEmailAuthAfterTenantCommit(tenantId);
 
   return c.json<ApiResponse>({ ok: true });
 });
+
+const protectedAgentTenantDeletionError = {
+  ok: false,
+  code: "PROTECTED_AGENT_IMMUTABLE",
+  error: "Tenant owns a protected signer agent and cannot be deleted",
+} as const;
 
 /**
  * DELETE /tenants/:id
@@ -2070,22 +2175,193 @@ platform.delete("/tenants/:id", async (c) => {
   const scopeResponse = requirePlatformRouteScope(c, "platform:tenant:delete");
   if (scopeResponse) return scopeResponse;
 
-  const db = getDb();
   const tenantId = c.req.param("id");
+  const revocationJobId = randomUUID();
 
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
   }
 
-  const result = await withTenantAuditedTransaction(
+  if (isPersonalTenantId(tenantId)) {
+    type PersonalDeleteResult = {
+      status:
+        | "prepared"
+        | "deleted"
+        | "missing"
+        | "blocked_by_lease"
+        | "blocked_by_provider"
+        | "blocked_by_capability_integrity"
+        | "blocked_by_personal_membership"
+        | "blocked_by_protected_agent";
+      agent_ids: string[];
+      member_ids: string[];
+      active_grants_retired: number;
+      terminal_grants_removed: number;
+      capabilities_removed: number;
+      invocation_evidence_retained: number;
+    };
+    // Deferred chain (#966): the bootstrap preflight takes the lifecycle,
+    // fence and tenant locks before the first platform audit append.
+    const personalResult = await withPlatformAuthorityDatabase((platformDb) =>
+      withTenantAuditedTransactionOnDb(
+        platformDb,
+        PLATFORM_AUDIT_TENANT_ID,
+        async (txRaw, appendRequiredAudit) => {
+          const tx = txRaw as typeof platformDb;
+          await tx.execute(
+            sql`SELECT set_config('steward.tenant_id', ${PLATFORM_AUDIT_TENANT_ID}, true)`,
+          );
+          const [prepared] = rowsFromExecute<PersonalDeleteResult>(
+            await tx.execute(sql`
+              SELECT * FROM steward_bootstrap.platform_personal_tenant_delete(
+                ${tenantId}, false
+              )
+            `),
+          );
+          if (!prepared) return { status: "missing" as const };
+          if (prepared.status === "deleted") {
+            throw new Error("Personal tenant preflight unexpectedly performed deletion");
+          }
+          if (prepared.status !== "prepared") {
+            return { status: prepared.status };
+          }
+
+          const capabilityCleanup = {
+            activeGrantsRetired: prepared.active_grants_retired,
+            terminalGrantsRemoved: prepared.terminal_grants_removed,
+            capabilitiesRemoved: prepared.capabilities_removed,
+            invocationEvidenceRetained: prepared.invocation_evidence_retained,
+          };
+          // The execute call takes the same lifecycle, fence and tenant
+          // locks as the preflight and runs the cascade (#966). Both audit
+          // appends follow it, so the platform chain is the last lock of this
+          // transaction; a failed append rolls the deletion back with it.
+          const [deleted] = rowsFromExecute<PersonalDeleteResult>(
+            await tx.execute(sql`
+              SELECT * FROM steward_bootstrap.platform_personal_tenant_delete(
+                ${tenantId}, true
+              )
+            `),
+          );
+          if (deleted?.status !== "deleted") {
+            throw new Error("Personal tenant lifecycle changed while deletion lock was held");
+          }
+          await appendRequiredAudit({
+            tenantId: PLATFORM_AUDIT_TENANT_ID,
+            actorType: "platform",
+            action: "tenant.delete.authorized",
+            resourceType: "tenant",
+            resourceId: tenantId,
+            metadata: {
+              targetTenantId: tenantId,
+              agentTokenRevocationTargets: prepared.agent_ids.length,
+              userTokenRevocationTargets: prepared.member_ids.length,
+              agentIds: prepared.agent_ids,
+              userIds: prepared.member_ids,
+              revocationJobId,
+              capabilityCleanup,
+            },
+            ...auditCtx(c),
+          });
+          await appendRequiredAudit({
+            tenantId: PLATFORM_AUDIT_TENANT_ID,
+            actorType: "platform",
+            action: "tenant.delete",
+            resourceType: "tenant",
+            resourceId: tenantId,
+            metadata: {
+              targetTenantId: tenantId,
+              agentTokenRevocationTargets: prepared.agent_ids.length,
+              userTokenRevocationTargets: prepared.member_ids.length,
+              agentIds: prepared.agent_ids,
+              userIds: prepared.member_ids,
+              revocationJobId,
+              capabilityCleanup,
+            },
+            ...auditCtx(c),
+          });
+          return {
+            status: "deleted" as const,
+            agentIds: prepared.agent_ids,
+            userIds: prepared.member_ids,
+          };
+        },
+        undefined,
+        true,
+      ),
+    );
+
+    if (personalResult.status === "missing") {
+      return c.json<ApiResponse>({ ok: false, error: "Tenant not found" }, 404);
+    }
+    if (personalResult.status === "blocked_by_lease") {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Tenant has unresolved upstream credential leases" },
+        409,
+      );
+    }
+    if (personalResult.status === "blocked_by_provider") {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Tenant has retained provider action evidence" },
+        409,
+      );
+    }
+    if (personalResult.status === "blocked_by_capability_integrity") {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Tenant capability authority has cross-tenant references" },
+        409,
+      );
+    }
+    if (personalResult.status === "blocked_by_protected_agent") {
+      return c.json(protectedAgentTenantDeletionError, 403);
+    }
+    if (personalResult.status === "blocked_by_personal_membership") {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Personal tenant membership invariant violated" },
+        409,
+      );
+    }
+    if (personalResult.status === "deleted") {
+      await applyCommittedTenantDeletionRevocations({
+        tenantId,
+        auditTenantId: PLATFORM_AUDIT_TENANT_ID,
+        jobId: revocationJobId,
+        agentIds: personalResult.agentIds,
+        userIds: personalResult.userIds,
+        audit: auditCtx(c),
+      });
+    }
+    return c.json<ApiResponse>({ ok: true });
+  }
+
+  const db = getDb();
+
+  const result = await withDeletionAuditedTransaction(
     tenantId,
     async (txRaw, appendRequiredAudit) => {
       const tx = txRaw as typeof db;
-      // This advisory fence is also acquired by every lease/provider/route/
-      // capability writer installed by migration 0110. Whichever side wins is
-      // authoritative: a prior writer becomes visible to the preflight; a late
-      // writer waits until the tenant and its parents are gone, then fails.
-      await tx.execute(sql`SELECT public.steward_lock_tenant_deletion(${tenantId})`);
+      // Class 1 first (#966): the membership-delete trigger takes each
+      // member's account advisory and the tenant owner-lifecycle advisory
+      // while the parent cascade removes user_tenants rows. Member removal
+      // and role change take the same keys before they touch membership, so
+      // take them here, accounts in ascending user id order and then the
+      // owner lifecycle, before the fence. The member set read without a lock
+      // only names the keys; it is revalidated under the row locks below.
+      const namedMembers = (
+        await tx
+          .select({ userId: userTenants.userId })
+          .from(userTenants)
+          .where(eq(userTenants.tenantId, tenantId))
+      )
+        .map((member) => member.userId)
+        .sort();
+      noteRowLock(tx, LockClass.lifecycle);
+      for (const memberId of namedMembers) await lockPlatformUserAccount(tx, memberId);
+      await lockTenantOwnerLifecycle(tx, tenantId);
+      // This fence is shared with lease/provider/capability writers. A prior
+      // writer is visible to preflight; a late writer waits and then fails.
+      await lockTenantDeletionFence(tx, tenantId);
+      noteRowLock(tx, LockClass.tenantParent);
       const [existing] = await tx
         .select({ id: tenants.id })
         .from(tenants)
@@ -2093,52 +2369,116 @@ platform.delete("/tenants/:id", async (c) => {
         .for("update");
       if (!existing) return { status: "missing" as const };
 
-      const tenantAgents = await tx
-        .select({ id: agents.id })
-        .from(agents)
-        .where(eq(agents.tenantId, tenantId))
-        .for("update");
+      // Membership (class 4) is locked before the agents (class 7) and the
+      // cascade that deletes it, in user id order (#966).
+      noteRowLock(tx, LockClass.membership);
       const tenantMembers = await tx
         .select({ userId: userTenants.userId })
         .from(userTenants)
-        .where(eq(userTenants.tenantId, tenantId));
-      const [[unresolvedLease], [retainedProviderIntent], [retainedProviderBinding]] =
-        await Promise.all([
-          tx
-            .select({ id: upstreamCredentialLeases.id })
-            .from(upstreamCredentialLeases)
-            .where(
-              and(
-                eq(upstreamCredentialLeases.tenantId, tenantId),
-                or(
-                  notInArray(upstreamCredentialLeases.status, ["revoked", "expired", "failed"]),
-                  isNotNull(upstreamCredentialLeases.tokenHash),
-                  isNotNull(upstreamCredentialLeases.tokenCiphertext),
-                  isNotNull(upstreamCredentialLeases.tokenIv),
-                  isNotNull(upstreamCredentialLeases.tokenAuthTag),
-                  isNotNull(upstreamCredentialLeases.tokenSalt),
-                ),
+        .where(eq(userTenants.tenantId, tenantId))
+        .orderBy(userTenants.userId)
+        .for("update");
+      // Revalidate: every locked member must be one whose account advisory is
+      // held. A member added between the unlocked read and the owner
+      // lifecycle lock would make the cascade request its account advisory
+      // after later classes, so refuse and let the caller retry.
+      const heldAccounts = new Set(namedMembers);
+      if (tenantMembers.some((member) => !heldAccounts.has(member.userId))) {
+        return { status: "membership_changed" as const };
+      }
+      noteRowLock(tx, LockClass.agentRow);
+      const tenantAgents = await tx
+        .select({ id: agents.id, isProtected: agents.isProtected })
+        .from(agents)
+        .where(eq(agents.tenantId, tenantId))
+        // Several agents: ascending primary key order (#966).
+        .orderBy(agents.id)
+        .for("update");
+      if (tenantAgents.some((agent) => agent.isProtected)) {
+        return { status: "blocked_by_protected_agent" as const };
+      }
+      // Linked transactions (class 8) are locked in id order before ANY child
+      // row is locked or deleted, including the optional capability plugin
+      // rows that cleanupOptionalTenantCapabilities locks (class 9).
+      noteRowLock(tx, LockClass.linkedTransaction);
+      if (tenantAgents.length > 0) {
+        await tx
+          .select({ id: transactions.id })
+          .from(transactions)
+          .where(
+            inArray(
+              transactions.agentId,
+              tenantAgents.map((agent) => agent.id),
+            ),
+          )
+          .orderBy(transactions.id)
+          .for("update");
+      }
+      const [
+        [unresolvedExecution],
+        [unresolvedLease],
+        [retainedProviderIntent],
+        [retainedProviderBinding],
+      ] = await Promise.all([
+        tx
+          .select({ id: transactions.id })
+          .from(transactions)
+          .innerJoin(agents, eq(agents.id, transactions.agentId))
+          .where(
+            and(
+              eq(agents.tenantId, tenantId),
+              inArray(transactions.status, ["approved", "signed", "broadcast", "outcome_unknown"]),
+            ),
+          )
+          .limit(1),
+        tx
+          .select({ id: upstreamCredentialLeases.id })
+          .from(upstreamCredentialLeases)
+          .where(
+            and(
+              eq(upstreamCredentialLeases.tenantId, tenantId),
+              or(
+                notInArray(upstreamCredentialLeases.status, ["revoked", "expired", "failed"]),
+                isNotNull(upstreamCredentialLeases.tokenHash),
+                isNotNull(upstreamCredentialLeases.tokenCiphertext),
+                isNotNull(upstreamCredentialLeases.tokenIv),
+                isNotNull(upstreamCredentialLeases.tokenAuthTag),
+                isNotNull(upstreamCredentialLeases.tokenSalt),
               ),
-            )
-            .limit(1),
-          tx
-            .select({ id: intents.id })
-            .from(intents)
-            .where(and(eq(intents.tenantId, tenantId), eq(intents.intentType, "provider-action")))
-            .limit(1),
-          tx
-            .select({ intentId: providerActionBindings.intentId })
-            .from(providerActionBindings)
-            .where(eq(providerActionBindings.tenantId, tenantId))
-            .limit(1),
-        ]);
+            ),
+          )
+          .limit(1),
+        tx
+          .select({ id: intents.id })
+          .from(intents)
+          .where(and(eq(intents.tenantId, tenantId), eq(intents.intentType, "provider-action")))
+          .limit(1),
+        tx
+          .select({ intentId: providerActionBindings.intentId })
+          .from(providerActionBindings)
+          .where(eq(providerActionBindings.tenantId, tenantId))
+          .limit(1),
+      ]);
+      if (unresolvedExecution) return { status: "blocked_by_execution" as const };
       if (unresolvedLease) return { status: "blocked_by_lease" as const };
       if (retainedProviderIntent || retainedProviderBinding) {
         return { status: "blocked_by_provider" as const };
       }
 
+      noteRowLock(tx, LockClass.childRows);
       const capabilityCleanup = await cleanupOptionalTenantCapabilities(tx, tenantId);
       if (!capabilityCleanup) return { status: "blocked_by_capability_integrity" as const };
+
+      // Canonical order (#966): every conflicting resource lock and the
+      // parent cascade (agents, linked transactions, approvals, intents and
+      // other children) is taken first; the audit chain is appended last.
+      // Audit rows carry no foreign key to tenants, so they survive the delete.
+      noteRowLock(tx, LockClass.childRows);
+      await tx.delete(refreshTokens).where(eq(refreshTokens.tenantId, tenantId));
+      await tx.delete(secretRoutes).where(eq(secretRoutes.tenantId, tenantId));
+      await tx.delete(secrets).where(eq(secrets.tenantId, tenantId));
+      await tx.delete(proxyAuditLog).where(eq(proxyAuditLog.tenantId, tenantId));
+      await tx.delete(tenants).where(eq(tenants.id, tenantId));
 
       await appendRequiredAudit({
         tenantId,
@@ -2149,6 +2489,9 @@ platform.delete("/tenants/:id", async (c) => {
         metadata: {
           agentTokenRevocationTargets: tenantAgents.length,
           userTokenRevocationTargets: tenantMembers.length,
+          agentIds: tenantAgents.map((agent) => agent.id),
+          userIds: tenantMembers.map((member) => member.userId),
+          revocationJobId,
           capabilityCleanup,
         },
         ...auditCtx(c),
@@ -2162,16 +2505,13 @@ platform.delete("/tenants/:id", async (c) => {
         metadata: {
           agentTokenRevocationTargets: tenantAgents.length,
           userTokenRevocationTargets: tenantMembers.length,
+          agentIds: tenantAgents.map((agent) => agent.id),
+          userIds: tenantMembers.map((member) => member.userId),
+          revocationJobId,
           capabilityCleanup,
         },
         ...auditCtx(c),
       });
-
-      await tx.delete(refreshTokens).where(eq(refreshTokens.tenantId, tenantId));
-      await tx.delete(secretRoutes).where(eq(secretRoutes.tenantId, tenantId));
-      await tx.delete(secrets).where(eq(secrets.tenantId, tenantId));
-      await tx.delete(proxyAuditLog).where(eq(proxyAuditLog.tenantId, tenantId));
-      await tx.delete(tenants).where(eq(tenants.id, tenantId));
       return {
         status: "deleted" as const,
         agentIds: tenantAgents.map((agent) => agent.id),
@@ -2183,9 +2523,24 @@ platform.delete("/tenants/:id", async (c) => {
   if (result.status === "missing") {
     return c.json<ApiResponse>({ ok: false, error: "Tenant not found" }, 404);
   }
+  if (result.status === "membership_changed") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Tenant membership changed concurrently; retry the deletion" },
+      409,
+    );
+  }
+  if (result.status === "blocked_by_protected_agent") {
+    return c.json(protectedAgentTenantDeletionError, 403);
+  }
   if (result.status === "blocked_by_lease") {
     return c.json<ApiResponse>(
       { ok: false, error: "Tenant has unresolved upstream credential leases" },
+      409,
+    );
+  }
+  if (result.status === "blocked_by_execution") {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Tenant has unresolved transaction execution" },
       409,
     );
   }
@@ -2201,24 +2556,16 @@ platform.delete("/tenants/:id", async (c) => {
       409,
     );
   }
-
-  const [agentRevocationCutoffs, userRevocationCutoffs] = await Promise.all([
-    Promise.all(result.agentIds.map((agentId) => revocationStore.revokeAgentTokens(agentId))),
-    Promise.all(result.userIds.map((userId) => revocationStore.revokeUserTokens(userId))),
-  ]);
-  await writeAuditEvent({
-    tenantId,
-    actorType: "platform",
-    action: "tenant.delete.token_revocation_completed",
-    resourceType: "tenant",
-    resourceId: tenantId,
-    metadata: {
-      agentRevocationCutoffsEstablished: agentRevocationCutoffs.length,
-      userRevocationCutoffsEstablished: userRevocationCutoffs.length,
-    },
-    ...auditCtx(c),
-  });
-
+  if (result.status === "deleted") {
+    await applyCommittedTenantDeletionRevocations({
+      tenantId,
+      auditTenantId: tenantId,
+      jobId: revocationJobId,
+      agentIds: result.agentIds,
+      userIds: result.userIds,
+      audit: auditCtx(c),
+    });
+  }
   return c.json<ApiResponse>({ ok: true });
 });
 
@@ -2226,13 +2573,8 @@ platform.delete("/tenants/:id", async (c) => {
  * PUT /tenants/:id/policies
  * Body: PolicyRule[]
  *
- * Sets the default policy set for all agents in a tenant.
- * These are applied when an agent has no per-agent policies.
- *
- * Note: Because default policies live in-process (TenantConfig) in the main
- * API, this route stores them as a JSONB blob on the tenant row using a
- * dedicated `default_policies` column convention — integrate with the in-memory
- * tenantConfigs map when mounting in the main app.
+ * Retired compatibility boundary. Tenant defaults were process-local and are
+ * never accepted as policy authority; configure durable per-agent policies.
  */
 platform.put("/tenants/:id/policies", async (c) => {
   const scopeResponse = requirePlatformRouteScope(c, "platform:tenant-policy:write");
@@ -2314,12 +2656,8 @@ platform.put("/tenants/:id/policies", async (c) => {
   }
 
   return c.json<ApiResponse>(
-    {
-      ok: false,
-      error:
-        "Tenant default policies are not persisted or enforced by this endpoint; configure per-agent policies instead",
-    },
-    501,
+    { ok: false, error: TENANT_DEFAULT_POLICIES_RETIREMENT.error },
+    TENANT_DEFAULT_POLICIES_RETIREMENT.status,
   );
 });
 
@@ -2372,6 +2710,14 @@ platform.post("/tenants/:id/agents", async (c) => {
     );
   }
 
+  const reservedIdReason = reservedAgentIdReason(body.id);
+  if (reservedIdReason) {
+    return c.json<ApiResponse & { code: typeof AGENT_ID_RESERVED_CODE }>(
+      { ok: false, code: AGENT_ID_RESERVED_CODE, error: reservedIdReason },
+      400,
+    );
+  }
+
   if (!isNonEmptyString(body.name)) {
     return c.json<ApiResponse>(
       { ok: false, error: "name is required and must be a non-empty string" },
@@ -2380,30 +2726,35 @@ platform.post("/tenants/:id/agents", async (c) => {
   }
 
   try {
-    await writeAuditEvent({
-      tenantId,
-      actorType: "platform",
-      action: "agent.create.authorized",
-      resourceType: "agent",
-      resourceId: body.id,
-      metadata: { name: body.name, platformId: body.platformId ?? null },
-      ...auditCtx(c),
-    });
-    const identity = await vault().createAgent(tenantId, body.id, body.name, body.platformId);
-    try {
-      await writeAuditEvent({
+    // Preflight evidence commits on its own; creation, keys and the
+    // completion audit are one committed ordered vault unit (#966). A failed
+    // completion rolls the agent back with it: no compensating delete.
+    await commitPreflightAudit(
+      {
         tenantId,
         actorType: "platform",
-        action: "agent.create",
+        action: "agent.create.authorized",
         resourceType: "agent",
         resourceId: body.id,
         metadata: { name: body.name, platformId: body.platformId ?? null },
         ...auditCtx(c),
-      });
-    } catch (error) {
-      await deletePlatformCreatedAgent(body.id, tenantId);
-      throw error;
-    }
+      },
+      PLATFORM_UNIT_PRINCIPAL,
+    );
+    const identity = await runCommittedUnit(tenantId, PLATFORM_UNIT_PRINCIPAL, () =>
+      vault().createAgent(tenantId, body.id, body.name, body.platformId, undefined, {
+        withinUnit: (tx) =>
+          appendRequiredAuditOnTransaction(tx, {
+            tenantId,
+            actorType: "platform",
+            action: "agent.create",
+            resourceType: "agent",
+            resourceId: body.id,
+            metadata: { name: body.name, platformId: body.platformId ?? null },
+            ...auditCtx(c),
+          }),
+      }),
+    );
     return c.json<ApiResponse<AgentIdentity>>({ ok: true, data: identity }, 201);
   } catch (e: unknown) {
     const message = e instanceof Error ? e.message : "Unknown error";
@@ -2475,6 +2826,13 @@ platform.post("/tenants/:id/agents/batch", async (c) => {
         400,
       );
     }
+    const reservedIdReason = reservedAgentIdReason(spec.id);
+    if (reservedIdReason) {
+      return c.json<ApiResponse & { code: typeof AGENT_ID_RESERVED_CODE }>(
+        { ok: false, code: AGENT_ID_RESERVED_CODE, error: reservedIdReason },
+        400,
+      );
+    }
     if (agentIds.has(spec.id)) {
       return c.json<ApiResponse>(
         { ok: false, error: `Duplicate agent id "${spec.id}" in batch request` },
@@ -2523,12 +2881,11 @@ platform.post("/tenants/:id/agents/batch", async (c) => {
   const errors: Array<{ id: string; error: string }> = [];
 
   for (const spec of body.agents) {
-    let createdAgentId: string | null = null;
     try {
-      await writeAuditEvent({
+      const batchEvent = (action: string) => ({
         tenantId,
-        actorType: "platform",
-        action: "agent.create.authorized",
+        actorType: "platform" as const,
+        action,
         resourceType: "agent",
         resourceId: spec.id,
         metadata: {
@@ -2539,44 +2896,32 @@ platform.post("/tenants/:id/agents/batch", async (c) => {
         },
         ...auditCtx(c),
       });
-      const identity = await vault().createAgent(tenantId, spec.id, spec.name, spec.platformId);
-      createdAgentId = spec.id;
-
-      // Optionally apply default policies
-      if (persistedApplyPolicies.length > 0) {
-        await db.transaction(async (tx) => {
-          await tx.delete(policies).where(eq(policies.agentId, spec.id));
-          await tx.insert(policies).values(
-            persistedApplyPolicies.map((policy) => ({
-              id: policy.id || crypto.randomUUID(),
-              agentId: spec.id,
-              type: policy.type,
-              enabled: policy.enabled,
-              config: policy.config,
-            })),
-          );
-        });
-      }
-
-      await writeAuditEvent({
-        tenantId,
-        actorType: "platform",
-        action: "agent.create",
-        resourceType: "agent",
-        resourceId: spec.id,
-        metadata: {
-          name: spec.name,
-          platformId: spec.platformId ?? null,
-          batch: true,
-          appliedPolicyCount: persistedApplyPolicies.length,
-        },
-        ...auditCtx(c),
-      });
+      await commitPreflightAudit(batchEvent("agent.create.authorized"), PLATFORM_UNIT_PRINCIPAL);
+      // One committed ordered unit per agent (#966): agent A's chain append
+      // is released before agent B's locks; policies and the completion
+      // audit share the vault unit, so a failure leaves nothing to delete.
+      const identity = await runCommittedUnit(tenantId, PLATFORM_UNIT_PRINCIPAL, () =>
+        vault().createAgent(tenantId, spec.id, spec.name, spec.platformId, undefined, {
+          withinUnit: async (txRaw) => {
+            const tx = txRaw as unknown as typeof db;
+            if (persistedApplyPolicies.length > 0) {
+              await tx.delete(policies).where(eq(policies.agentId, spec.id));
+              await tx.insert(policies).values(
+                persistedApplyPolicies.map((policy) => ({
+                  id: policy.id || crypto.randomUUID(),
+                  agentId: spec.id,
+                  type: policy.type,
+                  enabled: policy.enabled,
+                  config: policy.config,
+                })),
+              );
+            }
+            await appendRequiredAuditOnTransaction(tx, batchEvent("agent.create"));
+          },
+        }),
+      );
       created.push(identity);
     } catch (e: unknown) {
-      if (createdAgentId) {
-        await deletePlatformCreatedAgent(createdAgentId, tenantId);
-      }
       errors.push({
         id: spec.id,
         error: e instanceof Error ? e.message : "Unknown error",
@@ -2662,14 +3007,14 @@ platform.delete("/tenants/:id/agents/:agentId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Agent not found in tenant" }, 404);
   }
 
-  await writeAuditEvent({
+  const authorizationAudit = {
     tenantId,
-    actorType: "platform",
+    actorType: "platform" as const,
     action: "agent.delete.authorized",
     resourceType: "agent",
     resourceId: agentId,
     ...auditCtx(c),
-  });
+  };
 
   let issuedBefore = 0;
   const completionAudit = {
@@ -2684,8 +3029,13 @@ platform.delete("/tenants/:id/agents/:agentId", async (c) => {
   const deletion = await deleteAgentAuthority({
     tenantId,
     agentId,
+    authorizationAudit,
     completionAudit,
-    beforeDelete: async () => {
+    // Revocation is not transactional: it runs after the authorization audit
+    // and before the completion audit, after every database lock (#966).
+    // The completion audit records the cutoff the store RETURNED (an
+    // existing later cutoff wins), read when the event is appended.
+    afterAuthorizationAudit: async () => {
       issuedBefore = await revocationStore.revokeAgentTokens(agentId);
       completionAudit.metadata = { revokedAgentTokensIssuedBefore: issuedBefore };
     },
@@ -2706,6 +3056,16 @@ platform.delete("/tenants/:id/agents/:agentId", async (c) => {
     return c.json<ApiResponse>(
       { ok: false, error: "Agent has unresolved execution evidence; reconcile it first" },
       409,
+    );
+  }
+  if (deletion === "protected") {
+    return c.json<ApiResponse & { code: "PROTECTED_AGENT_IMMUTABLE" }>(
+      {
+        ok: false,
+        code: "PROTECTED_AGENT_IMMUTABLE",
+        error: "Protected agents cannot be deleted",
+      },
+      403,
     );
   }
   if (deletion === "missing") {
@@ -2770,19 +3130,25 @@ platform.post("/tenants/:id/agents/:agentId/token", async (c) => {
   }
 
   try {
-    const token = await createAgentTokenForExistingAgent(agentId, tenantId, expiresIn, scopes);
+    // Ordered agent-row unit (#966): the completion audit is appended last,
+    // under the agent locks, and a failed append withholds the token.
+    const token = await createAgentTokenForExistingAgent(agentId, tenantId, expiresIn, scopes, {
+      // Unchanged platform policy: this route has never refused protected
+      // agents. Stated explicitly; whether it should is a separate question.
+      posture: "allow-protected",
+      completion: {
+        tenantId,
+        actorType: "platform",
+        action: "agent.token.create",
+        resourceType: "agent",
+        resourceId: agentId,
+        metadata: { scopes, expiresIn },
+        ...auditCtx(c),
+      },
+    });
     if (!token) {
       return c.json<ApiResponse>({ ok: false, error: "Agent not found in tenant" }, 404);
     }
-    await writeAuditEvent({
-      tenantId,
-      actorType: "platform",
-      action: "agent.token.create",
-      resourceType: "agent",
-      resourceId: agentId,
-      metadata: { scopes, expiresIn },
-      ...auditCtx(c),
-    });
     return c.json<
       ApiResponse<{
         token: string;
@@ -2860,12 +3226,15 @@ type PlatformWalletExternalLink = PlatformWalletExternalIdRow & {
   isNew: boolean;
 };
 
-async function linkWalletExternalIdForUser(input: {
-  userId: string;
-  tenantId: string;
-  externalId: string;
-}): Promise<PlatformWalletExternalLink | Error> {
-  const db = getDb();
+async function linkWalletExternalIdForUser(
+  input: {
+    userId: string;
+    tenantId: string;
+    externalId: string;
+  },
+  database: ReturnType<typeof getDb> = getDb(),
+): Promise<PlatformWalletExternalLink | Error> {
+  const db = database;
   const externalId = input.externalId.trim();
   if (!isValidWalletExternalId(externalId)) return new Error("Invalid walletExternalId");
 
@@ -2919,12 +3288,15 @@ async function linkWalletExternalIdForUser(input: {
   return { tenantId: input.tenantId, externalId, isNew: true };
 }
 
-async function insertTenantMembershipIfMissing(input: {
-  userId: string;
-  tenantId: string;
-  role: string;
-}): Promise<boolean> {
-  const [created] = await getDb()
+async function insertTenantMembershipIfMissing(
+  input: {
+    userId: string;
+    tenantId: string;
+    role: string;
+  },
+  database: ReturnType<typeof getDb> = getDb(),
+): Promise<boolean> {
+  const [created] = await database
     .insert(userTenants)
     .values(input)
     .onConflictDoNothing()
@@ -3017,111 +3389,115 @@ platform.post("/users", async (c) => {
     if (metadataError) return c.json<ApiResponse>({ ok: false, error: metadataError }, 400);
   }
 
-  const db = getDb();
   const email = body.email.toLowerCase().trim();
+  const auditTenantId = tenantId ?? PLATFORM_AUDIT_TENANT_ID;
+  let result: PlatformUserCreateData;
+  try {
+    result = await withPlatformAuthorityDatabase((platformDb) =>
+      withTenantAuditedTransactionOnDb(
+        platformDb,
+        auditTenantId,
+        async (txRaw, appendRequiredAudit) => {
+          const tx = txRaw as typeof platformDb;
+          const [provisioned] = rowsFromExecute<{ user_id: string; is_new: boolean }>(
+            await tx.execute(sql`
+              SELECT * FROM steward_bootstrap.platform_provision_user(
+                ${email},
+                ${body.emailVerified ?? false},
+                ${body.name ?? null},
+                ${JSON.stringify(body.customMetadata ?? {})}::jsonb
+              )
+            `),
+          );
+          if (!provisioned) throw new Error("User provisioning did not return a user");
 
-  const [existing] = await db.select({ id: users.id }).from(users).where(eq(users.email, email));
+          if (!provisioned.is_new) {
+            if (tenantId && walletExternalId !== undefined) {
+              const [tenant] = await tx
+                .select({ id: tenants.id })
+                .from(tenants)
+                .where(eq(tenants.id, tenantId));
+              if (!tenant) throw new Error("Tenant not found");
+              await insertTenantMembershipIfMissing(
+                { userId: provisioned.user_id, tenantId, role: "member" },
+                tx,
+              );
+              const linked = await linkWalletExternalIdForUser(
+                { userId: provisioned.user_id, tenantId, externalId: walletExternalId },
+                tx,
+              );
+              if (linked instanceof Error) throw linked;
+            }
+            await appendRequiredAudit({
+              tenantId: auditTenantId,
+              actorType: "platform",
+              action: "user.provision.existing",
+              resourceType: "user",
+              resourceId: provisioned.user_id,
+              metadata: { email, hasWalletExternalId: walletExternalId !== undefined },
+              ...auditCtx(c),
+            });
+            return { userId: provisioned.user_id, isNew: false, tenantId, walletExternalId };
+          }
 
-  if (existing) {
-    if (tenantId && walletExternalId !== undefined) {
-      const [tenant] = await db
-        .select({ id: tenants.id })
-        .from(tenants)
-        .where(eq(tenants.id, tenantId));
-      if (!tenant) return c.json<ApiResponse>({ ok: false, error: "Tenant not found" }, 404);
-      const createdMembership = await insertTenantMembershipIfMissing({
-        userId: existing.id,
-        tenantId,
-        role: "member",
-      });
-      const linked = await linkWalletExternalIdForUser({
-        userId: existing.id,
-        tenantId,
-        externalId: walletExternalId,
-      });
-      if (linked instanceof Error) {
-        if (createdMembership) {
-          await rollbackTenantMembership({ userId: existing.id, tenantId });
-        }
-        return c.json<ApiResponse>(
-          { ok: false, error: linked.message },
-          walletExternalLinkStatus(linked),
-        );
-      }
-    }
-    await writeAuditEvent({
-      tenantId: tenantId ?? PLATFORM_AUDIT_TENANT_ID,
-      actorType: "platform",
-      action: "user.provision.existing",
-      resourceType: "user",
-      resourceId: existing.id,
-      metadata: { email, hasWalletExternalId: walletExternalId !== undefined },
-      ...auditCtx(c),
-    });
-    return c.json<ApiResponse<PlatformUserCreateData>>({
-      ok: true,
-      data: { userId: existing.id, isNew: false, tenantId, walletExternalId },
-    });
-  }
+          if (tenantId) {
+            const [tenant] = await tx
+              .select({ id: tenants.id })
+              .from(tenants)
+              .where(eq(tenants.id, tenantId));
+            if (!tenant) throw new Error("Tenant not found");
+          }
 
-  if (tenantId) {
-    const [tenant] = await db
-      .select({ id: tenants.id })
-      .from(tenants)
-      .where(eq(tenants.id, tenantId));
-    if (!tenant) return c.json<ApiResponse>({ ok: false, error: "Tenant not found" }, 404);
-  }
-
-  await writeAuditEvent({
-    tenantId: tenantId ?? PLATFORM_AUDIT_TENANT_ID,
-    actorType: "platform",
-    action: "user.provision.create",
-    resourceType: "user",
-    resourceId: email,
-    metadata: {
-      email,
-      emailVerified: body.emailVerified ?? false,
-      hasCustomMetadata: !!body.customMetadata,
-      hasWalletExternalId: walletExternalId !== undefined,
-    },
-    ...auditCtx(c),
-  });
-
-  const [newUser] = await db
-    .insert(users)
-    .values({
-      email,
-      emailVerified: body.emailVerified ?? false,
-      name: body.name ?? null,
-      customMetadata: body.customMetadata ?? {},
-    })
-    .returning();
-
-  if (tenantId && walletExternalId !== undefined) {
-    await insertTenantMembershipIfMissing({ userId: newUser.id, tenantId, role: "member" });
-    const linked = await linkWalletExternalIdForUser({
-      userId: newUser.id,
-      tenantId,
-      externalId: walletExternalId,
-    });
-    if (linked instanceof Error) {
-      await db.delete(users).where(eq(users.id, newUser.id));
+          await appendRequiredAudit({
+            tenantId: auditTenantId,
+            actorType: "platform",
+            action: "user.provision.create",
+            resourceType: "user",
+            resourceId: email,
+            metadata: {
+              email,
+              emailVerified: body.emailVerified ?? false,
+              hasCustomMetadata: !!body.customMetadata,
+              hasWalletExternalId: walletExternalId !== undefined,
+            },
+            ...auditCtx(c),
+          });
+          if (tenantId && walletExternalId !== undefined) {
+            await insertTenantMembershipIfMissing(
+              { userId: provisioned.user_id, tenantId, role: "member" },
+              tx,
+            );
+            const linked = await linkWalletExternalIdForUser(
+              { userId: provisioned.user_id, tenantId, externalId: walletExternalId },
+              tx,
+            );
+            if (linked instanceof Error) throw linked;
+          }
+          return { userId: provisioned.user_id, isNew: true, tenantId, walletExternalId };
+        },
+      ),
+    );
+  } catch (error) {
+    if (error instanceof Error && walletExternalLinkStatus(error) !== 500) {
       return c.json<ApiResponse>(
-        { ok: false, error: linked.message },
-        walletExternalLinkStatus(linked),
+        { ok: false, error: error.message },
+        walletExternalLinkStatus(error),
       );
     }
+    throw error;
   }
 
-  dispatchWebhook(tenantId ?? PLATFORM_AUDIT_TENANT_ID, newUser.id, "user.created", {
-    userId: newUser.id,
-    source: "platform.provision",
-    hasEmail: true,
-  });
+  if (result.isNew) {
+    dispatchWebhook(auditTenantId, result.userId, "user.created", {
+      userId: result.userId,
+      source: "platform.provision",
+      hasEmail: true,
+    });
+  }
 
   return c.json<ApiResponse<PlatformUserCreateData>>(
-    { ok: true, data: { userId: newUser.id, isNew: true, tenantId, walletExternalId } },
-    201,
+    { ok: true, data: result },
+    result.isNew ? 201 : 200,
   );
 });
 
@@ -3228,7 +3604,9 @@ platform.post("/users/wallet/external-id/connect-or-create", async (c) => {
   });
   if (linked instanceof Error) {
     if (isNew) {
-      await db.delete(users).where(eq(users.id, userId));
+      await withPlatformAuthorityTransaction((tx) =>
+        tx.execute(sql`SELECT * FROM steward_bootstrap.platform_delete_user(${userId}::uuid)`),
+      );
     } else if (createdMembership) {
       await rollbackTenantMembership({ userId, tenantId });
     }
@@ -3299,41 +3677,27 @@ type PlatformUserIdentity = {
 };
 
 async function serializePlatformUserIdentity(userId: string): Promise<PlatformUserIdentity | null> {
-  const db = getDb();
-  const [user] = await db.select().from(users).where(eq(users.id, userId));
-  if (!user) return null;
-  const [tenantRows, accountRows] = await Promise.all([
-    db
-      .execute(sql`SELECT * FROM steward_bootstrap.platform_user_tenant_ids(${userId}::uuid)`)
-      .then((result) => rowsFromExecute<{ tenant_id: string }>(result)),
-    db
-      .select({
-        id: accounts.id,
-        provider: accounts.provider,
-        providerAccountId: accounts.providerAccountId,
-        expiresAt: accounts.expiresAt,
-      })
-      .from(accounts)
-      .where(eq(accounts.userId, userId)),
-  ]);
-  const tenantIds = tenantRows.map((row) => row.tenant_id);
+  const raw = await withPlatformAuthorityDatabase(async (platformDb) => {
+    const [row] = rowsFromExecute<{ identity: PlatformUserIdentity | null }>(
+      await platformDb.execute(
+        sql`SELECT steward_bootstrap.platform_user_identity(${userId}::uuid) AS identity`,
+      ),
+    );
+    return row?.identity ?? null;
+  });
+  if (!raw) return null;
+  const tenantIds = raw.tenantIds ?? [];
+  const accountRows = raw.linkedAccounts ?? [];
   const walletExternalIds = accountRows
     .filter((row) => row.provider === WALLET_EXTERNAL_ID_PROVIDER)
     .map((row) => parseWalletExternalProviderAccountId(row.providerAccountId, tenantIds))
     .filter((row): row is PlatformWalletExternalIdRow => row !== null);
 
   return {
-    userId: user.id,
-    email: user.email,
-    emailVerified: user.emailVerified,
-    name: user.name,
-    image: user.image,
-    walletAddress: user.walletAddress,
-    walletChain: user.walletChain,
-    customMetadata: user.customMetadata ?? {},
-    deactivatedAt: user.deactivatedAt,
-    createdAt: user.createdAt,
-    updatedAt: user.updatedAt,
+    ...raw,
+    deactivatedAt: raw.deactivatedAt ? new Date(raw.deactivatedAt) : null,
+    createdAt: new Date(raw.createdAt),
+    updatedAt: new Date(raw.updatedAt),
     tenantIds,
     linkedAccounts: accountRows.filter((row) => row.provider !== WALLET_EXTERNAL_ID_PROVIDER),
     walletExternalIds,
@@ -3656,7 +4020,6 @@ platform.patch("/users/:userId/metadata", async (c) => {
   const scopeResponse = requirePlatformRouteScope(c, "platform:user:write");
   if (scopeResponse) return scopeResponse;
 
-  const db = getDb();
   const userId = c.req.param("userId");
   if (!isValidUserId(userId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid user id format" }, 400);
@@ -3670,46 +4033,48 @@ platform.patch("/users/:userId/metadata", async (c) => {
   const metadataError = getPlatformMetadataValidationError(body.customMetadata, "customMetadata");
   if (metadataError) return c.json<ApiResponse>({ ok: false, error: metadataError }, 400);
 
-  const [existing] = await db
-    .select({ id: users.id, customMetadata: users.customMetadata, updatedAt: users.updatedAt })
-    .from(users)
-    .where(eq(users.id, userId));
-  if (!existing) return c.json<ApiResponse>({ ok: false, error: "User not found" }, 404);
-
-  await writeAuditEvent({
-    tenantId: PLATFORM_AUDIT_TENANT_ID,
-    actorType: "platform",
-    action: "user.metadata.update.authorized",
-    resourceType: "user",
-    resourceId: userId,
-    metadata: { updatedGlobal: true },
-    ...auditCtx(c),
-  });
-
-  const [updated] = await db
-    .update(users)
-    .set({ customMetadata: body.customMetadata, updatedAt: new Date() })
-    .where(eq(users.id, userId))
-    .returning({ id: users.id });
+  const updated = await withPlatformAuthorityDatabase((platformDb) =>
+    withTenantAuditedTransactionOnDb(
+      platformDb,
+      PLATFORM_AUDIT_TENANT_ID,
+      async (txRaw, appendRequiredAudit) => {
+        const tx = txRaw as typeof platformDb;
+        await tx.execute(
+          sql`SELECT set_config('steward.tenant_id', ${PLATFORM_AUDIT_TENANT_ID}, true)`,
+        );
+        await appendRequiredAudit({
+          tenantId: PLATFORM_AUDIT_TENANT_ID,
+          actorType: "platform",
+          action: "user.metadata.update.authorized",
+          resourceType: "user",
+          resourceId: userId,
+          metadata: { updatedGlobal: true },
+          ...auditCtx(c),
+        });
+        const locked = rowsFromExecute<{ id: string }>(
+          await tx.execute(sql`SELECT id FROM users WHERE id = ${userId}::uuid FOR UPDATE`),
+        )[0];
+        if (!locked) return null;
+        const result = await tx
+          .update(users)
+          .set({ customMetadata: body.customMetadata, updatedAt: new Date() })
+          .where(eq(users.id, userId))
+          .returning({ id: users.id });
+        if (!result[0]) return null;
+        await appendRequiredAudit({
+          tenantId: PLATFORM_AUDIT_TENANT_ID,
+          actorType: "platform",
+          action: "user.metadata.update",
+          resourceType: "user",
+          resourceId: userId,
+          metadata: { updatedGlobal: true },
+          ...auditCtx(c),
+        });
+        return result[0];
+      },
+    ),
+  );
   if (!updated) return c.json<ApiResponse>({ ok: false, error: "User not found" }, 404);
-
-  try {
-    await writeAuditEvent({
-      tenantId: PLATFORM_AUDIT_TENANT_ID,
-      actorType: "platform",
-      action: "user.metadata.update",
-      resourceType: "user",
-      resourceId: userId,
-      metadata: { updatedGlobal: true },
-      ...auditCtx(c),
-    });
-  } catch (error) {
-    await db
-      .update(users)
-      .set({ customMetadata: existing.customMetadata, updatedAt: existing.updatedAt })
-      .where(eq(users.id, userId));
-    throw error;
-  }
   dispatchWebhook(PLATFORM_AUDIT_TENANT_ID, userId, "user.updated_account", {
     userId,
     scope: "global",
@@ -3732,7 +4097,6 @@ platform.patch("/users/:userId/deactivate", async (c) => {
   const scopeResponse = requirePlatformRouteScope(c, "platform:user-lifecycle:write");
   if (scopeResponse) return scopeResponse;
 
-  const db = getDb();
   const userId = c.req.param("userId");
   if (!isValidUserId(userId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid user id format" }, 400);
@@ -3741,59 +4105,74 @@ platform.patch("/users/:userId/deactivate", async (c) => {
   if (!body) return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);
   const deactivated = body.deactivated !== false;
 
-  await writeAuditEvent({
-    tenantId: PLATFORM_AUDIT_TENANT_ID,
-    actorType: "platform",
-    action: deactivated ? "user.deactivate.authorized" : "user.reactivate.authorized",
-    resourceType: "user",
-    resourceId: userId,
-    ...auditCtx(c),
+  const result = await withPlatformAuthorityDatabase((platformDb) =>
+    withTenantAuditedTransactionOnDb(
+      platformDb,
+      PLATFORM_AUDIT_TENANT_ID,
+      async (txRaw, appendRequiredAudit) => {
+        const tx = txRaw as typeof platformDb;
+        await tx.execute(
+          sql`SELECT set_config('steward.tenant_id', ${PLATFORM_AUDIT_TENANT_ID}, true)`,
+        );
+        await lockPlatformUserAccount(tx, userId);
+        await lockUserSession(tx, userId);
+        await appendRequiredAudit({
+          tenantId: PLATFORM_AUDIT_TENANT_ID,
+          actorType: "platform",
+          action: deactivated ? "user.deactivate.authorized" : "user.reactivate.authorized",
+          resourceType: "user",
+          resourceId: userId,
+          ...auditCtx(c),
+        });
+        const [updated] = rowsFromExecute<{
+          user_id: string;
+          previous_deactivated_at: Date | null;
+          previous_updated_at: Date;
+          deactivated_at: Date | null;
+          tokens_revoked_before: number;
+        }>(
+          await tx.execute(sql`
+            SELECT * FROM steward_bootstrap.platform_set_user_deactivation(
+              ${userId}::uuid,
+              ${deactivated}
+            )
+          `),
+        );
+        if (!updated) throw new Error("User not found");
+        await appendRequiredAudit({
+          tenantId: PLATFORM_AUDIT_TENANT_ID,
+          actorType: "platform",
+          action: deactivated ? "user.deactivate" : "user.reactivate",
+          resourceType: "user",
+          resourceId: userId,
+          metadata: { issuedBefore: Number(updated.tokens_revoked_before) },
+          ...auditCtx(c),
+        });
+        return { issuedBefore: Number(updated.tokens_revoked_before), updated };
+      },
+    ),
+  ).catch((err: unknown) => {
+    if (errorChainHasExactMessage(err, "User not found")) return null;
+    if (errorChainHasExactMessage(err, "Cannot deactivate the sole active tenant owner")) {
+      return "Cannot deactivate the sole active tenant owner";
+    }
+    if (errorChainHasExactMessage(err, "Personal tenant membership invariant violated")) {
+      return "Personal tenant membership invariant violated";
+    }
+    throw err;
   });
-
-  const result = await Promise.resolve()
-    .then(async () => {
-      const [updated] = rowsFromExecute<{
-        user_id: string;
-        previous_deactivated_at: Date | null;
-        previous_updated_at: Date;
-        deactivated_at: Date | null;
-      }>(
-        await db.execute(sql`
-          SELECT * FROM steward_bootstrap.platform_set_user_deactivation(
-            ${userId}::uuid,
-            ${deactivated}
-          )
-        `),
-      );
-      if (!updated) throw new Error("User not found");
-      const issuedBefore = await revocationStore.revokeUserTokens(userId);
-      return { issuedBefore, updated };
-    })
-    .catch((err: unknown) => {
-      if (err instanceof Error && err.message === "User not found") return null;
-      if (
-        err instanceof Error &&
-        err.message === "Cannot deactivate the sole active tenant owner"
-      ) {
-        return err.message;
-      }
-      throw err;
-    });
   if (result === null) {
     return c.json<ApiResponse>({ ok: false, error: "User not found" }, 404);
   }
   if (result === "Cannot deactivate the sole active tenant owner") {
     return c.json<ApiResponse>({ ok: false, error: result }, 409);
   }
-  await writeAuditEvent({
-    tenantId: PLATFORM_AUDIT_TENANT_ID,
-    actorType: "platform",
-    action: deactivated ? "user.deactivate" : "user.reactivate",
-    resourceType: "user",
-    resourceId: userId,
-    metadata: { issuedBefore: result.issuedBefore },
-    ...auditCtx(c),
-  });
+  if (result === "Personal tenant membership invariant violated") {
+    return c.json<ApiResponse>({ ok: false, error: result }, 409);
+  }
+  // Redis is only an acceleration layer; the committed database cutoff is
+  // authoritative and makes both deactivation and reactivation fail closed.
+  await revocationStore.revokeUserTokens(userId, result.issuedBefore).catch(() => undefined);
   return c.json<ApiResponse<{ userId: string; deactivatedAt: Date | null }>>({
     ok: true,
     data: { userId, deactivatedAt: result.updated.deactivated_at },
@@ -3809,57 +4188,87 @@ platform.delete("/users/:userId", async (c) => {
   const scopeResponse = requirePlatformRouteScope(c, "platform:user:delete");
   if (scopeResponse) return scopeResponse;
 
-  const db = getDb();
   const userId = c.req.param("userId");
   if (!isValidUserId(userId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid user id format" }, 400);
   }
 
-  await writeAuditEvent({
-    tenantId: PLATFORM_AUDIT_TENANT_ID,
-    actorType: "platform",
-    action: "user.delete.authorized",
-    resourceType: "user",
-    resourceId: userId,
-    ...auditCtx(c),
+  const deletionResult = await withPlatformAuthorityDatabase((platformDb) =>
+    withTenantAuditedTransactionOnDb(
+      platformDb,
+      PLATFORM_AUDIT_TENANT_ID,
+      async (txRaw, appendRequiredAudit) => {
+        const tx = txRaw as typeof platformDb;
+        await tx.execute(
+          sql`SELECT set_config('steward.tenant_id', ${PLATFORM_AUDIT_TENANT_ID}, true)`,
+        );
+        await lockPlatformUserAccount(tx, userId);
+        await appendRequiredAudit({
+          tenantId: PLATFORM_AUDIT_TENANT_ID,
+          actorType: "platform",
+          action: "user.delete.authorized",
+          resourceType: "user",
+          resourceId: userId,
+          ...auditCtx(c),
+        });
+        const [deleted] = rowsFromExecute<{ user_id: string }>(
+          await tx.execute(sql`
+            SELECT * FROM steward_bootstrap.platform_delete_user(${userId}::uuid)
+          `),
+        );
+        if (!deleted) throw new Error("User not found");
+        const cutoff = Math.floor(Date.now() / 1000);
+        await appendRequiredAudit({
+          tenantId: PLATFORM_AUDIT_TENANT_ID,
+          actorType: "platform",
+          action: "user.delete",
+          resourceType: "user",
+          resourceId: userId,
+          metadata: { issuedBefore: cutoff },
+          ...auditCtx(c),
+        });
+        return cutoff;
+      },
+    ),
+  ).catch((error: unknown) => {
+    if (errorChainHasExactMessage(error, "User not found")) return null;
+    if (errorChainHasExactMessage(error, "Cannot delete the sole active tenant owner")) {
+      return "Cannot delete the sole active tenant owner";
+    }
+    if (errorChainHasExactMessage(error, "Personal tenant membership invariant violated")) {
+      return "Personal tenant membership invariant violated";
+    }
+    if (
+      errorChainHasExactMessage(error, "Personal tenant must be deleted before its user identity")
+    ) {
+      return "Personal tenant must be deleted before its user identity";
+    }
+    throw error;
   });
-
-  const issuedBefore = await Promise.resolve()
-    .then(async () => {
-      const [deleted] = rowsFromExecute<{ user_id: string }>(
-        await db.execute(sql`
-          SELECT * FROM steward_bootstrap.platform_delete_user(${userId}::uuid)
-        `),
-      );
-      if (!deleted) throw new Error("User not found");
-      return revocationStore.revokeUserTokens(userId);
-    })
-    .catch((error: unknown) => {
-      if (error instanceof Error && error.message === "User not found") return null;
-      if (
-        error instanceof Error &&
-        error.message === "Cannot delete the sole active tenant owner"
-      ) {
-        return error.message;
-      }
-      throw error;
-    });
-  if (issuedBefore === null) {
+  if (deletionResult === null) {
     return c.json<ApiResponse>({ ok: false, error: "User not found" }, 404);
   }
-  if (issuedBefore === "Cannot delete the sole active tenant owner") {
-    return c.json<ApiResponse>({ ok: false, error: issuedBefore }, 409);
+  if (deletionResult === "Cannot delete the sole active tenant owner") {
+    return c.json<ApiResponse>({ ok: false, error: deletionResult }, 409);
+  }
+  if (deletionResult === "Personal tenant membership invariant violated") {
+    return c.json<ApiResponse>({ ok: false, error: deletionResult }, 409);
+  }
+  if (deletionResult === "Personal tenant must be deleted before its user identity") {
+    return c.json<ApiResponse>({ ok: false, error: deletionResult }, 409);
   }
 
-  await writeAuditEvent({
-    tenantId: PLATFORM_AUDIT_TENANT_ID,
-    actorType: "platform",
-    action: "user.delete",
-    resourceType: "user",
-    resourceId: userId,
-    metadata: { issuedBefore },
-    ...auditCtx(c),
+  // The committed user deletion is the authoritative revocation boundary:
+  // request authentication rejects a missing user. Refresh the distributed
+  // revocation cache afterward as defense in depth, but never turn an already
+  // committed deletion into a misleading 500. Retrying the DELETE is safe.
+  await revocationStore.revokeUserTokens(userId, deletionResult).catch((error: unknown) => {
+    console.error(
+      "[Platform] Post-delete token cache refresh failed",
+      redactedThrownDiagnostics(error),
+    );
   });
+
   return c.json<ApiResponse<{ userId: string; deleted: boolean }>>({
     ok: true,
     data: { userId, deleted: true },
@@ -3942,7 +4351,6 @@ platform.post("/users/:userId/accounts", async (c) => {
   const scopeResponse = requirePlatformRouteScope(c, "platform:identity-migration");
   if (scopeResponse) return scopeResponse;
 
-  const db = getDb();
   const userId = c.req.param("userId");
   if (!isValidUserId(userId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid user id format" }, 400);
@@ -3965,64 +4373,86 @@ platform.post("/users/:userId/accounts", async (c) => {
   if (tenantId !== undefined && !isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
   }
-  const [user] = await db.select({ id: users.id }).from(users).where(eq(users.id, userId));
-  if (!user) return c.json<ApiResponse>({ ok: false, error: "User not found" }, 404);
+  let linked: typeof accounts.$inferSelect & { isNew: boolean };
+  try {
+    linked = await withPlatformLinkedAccountTransaction(
+      tenantId ?? PLATFORM_AUDIT_TENANT_ID,
+      async (tx, appendRequiredAudit) => {
+        await lockUserSession(tx, userId);
+        await lockLinkedAccountIdentity(tx, provider, providerAccountId);
+        const [user] = await tx.select({ id: users.id }).from(users).where(eq(users.id, userId));
+        if (!user) throw new Error("User not found");
 
-  const [existing] = await db
-    .select()
-    .from(accounts)
-    .where(and(eq(accounts.provider, provider), eq(accounts.providerAccountId, providerAccountId)));
-  if (existing) {
-    if (existing.userId !== userId) {
-      return c.json<ApiResponse>(
-        { ok: false, error: "Linked account already belongs to another user" },
-        409,
-      );
-    }
+        const [existing] = await tx
+          .select()
+          .from(accounts)
+          .where(
+            and(eq(accounts.provider, provider), eq(accounts.providerAccountId, providerAccountId)),
+          );
+        if (existing) {
+          if (existing.userId !== userId) {
+            throw new Error("Linked account already belongs to another user");
+          }
+          return { ...existing, isNew: false };
+        }
+
+        if (isThirdPartyWalletProvider(provider)) {
+          const restrictedTenantIds = await restrictedWalletPolicyTenantIds(userId, tenantId, tx);
+          if (tenantId && restrictedTenantIds.length === 0) {
+            const requestedTenantIds = await tenantIdsForWalletPolicy(userId, tenantId, tx);
+            if (requestedTenantIds.length === 0) {
+              throw new Error("User is not a member of tenant");
+            }
+          }
+          if (restrictedTenantIds.length > 0 && (await userHasLinkedThirdPartyWallet(userId, tx))) {
+            throw new Error("User already has a linked wallet");
+          }
+        }
+
+        const [created] = await tx
+          .insert(accounts)
+          .values({ userId, provider, providerAccountId })
+          .returning();
+        await appendRequiredAudit({
+          tenantId: tenantId ?? PLATFORM_AUDIT_TENANT_ID,
+          actorType: "platform",
+          action: "user.account.link",
+          resourceType: "user",
+          resourceId: userId,
+          metadata: { provider, tenantId },
+          ...auditCtx(c),
+        });
+        return { ...created, isNew: true };
+      },
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Internal server error";
+    const status =
+      message === "User not found"
+        ? 404
+        : message === "User is not a member of tenant"
+          ? 403
+          : message === "Linked account already belongs to another user" ||
+              message === "User already has a linked wallet"
+            ? 409
+            : 500;
+    return c.json<ApiResponse>(
+      { ok: false, error: status === 500 ? "Internal server error" : message },
+      status,
+    );
+  }
+  if (!linked.isNew) {
     return c.json<ApiResponse<PlatformLinkedAccountRow & { isNew: boolean }>>({
       ok: true,
       data: {
-        id: existing.id,
-        provider: existing.provider,
-        providerAccountId: existing.providerAccountId,
-        expiresAt: existing.expiresAt,
+        id: linked.id,
+        provider: linked.provider,
+        providerAccountId: linked.providerAccountId,
+        expiresAt: linked.expiresAt,
         isNew: false,
       },
     });
   }
-
-  if (isThirdPartyWalletProvider(provider)) {
-    const restrictedTenantIds = await restrictedWalletPolicyTenantIds(userId, tenantId);
-    if (tenantId && restrictedTenantIds.length === 0) {
-      const requestedTenantIds = await tenantIdsForWalletPolicy(userId, tenantId);
-      if (requestedTenantIds.length === 0) {
-        return c.json<ApiResponse>({ ok: false, error: "User is not a member of tenant" }, 403);
-      }
-    }
-    if (restrictedTenantIds.length > 0 && (await userHasLinkedThirdPartyWallet(userId))) {
-      return c.json<ApiResponse>(
-        {
-          ok: false,
-          error: "User already has a linked wallet",
-        },
-        409,
-      );
-    }
-  }
-
-  await writeAuditEvent({
-    tenantId: tenantId ?? PLATFORM_AUDIT_TENANT_ID,
-    actorType: "platform",
-    action: "user.account.link",
-    resourceType: "user",
-    resourceId: userId,
-    metadata: { provider, tenantId },
-    ...auditCtx(c),
-  });
-  const [created] = await db
-    .insert(accounts)
-    .values({ userId, provider, providerAccountId })
-    .returning();
   dispatchWebhook(tenantId ?? PLATFORM_AUDIT_TENANT_ID, userId, "user.linked_account", {
     userId,
     provider,
@@ -4031,10 +4461,10 @@ platform.post("/users/:userId/accounts", async (c) => {
     {
       ok: true,
       data: {
-        id: created.id,
-        provider: created.provider,
-        providerAccountId: created.providerAccountId,
-        expiresAt: created.expiresAt,
+        id: linked.id,
+        provider: linked.provider,
+        providerAccountId: linked.providerAccountId,
+        expiresAt: linked.expiresAt,
         isNew: true,
       },
     },
@@ -4068,78 +4498,129 @@ platform.delete("/users/:userId/accounts/:provider/:providerAccountId", async (c
     return c.json<ApiResponse>({ ok: false, error: "Invalid account identifier" }, 400);
   }
 
-  await writeAuditEvent({
-    tenantId: PLATFORM_AUDIT_TENANT_ID,
-    actorType: "platform",
-    action: "user.account.unlink",
-    resourceType: "user",
-    resourceId: userId,
-    metadata: { provider, forced: force },
-    ...auditCtx(c),
-  });
-
-  let issuedBefore: number;
-  try {
-    issuedBefore = await db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${`platform_user_account_${userId}`}, 0))`,
-      );
-      await lockUserSession(tx, userId);
-      const [user] = await tx.select().from(users).where(eq(users.id, userId));
-      if (!user) throw new Error("User not found");
-      const userAccounts = await tx.select().from(accounts).where(eq(accounts.userId, userId));
-      const account = userAccounts.find(
-        (row) => row.provider === provider && row.providerAccountId === providerAccountId,
-      );
-      if (!account) throw new Error("Linked account not found");
-      const hasOtherLogin = Boolean(user.email || user.walletAddress || userAccounts.length > 1);
-      if (!force && !hasOtherLogin) {
-        throw new Error("Cannot unlink the user's last login method");
-      }
-
-      const revokedBefore = await revocationStore.revokeUserTokens(userId);
-      const [deleted] = await tx
-        .delete(accounts)
-        .where(
-          and(
-            eq(accounts.id, account.id),
-            eq(accounts.userId, userId),
-            eq(accounts.provider, provider),
-            eq(accounts.providerAccountId, providerAccountId),
-          ),
-        )
-        .returning({ id: accounts.id });
-      if (!deleted) throw new Error("Linked account changed during unlink");
-      await tx.execute(
-        sql`SELECT steward_bootstrap.platform_revoke_user_refresh_tokens(${userId}::uuid)`,
-      );
-      return revokedBefore;
-    });
-  } catch (error) {
-    if (error instanceof Error) {
-      const status =
-        error.message === "User not found"
-          ? 404
-          : error.message === "Linked account not found"
-            ? 404
-            : error.message === "Cannot unlink the user's last login method"
-              ? 409
-              : error.message === "Linked account changed during unlink"
-                ? 409
-                : 500;
-      return c.json<ApiResponse>({ ok: false, error: error.message }, status);
-    }
-    throw error;
+  const [initialUser] = await db.select().from(users).where(eq(users.id, userId));
+  if (!initialUser) return c.json<ApiResponse>({ ok: false, error: "User not found" }, 404);
+  const initialAccounts = await db.select().from(accounts).where(eq(accounts.userId, userId));
+  const initialAccount = initialAccounts.find(
+    (row) => row.provider === provider && row.providerAccountId === providerAccountId,
+  );
+  if (!initialAccount) {
+    return c.json<ApiResponse>({ ok: false, error: "Linked account not found" }, 404);
   }
+  const initialPasskeys = await db
+    .select({ id: authenticators.id })
+    .from(authenticators)
+    .where(eq(authenticators.userId, userId));
+  if (
+    !force &&
+    !initialUser.email &&
+    !initialUser.walletAddress &&
+    initialAccounts.length + initialPasskeys.length <= 1
+  ) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Cannot unlink the user's last login method" },
+      409,
+    );
+  }
+
   await writeAuditEvent({
     tenantId: PLATFORM_AUDIT_TENANT_ID,
     actorType: "platform",
-    action: "user.sessions.revoked_for_account_unlink",
+    action: "user.account.unlink.authorized",
     resourceType: "user",
     resourceId: userId,
-    metadata: { issuedBefore },
+    metadata: { provider, providerAccountId, accountId: initialAccount.id, forced: force },
     ...auditCtx(c),
   });
+
+  // External revocation cannot participate in the PostgreSQL transaction. It
+  // remains fail-closed; every later failure reports that the account mutation
+  // rolled back while the established session cutoff remains in force.
+  const issuedBefore = await revocationStore.revokeUserTokens(userId);
+  try {
+    await withPlatformLinkedAccountTransaction(
+      PLATFORM_AUDIT_TENANT_ID,
+      async (tx, appendRequiredAudit) => {
+        await lockPlatformUserAccount(tx, userId);
+        await lockUserSession(tx, userId);
+        await lockLinkedAccountIdentity(tx, provider, providerAccountId);
+        const [user] = await tx.select().from(users).where(eq(users.id, userId));
+        if (!user) throw new Error("User not found");
+        const userAccounts = await tx.select().from(accounts).where(eq(accounts.userId, userId));
+        const passkeys = await tx
+          .select({ id: authenticators.id })
+          .from(authenticators)
+          .where(eq(authenticators.userId, userId));
+        const account = userAccounts.find(
+          (row) => row.provider === provider && row.providerAccountId === providerAccountId,
+        );
+        if (!account) throw new Error("Linked account not found");
+        const hasOtherLogin = Boolean(
+          user.email || user.walletAddress || userAccounts.length + passkeys.length > 1,
+        );
+        if (!force && !hasOtherLogin) {
+          throw new Error("Cannot unlink the user's last login method");
+        }
+
+        const [deleted] = await tx
+          .delete(accounts)
+          .where(
+            and(
+              eq(accounts.id, account.id),
+              eq(accounts.userId, userId),
+              eq(accounts.provider, provider),
+              eq(accounts.providerAccountId, providerAccountId),
+            ),
+          )
+          .returning({ id: accounts.id });
+        if (!deleted) throw new Error("Linked account changed during unlink");
+        await tx.execute(
+          sql`SELECT steward_bootstrap.platform_revoke_user_refresh_tokens(${userId}::uuid)`,
+        );
+        await appendRequiredAudit({
+          tenantId: PLATFORM_AUDIT_TENANT_ID,
+          actorType: "platform",
+          action: "user.account.unlink",
+          resourceType: "user",
+          resourceId: userId,
+          metadata: {
+            provider,
+            providerAccountId,
+            accountId: deleted.id,
+            forced: force,
+            issuedBefore,
+          },
+          ...auditCtx(c),
+        });
+        await appendRequiredAudit({
+          tenantId: PLATFORM_AUDIT_TENANT_ID,
+          actorType: "platform",
+          action: "user.sessions.revoked_for_account_unlink",
+          resourceType: "user",
+          resourceId: userId,
+          metadata: { issuedBefore },
+          ...auditCtx(c),
+        });
+      },
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Internal server error";
+    const status =
+      message === "User not found" || message === "Linked account not found"
+        ? 404
+        : message === "Cannot unlink the user's last login method" ||
+            message === "Linked account changed during unlink"
+          ? 409
+          : 500;
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error: status === 500 ? "Internal server error" : message,
+        data: { accountUnlinked: false, sessionsRevoked: true, issuedBefore },
+      },
+      status,
+    );
+  }
   dispatchWebhook(PLATFORM_AUDIT_TENANT_ID, userId, "user.unlinked_account", {
     userId,
     provider,
@@ -4199,6 +4680,31 @@ platform.post("/users/:userId/accounts/:provider/:providerAccountId/transfer", a
   ]);
   if (!fromUser) return c.json<ApiResponse>({ ok: false, error: "Source user not found" }, 404);
   if (!toUser) return c.json<ApiResponse>({ ok: false, error: "Target user not found" }, 404);
+  const initialFromAccounts = await db
+    .select()
+    .from(accounts)
+    .where(eq(accounts.userId, fromUserId));
+  const initialAccount = initialFromAccounts.find(
+    (row) => row.provider === provider && row.providerAccountId === providerAccountId,
+  );
+  if (!initialAccount) {
+    return c.json<ApiResponse>({ ok: false, error: "Linked account not found" }, 404);
+  }
+  const initialPasskeys = await db
+    .select({ id: authenticators.id })
+    .from(authenticators)
+    .where(eq(authenticators.userId, fromUserId));
+  if (
+    body.force !== true &&
+    !fromUser.email &&
+    !fromUser.walletAddress &&
+    initialFromAccounts.length + initialPasskeys.length <= 1
+  ) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Cannot transfer the source user's last login method" },
+      409,
+    );
+  }
 
   await writeAuditEvent({
     tenantId: PLATFORM_AUDIT_TENANT_ID,
@@ -4210,101 +4716,110 @@ platform.post("/users/:userId/accounts/:provider/:providerAccountId/transfer", a
     ...auditCtx(c),
   });
 
-  let fromIssuedBefore: number;
-  let toIssuedBefore: number;
+  // Establish both irreversible cutoffs before the atomic ownership/audit
+  // transition. A later failure leaves the account with its prior owner and
+  // reports that both users' existing sessions remain revoked.
+  const fromIssuedBefore = await revocationStore.revokeUserTokens(fromUserId);
+  const toIssuedBefore = await revocationStore.revokeUserTokens(toUserId);
   let updated: PlatformLinkedAccountRow;
   try {
-    const revocation = await db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${`platform_user_account_${fromUserId}`}, 0))`,
-      );
-      await lockUserSessions(tx, [fromUserId, toUserId]);
-      const [lockedFromUser] = await tx.select().from(users).where(eq(users.id, fromUserId));
-      if (!lockedFromUser) throw new Error("Source user not found");
-      const fromAccounts = await tx.select().from(accounts).where(eq(accounts.userId, fromUserId));
-      const account = fromAccounts.find(
-        (row) => row.provider === provider && row.providerAccountId === providerAccountId,
-      );
-      if (!account) throw new Error("Linked account not found");
-      const hasOtherLogin = Boolean(
-        lockedFromUser.email || lockedFromUser.walletAddress || fromAccounts.length > 1,
-      );
-      if (!body.force && !hasOtherLogin) {
-        throw new Error("Cannot transfer the source user's last login method");
-      }
+    updated = await withPlatformLinkedAccountTransaction(
+      PLATFORM_AUDIT_TENANT_ID,
+      async (tx, appendRequiredAudit) => {
+        for (const lockedUserId of [...new Set([fromUserId, toUserId])].sort()) {
+          await lockPlatformUserAccount(tx, lockedUserId);
+        }
+        await lockUserSessions(tx, [fromUserId, toUserId]);
+        await lockLinkedAccountIdentity(tx, provider, providerAccountId);
+        const [lockedFromUser] = await tx.select().from(users).where(eq(users.id, fromUserId));
+        if (!lockedFromUser) throw new Error("Source user not found");
+        const [lockedToUser] = await tx.select().from(users).where(eq(users.id, toUserId));
+        if (!lockedToUser) throw new Error("Target user not found");
+        const fromAccounts = await tx
+          .select()
+          .from(accounts)
+          .where(eq(accounts.userId, fromUserId));
+        const passkeys = await tx
+          .select({ id: authenticators.id })
+          .from(authenticators)
+          .where(eq(authenticators.userId, fromUserId));
+        const account = fromAccounts.find(
+          (row) => row.provider === provider && row.providerAccountId === providerAccountId,
+        );
+        if (!account) throw new Error("Linked account not found");
+        const hasOtherLogin = Boolean(
+          lockedFromUser.email ||
+            lockedFromUser.walletAddress ||
+            fromAccounts.length + passkeys.length > 1,
+        );
+        if (!body.force && !hasOtherLogin) {
+          throw new Error("Cannot transfer the source user's last login method");
+        }
 
-      const fromRevokedBefore = await revocationStore.revokeUserTokens(fromUserId);
-      const toRevokedBefore = await revocationStore.revokeUserTokens(toUserId);
-      const [updated] = await tx
-        .update(accounts)
-        .set({ userId: toUserId })
-        .where(
-          and(
-            eq(accounts.id, account.id),
-            eq(accounts.userId, fromUserId),
-            eq(accounts.provider, provider),
-            eq(accounts.providerAccountId, providerAccountId),
-          ),
-        )
-        .returning();
-      if (!updated) throw new Error("Linked account changed during transfer");
-      await tx.execute(
-        sql`SELECT steward_bootstrap.platform_revoke_user_refresh_tokens(${fromUserId}::uuid)`,
-      );
-      await tx.execute(
-        sql`SELECT steward_bootstrap.platform_revoke_user_refresh_tokens(${toUserId}::uuid)`,
-      );
-      return { fromIssuedBefore: fromRevokedBefore, toIssuedBefore: toRevokedBefore, updated };
-    });
-    fromIssuedBefore = revocation.fromIssuedBefore;
-    toIssuedBefore = revocation.toIssuedBefore;
-    updated = revocation.updated;
+        const [moved] = await tx
+          .update(accounts)
+          .set({ userId: toUserId })
+          .where(
+            and(
+              eq(accounts.id, account.id),
+              eq(accounts.userId, fromUserId),
+              eq(accounts.provider, provider),
+              eq(accounts.providerAccountId, providerAccountId),
+            ),
+          )
+          .returning();
+        if (!moved) throw new Error("Linked account changed during transfer");
+        await tx.execute(
+          sql`SELECT steward_bootstrap.platform_revoke_user_refresh_tokens(${fromUserId}::uuid)`,
+        );
+        await tx.execute(
+          sql`SELECT steward_bootstrap.platform_revoke_user_refresh_tokens(${toUserId}::uuid)`,
+        );
+        await appendRequiredAudit({
+          tenantId: PLATFORM_AUDIT_TENANT_ID,
+          actorType: "platform",
+          action: "user.account.transfer",
+          resourceType: "user",
+          resourceId: fromUserId,
+          metadata: {
+            provider,
+            providerAccountId,
+            toUserId,
+            forced: body.force === true,
+            revokedSessions: {
+              fromUserId: fromIssuedBefore,
+              toUserId: toIssuedBefore,
+            },
+          },
+          ...auditCtx(c),
+        });
+        return moved;
+      },
+    );
   } catch (error) {
-    if (error instanceof Error) {
-      const status =
-        error.message === "Source user not found" || error.message === "Linked account not found"
-          ? 404
-          : error.message === "Cannot transfer the source user's last login method" ||
-              error.message === "Linked account changed during transfer"
-            ? 409
-            : 500;
-      return c.json<ApiResponse>({ ok: false, error: error.message }, status);
-    }
-    throw error;
-  }
-
-  try {
-    await writeAuditEvent({
-      tenantId: PLATFORM_AUDIT_TENANT_ID,
-      actorType: "platform",
-      action: "user.account.transfer",
-      resourceType: "user",
-      resourceId: fromUserId,
-      metadata: {
-        provider,
-        providerAccountId,
-        toUserId,
-        forced: body.force === true,
-        revokedSessions: {
-          fromUserId: fromIssuedBefore,
-          toUserId: toIssuedBefore,
+    const message = error instanceof Error ? error.message : "Internal server error";
+    const status =
+      message === "Source user not found" ||
+      message === "Target user not found" ||
+      message === "Linked account not found"
+        ? 404
+        : message === "Cannot transfer the source user's last login method" ||
+            message === "Linked account changed during transfer"
+          ? 409
+          : 500;
+    return c.json<ApiResponse>(
+      {
+        ok: false,
+        error: status === 500 ? "Internal server error" : message,
+        data: {
+          accountTransferred: false,
+          sessionsRevoked: true,
+          fromIssuedBefore,
+          toIssuedBefore,
         },
       },
-      ...auditCtx(c),
-    });
-  } catch (error) {
-    await db
-      .update(accounts)
-      .set({ userId: fromUserId })
-      .where(
-        and(
-          eq(accounts.id, updated.id),
-          eq(accounts.userId, toUserId),
-          eq(accounts.provider, provider),
-          eq(accounts.providerAccountId, providerAccountId),
-        ),
-      );
-    throw error;
+      status,
+    );
   }
   dispatchWebhook(PLATFORM_AUDIT_TENANT_ID, fromUserId, "user.transferred_account", {
     fromUserId,
@@ -4490,6 +5005,12 @@ platform.patch("/tenants/:id/users/:userId/metadata", async (c) => {
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
   }
+  if (isReservedTenantId(tenantId)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Personal and reserved tenant membership is immutable" },
+      409,
+    );
+  }
   if (!isValidUserId(userId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid user id format" }, 400);
   }
@@ -4513,22 +5034,25 @@ platform.patch("/tenants/:id/users/:userId/metadata", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "User not found in tenant" }, 404);
   }
 
-  await writeAuditEvent({
-    tenantId,
-    actorType: "platform",
-    action: "tenant.user.metadata.update",
-    resourceType: "user",
-    resourceId: userId,
-    metadata: {
-      updatedTenant: true,
-    },
-    ...auditCtx(c),
+  await withTenantAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+    const tx = txRaw as typeof db;
+    await lockTenantOwnerLifecycle(tx, tenantId);
+    const [updated] = await tx
+      .update(userTenants)
+      .set({ customMetadata: body.tenantCustomMetadata })
+      .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)))
+      .returning({ id: userTenants.id });
+    if (!updated) throw new Error("Tenant membership changed during metadata update");
+    await appendRequiredAudit({
+      tenantId,
+      actorType: "platform",
+      action: "tenant.user.metadata.update",
+      resourceType: "user",
+      resourceId: userId,
+      metadata: { updatedTenant: true },
+      ...auditCtx(c),
+    });
   });
-
-  await db
-    .update(userTenants)
-    .set({ customMetadata: body.tenantCustomMetadata })
-    .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
   dispatchWebhook(tenantId, userId, "user.updated_account", {
     userId,
     scope: "tenant",
@@ -4670,6 +5194,12 @@ platform.post("/tenants/:id/invitations", async (c) => {
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
   }
+  if (isReservedTenantId(tenantId)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Personal tenant membership is immutable" },
+      409,
+    );
+  }
 
   const body = await safeJsonParse<{
     email: string;
@@ -4739,70 +5269,62 @@ platform.post("/tenants/:id/invitations", async (c) => {
     ...auditCtx(c),
   });
 
-  const previousPendingInvitations = await db
-    .select()
-    .from(tenantInvitations)
-    .where(
-      and(
-        eq(tenantInvitations.tenantId, tenantId),
-        eq(tenantInvitations.email, email),
-        eq(tenantInvitations.status, "pending"),
-      ),
-    );
-
-  const invitation = await db.transaction(async (tx) => {
-    const now = new Date();
-    await tx
-      .update(tenantInvitations)
-      .set({ status: "revoked", revokedAt: now, updatedAt: now })
-      .where(
-        and(
-          eq(tenantInvitations.tenantId, tenantId),
-          eq(tenantInvitations.email, email),
-          eq(tenantInvitations.status, "pending"),
-        ),
-      );
-
-    const [created] = await tx
-      .insert(tenantInvitations)
-      .values({ tenantId, email, role, tokenHash, invitedByUserId, expiresAt })
-      .returning({
-        id: tenantInvitations.id,
-        tenantId: tenantInvitations.tenantId,
-        email: tenantInvitations.email,
-        role: tenantInvitations.role,
-        status: tenantInvitations.status,
-        expiresAt: tenantInvitations.expiresAt,
-        createdAt: tenantInvitations.createdAt,
-      });
-    return created;
-  });
-
-  try {
-    await writeAuditEvent({
-      tenantId,
-      actorType: "platform",
-      action: "tenant.invitation.create",
-      resourceType: "tenant_invitation",
-      resourceId: invitation.id,
-      metadata: { email, role, expiresAt: expiresAt.toISOString() },
-      ...auditCtx(c),
-    });
-  } catch (error) {
-    await db.transaction(async (tx) => {
-      await tx.delete(tenantInvitations).where(eq(tenantInvitations.id, invitation.id));
-      for (const previous of previousPendingInvitations) {
-        await tx
-          .update(tenantInvitations)
-          .set({
-            status: previous.status,
-            revokedAt: previous.revokedAt,
-            updatedAt: previous.updatedAt,
-          })
-          .where(eq(tenantInvitations.id, previous.id));
+  const invitation = await withTenantAuditedTransaction(
+    tenantId,
+    async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      await lockTenantOwnerLifecycle(tx, tenantId);
+      if (invitedByUserId) {
+        const [lockedInviterMembership] = await tx
+          .select({ userId: userTenants.userId })
+          .from(userTenants)
+          .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, invitedByUserId)))
+          .limit(1);
+        if (!lockedInviterMembership) {
+          return null;
+        }
       }
-    });
-    throw error;
+      const now = new Date();
+      await tx
+        .update(tenantInvitations)
+        .set({ status: "revoked", revokedAt: now, updatedAt: now })
+        .where(
+          and(
+            eq(tenantInvitations.tenantId, tenantId),
+            eq(tenantInvitations.email, email),
+            eq(tenantInvitations.status, "pending"),
+          ),
+        );
+
+      const [created] = await tx
+        .insert(tenantInvitations)
+        .values({ tenantId, email, role, tokenHash, invitedByUserId, expiresAt })
+        .returning({
+          id: tenantInvitations.id,
+          tenantId: tenantInvitations.tenantId,
+          email: tenantInvitations.email,
+          role: tenantInvitations.role,
+          status: tenantInvitations.status,
+          expiresAt: tenantInvitations.expiresAt,
+          createdAt: tenantInvitations.createdAt,
+        });
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "platform",
+        action: "tenant.invitation.create",
+        resourceType: "tenant_invitation",
+        resourceId: created.id,
+        metadata: { email, role, expiresAt: expiresAt.toISOString() },
+        ...auditCtx(c),
+      });
+      return created;
+    },
+  );
+  if (!invitation) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Invitation authority changed before commit" },
+      409,
+    );
   }
 
   let emailSent = false;
@@ -4836,6 +5358,12 @@ platform.delete("/tenants/:id/invitations/:invitationId", async (c) => {
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
   }
+  if (isReservedTenantId(tenantId)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Personal tenant membership is immutable" },
+      409,
+    );
+  }
   if (!isValidUserId(invitationId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid invitation id format" }, 400);
   }
@@ -4866,45 +5394,41 @@ platform.delete("/tenants/:id/invitations/:invitationId", async (c) => {
     ...auditCtx(c),
   });
 
-  const [invitation] = await db
-    .update(tenantInvitations)
-    .set({ status: "revoked", revokedAt: new Date(), updatedAt: new Date() })
-    .where(
-      and(
-        eq(tenantInvitations.tenantId, tenantId),
-        eq(tenantInvitations.id, invitationId),
-        eq(tenantInvitations.status, "pending"),
-      ),
-    )
-    .returning({
-      id: tenantInvitations.id,
-      email: tenantInvitations.email,
-      role: tenantInvitations.role,
-    });
+  const invitation = await withTenantAuditedTransaction(
+    tenantId,
+    async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      await lockTenantOwnerLifecycle(tx, tenantId);
+      const [revoked] = await tx
+        .update(tenantInvitations)
+        .set({ status: "revoked", revokedAt: new Date(), updatedAt: new Date() })
+        .where(
+          and(
+            eq(tenantInvitations.tenantId, tenantId),
+            eq(tenantInvitations.id, invitationId),
+            eq(tenantInvitations.status, "pending"),
+          ),
+        )
+        .returning({
+          id: tenantInvitations.id,
+          email: tenantInvitations.email,
+          role: tenantInvitations.role,
+        });
+      if (!revoked) return undefined;
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "platform",
+        action: "tenant.invitation.revoke",
+        resourceType: "tenant_invitation",
+        resourceId: revoked.id,
+        metadata: { email: revoked.email, role: revoked.role },
+        ...auditCtx(c),
+      });
+      return revoked;
+    },
+  );
   if (!invitation) {
     return c.json<ApiResponse>({ ok: false, error: "Pending invitation not found" }, 404);
-  }
-
-  try {
-    await writeAuditEvent({
-      tenantId,
-      actorType: "platform",
-      action: "tenant.invitation.revoke",
-      resourceType: "tenant_invitation",
-      resourceId: invitation.id,
-      metadata: { email: invitation.email, role: invitation.role },
-      ...auditCtx(c),
-    });
-  } catch (error) {
-    await db
-      .update(tenantInvitations)
-      .set({
-        status: candidate.status,
-        revokedAt: candidate.revokedAt,
-        updatedAt: candidate.updatedAt,
-      })
-      .where(and(eq(tenantInvitations.tenantId, tenantId), eq(tenantInvitations.id, invitationId)));
-    throw error;
   }
 
   return c.json<ApiResponse>({ ok: true });
@@ -4924,6 +5448,12 @@ platform.post("/tenants/:id/members", async (c) => {
 
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
+  }
+  if (isReservedTenantId(tenantId)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Personal tenant membership is immutable" },
+      409,
+    );
   }
 
   const body = await safeJsonParse<{ email: string; role?: string }>(c);
@@ -4952,35 +5482,54 @@ platform.post("/tenants/:id/members", async (c) => {
     );
   }
 
-  // Find user now; create after audit if needed so audit failure cannot create identity state.
-  let [user] = await db.select().from(users).where(eq(users.email, email));
-  const [existingMembership] = user
-    ? await db
-        .select({ role: userTenants.role })
-        .from(userTenants)
-        .where(and(eq(userTenants.userId, user.id), eq(userTenants.tenantId, tenantId)))
-    : [undefined];
-  const actualRole = existingMembership?.role ?? role;
-
   await writeAuditEvent({
     tenantId,
     actorType: "platform",
-    action: "tenant.member.add",
+    action: "tenant.member.add.authorized",
     resourceType: "user",
-    resourceId: user?.id ?? email,
-    metadata: { email, role: actualRole, requestedRole: role, isNew: !existingMembership },
+    resourceId: email,
+    metadata: { email, requestedRole: role },
     ...auditCtx(c),
   });
 
-  const createdUser = !user;
-  if (!user) {
-    const [newUser] = await db.insert(users).values({ email, emailVerified: false }).returning();
-    user = newUser;
-  }
-
-  if (!existingMembership) {
-    await db.insert(userTenants).values({ userId: user.id, tenantId, role }).onConflictDoNothing();
-  }
+  const result = await withTenantAuditedTransaction(
+    tenantId,
+    async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      await lockTenantOwnerLifecycle(tx, tenantId);
+      let [user] = await tx.select().from(users).where(eq(users.email, email));
+      const createdUser = !user;
+      if (!user) {
+        const [newUser] = await tx
+          .insert(users)
+          .values({ email, emailVerified: false })
+          .returning();
+        user = newUser;
+      }
+      const [existingMembership] = await tx
+        .select({ role: userTenants.role })
+        .from(userTenants)
+        .where(and(eq(userTenants.userId, user.id), eq(userTenants.tenantId, tenantId)));
+      const actualRole = existingMembership?.role ?? role;
+      if (!existingMembership) {
+        await tx
+          .insert(userTenants)
+          .values({ userId: user.id, tenantId, role })
+          .onConflictDoNothing();
+      }
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "platform",
+        action: "tenant.member.add",
+        resourceType: "user",
+        resourceId: user.id,
+        metadata: { email, role: actualRole, requestedRole: role, isNew: !existingMembership },
+        ...auditCtx(c),
+      });
+      return { user, actualRole, createdUser };
+    },
+  );
+  const { user, actualRole, createdUser } = result;
   if (createdUser) {
     dispatchWebhook(tenantId, user.id, "user.created", {
       userId: user.id,
@@ -5014,6 +5563,12 @@ platform.delete("/tenants/:id/members/:userId", async (c) => {
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
   }
+  if (isReservedTenantId(tenantId)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Personal tenant membership is immutable" },
+      409,
+    );
+  }
   if (!isValidUserId(userId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid user id format" }, 400);
   }
@@ -5021,6 +5576,9 @@ platform.delete("/tenants/:id/members/:userId", async (c) => {
   let currentMember: { role: string } | undefined;
   try {
     currentMember = await db.transaction(async (tx) => {
+      noteRowLock(tx, LockClass.lifecycle, `member-lifecycle:${tenantId}:${userId}`);
+      await lockPlatformUserAccount(tx, userId);
+      await lockUserSession(tx, userId);
       await lockTenantOwnerLifecycle(tx, tenantId);
       const [current] = await tx
         .select({ role: userTenants.role })
@@ -5045,36 +5603,66 @@ platform.delete("/tenants/:id/members/:userId", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Member not found in tenant" }, 404);
   }
 
-  const revokedBefore = await revocationStore.revokeUserTokens(userId);
+  // Committed on its own (#966): the request holds the lifecycle advisories
+  // from the preflight above and must not take the audit chain before the
+  // membership row lock of the removal unit below.
+  await commitPreflightAudit(
+    {
+      tenantId,
+      actorType: "platform",
+      action: "tenant.member.remove.authorized",
+      resourceType: "user",
+      resourceId: userId,
+      metadata: { role: currentMember.role },
+      ...auditCtx(c),
+    },
+    PLATFORM_UNIT_PRINCIPAL,
+  );
 
-  await writeAuditEvent({
-    tenantId,
-    actorType: "platform",
-    action: "tenant.member.remove",
-    resourceType: "user",
-    resourceId: userId,
-    metadata: { revokedUserTokensIssuedBefore: revokedBefore },
-    ...auditCtx(c),
-  });
+  const revokedBefore = Math.floor(Date.now() / 1000) + 1;
+  await revocationStore.revokeUserTokens(userId, revokedBefore);
 
   let deleted: typeof userTenants.$inferSelect | undefined;
   try {
-    deleted = await db.transaction(async (tx) => {
+    // Same order as tenant deletion (#966): lifecycle advisories (1), the
+    // membership row (4), child rows (9), and the audit chain (10) last.
+    deleted = await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      noteRowLock(tx, LockClass.lifecycle, `member-lifecycle:${tenantId}:${userId}`);
+      await lockPlatformUserAccount(tx, userId);
+      await lockUserSession(tx, userId);
       await lockTenantOwnerLifecycle(tx, tenantId);
+      noteRowLock(tx, LockClass.membership);
       const [current] = await tx
         .select({ role: userTenants.role })
         .from(userTenants)
-        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
+        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)))
+        .for("update");
       if (!current) return undefined;
       if (current.role === "owner") {
         if ((await activeTenantOwnerCount(tx, tenantId, userId)) < 1) {
           throw new Error("Cannot remove the sole tenant owner");
         }
       }
+      const revokedBefore = await revocationStore.revokeUserTokens(userId);
       const [row] = await tx
         .delete(userTenants)
         .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)))
         .returning();
+      if (!row) return undefined;
+      noteRowLock(tx, LockClass.childRows);
+      await tx
+        .delete(refreshTokens)
+        .where(and(eq(refreshTokens.tenantId, tenantId), eq(refreshTokens.userId, userId)));
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "platform",
+        action: "tenant.member.remove",
+        resourceType: "user",
+        resourceId: userId,
+        metadata: { role: current.role, revokedUserTokensIssuedBefore: revokedBefore },
+        ...auditCtx(c),
+      });
       return row;
     });
   } catch (err) {
@@ -5083,13 +5671,10 @@ platform.delete("/tenants/:id/members/:userId", async (c) => {
     }
     throw err;
   }
+
   if (!deleted) {
     return c.json<ApiResponse>({ ok: false, error: "Member not found in tenant" }, 404);
   }
-
-  await db
-    .delete(refreshTokens)
-    .where(and(eq(refreshTokens.tenantId, tenantId), eq(refreshTokens.userId, userId)));
 
   return c.json<ApiResponse>({ ok: true });
 });
@@ -5110,6 +5695,12 @@ platform.patch("/tenants/:id/members/:userId", async (c) => {
   if (!isValidTenantId(tenantId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid tenant id format" }, 400);
   }
+  if (isReservedTenantId(tenantId)) {
+    return c.json<ApiResponse>(
+      { ok: false, error: "Personal tenant membership is immutable" },
+      409,
+    );
+  }
   if (!isValidUserId(userId)) {
     return c.json<ApiResponse>({ ok: false, error: "Invalid user id format" }, 400);
   }
@@ -5129,32 +5720,37 @@ platform.patch("/tenants/:id/members/:userId", async (c) => {
     );
   }
 
-  let currentMember: { role: string } | undefined;
-  try {
-    currentMember = await db.transaction(async (tx) => {
-      await lockTenantOwnerLifecycle(tx, tenantId);
-      const [current] = await tx
-        .select({ role: userTenants.role })
-        .from(userTenants)
-        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
-      if (!current) return undefined;
-      if (current.role === "owner" && role !== "owner") {
-        if ((await activeTenantOwnerCount(tx, tenantId, userId)) < 1) {
-          throw new Error("Cannot downgrade the sole tenant owner");
-        }
-      }
-      return current;
-    });
-  } catch (err) {
-    if (err instanceof Error && err.message === "Cannot downgrade the sole tenant owner") {
-      return c.json<ApiResponse>({ ok: false, error: err.message }, 409);
-    }
-    throw err;
-  }
+  const [currentMember] = await db
+    .select({ role: userTenants.role })
+    .from(userTenants)
+    .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
 
   if (!currentMember) {
     return c.json<ApiResponse>({ ok: false, error: "Member not found in tenant" }, 404);
   }
+  if (currentMember.role === "owner" && role !== "owner") {
+    if ((await activeTenantOwnerCount(db, tenantId, userId)) < 1) {
+      return c.json<ApiResponse>(
+        { ok: false, error: "Cannot downgrade the sole tenant owner" },
+        409,
+      );
+    }
+  }
+
+  // Committed on its own (#966) so the request does not hold the audit chain
+  // before the lifecycle advisories and membership row lock below.
+  await commitPreflightAudit(
+    {
+      tenantId,
+      actorType: "platform",
+      action: "tenant.member.role.update.authorized",
+      resourceType: "user",
+      resourceId: userId,
+      metadata: { previousRole: currentMember.role, role },
+      ...auditCtx(c),
+    },
+    PLATFORM_UNIT_PRINCIPAL,
+  );
 
   let updated:
     | {
@@ -5164,22 +5760,38 @@ platform.patch("/tenants/:id/members/:userId", async (c) => {
       }
     | undefined;
   try {
-    updated = await db.transaction(async (tx) => {
+    // Same order as tenant deletion (#966): lifecycle advisories (1), the
+    // membership row (4), child rows (9), and the audit chain (10) last.
+    updated = await withOrderedAuditedTransaction(tenantId, async (txRaw, appendRequiredAudit) => {
+      const tx = txRaw as typeof db;
+      noteRowLock(tx, LockClass.lifecycle, `member-lifecycle:${tenantId}:${userId}`);
+      await lockPlatformUserAccount(tx, userId);
+      await lockUserSession(tx, userId);
       await lockTenantOwnerLifecycle(tx, tenantId);
+      noteRowLock(tx, LockClass.membership);
       const [current] = await tx
         .select({ role: userTenants.role })
         .from(userTenants)
-        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
+        .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)))
+        .for("update");
       if (!current) return undefined;
-      if (current.role === "owner" && role !== "owner") {
-        if ((await activeTenantOwnerCount(tx, tenantId, userId)) < 1) {
-          throw new Error("Cannot downgrade the sole tenant owner");
-        }
+      if (
+        current.role === "owner" &&
+        role !== "owner" &&
+        (await activeTenantOwnerCount(tx, tenantId, userId)) < 1
+      ) {
+        throw new Error("Cannot downgrade the sole tenant owner");
       }
+      // Derive the cutoff from the membership protected by the final lifecycle
+      // lock. A preflight member -> concurrent owner -> requested member
+      // interleaving must still revoke credentials before the demotion commits.
       const revokedUserTokensIssuedBefore =
         current.role === role ? null : Math.floor(Date.now() / 1000) + 1;
       if (revokedUserTokensIssuedBefore !== null) {
         await revocationStore.revokeUserTokens(userId, revokedUserTokensIssuedBefore);
+      }
+      noteRowLock(tx, LockClass.childRows);
+      if (revokedUserTokensIssuedBefore !== null) {
         await tx
           .delete(refreshTokens)
           .where(and(eq(refreshTokens.tenantId, tenantId), eq(refreshTokens.userId, userId)));
@@ -5189,13 +5801,25 @@ platform.patch("/tenants/:id/members/:userId", async (c) => {
         .set({ role })
         .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)))
         .returning();
-      return row
-        ? {
-            row,
-            previousRole: current.role,
-            revokedUserTokensIssuedBefore,
-          }
-        : undefined;
+      if (!row) return undefined;
+      await appendRequiredAudit({
+        tenantId,
+        actorType: "platform",
+        action: "tenant.member.role.update",
+        resourceType: "user",
+        resourceId: userId,
+        metadata: {
+          previousRole: current.role,
+          role,
+          revokedUserTokensIssuedBefore,
+        },
+        ...auditCtx(c),
+      });
+      return {
+        row,
+        previousRole: current.role,
+        revokedUserTokensIssuedBefore,
+      };
     });
   } catch (err) {
     if (err instanceof Error && err.message === "Cannot downgrade the sole tenant owner") {
@@ -5205,28 +5829,6 @@ platform.patch("/tenants/:id/members/:userId", async (c) => {
   }
   if (!updated) {
     return c.json<ApiResponse>({ ok: false, error: "Member not found in tenant" }, 404);
-  }
-
-  try {
-    await writeAuditEvent({
-      tenantId,
-      actorType: "platform",
-      action: "tenant.member.role.update",
-      resourceType: "user",
-      resourceId: userId,
-      metadata: {
-        previousRole: updated.previousRole,
-        role,
-        revokedUserTokensIssuedBefore: updated.revokedUserTokensIssuedBefore,
-      },
-      ...auditCtx(c),
-    });
-  } catch (error) {
-    await db
-      .update(userTenants)
-      .set({ role: updated.previousRole })
-      .where(and(eq(userTenants.tenantId, tenantId), eq(userTenants.userId, userId)));
-    throw error;
   }
 
   return c.json<ApiResponse<{ userId: string; tenantId: string; role: string }>>({

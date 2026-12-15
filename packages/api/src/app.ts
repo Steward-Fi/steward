@@ -42,11 +42,13 @@ import {
   SmsVerificationError,
 } from "@stwd/auth";
 import { redactedThrownDiagnostics } from "@stwd/shared";
+import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { applicationPrincipalAuth } from "./middleware/application-principal";
 import { authorizationSignature } from "./middleware/authorization-signature";
 import { correlationId } from "./middleware/correlation";
-import { workersGlobalRateLimit } from "./middleware/global-rate-limit";
+import { globalRateLimit } from "./middleware/global-rate-limit";
 import { idempotencyMiddleware } from "./middleware/idempotency";
 import { requestExpiry } from "./middleware/request-expiry";
 import { requestLogger } from "./middleware/request-logger";
@@ -57,17 +59,21 @@ import { accountRoutes } from "./routes/accounts";
 import { adapterRoutes, fiatRoutes } from "./routes/adapters";
 import { agentEnrollRoutes } from "./routes/agent-enroll";
 import { agentRoutes, createAgentBatch } from "./routes/agents";
+import { applicationRoutes } from "./routes/application";
+import { applicationPrincipalRoutes } from "./routes/application-principals";
 import { approvalRoutes } from "./routes/approvals";
 import { auditRoutes } from "./routes/audit";
 import { authRoutes, validatePhoneAuthProviderEnvironment } from "./routes/auth";
 import { conditionSetRoutes } from "./routes/condition-sets";
 import { dashboardRoutes } from "./routes/dashboard";
+import { delegationRoutes } from "./routes/delegations";
 import { identityDiscoveryRoutes } from "./routes/discovery";
 import { discoveryRoutes, erc8004Routes } from "./routes/erc8004";
 import { globalWalletRoutes } from "./routes/global-wallet";
 import { intentRoutes } from "./routes/intents";
 import { kmsRoutes } from "./routes/kms";
 import { metricsRoutes } from "./routes/metrics";
+import { oidcProviderRoutes } from "./routes/oidc-provider";
 import { platformRoutes } from "./routes/platform";
 import { policiesStandaloneRoutes } from "./routes/policies-standalone";
 import { registerProviderActionRoutes } from "./routes/provider-actions";
@@ -77,6 +83,7 @@ import { registerProviderCaseRoutes } from "./routes/provider-case";
 import { registerProviderGoogleConnectRoutes } from "./routes/provider-google-connect";
 import { registerProviderXConnectRoutes } from "./routes/provider-x-connect";
 import { quoteRoutes } from "./routes/quote";
+import { safeRoutes } from "./routes/safe";
 import { secretsRoutes } from "./routes/secrets";
 import { tenantConfigRoutes } from "./routes/tenant-config";
 import { tenantRoutes } from "./routes/tenants";
@@ -89,7 +96,7 @@ import {
   type ApiResponse,
   type AppVariables,
   dashboardAuthMiddleware,
-  isWorkersRuntime,
+  setNoStoreHeaders,
   tenantAuth,
 } from "./services/context";
 
@@ -151,14 +158,9 @@ export function createApp(): Hono<{ Variables: AppVariables }> {
 
   // ─── Global middleware ──────────────────────────────────────────────────────
 
-  // SEC-068: the Bun entry enforces a global in-memory IP rate limit
-  // pre-dispatch (index.ts runtimeGate), which is impossible on Workers (no
-  // cross-isolate state). Mount the shared Redis-backed sliding-window limiter
-  // across all routes for the Workers runtime only, so non-auth endpoints
-  // there are no longer unthrottled.
-  if (isWorkersRuntime) {
-    app.use("*", workersGlobalRateLimit);
-  }
+  // SEC-068: production Bun and Workers share Redis state across replicas and
+  // restarts. Explicit local postures may use the bounded memory implementation.
+  app.use("*", globalRateLimit);
 
   app.use("*", securityHeaders);
   app.use("*", tenantCors);
@@ -187,10 +189,17 @@ export function createApp(): Hono<{ Variables: AppVariables }> {
   // strict mode so browser/unsigned SDK clients keep working until an operator
   // has rolled out signing clients. Mounted in pre-idempotency setup so these
   // guards always run before the idempotency middleware.
-  app.use("*", requestExpiry({ required: process.env.STEWARD_REQUIRE_REQUEST_EXPIRY === "true" }));
   app.use(
     "*",
-    authorizationSignature({ required: process.env.STEWARD_REQUIRE_AUTH_SIGNATURE === "true" }),
+    requestExpiry({
+      required: () => runtimeEnvironmentValue("STEWARD_REQUIRE_REQUEST_EXPIRY") === "true",
+    }),
+  );
+  app.use(
+    "*",
+    authorizationSignature({
+      required: () => runtimeEnvironmentValue("STEWARD_REQUIRE_AUTH_SIGNATURE") === "true",
+    }),
   );
 
   // ─── Auth middleware per route group ────────────────────────────────────────
@@ -238,6 +247,10 @@ export function createApp(): Hono<{ Variables: AppVariables }> {
   app.use("/dashboard/*", (c, next) => dashboardAuthMiddleware(c, next));
   app.use("/platform", platformAuthMiddleware());
   app.use("/platform/*", platformAuthMiddleware());
+  app.use("/user/me/wallet/export", async (c, next) => {
+    setNoStoreHeaders(c);
+    await next();
+  });
   app.use("/user", (c, next) => userSessionAuth(c as never, next));
   app.use("/user/*", (c, next) => userSessionAuth(c as never, next));
   app.use("/webhooks", (c, next) => tenantAuth(c, next));
@@ -255,6 +268,8 @@ export function createApp(): Hono<{ Variables: AppVariables }> {
   app.use("/v1/users/*", (c, next) => tenantAuth(c, next));
   app.use("/policies", (c, next) => tenantAuth(c, next));
   app.use("/policies/*", (c, next) => tenantAuth(c, next));
+  app.use("/safe", (c, next) => tenantAuth(c, next));
+  app.use("/safe/*", (c, next) => tenantAuth(c, next));
   app.use("/condition-sets", (c, next) => tenantAuth(c, next));
   app.use("/condition-sets/*", (c, next) => tenantAuth(c, next));
   app.use("/condition_sets", (c, next) => tenantAuth(c, next));
@@ -270,6 +285,12 @@ export function createApp(): Hono<{ Variables: AppVariables }> {
   app.use("/v2/provider-grants", (c, next) => tenantAuth(c, next));
   app.use("/v2/provider-grants/*", (c, next) => tenantAuth(c, next));
   app.use("/v2/provider-access/check", (c, next) => tenantAuth(c, next));
+  app.use("/v2/delegations", (c, next) => tenantAuth(c, next));
+  app.use("/v2/delegations/*", (c, next) => tenantAuth(c, next));
+  app.use("/application-principals", (c, next) => tenantAuth(c, next));
+  app.use("/application-principals/*", (c, next) => tenantAuth(c, next));
+  app.use("/application", (c, next) => applicationPrincipalAuth(c, next));
+  app.use("/application/*", (c, next) => applicationPrincipalAuth(c, next));
 
   return app;
 }
@@ -304,6 +325,7 @@ export function mountCoreIdempotencyAndRoutes(
   // ─── Route modules ──────────────────────────────────────────────────────────
 
   app.route("/", identityDiscoveryRoutes);
+  app.route("/auth/oidc", oidcProviderRoutes);
   app.route("/auth", authRoutes);
   app.route("/platform", platformRoutes);
   app.route("/user", userRoutes);
@@ -329,6 +351,8 @@ export function mountCoreIdempotencyAndRoutes(
   app.route("/dashboard", dashboardRoutes);
   app.route("/webhooks", webhookRoutes);
   app.route("/approvals", approvalRoutes);
+  app.route("/application-principals", applicationPrincipalRoutes);
+  app.route("/application", applicationRoutes);
   app.route("/intents", intentRoutes);
   app.route("/audit", auditRoutes);
   app.route("/adapters", adapterRoutes);
@@ -344,6 +368,9 @@ export function mountCoreIdempotencyAndRoutes(
   // authority sub-app so the specific /provider-actions/:id/{case,evidence}
   // paths win over the authority wildcards (same pattern as provider-actions).
   registerProviderCaseRoutes(app);
+  // Delegation chains mount at their own concrete prefix before the `/v2`
+  // authority sub-app so its wildcard middleware never shadows them.
+  app.route("/v2/delegations", delegationRoutes);
   app.route("/v2", providerAuthorityRoutes);
   // provider-actions registers its concrete `/v2/provider-actions` handler + auth
   // middleware directly on the app (see registerProviderActionRoutes) to avoid a
@@ -353,6 +380,7 @@ export function mountCoreIdempotencyAndRoutes(
   // /v2 authority-wildcard collision).
   registerProviderApprovalRoutes(app);
 
+  app.route("/safe", safeRoutes);
   app.route("/condition-sets", conditionSetRoutes);
   app.route("/condition_sets", conditionSetRoutes);
   app.route("/v1/condition_sets", conditionSetRoutes);

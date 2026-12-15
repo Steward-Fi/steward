@@ -60,16 +60,16 @@ describe("global wallet routes", () => {
       .returning({ id: users.id });
     userId = user.id;
 
-    await getDb()
-      .insert(tenants)
-      .values({ id: `personal-${userId}`, name: "Personal", apiKeyHash: "personal-hash" });
-    await getDb()
-      .insert(userTenants)
-      .values({
+    await getDb().transaction(async (tx) => {
+      await tx
+        .insert(tenants)
+        .values({ id: `personal-${userId}`, name: "Personal", apiKeyHash: "personal-hash" });
+      await tx.insert(userTenants).values({
         userId,
         tenantId: `personal-${userId}`,
         role: "owner",
       });
+    });
     const vault = new Vault({
       masterPassword: process.env.STEWARD_MASTER_PASSWORD,
       rpcUrl: "https://sepolia.base.org",
@@ -702,6 +702,9 @@ describe("global wallet routes", () => {
       }),
     });
     expect(signed.status).toBe(200);
+    expect(signed.headers.get("Cache-Control")).toBe("no-store, max-age=0");
+    expect(signed.headers.get("Pragma")).toBe("no-cache");
+    expect(signed.headers.get("Expires")).toBe("0");
     const signedBody = (await signed.json()) as { data: { id: number; result: string } };
     expect(signedBody.data.id).toBe(3);
     expect(signedBody.data.result).toMatch(/^0x[0-9a-fA-F]{130}$/);
@@ -915,6 +918,9 @@ describe("global wallet routes", () => {
       }),
     });
     expect(signed.status).toBe(200);
+    expect(signed.headers.get("Cache-Control")).toBe("no-store, max-age=0");
+    expect(signed.headers.get("Pragma")).toBe("no-cache");
+    expect(signed.headers.get("Expires")).toBe("0");
     const signedBody = (await signed.json()) as { data: { id: number; result: `0x${string}` } };
     expect(signedBody.data.id).toBe(4);
     expect(signedBody.data.result).toMatch(/^0x[0-9a-fA-F]{130}$/);

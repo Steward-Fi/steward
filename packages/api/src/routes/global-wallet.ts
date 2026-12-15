@@ -20,6 +20,8 @@ import {
   setNoStoreHeaders,
   verifySessionToken,
 } from "../services/context";
+import { resolveRuntimeChainId } from "../services/custody-runtime";
+import { globalWalletFeatureFlags } from "../services/global-wallet-runtime";
 import { isRecentMfaTimestamp } from "../services/recent-mfa";
 import { getConfiguredVault } from "../services/vault-factory";
 
@@ -62,13 +64,6 @@ const SIGNING_RPC_METHODS = new Set([
   "wallet_signCalls",
 ]);
 const MFA_MAX_AGE_MS = 10 * 60_000;
-const ALLOW_UNSAFE_MESSAGE_SIGNING = process.env.STEWARD_ALLOW_UNSAFE_MESSAGE_SIGNING === "true";
-const ALLOW_GLOBAL_WALLET_PERSONAL_SIGN =
-  process.env.STEWARD_ALLOW_GLOBAL_WALLET_PERSONAL_SIGN === "true";
-const ALLOW_GLOBAL_WALLET_TYPED_DATA_SIGNING =
-  process.env.STEWARD_ALLOW_GLOBAL_WALLET_TYPED_DATA_SIGNING === "true";
-const ALLOW_GLOBAL_WALLET_SEND_TRANSACTION =
-  process.env.STEWARD_ALLOW_GLOBAL_WALLET_SEND_TRANSACTION === "true";
 const ACTION_CONFIRMATION_TTL_MS = 5 * 60_000;
 const MAX_TRANSACTION_DATA_BYTES = 16_384;
 
@@ -111,6 +106,13 @@ async function userSessionAuth(
 }
 
 globalWalletRoutes.use("*", userSessionAuth);
+globalWalletRoutes.use("*", async (c, next) => {
+  // Authenticated global-wallet responses can contain signatures, confirmation
+  // handles, or wallet authority metadata. Apply the contract before any RPC
+  // validation so post-auth failures are non-cacheable too.
+  setNoStoreHeaders(c);
+  await next();
+});
 
 function getVault(): Vault {
   return getConfiguredVault();
@@ -388,7 +390,7 @@ function parseRpcQuantity(value: unknown): bigint | string {
 
 function parseRpcChainId(value: unknown): number | string {
   if (value === undefined || value === null || value === "") {
-    return Number(process.env.CHAIN_ID || "84532");
+    return resolveRuntimeChainId(84532);
   }
   const parsed = parseRpcQuantity(value);
   if (typeof parsed === "string")
@@ -536,14 +538,18 @@ async function writeGlobalWalletAudit(
     metadata?: Record<string, unknown>;
   },
 ) {
+  const sessionTenantId = c.get("userSession").tenantId ?? input.tenantId;
   await writeAuditEvent({
-    tenantId: input.tenantId,
+    tenantId: sessionTenantId,
     actorType: "user",
     actorId: c.get("userId"),
     action: input.action,
     resourceType: "global_wallet_consent",
     resourceId: input.resourceId ?? null,
-    metadata: input.metadata,
+    metadata:
+      sessionTenantId !== input.tenantId
+        ? { ...input.metadata, appTenantId: input.tenantId }
+        : input.metadata,
     ipAddress: c.req.header("x-forwarded-for") ?? null,
     userAgent: c.req.header("user-agent") ?? null,
     requestId: c.get("requestId") ?? null,
@@ -1179,6 +1185,7 @@ globalWalletRoutes.post("/rpc/scan", async (c) => {
     },
   ];
   const blocked = hasCalldata;
+  const { sendTransaction } = globalWalletFeatureFlags();
   await writeGlobalWalletAudit(c, {
     tenantId: parsed.tenantId,
     action: "global_wallet.rpc.transaction_scanned",
@@ -1208,9 +1215,9 @@ globalWalletRoutes.post("/rpc/scan", async (c) => {
       riskLevel: blocked ? "blocked" : parsedTx.valueWei === "0" ? "low" : "medium",
       warnings,
       confirmationRequired: true,
-      executionSupported: ALLOW_GLOBAL_WALLET_SEND_TRANSACTION && !blocked,
+      executionSupported: sendTransaction && !blocked,
       unsupportedReason:
-        ALLOW_GLOBAL_WALLET_SEND_TRANSACTION && !blocked
+        sendTransaction && !blocked
           ? null
           : blocked
             ? "Global wallet transaction execution is disabled for contract calldata until selector-aware scanning is configured."
@@ -1301,7 +1308,8 @@ globalWalletRoutes.post("/rpc", async (c) => {
   }
 
   if (method === "personal_sign") {
-    if (!ALLOW_UNSAFE_MESSAGE_SIGNING || !ALLOW_GLOBAL_WALLET_PERSONAL_SIGN) {
+    const { unsafeMessageSigning, personalSign } = globalWalletFeatureFlags();
+    if (!unsafeMessageSigning || !personalSign) {
       return c.json<ApiResponse>(
         {
           ok: false,
@@ -1400,7 +1408,7 @@ globalWalletRoutes.post("/rpc", async (c) => {
   }
 
   if (method === "eth_signTypedData_v4") {
-    if (!ALLOW_GLOBAL_WALLET_TYPED_DATA_SIGNING) {
+    if (!globalWalletFeatureFlags().typedDataSigning) {
       return c.json<ApiResponse>(
         {
           ok: false,
@@ -1503,7 +1511,7 @@ globalWalletRoutes.post("/rpc", async (c) => {
   }
 
   if (method === "eth_sendTransaction") {
-    if (!ALLOW_GLOBAL_WALLET_SEND_TRANSACTION) {
+    if (!globalWalletFeatureFlags().sendTransaction) {
       return c.json<ApiResponse>(
         {
           ok: false,
@@ -1638,7 +1646,7 @@ globalWalletRoutes.post("/rpc", async (c) => {
   const result =
     method === "eth_accounts"
       ? [wallet.walletAddress]
-      : `0x${Number(process.env.CHAIN_ID || "84532").toString(16)}`;
+      : `0x${resolveRuntimeChainId(84532).toString(16)}`;
   return c.json<ApiResponse>({
     ok: true,
     data: { jsonrpc: body.jsonrpc ?? "2.0", id: body.id ?? null, result },

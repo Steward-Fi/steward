@@ -25,14 +25,15 @@ import {
   closeDb,
   getDb,
   tenants,
+  tradeOrderRecoveries,
   tradeSessions,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { TradeSessionManager } from "@stwd/trade-sessions";
-import { Vault } from "@stwd/vault";
 import { PolymarketExecutionAdapter } from "@stwd/venue-polymarket";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
+import { type Hex, hashTypedData } from "viem";
 import type { StewardAppContext } from "../context";
 import type { AppVariables } from "../services/context";
 
@@ -45,28 +46,25 @@ const FUNDER = "0x0985cCC0fD7C568d493874D845471D5F4B1D9c3c";
 const WALLET = "0x1111111111111111111111111111111111111111";
 
 let submitSpy: ReturnType<typeof spyOn> | undefined;
-let getWalletSpy: ReturnType<typeof spyOn> | undefined;
 let buildSpy: ReturnType<typeof spyOn> | undefined;
 let fenceSpy: ReturnType<typeof spyOn> | undefined;
+let orderIdentitySpy: ReturnType<typeof spyOn> | undefined;
 let createTradeRoutesForTest: typeof import("../routes/trade").createTradeRoutes;
 
 // Inject a polymarket venue wallet WITH funder metadata so the creds resolver
 // gets past the wallet step. Whether the L2 credentials resolve is toggled
 // separately per test by mutating the metadata.
+let walletFixture: Awaited<ReturnType<StewardAppContext["vault"]["getWallet"]>> | Error | undefined;
+
 function stubWallet(withFunder: boolean) {
-  getWalletSpy = spyOn(Vault.prototype, "getWallet").mockImplementation((async (args: {
-    venue?: string;
-  }) => {
-    if (args.venue !== "polymarket") throw new Error("no wallet");
-    return {
-      agentId: "x",
-      chainFamily: "evm" as const,
-      venue: "polymarket",
-      purpose: null,
-      address: WALLET,
-      metadata: withFunder ? { funderAddress: FUNDER } : {},
-    };
-  }) as never);
+  walletFixture = {
+    agentId: "x",
+    chainFamily: "evm" as const,
+    venue: "polymarket",
+    purpose: null,
+    address: WALLET,
+    metadata: withFunder ? { funderAddress: FUNDER } : {},
+  } as Awaited<ReturnType<StewardAppContext["vault"]["getWallet"]>>;
 }
 
 async function seedSession(opts: {
@@ -141,6 +139,40 @@ function postOrder(
   });
 }
 
+const NEG_RISK_CTF_EXCHANGE = "0xC5d563A36AE78145C45a50134d48A1215220f80a";
+const ORDER_FIELDS = [
+  ["salt", "uint256"],
+  ["maker", "address"],
+  ["signer", "address"],
+  ["taker", "address"],
+  ["tokenId", "uint256"],
+  ["makerAmount", "uint256"],
+  ["takerAmount", "uint256"],
+  ["expiration", "uint256"],
+  ["nonce", "uint256"],
+  ["feeRateBps", "uint256"],
+  ["side", "uint8"],
+  ["signatureType", "uint8"],
+] as const;
+
+/** The posted order's EIP-712 digest, computed without either Polymarket SDK. */
+function postedOrderDigest(order: Record<string, unknown>, verifyingContract: Hex): Hex {
+  const message: Record<string, unknown> = {};
+  for (const [name, type] of ORDER_FIELDS) {
+    const raw = order[name];
+    if (name === "side") message[name] = raw === "BUY" || raw === 0 || raw === "0" ? 0 : 1;
+    else if (type === "uint8") message[name] = Number(raw);
+    else if (type === "uint256") message[name] = BigInt(String(raw));
+    else message[name] = raw;
+  }
+  return hashTypedData({
+    domain: { name: "Polymarket CTF Exchange", version: "1", chainId: 137, verifyingContract },
+    types: { Order: ORDER_FIELDS.map(([name, type]) => ({ name, type })) },
+    primaryType: "Order",
+    message,
+  });
+}
+
 async function dailySpendOf(sessionId: string): Promise<number> {
   const [row] = await getDb()
     .select({ spent: tradeSessions.dailySpendUsd })
@@ -194,15 +226,25 @@ beforeAll(async () => {
       return cb();
     }) as never,
   );
+  orderIdentitySpy = spyOn(PolymarketExecutionAdapter.prototype, "orderIdentity").mockResolvedValue(
+    `0x${"7".repeat(64)}`,
+  );
   const { createTradeRoutes } = await import("../routes/trade");
   createTradeRoutesForTest = createTradeRoutes;
   const { testCtx } = await import("./_ctx");
   sharedTestContext = testCtx();
+  const realGetWallet = sharedTestContext.vault.getWallet.bind(sharedTestContext.vault);
+  sharedTestContext.vault.getWallet = (async (...args: Parameters<typeof realGetWallet>) => {
+    if (walletFixture instanceof Error) throw walletFixture;
+    if (walletFixture) return walletFixture;
+    return realGetWallet(...args);
+  }) as typeof sharedTestContext.vault.getWallet;
   sharedTradeRoutes = createTradeRoutes(sharedTestContext);
 });
 
 afterAll(async () => {
   fenceSpy?.mockRestore();
+  orderIdentitySpy?.mockRestore();
   await closeDb();
   delete process.env.STEWARD_PGLITE_MEMORY;
 });
@@ -216,10 +258,9 @@ describe("POST /v1/trade/polymarket/order", () => {
 
   afterEach(() => {
     submitSpy?.mockRestore();
-    getWalletSpy?.mockRestore();
     buildSpy?.mockRestore();
     submitSpy = undefined;
-    getWalletSpy = undefined;
+    walletFixture = undefined;
     buildSpy = undefined;
   });
 
@@ -665,9 +706,7 @@ describe("POST /v1/trade/polymarket/order", () => {
   it("fails closed with 409 when the polymarket venue wallet is missing", async () => {
     const { tenantId, agentId, sessionId } = await seedSession({});
     // getWallet throws -> wallet-not-found.
-    getWalletSpy = spyOn(Vault.prototype, "getWallet").mockImplementation((async () => {
-      throw new Error("no wallet");
-    }) as never);
+    walletFixture = new Error("no wallet");
     const app = makeApp(tenantId, agentId, tradeRoutes);
 
     const res = await postOrder(app, sessionId, crypto.randomUUID());
@@ -683,8 +722,10 @@ describe("POST /v1/trade/polymarket/order", () => {
 
     const prevNodeEnv = process.env.NODE_ENV;
     const prevMemoryAck = process.env.STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY;
+    const prevRateLimitMemoryAck = process.env.STEWARD_ALLOW_MEMORY_TRADING_RATE_LIMITS;
     process.env.NODE_ENV = "production";
     process.env.STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY = "true";
+    process.env.STEWARD_ALLOW_MEMORY_TRADING_RATE_LIMITS = "true";
     process.env.STEWARD_PM_TEST_CREDS = "1";
     try {
       const res = await postOrder(app, sessionId, crypto.randomUUID());
@@ -700,6 +741,11 @@ describe("POST /v1/trade/polymarket/order", () => {
       else process.env.NODE_ENV = prevNodeEnv;
       if (prevMemoryAck === undefined) delete process.env.STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY;
       else process.env.STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY = prevMemoryAck;
+      if (prevRateLimitMemoryAck === undefined) {
+        delete process.env.STEWARD_ALLOW_MEMORY_TRADING_RATE_LIMITS;
+      } else {
+        process.env.STEWARD_ALLOW_MEMORY_TRADING_RATE_LIMITS = prevRateLimitMemoryAck;
+      }
       delete process.env.STEWARD_PM_TEST_CREDS;
     }
   });
@@ -726,8 +772,10 @@ describe("POST /v1/trade/polymarket/order", () => {
 
     const prevNodeEnv = process.env.NODE_ENV;
     const prevMemoryAck = process.env.STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY;
+    const prevRateLimitMemoryAck = process.env.STEWARD_ALLOW_MEMORY_TRADING_RATE_LIMITS;
     process.env.NODE_ENV = "production";
     process.env.STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY = "true";
+    process.env.STEWARD_ALLOW_MEMORY_TRADING_RATE_LIMITS = "true";
     process.env.POLYMARKET_CLOB_API_URL = "http://clob.e2e.invalid";
     process.env.STEWARD_PM_TEST_CREDS = "1";
     try {
@@ -743,6 +791,11 @@ describe("POST /v1/trade/polymarket/order", () => {
       else process.env.NODE_ENV = prevNodeEnv;
       if (prevMemoryAck === undefined) delete process.env.STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY;
       else process.env.STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY = prevMemoryAck;
+      if (prevRateLimitMemoryAck === undefined) {
+        delete process.env.STEWARD_ALLOW_MEMORY_TRADING_RATE_LIMITS;
+      } else {
+        process.env.STEWARD_ALLOW_MEMORY_TRADING_RATE_LIMITS = prevRateLimitMemoryAck;
+      }
       delete process.env.POLYMARKET_CLOB_API_URL;
       delete process.env.STEWARD_PM_TEST_CREDS;
     }
@@ -824,6 +877,8 @@ describe("POST /v1/trade/polymarket/order", () => {
   });
 
   it("deterministic E2E: real vault wallet -> L2 derive -> policy/session -> SDK sign/post -> audit/idempotency", async () => {
+    // Exercise the real order identity (order-utils digest), not the stub.
+    orderIdentitySpy?.mockRestore();
     const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const tenantId = `pm-e2e-tenant-${suffix}`;
     const agentId = `pm-e2e-agent-${suffix}`;
@@ -967,10 +1022,100 @@ describe("POST /v1/trade/polymarket/order", () => {
       expect(await dailySpendOf(sessionBody.data.sessionId)).toBe(10);
       expect(await auditCount(tenantId, "trade.order.submit.authorized")).toBe(1);
       expect(await auditCount(tenantId, "trade.order.submitted")).toBe(1);
+
+      // The journal identity is the digest of exactly the order that was POSTed,
+      // under the neg-risk exchange this market was signed for.
+      const posted = requests.find((r) => r.path === "/order")?.body as {
+        order: Record<string, unknown>;
+      };
+      const [journal] = await getDb()
+        .select()
+        .from(tradeOrderRecoveries)
+        .where(eq(tradeOrderRecoveries.sessionId, sessionBody.data.sessionId));
+      expect(journal.venueIdentity).toMatch(/^0x[0-9a-f]{64}$/);
+      expect(journal.venueIdentity).toBe(postedOrderDigest(posted.order, NEG_RISK_CTF_EXCHANGE));
     } finally {
       delete process.env.POLYMARKET_CLOB_API_URL;
       getSpy.mockRestore();
       postSpy.mockRestore();
+      orderIdentitySpy = spyOn(
+        PolymarketExecutionAdapter.prototype,
+        "orderIdentity",
+      ).mockResolvedValue(`0x${"7".repeat(64)}`);
+    }
+  });
+
+  it("real identity: a timed-out POST settles only on a lookup for that digest", async () => {
+    orderIdentitySpy?.mockRestore();
+    // A real venue-scoped vault wallet signs; no signing or wallet stub.
+    const probe = await seedSession({});
+    const wallet = await sharedTestContext.vault.createWallet({
+      agentId: probe.agentId,
+      tenantId: probe.tenantId,
+      venue: "polymarket",
+      chainType: "evm",
+    });
+    await getDb()
+      .update(tradeSessions)
+      .set({ walletId: wallet.address })
+      .where(eq(tradeSessions.id, probe.sessionId));
+    const { tenantId, agentId, sessionId } = probe;
+    const app = makeApp(tenantId, agentId, tradeRoutes);
+    process.env.STEWARD_PM_TEST_CREDS = "1";
+    const clobPrototype = ClobClient.prototype as unknown as {
+      get(endpoint: string): Promise<unknown>;
+    };
+    const lookups: string[] = [];
+    let lookupBody: (id: string) => unknown = () => ({ error: "not found", status: 404 });
+    const getSpy = spyOn(clobPrototype, "get").mockImplementation((async (endpoint: string) => {
+      const path = new URL(endpoint).pathname;
+      if (path === "/tick-size") return { minimum_tick_size: 0.01 };
+      if (path === "/fee-rate") return { base_fee: 0 };
+      if (path.startsWith("/data/order/")) {
+        const id = path.slice("/data/order/".length);
+        lookups.push(id);
+        return lookupBody(id);
+      }
+      throw new Error(`unexpected CLOB GET ${path}`);
+    }) as never);
+    submitSpy = spyOn(PolymarketExecutionAdapter.prototype, "submitSignedOrder").mockRejectedValue(
+      new Error("Polymarket post timed out"),
+    );
+    process.env.POLYMARKET_CLOB_API_URL = "https://clob.identity.invalid";
+    const key = crypto.randomUUID();
+    const order = { tickSize: "0.01", negRisk: false };
+    try {
+      const first = await postOrder(app, sessionId, key, order);
+      expect(first.status).toBe(502);
+      const [row] = await getDb()
+        .select()
+        .from(tradeOrderRecoveries)
+        .where(eq(tradeOrderRecoveries.sessionId, sessionId));
+      expect(row.state).toBe("ambiguous");
+      expect(row.venueIdentity).toMatch(/^0x[0-9a-f]{64}$/);
+      expect(row.venueIdentity).not.toBe(`0x${"7".repeat(64)}`);
+
+      // A different order's id is not evidence for this row.
+      lookupBody = () => ({ id: `0x${"8".repeat(64)}`, status: "MATCHED" });
+      const mismatch = await postOrder(app, sessionId, key, order);
+      expect(mismatch.status).toBe(502);
+      expect(lookups.at(-1)).toBe(row.venueIdentity);
+
+      lookupBody = (id) => ({ id, status: "MATCHED", size_matched: "20", price: "0.5" });
+      const settled = await postOrder(app, sessionId, key, order);
+      expect(settled.status).toBe(200);
+      expect(await settled.json()).toMatchObject({ data: { orderId: row.venueIdentity } });
+      expect(submitSpy).toHaveBeenCalledTimes(1);
+      expect(await dailySpendOf(sessionId)).toBe(10);
+      expect(await auditCount(tenantId, "trade.order.submitted")).toBe(1);
+    } finally {
+      delete process.env.POLYMARKET_CLOB_API_URL;
+      delete process.env.STEWARD_PM_TEST_CREDS;
+      getSpy.mockRestore();
+      orderIdentitySpy = spyOn(
+        PolymarketExecutionAdapter.prototype,
+        "orderIdentity",
+      ).mockResolvedValue(`0x${"7".repeat(64)}`);
     }
   });
 
@@ -1195,6 +1340,249 @@ describe("POST /v1/trade/polymarket/order", () => {
   });
 });
 
+describe("POST /v1/trade/polymarket/order session-wallet signing fence", () => {
+  const ROTATED_WALLET = "0x3333333333333333333333333333333333333333";
+  type ClobHttpOptions = { headers?: Record<string, string>; data?: unknown };
+  type ClobHttpPrototype = {
+    get(endpoint: string, options?: ClobHttpOptions): Promise<unknown>;
+    post(endpoint: string, options?: ClobHttpOptions): Promise<unknown>;
+  };
+  type SignCall = { venue?: string; expectedWalletAddress?: string; primaryType: string };
+
+  let signCalls: SignCall[] = [];
+  let clobPosts: string[] = [];
+  let realSignTypedData: StewardAppContext["vault"]["signTypedData"];
+  let getSpy: ReturnType<typeof spyOn> | undefined;
+  let postSpy: ReturnType<typeof spyOn> | undefined;
+
+  beforeAll(() => {
+    // Call-through recorder: the REAL vault still resolves the scoped wallet
+    // and key and enforces the assertion; the test only observes the request.
+    realSignTypedData = sharedTestContext.vault.signTypedData.bind(sharedTestContext.vault);
+    sharedTestContext.vault.signTypedData = (async (
+      ...args: Parameters<typeof realSignTypedData>
+    ) => {
+      const [request] = args;
+      signCalls.push({
+        venue: request.venue,
+        expectedWalletAddress: request.expectedWalletAddress,
+        primaryType: request.primaryType,
+      });
+      return realSignTypedData(...args);
+    }) as typeof sharedTestContext.vault.signTypedData;
+  });
+
+  afterAll(() => {
+    sharedTestContext.vault.signTypedData = realSignTypedData;
+  });
+
+  afterEach(() => {
+    getSpy?.mockRestore();
+    postSpy?.mockRestore();
+    getSpy = undefined;
+    postSpy = undefined;
+    walletFixture = undefined;
+    signCalls = [];
+    clobPosts = [];
+    delete process.env.POLYMARKET_CLOB_API_URL;
+  });
+
+  function stubClob() {
+    const clobPrototype = ClobClient.prototype as unknown as ClobHttpPrototype;
+    getSpy = spyOn(clobPrototype, "get").mockImplementation((async (endpoint: string) => {
+      const path = new URL(endpoint).pathname;
+      if (path === "/tick-size") return { minimum_tick_size: 0.01 };
+      if (path === "/fee-rate") return { base_fee: 0 };
+      throw new Error(`unexpected deterministic CLOB GET ${path}`);
+    }) as never);
+    postSpy = spyOn(clobPrototype, "post").mockImplementation((async (endpoint: string) => {
+      const path = new URL(endpoint).pathname;
+      clobPosts.push(path);
+      if (path === "/auth/api-key") {
+        return {
+          apiKey: "fence-key",
+          secret: "ZmVuY2Utc2VjcmV0",
+          passphrase: "fence-passphrase",
+        };
+      }
+      if (path === "/order") {
+        return {
+          orderID: "pm-fence-order-1",
+          status: "matched",
+          success: true,
+          makingAmount: "10",
+          takingAmount: "20",
+        };
+      }
+      throw new Error(`unexpected deterministic CLOB POST ${path}`);
+    }) as never);
+    process.env.POLYMARKET_CLOB_API_URL = "https://clob.fence.invalid";
+  }
+
+  // Real venue-scoped wallet in the encrypted vault plus a session approved
+  // against `sessionWallet` (defaults to that real wallet).
+  async function seedRealWalletSession(sessionWallet?: string) {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const tenantId = `pm-fence-tenant-${suffix}`;
+    const agentId = `pm-fence-agent-${suffix}`;
+    const sessionId = `ses_${crypto.randomUUID()}`;
+    await getDb()
+      .insert(tenants)
+      .values({ id: tenantId, name: "PM Fence Tenant", apiKeyHash: `hash-${tenantId}` });
+    await getDb().insert(agents).values({
+      id: agentId,
+      tenantId,
+      name: "PM Fence Agent",
+      walletAddress: "0x0000000000000000000000000000000000000001",
+    });
+    const wallet = await sharedTestContext.vault.createWallet({
+      agentId,
+      tenantId,
+      venue: "polymarket",
+      chainType: "evm",
+    });
+    await getDb()
+      .insert(tradeSessions)
+      .values({
+        id: sessionId,
+        tenantId,
+        agentId,
+        venue: "polymarket",
+        walletId: sessionWallet ?? wallet.address,
+        status: "active",
+        dailySpendUsd: "0",
+        dailyCapUsd: "100",
+        perOrderCapUsd: "50",
+        leverageCap: "1",
+        allowedAssets: [`pm:${TOKEN_ID}`],
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+    return { tenantId, agentId, sessionId, walletAddress: wallet.address };
+  }
+
+  const orderBody = { tickSize: "0.01", negRisk: true };
+
+  it("binds every Polymarket signature (L1 derive + order) to the session wallet", async () => {
+    const seeded = await seedRealWalletSession();
+    stubClob();
+    const app = makeApp(seeded.tenantId, seeded.agentId, sharedTradeRoutes);
+
+    const res = await postOrder(app, seeded.sessionId, crypto.randomUUID(), orderBody);
+    expect(res.status).toBe(200);
+    expect(clobPosts).toEqual(["/auth/api-key", "/order"]);
+
+    // ClobAuth (credential derivation) and the CTF order are both signed, and
+    // both carry the session wallet as a mandatory vault-side assertion.
+    expect(signCalls.map((call) => call.primaryType)).toEqual(["ClobAuth", "Order"]);
+    for (const call of signCalls) {
+      expect(call.venue).toBe("polymarket");
+      expect(call.expectedWalletAddress?.toLowerCase()).toBe(seeded.walletAddress.toLowerCase());
+    }
+    expect(await dailySpendOf(seeded.sessionId)).toBe(10);
+  });
+
+  it("a stale session never signs or derives credentials for a rotated wallet", async () => {
+    // The session approved ROTATED_WALLET; the vault now resolves a different
+    // venue wallet. No test-creds seam: the real derive path is live.
+    const seeded = await seedRealWalletSession(ROTATED_WALLET);
+    stubClob();
+    const app = makeApp(seeded.tenantId, seeded.agentId, sharedTradeRoutes);
+
+    const res = await postOrder(app, seeded.sessionId, crypto.randomUUID(), orderBody);
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toContain(
+      "Session wallet binding no longer matches",
+    );
+    // The mismatch is caught BEFORE the L1 ClobAuth signature: nothing was
+    // signed for the unapproved wallet and no credential request left the box.
+    expect(signCalls).toEqual([]);
+    expect(clobPosts).toEqual([]);
+    expect(await dailySpendOf(seeded.sessionId)).toBe(0);
+    const audit = await auditMetadata(seeded.tenantId, "trade.order.policy-rejected");
+    expect(audit.reason).toBe("wallet-binding-mismatch");
+    expect(audit.sessionWallet).toBe(ROTATED_WALLET);
+    expect(String(audit.resolvedWallet).toLowerCase()).toBe(seeded.walletAddress.toLowerCase());
+  });
+
+  it("vault refuses to sign when the wallet row rotates after the route's binding check", async () => {
+    // Race: the route resolved the session wallet (stale read), then the
+    // durable wallet row moved. Only the vault-side assertion can catch this.
+    const seeded = await seedRealWalletSession();
+    walletFixture = {
+      agentId: seeded.agentId,
+      chainFamily: "evm" as const,
+      venue: "polymarket",
+      purpose: null,
+      address: seeded.walletAddress,
+      metadata: {},
+    } as Awaited<ReturnType<StewardAppContext["vault"]["getWallet"]>>;
+    await getDb()
+      .update(agentWallets)
+      .set({ address: ROTATED_WALLET })
+      .where(and(eq(agentWallets.agentId, seeded.agentId), eq(agentWallets.venue, "polymarket")));
+    stubClob();
+    const app = makeApp(seeded.tenantId, seeded.agentId, sharedTradeRoutes);
+
+    const res = await postOrder(app, seeded.sessionId, crypto.randomUUID(), orderBody);
+    expect(res.status).toBe(409);
+    // The signature was requested with the session wallet asserted, and the
+    // vault rejected it: no credential derivation and no order reached the CLOB.
+    expect(signCalls).toHaveLength(1);
+    expect(signCalls[0]?.expectedWalletAddress?.toLowerCase()).toBe(
+      seeded.walletAddress.toLowerCase(),
+    );
+    await expect(
+      realSignTypedData({
+        tenantId: seeded.tenantId,
+        agentId: seeded.agentId,
+        venue: "polymarket",
+        expectedWalletAddress: seeded.walletAddress,
+        domain: { name: "ClobAuthDomain", version: "1", chainId: 137 },
+        types: { ClobAuth: [{ name: "message", type: "string" }] },
+        primaryType: "ClobAuth",
+        value: { message: "probe" },
+      }),
+    ).rejects.toThrow("Typed-data signer no longer matches the authorized wallet");
+    expect(clobPosts).toEqual([]);
+    expect(await dailySpendOf(seeded.sessionId)).toBe(0);
+    expect(await auditCount(seeded.tenantId, "trade.order.submitted")).toBe(0);
+  });
+
+  it("fails closed when the fenced session row carries a different wallet", async () => {
+    const seeded = await seedRealWalletSession();
+    process.env.STEWARD_PM_TEST_CREDS = "1";
+    stubClob();
+    // The fence re-reads the session under its advisory lock. Hand the callback
+    // a row whose wallet moved after the pre-fence policy check.
+    fenceSpy?.mockImplementationOnce((async (
+      input: { tenantId: string; id: string },
+      cb: (session: unknown) => Promise<unknown>,
+    ) => {
+      const active = await new TradeSessionManager().getActive(input.tenantId, input.id);
+      if (!active) return null;
+      return cb({ ...active, walletId: ROTATED_WALLET });
+    }) as never);
+    const app = makeApp(seeded.tenantId, seeded.agentId, sharedTradeRoutes);
+
+    try {
+      const res = await postOrder(app, seeded.sessionId, crypto.randomUUID(), orderBody);
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toContain(
+        "Session wallet binding no longer matches",
+      );
+      expect(signCalls).toEqual([]);
+      expect(clobPosts).toEqual([]);
+      expect(await dailySpendOf(seeded.sessionId)).toBe(0);
+      expect(await auditCount(seeded.tenantId, "trade.order.submit.authorized")).toBe(0);
+      const audit = await auditMetadata(seeded.tenantId, "trade.order.policy-rejected");
+      expect(audit.reason).toBe("wallet-binding-mismatch");
+      expect(audit.sessionWallet).toBe(ROTATED_WALLET);
+    } finally {
+      delete process.env.STEWARD_PM_TEST_CREDS;
+    }
+  });
+});
+
 describe("POST /v1/trade/sessions (polymarket)", () => {
   let tradeRoutes: Hono;
 
@@ -1203,8 +1591,7 @@ describe("POST /v1/trade/sessions (polymarket)", () => {
   });
 
   afterEach(() => {
-    getWalletSpy?.mockRestore();
-    getWalletSpy = undefined;
+    walletFixture = undefined;
   });
 
   async function seedAgent(): Promise<{ tenantId: string; agentId: string }> {
@@ -1219,6 +1606,13 @@ describe("POST /v1/trade/sessions (polymarket)", () => {
       tenantId,
       name: "PM Sess Agent",
       walletAddress: "0x0000000000000000000000000000000000000001",
+    });
+    await getDb().insert(agentWallets).values({
+      agentId,
+      chainFamily: "evm",
+      address: WALLET,
+      venue: "polymarket",
+      purpose: "prediction-market",
     });
     return { tenantId, agentId };
   }

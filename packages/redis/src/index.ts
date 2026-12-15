@@ -11,11 +11,14 @@ export {
 export {
   assertRedisUrlTls,
   assertUpstashRestUrlTls,
+  createRedisClient,
   disconnectRedis,
   getRedis,
   getRedisDriver,
   type IoredisLike,
+  type RedisClientEnvironment,
   type RedisDriver,
+  setRedisClientResolverForRuntime,
 } from "./client.js";
 export {
   estimateCost,
@@ -51,17 +54,22 @@ export {
 } from "./policy-cache.js";
 export {
   checkRateLimit,
+  exerciseRateLimitReadiness,
   getRateLimitStatus,
   type RateLimitResult,
+  rateLimitBucketKey,
 } from "./rate-limiter.js";
 export {
   checkSpendLimit,
   getSpend,
   getSpendByHost,
+  type IdempotentSpendReservationResult,
   recordSpend,
+  reserveDailySpendIdempotently,
   reserveSpend,
   type SpendLimitSnapshot,
   type SpendPeriod,
+  type SpendRecordOptions,
   type SpendReservation,
   settleReservedSpend,
 } from "./spend-tracker.js";

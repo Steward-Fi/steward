@@ -206,7 +206,9 @@ const HELP = `steward CLI
 
 Usage:
   steward init [--env .env] [--force] [--migrate]
-  steward doctor [--strict] [--json]
+               [--database-url APP_URL --admin-database-url ADMIN_URL
+                --migration-database-url MIGRATOR_URL --platform-database-url PLATFORM_URL]
+  steward doctor [--strict] [--institutional] [--json] [--env FILE]
   steward tenant create --id ID --name NAME [--api-key-file F] [--api-key-env VAR]
                         (key via stdin/--api-key-file/--api-key-env preferred; --api-key warns)
   steward agent create --name NAME [--id ID]
@@ -245,6 +247,11 @@ Auth:
   doctor --strict additionally verifies /audit/integrity and therefore requires
   an owner/admin Bearer session with recent MFA; tenant keys and agent tokens
   intentionally fail that check.
+  doctor --institutional checks production self-hosting invariants from the
+  env (NODE_ENV=production, Postgres not PGlite, master key strength, explicit
+  non-wildcard origins, pinned HS256/RS256 issuer+audience, Redis-backed rate
+  limits for multiple replicas, explicit RPC URLs) and exits nonzero on any
+  failure. It does not contact the API unless --strict is also given.
 `;
 
 function createContext(flags: Record<string, string | boolean>): CommandContext {
@@ -268,8 +275,6 @@ async function tenantCommand(action: string | undefined, ctx: CommandContext) {
     id: required(stringFlag(ctx.flags, "id"), "id"),
     name: required(stringFlag(ctx.flags, "name"), "name"),
     apiKeyHash: apiKey,
-    webhookUrl: stringFlag(ctx.flags, "webhook-url"),
-    defaultPolicies: parseJsonFlag(ctx.flags, "default-policies", undefined),
   };
   return ctx.api.request("POST", "/tenants", body, { platform: true, tenant: false });
 }
@@ -768,6 +773,9 @@ async function main(argv: string[]) {
         force: boolFlag(parsed.flags, "force"),
         runMigrations: boolFlag(parsed.flags, "migrate"),
         databaseUrl: stringFlag(parsed.flags, "database-url"),
+        adminDatabaseUrl: stringFlag(parsed.flags, "admin-database-url"),
+        migrationDatabaseUrl: stringFlag(parsed.flags, "migration-database-url"),
+        platformDatabaseUrl: stringFlag(parsed.flags, "platform-database-url"),
         apiUrl: stringFlag(parsed.flags, "api-url"),
       }),
       ctx.format,
@@ -776,13 +784,15 @@ async function main(argv: string[]) {
   }
   if (command === "doctor") {
     const strict = boolFlag(parsed.flags, "strict");
+    const institutional = boolFlag(parsed.flags, "institutional");
     const result = await runDoctor({
       strict,
+      institutional,
       envPath: stringFlag(parsed.flags, "env"),
       api: ctx.api,
     });
     printResult(result, ctx.format);
-    if (strict && !result.ok) process.exitCode = 1;
+    if ((strict || institutional) && !result.ok) process.exitCode = 1;
     return;
   }
 

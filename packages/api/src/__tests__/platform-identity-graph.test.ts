@@ -1,12 +1,14 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 
-import { hashSha256Hex } from "@stwd/auth";
+import { hashSha256Hex, revocationStore } from "@stwd/auth";
 import {
   accounts,
   agents,
+  auditEvents,
   closeDb,
   getDb,
   refreshTokens,
+  retainedUserProviderEvidence,
   sponsoredGasEvents,
   tenantConfigs,
   tenants,
@@ -14,7 +16,7 @@ import {
   userTenants,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 
 const PLATFORM_KEY = "platform-identity-graph-key";
 const TENANT_ID = "platform-identity-graph-tenant";
@@ -37,6 +39,8 @@ describe("platform global identity graph routes", () => {
         "platform:user:write",
         "platform:user-lifecycle:write",
         "platform:user:delete",
+        "platform:tenant:delete",
+        "platform:tenant-member:write",
         "platform:tenant-user:read",
         "platform:tenant-user:write",
         "platform:gas-spend:read",
@@ -107,6 +111,162 @@ describe("platform global identity graph routes", () => {
     };
   }
 
+  async function assertMalformedPersonalTenantRejected(extraRole: "member" | "owner") {
+    const [owner, extraUser] = await getDb()
+      .insert(users)
+      .values([
+        {
+          email: `personal-${extraRole}-owner@example.test`,
+          emailVerified: true,
+        },
+        {
+          email: `personal-${extraRole}-extra@example.test`,
+          emailVerified: true,
+        },
+      ])
+      .returning({ id: users.id });
+    const tenantId = `personal-${owner.id}`;
+    await getDb().transaction(async (tx) => {
+      await tx.insert(tenants).values({
+        id: tenantId,
+        name: `Malformed personal ${extraRole}`,
+        apiKeyHash: `malformed-personal-${extraRole}-hash`,
+      });
+      await tx.insert(userTenants).values({ userId: owner.id, tenantId, role: "owner" });
+    });
+    // Reproduce a row shape that could predate 0114. New writes are covered by
+    // a separate invariant test and cannot create this state.
+    await getDb().execute(
+      sql.raw("ALTER TABLE user_tenants DISABLE TRIGGER user_tenants_personal_authority_guard"),
+    );
+    try {
+      await getDb().insert(userTenants).values({ userId: extraUser.id, tenantId, role: extraRole });
+    } finally {
+      await getDb().execute(
+        sql.raw("ALTER TABLE user_tenants ENABLE TRIGGER user_tenants_personal_authority_guard"),
+      );
+    }
+    await getDb()
+      .insert(refreshTokens)
+      .values({
+        id: `malformed-personal-${extraRole}-refresh`,
+        userId: owner.id,
+        tenantId,
+        tokenHash: `malformed-personal-${extraRole}-refresh-hash`,
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+    const revokedBefore = await revocationStore.getUserRevokedBefore(owner.id);
+
+    const deactivate = await platformRoutes.request(`/users/${owner.id}/deactivate`, {
+      method: "PATCH",
+      headers: headers(),
+      body: JSON.stringify({ deactivated: true }),
+    });
+    expect(deactivate.status).toBe(409);
+    expect(((await deactivate.json()) as { error: string }).error).toBe(
+      "Personal tenant membership invariant violated",
+    );
+
+    const removeTenant = await platformRoutes.request(`/tenants/${tenantId}`, {
+      method: "DELETE",
+      headers: headers(),
+    });
+    expect(removeTenant.status).toBe(409);
+    expect(((await removeTenant.json()) as { error: string }).error).toBe(
+      "Personal tenant membership invariant violated",
+    );
+
+    const [storedOwner] = await getDb()
+      .select({ deactivatedAt: users.deactivatedAt })
+      .from(users)
+      .where(eq(users.id, owner.id));
+    expect(storedOwner?.deactivatedAt).toBeNull();
+    expect(await revocationStore.getUserRevokedBefore(owner.id)).toBe(revokedBefore);
+    expect(await getDb().select().from(tenants).where(eq(tenants.id, tenantId))).toHaveLength(1);
+    expect(
+      await getDb().select().from(userTenants).where(eq(userTenants.tenantId, tenantId)),
+    ).toHaveLength(2);
+    expect(
+      await getDb().select().from(refreshTokens).where(eq(refreshTokens.userId, owner.id)),
+    ).toHaveLength(1);
+  }
+
+  async function createLifecycleFaultUser(label: string) {
+    const [user] = await getDb()
+      .insert(users)
+      .values({ email: `${label}@example.test`, emailVerified: true })
+      .returning({ id: users.id });
+    await getDb().insert(userTenants).values({
+      userId: user.id,
+      tenantId: TENANT_ID,
+      role: "member",
+    });
+    await getDb()
+      .insert(refreshTokens)
+      .values({
+        id: `${label}-refresh-token`,
+        userId: user.id,
+        tenantId: TENANT_ID,
+        tokenHash: `${label}-refresh-hash`,
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+    return user.id;
+  }
+
+  async function lifecycleDatabaseState(faultUserId: string) {
+    const [user] = await getDb()
+      .select({ deactivatedAt: users.deactivatedAt })
+      .from(users)
+      .where(eq(users.id, faultUserId));
+    const tokens = await getDb()
+      .select({ id: refreshTokens.id })
+      .from(refreshTokens)
+      .where(eq(refreshTokens.userId, faultUserId));
+    const audits = await getDb()
+      .select({ action: auditEvents.action })
+      .from(auditEvents)
+      .where(eq(auditEvents.resourceId, faultUserId))
+      .orderBy(asc(auditEvents.seq));
+    return { audits: audits.map((row) => row.action), tokens, user };
+  }
+
+  async function deactivateUser(faultUserId: string) {
+    return platformRoutes.request(`/users/${faultUserId}/deactivate`, {
+      method: "PATCH",
+      headers: headers(),
+      body: JSON.stringify({ deactivated: true }),
+    });
+  }
+
+  async function installOneShotCompletionAuditFailure(name: string, deferred: boolean) {
+    await getDb().execute(sql.raw(`CREATE SEQUENCE ${name}_seq`));
+    await getDb().execute(
+      sql.raw(`
+      CREATE FUNCTION ${name}_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.action = 'user.deactivate' AND nextval('${name}_seq') = 1 THEN
+          RAISE EXCEPTION '${name}';
+        END IF;
+        RETURN NEW;
+      END
+      $$
+    `),
+    );
+    await getDb().execute(
+      sql.raw(
+        deferred
+          ? `CREATE CONSTRAINT TRIGGER ${name}_trigger AFTER INSERT ON audit_events DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${name}_fn()`
+          : `CREATE TRIGGER ${name}_trigger AFTER INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION ${name}_fn()`,
+      ),
+    );
+  }
+
+  async function removeCompletionAuditFailure(name: string) {
+    await getDb().execute(sql.raw(`DROP TRIGGER IF EXISTS ${name}_trigger ON audit_events`));
+    await getDb().execute(sql.raw(`DROP FUNCTION IF EXISTS ${name}_fn()`));
+    await getDb().execute(sql.raw(`DROP SEQUENCE IF EXISTS ${name}_seq`));
+  }
+
   it("gets a global user identity with tenant ids and linked accounts", async () => {
     const response = await platformRoutes.request(`/users/${userId}`, { headers: headers() });
 
@@ -175,6 +335,39 @@ describe("platform global identity graph routes", () => {
     expect(oversized.status).toBe(400);
     const oversizedBody = (await oversized.json()) as { error: string };
     expect(oversizedBody.error).toContain("customMetadata");
+  });
+
+  it("rolls back global metadata when its completion audit fails", async () => {
+    await getDb().execute(sql`
+      CREATE FUNCTION reject_user_metadata_completion() RETURNS trigger AS $$
+      BEGIN
+        IF NEW.action = 'user.metadata.update' THEN
+          RAISE EXCEPTION 'injected completion audit failure';
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql
+    `);
+    await getDb().execute(sql`
+      CREATE TRIGGER reject_user_metadata_completion BEFORE INSERT ON audit_events
+      FOR EACH ROW EXECUTE FUNCTION reject_user_metadata_completion()
+    `);
+    try {
+      const response = await platformRoutes.request(`/users/${userId}/metadata`, {
+        method: "PATCH",
+        headers: headers(),
+        body: JSON.stringify({ customMetadata: { shouldNotCommit: true } }),
+      });
+      expect(response.status).toBe(500);
+      const [stored] = await getDb()
+        .select({ customMetadata: users.customMetadata })
+        .from(users)
+        .where(eq(users.id, userId));
+      expect(stored?.customMetadata).toEqual({ plan: "enterprise", seats: 12 });
+    } finally {
+      await getDb().execute(sql`DROP TRIGGER reject_user_metadata_completion ON audit_events`);
+      await getDb().execute(sql`DROP FUNCTION reject_user_metadata_completion()`);
+    }
   });
 
   it("rejects oversized metadata during user provisioning and tenant metadata updates", async () => {
@@ -583,6 +776,144 @@ describe("platform global identity graph routes", () => {
     expect(remaining).toHaveLength(0);
   });
 
+  it("rolls back platform linked-account create, delete, and transfer when completion audits fail", async () => {
+    const suffix = crypto.randomUUID().replaceAll("-", "");
+    const [source, target] = await getDb()
+      .insert(users)
+      .values([
+        { email: `atomic-source-${suffix}@example.test`, emailVerified: true },
+        { email: `atomic-target-${suffix}@example.test`, emailVerified: true },
+      ])
+      .returning({ id: users.id });
+    const installFailure = async (action: string) => {
+      await getDb().execute(
+        sql.raw(`
+        CREATE OR REPLACE FUNCTION fail_linked_account_audit_${suffix}()
+        RETURNS trigger AS $$
+        BEGIN
+          IF NEW.tenant_id = 'platform' AND NEW.action = '${action}' THEN
+            RAISE EXCEPTION 'forced linked-account completion audit failure';
+          END IF;
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql
+      `),
+      );
+      await getDb().execute(
+        sql.raw(`
+        CREATE TRIGGER fail_linked_account_audit_${suffix}
+        BEFORE INSERT ON audit_events
+        FOR EACH ROW EXECUTE FUNCTION fail_linked_account_audit_${suffix}()
+      `),
+      );
+    };
+    const removeFailure = async () => {
+      await getDb().execute(
+        sql.raw(`DROP TRIGGER IF EXISTS fail_linked_account_audit_${suffix} ON audit_events`),
+      );
+      await getDb().execute(
+        sql.raw(`DROP FUNCTION IF EXISTS fail_linked_account_audit_${suffix}()`),
+      );
+    };
+
+    try {
+      await installFailure("user.account.link");
+      const create = await platformRoutes.request(`/users/${source.id}/accounts`, {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({ provider: "github", providerAccountId: `atomic-create-${suffix}` }),
+      });
+      expect(create.status).toBe(500);
+      expect(
+        await getDb()
+          .select()
+          .from(accounts)
+          .where(eq(accounts.providerAccountId, `atomic-create-${suffix}`)),
+      ).toHaveLength(0);
+      await removeFailure();
+
+      const [unlinkAccount] = await getDb()
+        .insert(accounts)
+        .values({
+          userId: source.id,
+          provider: "github",
+          providerAccountId: `atomic-unlink-${suffix}`,
+        })
+        .returning({ id: accounts.id });
+      await getDb()
+        .insert(refreshTokens)
+        .values({
+          id: `atomic-unlink-refresh-${suffix}`,
+          userId: source.id,
+          tenantId: TENANT_ID,
+          tokenHash: `atomic-unlink-refresh-hash-${suffix}`,
+          expiresAt: new Date(Date.now() + 60_000),
+        });
+      await installFailure("user.account.unlink");
+      const unlink = await platformRoutes.request(
+        `/users/${source.id}/accounts/github/atomic-unlink-${suffix}`,
+        { method: "DELETE", headers: headers() },
+      );
+      expect(unlink.status).toBe(500);
+      expect(await unlink.json()).toMatchObject({
+        ok: false,
+        data: { accountUnlinked: false, sessionsRevoked: true },
+      });
+      expect(
+        await getDb()
+          .select({ id: accounts.id })
+          .from(accounts)
+          .where(eq(accounts.id, unlinkAccount.id)),
+      ).toEqual([{ id: unlinkAccount.id }]);
+      expect(
+        await getDb().select().from(refreshTokens).where(eq(refreshTokens.userId, source.id)),
+      ).toHaveLength(1);
+      await removeFailure();
+
+      const [transferAccount] = await getDb()
+        .insert(accounts)
+        .values({
+          userId: source.id,
+          provider: "spotify",
+          providerAccountId: `atomic-transfer-${suffix}`,
+        })
+        .returning({ id: accounts.id });
+      await installFailure("user.account.transfer");
+      const transfer = await platformRoutes.request(
+        `/users/${source.id}/accounts/spotify/atomic-transfer-${suffix}/transfer`,
+        {
+          method: "POST",
+          headers: headers(),
+          body: JSON.stringify({ toUserId: target.id }),
+        },
+      );
+      expect(transfer.status).toBe(500);
+      expect(await transfer.json()).toMatchObject({
+        ok: false,
+        data: { accountTransferred: false, sessionsRevoked: true },
+      });
+      expect(
+        await getDb()
+          .select({ userId: accounts.userId })
+          .from(accounts)
+          .where(eq(accounts.id, transferAccount.id)),
+      ).toEqual([{ userId: source.id }]);
+      expect(
+        await getDb()
+          .select({ id: auditEvents.id })
+          .from(auditEvents)
+          .where(
+            and(
+              eq(auditEvents.action, "user.account.transfer"),
+              eq(auditEvents.resourceId, source.id),
+            ),
+          ),
+      ).toHaveLength(0);
+    } finally {
+      await removeFailure();
+    }
+  });
+
   it("refuses to unlink the last login method without force", async () => {
     await getDb().insert(accounts).values({
       userId: otherUserId,
@@ -840,6 +1171,76 @@ describe("platform global identity graph routes", () => {
     expect(reactivateBody.data.deactivatedAt).toBeNull();
   });
 
+  it("commits authoritative database revocation even when the mounted Redis revoker fails", async () => {
+    const faultUserId = await createLifecycleFaultUser("platform-revoker-fault");
+    const originalRevoke = revocationStore.revokeUserTokens.bind(revocationStore);
+    let attempts = 0;
+    revocationStore.revokeUserTokens = async (id, issuedBefore, expiresAt) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("simulated platform revoker failure");
+      return originalRevoke(id, issuedBefore, expiresAt);
+    };
+
+    try {
+      const response = await deactivateUser(faultUserId);
+      expect(response.status).toBe(200);
+      expect(await lifecycleDatabaseState(faultUserId)).toEqual({
+        audits: ["user.deactivate.authorized", "user.deactivate"],
+        tokens: [],
+        user: { deactivatedAt: expect.any(Date) },
+      });
+      const [dbCutoff] = await getDb()
+        .select({ tokensRevokedBefore: users.tokensRevokedBefore })
+        .from(users)
+        .where(eq(users.id, faultUserId));
+      expect(dbCutoff?.tokensRevokedBefore).toBeGreaterThan(-1);
+      expect(attempts).toBe(1);
+    } finally {
+      revocationStore.revokeUserTokens = originalRevoke;
+    }
+  });
+
+  for (const fault of [
+    { deferred: false, label: "completion audit", name: "platform_completion_audit_fault" },
+    { deferred: true, label: "commit", name: "platform_commit_fault" },
+  ]) {
+    it(`rolls back database state on ${fault.label} failure and commits cleanly on retry`, async () => {
+      const faultUserId = await createLifecycleFaultUser(fault.name);
+      await installOneShotCompletionAuditFailure(fault.name, fault.deferred);
+      try {
+        const failed = await deactivateUser(faultUserId);
+        expect(failed.status).toBe(500);
+        expect(await lifecycleDatabaseState(faultUserId)).toEqual({
+          audits: [],
+          tokens: [{ id: `${fault.name}-refresh-token` }],
+          user: { deactivatedAt: null },
+        });
+        const [rolledBack] = await getDb()
+          .select({ tokensRevokedBefore: users.tokensRevokedBefore })
+          .from(users)
+          .where(eq(users.id, faultUserId));
+        expect(rolledBack?.tokensRevokedBefore).toBe(-1);
+
+        const retried = await deactivateUser(faultUserId);
+        expect(retried.status).toBe(200);
+        expect(await lifecycleDatabaseState(faultUserId)).toEqual({
+          audits: ["user.deactivate.authorized", "user.deactivate"],
+          tokens: [],
+          user: { deactivatedAt: expect.any(Date) },
+        });
+        const retryCutoff = await revocationStore.getUserRevokedBefore(faultUserId);
+        expect(retryCutoff).not.toBeNull();
+        const [committed] = await getDb()
+          .select({ tokensRevokedBefore: users.tokensRevokedBefore })
+          .from(users)
+          .where(eq(users.id, faultUserId));
+        expect(committed?.tokensRevokedBefore).toBeGreaterThan(-1);
+      } finally {
+        await removeCompletionAuditFailure(fault.name);
+      }
+    });
+  }
+
   it("hard-deletes users and cascades linked identity rows", async () => {
     const [deleteUser] = await getDb()
       .insert(users)
@@ -885,5 +1286,291 @@ describe("platform global identity graph routes", () => {
       .from(refreshTokens)
       .where(eq(refreshTokens.userId, deleteUser.id));
     expect(deletedRefresh).toHaveLength(0);
+  });
+
+  it("keeps a committed deletion successful when token-cache refresh fails", async () => {
+    const [deleteUser] = await getDb()
+      .insert(users)
+      .values({ email: "delete-revocation-retry@example.test", emailVerified: true })
+      .returning({ id: users.id });
+    await getDb().insert(accounts).values({
+      userId: deleteUser.id,
+      provider: "github",
+      providerAccountId: "delete-revocation-retry-github",
+    });
+
+    const revoke = spyOn(revocationStore, "revokeUserTokens").mockRejectedValueOnce(
+      new Error("redis provider unavailable"),
+    );
+    try {
+      const response = await platformRoutes.request(`/users/${deleteUser.id}`, {
+        method: "DELETE",
+        headers: headers(),
+      });
+      expect(response.status).toBe(200);
+      expect(await getDb().select().from(users).where(eq(users.id, deleteUser.id))).toHaveLength(0);
+      expect(
+        await getDb()
+          .select()
+          .from(retainedUserProviderEvidence)
+          .where(eq(retainedUserProviderEvidence.deletedUserId, deleteUser.id)),
+      ).toHaveLength(1);
+    } finally {
+      revoke.mockRestore();
+    }
+  });
+
+  it("keeps committed deactivation successful when token-cache refresh fails", async () => {
+    const [target] = await getDb()
+      .insert(users)
+      .values({ email: "deactivate-revocation-retry@example.test", emailVerified: true })
+      .returning({ id: users.id });
+    const revoke = spyOn(revocationStore, "revokeUserTokens").mockRejectedValueOnce(
+      new Error("redis provider unavailable"),
+    );
+    try {
+      const first = await platformRoutes.request(`/users/${target.id}/deactivate`, {
+        method: "PATCH",
+        headers: headers(),
+        body: JSON.stringify({ deactivated: true }),
+      });
+      expect(first.status).toBe(200);
+      const [stored] = await getDb()
+        .select({ deactivatedAt: users.deactivatedAt })
+        .from(users)
+        .where(eq(users.id, target.id));
+      expect(stored?.deactivatedAt).toBeInstanceOf(Date);
+      const completed = await getDb()
+        .select({ action: auditEvents.action })
+        .from(auditEvents)
+        .where(
+          and(eq(auditEvents.resourceId, target.id), eq(auditEvents.action, "user.deactivate")),
+        );
+      expect(completed).toHaveLength(1);
+
+      expect(revoke).toHaveBeenCalledTimes(1);
+    } finally {
+      revoke.mockRestore();
+    }
+  });
+
+  it("keeps committed reactivation successful behind the durable token line", async () => {
+    const [target] = await getDb()
+      .insert(users)
+      .values({
+        email: "reactivate-revocation-retry@example.test",
+        emailVerified: true,
+        deactivatedAt: new Date(),
+      })
+      .returning({ id: users.id });
+    const revoke = spyOn(revocationStore, "revokeUserTokens").mockRejectedValueOnce(
+      new Error("redis provider unavailable"),
+    );
+    try {
+      const first = await platformRoutes.request(`/users/${target.id}/deactivate`, {
+        method: "PATCH",
+        headers: headers(),
+        body: JSON.stringify({ deactivated: false }),
+      });
+      expect(first.status).toBe(200);
+      const [stored] = await getDb()
+        .select({
+          deactivatedAt: users.deactivatedAt,
+          tokensRevokedBefore: users.tokensRevokedBefore,
+        })
+        .from(users)
+        .where(eq(users.id, target.id));
+      expect(stored?.deactivatedAt).toBeNull();
+      expect(stored?.tokensRevokedBefore).toBeGreaterThan(-1);
+      const completed = await getDb()
+        .select({ action: auditEvents.action })
+        .from(auditEvents)
+        .where(
+          and(eq(auditEvents.resourceId, target.id), eq(auditEvents.action, "user.reactivate")),
+        );
+      expect(completed).toHaveLength(1);
+
+      expect(revoke).toHaveBeenCalledTimes(1);
+    } finally {
+      revoke.mockRestore();
+    }
+  });
+
+  it("deactivates a personal owner and deletes the tenant before its identity", async () => {
+    const [personalUser] = await getDb()
+      .insert(users)
+      .values({ email: "delete-personal-owner@example.test", emailVerified: true })
+      .returning({ id: users.id });
+    const personalTenantId = `personal-${personalUser.id}`;
+    await getDb().transaction(async (tx) => {
+      await tx.insert(tenants).values({
+        id: personalTenantId,
+        name: "Personal deletion owner",
+        apiKeyHash: "personal-delete-owner-hash",
+      });
+      await tx.insert(userTenants).values({
+        userId: personalUser.id,
+        tenantId: personalTenantId,
+        role: "owner",
+      });
+    });
+    await getDb().insert(accounts).values({
+      userId: personalUser.id,
+      provider: "google",
+      providerAccountId: "google-personal-delete-owner",
+    });
+
+    const immutableMembershipRequests = [
+      platformRoutes.request(`/tenants/${personalTenantId}/members`, {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({ email: "personal-extra-member@example.test", role: "member" }),
+      }),
+      platformRoutes.request(`/tenants/${personalTenantId}/members/${personalUser.id}`, {
+        method: "PATCH",
+        headers: headers(),
+        body: JSON.stringify({ role: "member" }),
+      }),
+      platformRoutes.request(`/tenants/${personalTenantId}/members/${personalUser.id}`, {
+        method: "DELETE",
+        headers: headers(),
+      }),
+      platformRoutes.request(`/tenants/${personalTenantId}/invitations`, {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({ email: "personal-invite@example.test" }),
+      }),
+      platformRoutes.request(`/tenants/${personalTenantId}/invitations/${crypto.randomUUID()}`, {
+        method: "DELETE",
+        headers: headers(),
+      }),
+    ];
+    for (const response of await Promise.all(immutableMembershipRequests)) {
+      expect(response.status).toBe(409);
+      expect(((await response.json()) as { error: string }).error).toBe(
+        "Personal tenant membership is immutable",
+      );
+    }
+    expect(
+      await getDb().select().from(userTenants).where(eq(userTenants.tenantId, personalTenantId)),
+    ).toHaveLength(1);
+    expect(
+      await getDb()
+        .select()
+        .from(users)
+        .where(eq(users.email, "personal-extra-member@example.test")),
+    ).toHaveLength(0);
+
+    const hostileCaseVariant = `Personal-${personalUser.id}`;
+    const hostileDelete = await platformRoutes.request(`/tenants/${hostileCaseVariant}`, {
+      method: "DELETE",
+      headers: headers(),
+    });
+    expect(hostileDelete.status).toBe(409);
+    expect(((await hostileDelete.json()) as { error: string }).error).toBe(
+      "Personal tenant membership invariant violated",
+    );
+    expect(
+      await getDb().select().from(tenants).where(eq(tenants.id, personalTenantId)),
+    ).toHaveLength(1);
+
+    const deactivate = await platformRoutes.request(`/users/${personalUser.id}/deactivate`, {
+      method: "PATCH",
+      headers: headers(),
+      body: JSON.stringify({ deactivated: true }),
+    });
+    expect(deactivate.status).toBe(200);
+    const [deactivated] = await getDb()
+      .select({ deactivatedAt: users.deactivatedAt })
+      .from(users)
+      .where(eq(users.id, personalUser.id));
+    expect(deactivated?.deactivatedAt).toBeInstanceOf(Date);
+
+    const prematureRemove = await platformRoutes.request(`/users/${personalUser.id}`, {
+      method: "DELETE",
+      headers: headers(),
+    });
+    expect(prematureRemove.status).toBe(409);
+
+    const removeTenant = await platformRoutes.request(`/tenants/${personalTenantId}`, {
+      method: "DELETE",
+      headers: headers(),
+    });
+    expect(removeTenant.status).toBe(200);
+
+    const remove = await platformRoutes.request(`/users/${personalUser.id}`, {
+      method: "DELETE",
+      headers: headers(),
+    });
+    expect(remove.status).toBe(200);
+    expect(await getDb().select().from(users).where(eq(users.id, personalUser.id))).toHaveLength(0);
+    expect(
+      await getDb()
+        .select()
+        .from(accounts)
+        .where(eq(accounts.providerAccountId, "google-personal-delete-owner")),
+    ).toHaveLength(0);
+    expect(
+      await getDb()
+        .select({
+          deletedUserId: retainedUserProviderEvidence.deletedUserId,
+          provider: retainedUserProviderEvidence.provider,
+          providerAccountId: retainedUserProviderEvidence.providerAccountId,
+        })
+        .from(retainedUserProviderEvidence)
+        .where(eq(retainedUserProviderEvidence.deletedUserId, personalUser.id)),
+    ).toEqual([
+      {
+        deletedUserId: personalUser.id,
+        provider: "google",
+        providerAccountId: "google-personal-delete-owner",
+      },
+    ]);
+    expect(
+      await getDb().select().from(tenants).where(eq(tenants.id, personalTenantId)),
+    ).toHaveLength(0);
+  });
+
+  it("rejects a personal tenant with an extra member before lifecycle mutation", async () => {
+    await assertMalformedPersonalTenantRejected("member");
+  });
+
+  it("rejects a personal tenant with an extra owner before lifecycle mutation", async () => {
+    await assertMalformedPersonalTenantRejected("owner");
+  });
+
+  it("still refuses lifecycle removal for a sole owner of a shared tenant", async () => {
+    const sharedTenantId = "platform-identity-delete-shared";
+    const [sharedOwner] = await getDb()
+      .insert(users)
+      .values({ email: "delete-shared-owner@example.test", emailVerified: true })
+      .returning({ id: users.id });
+    await getDb().insert(tenants).values({
+      id: sharedTenantId,
+      name: "Shared deletion control",
+      apiKeyHash: "shared-delete-control-hash",
+    });
+    await getDb().insert(userTenants).values({
+      userId: sharedOwner.id,
+      tenantId: sharedTenantId,
+      role: "owner",
+    });
+
+    const deactivate = await platformRoutes.request(`/users/${sharedOwner.id}/deactivate`, {
+      method: "PATCH",
+      headers: headers(),
+      body: JSON.stringify({ deactivated: true }),
+    });
+    expect(deactivate.status).toBe(409);
+
+    const remove = await platformRoutes.request(`/users/${sharedOwner.id}`, {
+      method: "DELETE",
+      headers: headers(),
+    });
+    expect(remove.status).toBe(409);
+    expect(await getDb().select().from(users).where(eq(users.id, sharedOwner.id))).toHaveLength(1);
+    expect(await getDb().select().from(tenants).where(eq(tenants.id, sharedTenantId))).toHaveLength(
+      1,
+    );
   });
 });

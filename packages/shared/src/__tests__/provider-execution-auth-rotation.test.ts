@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { ProviderExecutionCommitmentV2 } from "../provider-action.js";
+import {
+  PROVIDER_EXECUTION_COMMITMENT_SCHEMA_VERSION,
+  type ProviderExecutionCommitmentV2,
+} from "../provider-action.js";
 import {
   signProviderExecutionCommitmentV2,
   verifyProviderExecutionCommitmentV2,
@@ -9,7 +12,7 @@ const saved = process.env.STEWARD_EXECUTION_AUTH_SECRET;
 
 function commitment(keyId: string): ProviderExecutionCommitmentV2 {
   return {
-    schemaVersion: "steward.provider-execution-commitment.v2",
+    schemaVersion: PROVIDER_EXECUTION_COMMITMENT_SCHEMA_VERSION,
     authorizationId: "authz-1",
     executionId: "execution-1",
     intentId: "intent-1",

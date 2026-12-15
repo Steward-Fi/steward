@@ -1,8 +1,50 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import { decodeJwt, jwtVerify } from "jose";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
+import { decodeJwt, exportPKCS8, generateKeyPair, jwtVerify, SignJWT } from "jose";
 
-import { signAgentToken, validateAgentTokenExpiryEnv } from "../jwt";
+import {
+  createJwtRuntimeAuthority,
+  signAgentToken,
+  signIdentityJwtPayload,
+  validateAgentTokenExpiryEnv,
+  withJwtRuntimeAuthority,
+} from "../jwt";
 import { SessionManager } from "../session";
+
+async function expectBoundaryTtl(sign: () => Promise<string>, seconds: number) {
+  const boundary = Date.UTC(2026, 0, 1);
+  const setExpirationTime = SignJWT.prototype.setExpirationTime;
+  const expiry = spyOn(SignJWT.prototype, "setExpirationTime").mockImplementation(function (
+    this: SignJWT,
+    value,
+  ) {
+    setSystemTime(boundary);
+    return setExpirationTime.call(this, value);
+  });
+  try {
+    setSystemTime(boundary - 1);
+    const token = await sign();
+    const { iat, exp } = decodeJwt(token);
+    expect(iat).toBe(boundary / 1000 - 1);
+    expect((exp ?? 0) - (iat ?? 0)).toBe(seconds);
+  } finally {
+    expiry.mockRestore();
+    setSystemTime();
+  }
+}
+
+it("keeps the exact identity TTL when the second changes between claims", async () => {
+  const { privateKey } = await generateKeyPair("ES256", { extractable: true });
+  const authority = createJwtRuntimeAuthority({
+    NODE_ENV: "test",
+    STEWARD_JWT_SECRET: "identity-boundary-test-secret-at-least-32-chars",
+    STEWARD_IDENTITY_JWT_ALG: "ES256",
+    STEWARD_IDENTITY_JWT_PRIVATE_KEY: await exportPKCS8(privateKey),
+    STEWARD_IDENTITY_JWT_ISSUER: "https://issuer.example.test",
+  });
+  await withJwtRuntimeAuthority(authority, () =>
+    expectBoundaryTtl(() => signIdentityJwtPayload({ sub: "identity-expiry" }, "15m"), 900),
+  );
+});
 
 describe("validateAgentTokenExpiryEnv (SEC-134)", () => {
   const originalExpiry = process.env.AGENT_TOKEN_EXPIRY;
@@ -31,6 +73,15 @@ describe("validateAgentTokenExpiryEnv (SEC-134)", () => {
     for (const value of ["2y", "400d", "53 weeks"]) {
       expect(() => validateAgentTokenExpiryEnv(value)).toThrow(/one-year maximum/);
     }
+  });
+
+  it("keeps the exact agent TTL when the second changes between claims", async () => {
+    process.env.STEWARD_JWT_SECRET = "boundary-expiry-test-secret-at-least-32-chars";
+    process.env.AGENT_TOKEN_EXPIRY = "1h";
+    await expectBoundaryTtl(
+      () => signAgentToken({ agentId: "agent-expiry", tenantId: "tenant-expiry" }),
+      3600,
+    );
   });
 
   it("reads a rotated default at token-mint time instead of module initialization", async () => {

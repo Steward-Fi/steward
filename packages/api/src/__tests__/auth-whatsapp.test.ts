@@ -29,6 +29,23 @@ beforeEach(() => {
 });
 
 describe("WhatsApp OTP auth routes", () => {
+  it("reports temporary verification exhaustion without invalidating a login challenge", async () => {
+    const verify = () =>
+      authRoutes.request("/whatsapp/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone: "+14155559009", code: "000000" }),
+      });
+    for (let i = 0; i < 5; i++) expect((await verify()).status).toBe(401);
+    const res = await verify();
+    expect(res.status).toBe(429);
+    expect(await res.json()).toEqual({
+      ok: false,
+      code: "mfa_code_attempts_exhausted",
+      error: "Too many invalid codes. Request a new code and try again later.",
+    });
+  });
+
   it("advertises WhatsApp only when enabled", async () => {
     let response = await authRoutes.request("/providers");
     expect(response.status).toBe(200);

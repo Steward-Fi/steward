@@ -15,7 +15,9 @@ export {
   type AuditTxLike,
   appendAuditEvent,
   appendAuditEventWithinTx,
+  appendRequiredAuditOnTransaction,
   redactWebhookSecrets,
+  withDeletionAuditedTransaction,
   withTenantAuditedTransaction,
   withTenantAuditedTransactionOnDb,
   withTenantAuditQueue,
@@ -23,25 +25,68 @@ export {
 } from "./audit-chain";
 export type { DatabaseDriver, NeonTransactionDbHandle } from "./client";
 export {
+  afterTenantTransactionCommit,
   closeDb,
   createDb,
   createDbForRequest,
   createNeonHttpDb,
   createNeonTransactionDbForRequest,
   createPostgresClient,
+  currentTenantTransactionScope,
   DATABASE_DEADLINE_EXCEEDED_MESSAGE,
   DatabaseDeadlineExceededError,
   getDatabaseDriver,
+  getDatabaseIdentity,
   getDatabaseUrl,
   getDb,
   getSql,
+  hasPGLiteOverride,
   hasTenantTransactionDatabase,
   setPGLiteOverride,
   waitUntilRequestDatabaseTask,
   withDatabaseDeadline,
+  withIndependentDatabase,
   withRequestDatabase,
   withTenantTransactionDatabase,
+  withTenantTransactionDatabaseDeadline,
 } from "./client";
+export {
+  type CommittedUnitPrincipal,
+  committedUnitRlsUserId,
+  runCommittedUnit,
+  withIndependentAuthenticatedTenantDatabase,
+} from "./committed-unit";
+export {
+  acquireOrderedLocks,
+  agentAuthorityLockKey,
+  type CustodyTuple,
+  custodyLockKey,
+  highestHeldLockClass,
+  LockClass,
+  type LockedAgentRow,
+  LockOrderViolation,
+  type LockTx,
+  lockAgentAuthorities,
+  lockAgentSpend,
+  lockCustodyTuples,
+  lockTenantDeletionFence,
+  markLockOrderSavepoint,
+  noteLockAcquisition,
+  noteRowLock,
+  type OrderedCompletionAudit,
+  type OrderedCustodyTuple,
+  type OrderedLockPlan,
+  type OrderedLocks,
+  type OrderedTx,
+  type QueueOrderedAudit,
+  rowLockKey,
+  runInLockOrderScope,
+  runInRequestLockOrderScope,
+  sortCustodyTuples,
+  withOrderedAuditedTransaction,
+  withOrderedMutation,
+  withoutLockTracking,
+} from "./lock-order";
 export { runMigrations } from "./migrate";
 export {
   assessMigrationLedger,
@@ -54,12 +99,18 @@ export {
 } from "./migration-status";
 export { encryptOAuthAccountPlaintextTokens } from "./oauth-token-encryption";
 export {
+  getPluginMigrationLedgerExpectation,
+  type PluginMigrationLedgerExpectation,
   pluginAdvisoryLockKey,
   pluginMigrationsTable,
   type RunPluginMigrationsOptions,
   runPluginMigrations,
   sanitizePluginMigrationId,
 } from "./plugin-migrate";
+export {
+  assertPlatformDatabaseAuthority,
+  assertRlsDeploymentSafety,
+} from "./rls-deployment-safety";
 export {
   ALL_INVENTORIED_TABLES,
   BOOTSTRAP_ROOT_TABLES,
@@ -75,6 +126,7 @@ export * from "./schema";
 export * from "./schema-auth";
 export {
   assertTenantRlsDriver,
+  deferUntilTenantTransactionsEnd,
   type TenantRlsDriver,
   type TenantTransactionCharacteristics,
   type TrustedTenantContext,

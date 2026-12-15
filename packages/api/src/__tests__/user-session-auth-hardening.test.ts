@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { stripTenantScopedSessionClaims } from "@stwd/auth";
 
 const userRouteSource = readFileSync(join(import.meta.dir, "..", "routes", "user.ts"), "utf8");
 
@@ -46,8 +47,10 @@ describe("user session auth hardening", () => {
     expect(switchRoute.indexOf("hasRecentMfaStepUp(session)")).toBeLessThan(
       switchRoute.indexOf("createSessionToken("),
     );
-    expect(switchRoute).toContain("mfaVerifiedAt: _mfaVerifiedAt");
-    expect(switchRoute).toContain("mfaMethod: _mfaMethod");
+    expect(switchRoute).toContain("stripTenantScopedSessionClaims(session)");
+    const claims = stripTenantScopedSessionClaims({ mfaVerifiedAt: Date.now(), mfaMethod: "totp" });
+    expect(claims).not.toHaveProperty("mfaVerifiedAt");
+    expect(claims).not.toHaveProperty("mfaMethod");
   });
 
   it("requires personal user sessions for global personal user routes", () => {

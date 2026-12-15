@@ -226,6 +226,7 @@ describe("agent enrollment route (keypair-only boot)", () => {
     const originalJwtSecret = process.env.STEWARD_JWT_SECRET;
     const originalRateLimitSoftFail = process.env.STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL;
     const originalTrustedProxyHops = process.env.STEWARD_TRUSTED_PROXY_HOPS;
+    const originalAllowMemoryStores = process.env.STEWARD_ALLOW_MEMORY_AUTH_STORES;
     const signingCanary = "SIGNATURE_TOKEN_CANARY";
     const originalError = console.error;
     const diagnostics: unknown[][] = [];
@@ -234,6 +235,10 @@ describe("agent enrollment route (keypair-only boot)", () => {
     process.env.STEWARD_JWT_SECRET = signingCanary;
     process.env.STEWARD_ALLOW_AUTH_RATE_LIMIT_SOFT_FAIL = "true";
     process.env.STEWARD_TRUSTED_PROXY_HOPS = "1";
+    // This file runs on in-memory auth stores; acknowledge that the way a
+    // single-instance production deployment must, so the signing failure is
+    // what this request hits.
+    process.env.STEWARD_ALLOW_MEMORY_AUTH_STORES = "true";
     const before = await enrollmentAuditMetadata();
     try {
       const res = await app.request("/agent-enroll/verify", {
@@ -251,6 +256,11 @@ describe("agent enrollment route (keypair-only boot)", () => {
     } finally {
       if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = originalNodeEnv;
+      if (originalAllowMemoryStores === undefined) {
+        delete process.env.STEWARD_ALLOW_MEMORY_AUTH_STORES;
+      } else {
+        process.env.STEWARD_ALLOW_MEMORY_AUTH_STORES = originalAllowMemoryStores;
+      }
       if (originalJwtSecret === undefined) delete process.env.STEWARD_JWT_SECRET;
       else process.env.STEWARD_JWT_SECRET = originalJwtSecret;
       if (originalRateLimitSoftFail === undefined) {

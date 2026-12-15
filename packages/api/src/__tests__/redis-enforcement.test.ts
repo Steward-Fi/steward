@@ -8,11 +8,14 @@
 
 import { describe, expect, it } from "bun:test";
 import type { PolicyRule } from "@stwd/shared";
+import { withRuntimeEnvironment } from "@stwd/shared/runtime-env";
 import {
+  conservativeNativeSpendUsd,
   enforceRateLimit,
   extractRateLimitPolicy,
   extractSpendLimitPolicy,
   formatRateLimitHeaders,
+  nativePriceFallbackUsd,
   recordVaultSpend,
 } from "../middleware/redis-enforcement";
 
@@ -166,6 +169,38 @@ describe("extractSpendLimitPolicy", () => {
 // ─── Graceful degradation tests (no Redis) ───────────────────────────────────
 
 describe("enforceRateLimit (no Redis)", () => {
+  it("isolates production fail-closed posture across hostile Worker bindings", async () => {
+    const policies: PolicyRule[] = [
+      {
+        id: "runtime-rate-limit",
+        type: "rate-limit",
+        enabled: true,
+        config: { maxTxPerHour: 10, maxTxPerDay: 20 },
+      },
+    ];
+    const [development, production, missing] = await Promise.all([
+      withRuntimeEnvironment({ NODE_ENV: "development" }, async () => {
+        await Promise.resolve();
+        return enforceRateLimit("agent-development", policies);
+      }),
+      withRuntimeEnvironment({ NODE_ENV: "production" }, async () => {
+        await Promise.resolve();
+        return enforceRateLimit("agent-production", policies);
+      }),
+      withRuntimeEnvironment({}, async () => {
+        await Promise.resolve();
+        return enforceRateLimit("agent-missing", policies);
+      }),
+    ]);
+
+    expect(development.allowed).toBe(true);
+    expect(missing.allowed).toBe(true);
+    expect(production).toMatchObject({
+      allowed: false,
+      reason: "Rate limit enforcement is unavailable",
+    });
+  });
+
   it("allows requests when Redis is not available", async () => {
     const policies: PolicyRule[] = [
       {
@@ -209,6 +244,75 @@ describe("formatRateLimitHeaders", () => {
     const headers = formatRateLimitHeaders({ limit: 5, remaining: 4, resetMs: 1_000 });
     expect(headers["Retry-After"]).toBeUndefined();
     expect(headers["RateLimit-Remaining"]).toBe("4");
+  });
+});
+
+describe("nativePriceFallbackUsd", () => {
+  it("isolates hostile overlapping Worker request bindings", async () => {
+    let releaseHigh!: () => void;
+    const highCanFinish = new Promise<void>((resolve) => {
+      releaseHigh = resolve;
+    });
+    let highStarted!: () => void;
+    const highDidStart = new Promise<void>((resolve) => {
+      highStarted = resolve;
+    });
+
+    const high = withRuntimeEnvironment(
+      { STEWARD_NATIVE_PRICE_FALLBACK_USD: "25000" },
+      async () => {
+        highStarted();
+        await highCanFinish;
+        return nativePriceFallbackUsd();
+      },
+    );
+    await highDidStart;
+
+    const hostileLow = withRuntimeEnvironment(
+      { STEWARD_NATIVE_PRICE_FALLBACK_USD: "1" },
+      async () => {
+        expect(nativePriceFallbackUsd()).toBe(1);
+        releaseHigh();
+        return nativePriceFallbackUsd();
+      },
+    );
+
+    expect(await Promise.all([high, hostileLow])).toEqual([25_000, 1]);
+  });
+
+  it("uses the conservative default for absent or invalid request bindings", () => {
+    expect(withRuntimeEnvironment({}, () => nativePriceFallbackUsd())).toBe(10_000);
+    expect(
+      withRuntimeEnvironment({ STEWARD_NATIVE_PRICE_FALLBACK_USD: "Infinity" }, () =>
+        nativePriceFallbackUsd(),
+      ),
+    ).toBe(10_000);
+    expect(
+      withRuntimeEnvironment({ STEWARD_NATIVE_PRICE_FALLBACK_USD: "0" }, () =>
+        nativePriceFallbackUsd(),
+      ),
+    ).toBe(10_000);
+  });
+});
+
+describe("conservativeNativeSpendUsd", () => {
+  it("uses Solana's 9-decimal base units when no oracle price is available", () => {
+    expect(
+      withRuntimeEnvironment({ STEWARD_NATIVE_PRICE_FALLBACK_USD: "10000" }, () =>
+        conservativeNativeSpendUsd(1_000_000_000n, 101),
+      ),
+    ).toBe(10_000);
+    expect(
+      withRuntimeEnvironment({ STEWARD_NATIVE_PRICE_FALLBACK_USD: "10000" }, () =>
+        conservativeNativeSpendUsd(1_500_000_000n, 102),
+      ),
+    ).toBe(15_000);
+  });
+
+  it("fails closed when native decimals are unknown", () => {
+    expect(() => conservativeNativeSpendUsd(1n, 999_999)).toThrow(
+      "Native-token decimals are not configured",
+    );
   });
 });
 

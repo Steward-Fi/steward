@@ -370,6 +370,7 @@ describe("NamespacedStoreBackend", () => {
       setIfNotExists: async () => true,
       get: async () => null,
       consume: async () => null,
+      increment: async () => 1,
       compareDelete: async () => false,
       transition: async () => false,
       publish: async () => true,
@@ -392,6 +393,7 @@ describe("NamespacedStoreBackend", () => {
         consumeCalls += 1;
         throw new Error("durable backend unavailable");
       },
+      increment: async () => 1,
       compareDelete: async () => false,
       transition: async () => false,
       publish: async () => true,

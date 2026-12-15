@@ -23,6 +23,12 @@ import {
   type TypedDataMessageCondition,
   toCaip2,
 } from "@stwd/shared";
+import { type AssetTransfers, valueAssetTransfers } from "./asset-usd";
+import {
+  decodeInstitutionalEvmCalldata,
+  ERC20_SELECTORS,
+  isUnlimitedApprovalAmount,
+} from "./calldata-policy";
 import { type AggregationLookup, evaluateAggregation } from "./evaluators/aggregation";
 import { evaluateLeverageCap } from "./evaluators/leverage-cap";
 import { evaluateReputationScaling } from "./evaluators/reputation-scaling";
@@ -292,16 +298,20 @@ export interface EvaluatorContext {
   additionalUsdSpentThisWeekMicros?: bigint;
   /** Optional price oracle for USD-based policy evaluation */
   priceOracle?: PriceOracle;
+  /** From parsed transaction bytes, never from client policy hints. */
+  solanaAssets?: AssetTransfers;
+  /** Raw debits grouped by mint under the spend lock. Null amounts denote unknown history. */
+  solanaUsdHistory?: { day?: Record<string, string | null>; week?: Record<string, string | null> };
   /** Optional reputation score for reputation-based policies */
   reputationScore?: number;
   /**
-   * Sprint 4: trading venue the request is destined for. Required by the
+   * Trading venue the request is destined for. Required by the
    * `venue-allowlist` evaluator. Trade-sessions sets this from the venue
    * adapter dispatch step; non-trade signing requests leave it undefined.
    */
   venue?: string;
   /**
-   * Sprint 4: requested leverage multiple (e.g. 2 = 2x). Required by the
+   * Requested leverage multiple (e.g. 2 = 2x). Required by the
    * `leverage-cap` evaluator. Undefined for non-leveraged trades and for
    * spot transfers.
    */
@@ -336,7 +346,7 @@ export interface EvaluatorContext {
   };
   /**
    * Capability-invoke context for `capability-intent` policies. Populated ONLY
-   * by the capability invoke route (W-1c); absent on ordinary signing requests,
+   * by the capability invoke route; absent on ordinary signing requests,
    * so a `capability-intent` policy is "not applicable" (passes) when this is
    * undefined. Symmetry with `typedData`: capability policies cannot interfere
    * with transaction signing, and transaction policies cannot interfere with
@@ -354,7 +364,7 @@ export interface EvaluatorContext {
   /**
    * Rolling count of capability INVOKES in the trailing hour (distinct from
    * `recentTxCount1h`, which counts transaction signs). Populated ONLY by the
-   * capability invoke route (W-1c) alongside `capability`. When a
+   * capability invoke route alongside `capability`. When a
    * `capability-intent` rule sets `constraints.maxCallsPerHour` but this count
    * is absent, the rule FAILS CLOSED (deny) rather than borrowing the tx
    * counter, so an unwired invoke path can never silently pass a rate cap.
@@ -458,7 +468,7 @@ export async function evaluatePolicy(
     default: {
       // FALLTHROUGH FOR NON-CORE RULE TYPES ONLY. Every core type is handled by a
       // `case` above; control reaches here ONLY for a rule type the core does not
-      // own. Consult the plugin policy-rule registry (Phase 2b): if a plugin
+      // own. Consult the plugin policy-rule registry: if a plugin
       // registered an evaluator for this type, run it; otherwise preserve the
       // historical "Unknown policy type" deny. Core decisions are byte-identical
       // because no core type ever reaches this arm.
@@ -738,7 +748,12 @@ async function evaluateSpendingLimit(
       };
     }
     const chainId = ctx.request.chainId;
-    const txUsd = await ctx.priceOracle.weiToUsd(ctx.request.value, chainId);
+    const oracle = ctx.priceOracle;
+    const txUsd = ctx.solanaAssets
+      ? await valueAssetTransfers(ctx.solanaAssets, (raw, mint) =>
+          oracle.weiToUsd(raw, chainId, mint),
+        )
+      : await oracle.weiToUsd(ctx.request.value, chainId);
 
     if (txUsd === null || !Number.isFinite(txUsd) || txUsd < 0) {
       return {
@@ -757,12 +772,23 @@ async function evaluateSpendingLimit(
       };
     }
 
-    // Daily USD limit - convert spentToday from wei to USD
-    if (config.maxPerDayUsd !== undefined) {
-      const nativeSpentTodayUsd = await ctx.priceOracle.weiToUsd(
-        ctx.spentToday.toString(),
-        chainId,
+    const historyUsd = async (window: "day" | "week", raw: bigint) => {
+      if (chainId !== 101 && chainId !== 102) return oracle.weiToUsd(raw.toString(), chainId);
+      const history = ctx.solanaUsdHistory?.[window];
+      if (!history || typeof history !== "object" || Array.isArray(history)) return null;
+      const assets: { mint: string; amount: string }[] = [];
+      for (const [mint, amount] of Object.entries(history)) {
+        if (typeof amount !== "string" || !/^\d+$/.test(amount)) return null;
+        if (mint !== "native") assets.push({ mint, amount });
+      }
+      return valueAssetTransfers(
+        { totalLamports: history.native ?? "0", tokenTransfers: assets },
+        (amount, mint) => oracle.weiToUsd(amount, chainId, mint),
       );
+    };
+    // Price the rolling chain history, then add separately denominated USD reservations.
+    if (config.maxPerDayUsd !== undefined) {
+      const nativeSpentTodayUsd = await historyUsd("day", ctx.spentToday);
       const additionalUsd = usdMicrosToConservativeNumber(ctx.additionalUsdSpentTodayMicros ?? 0n);
       const spentTodayUsd =
         nativeSpentTodayUsd === null ? null : nativeSpentTodayUsd + additionalUsd;
@@ -782,12 +808,9 @@ async function evaluateSpendingLimit(
       }
     }
 
-    // Weekly USD limit - convert spentThisWeek from wei to USD
+    // An unknown debit outside the daily window can still block the weekly cap.
     if (config.maxPerWeekUsd !== undefined) {
-      const nativeSpentWeekUsd = await ctx.priceOracle.weiToUsd(
-        ctx.spentThisWeek.toString(),
-        chainId,
-      );
+      const nativeSpentWeekUsd = await historyUsd("week", ctx.spentThisWeek);
       const additionalUsd = usdMicrosToConservativeNumber(
         ctx.additionalUsdSpentThisWeekMicros ?? 0n,
       );
@@ -969,7 +992,12 @@ async function evaluateAutoApprove(rule: PolicyRule, ctx: EvaluatorContext): Pro
       };
     }
     const chainId = ctx.request.chainId;
-    const txUsd = await ctx.priceOracle.weiToUsd(ctx.request.value, chainId);
+    const oracle = ctx.priceOracle;
+    const txUsd = ctx.solanaAssets
+      ? await valueAssetTransfers(ctx.solanaAssets, (raw, mint) =>
+          oracle.weiToUsd(raw, chainId, mint),
+        )
+      : await oracle.weiToUsd(ctx.request.value, chainId);
 
     if (txUsd === null) {
       return {
@@ -1296,7 +1324,13 @@ function evaluateContractAllowlist(rule: PolicyRule, ctx: EvaluatorContext): Pol
 
   const target = ctx.request.to.toLowerCase();
   const selector = data.slice(0, 10).toLowerCase();
-  const contract = config.contracts?.find((entry) => entry.address.toLowerCase() === target);
+  const chainId = ctx.request.chainId;
+  const contract = config.contracts?.find(
+    (entry) =>
+      entry.address.toLowerCase() === target &&
+      (config.chainIds === undefined || config.chainIds.some((id) => id === chainId)) &&
+      (entry.chainId === undefined || entry.chainId === chainId),
+  );
   if (!contract) {
     return {
       ...base,
@@ -1314,6 +1348,11 @@ function evaluateContractAllowlist(rule: PolicyRule, ctx: EvaluatorContext): Pol
     };
   }
 
+  if (config.blockUnlimitedApprovals || config.maxApprovalAmount !== undefined) {
+    const approvalGuard = evaluateInstitutionalApprovalGuard(rule, config, selector, data);
+    if (approvalGuard) return approvalGuard;
+  }
+
   const constraint = selectorConstraint(contract.constraints, selector);
   if (constraint) {
     const constraintResult = evaluateEvmSelectorConstraint(rule, ctx, selector, data, constraint);
@@ -1321,6 +1360,60 @@ function evaluateContractAllowlist(rule: PolicyRule, ctx: EvaluatorContext): Pol
   }
 
   return { ...base, passed: true };
+}
+
+function evaluateInstitutionalApprovalGuard(
+  rule: PolicyRule,
+  config: ContractAllowlistConfig,
+  selector: string,
+  data: string,
+): PolicyResult | null {
+  const base = { policyId: rule.id, type: rule.type } as const;
+  const isApprovalSelector =
+    selector === ERC20_SELECTORS.approve ||
+    selector === ERC20_SELECTORS.increaseAllowance ||
+    selector === ERC20_SELECTORS.permit ||
+    selector === ERC20_SELECTORS.setApprovalForAll;
+  if (!isApprovalSelector) return null;
+
+  const decoded = decodeInstitutionalEvmCalldata(data);
+  if (!decoded) {
+    return {
+      ...base,
+      passed: false,
+      reason: `Malformed or truncated approval calldata for selector ${selector}`,
+    };
+  }
+
+  if (decoded.kind === "erc721-set-approval-for-all") {
+    if (config.blockUnlimitedApprovals && decoded.approved) {
+      return {
+        ...base,
+        passed: false,
+        reason: "Blanket setApprovalForAll(true) is blocked by institutional approval policy",
+      };
+    }
+    return null;
+  }
+
+  if (
+    decoded.kind === "erc20-approve" ||
+    decoded.kind === "erc20-increase-allowance" ||
+    decoded.kind === "erc20-permit"
+  ) {
+    if (config.blockUnlimitedApprovals && isUnlimitedApprovalAmount(decoded.amount)) {
+      return {
+        ...base,
+        passed: false,
+        reason: `Blind or unlimited token approval (${decoded.kind}) is blocked by institutional policy`,
+      };
+    }
+    if (config.maxApprovalAmount !== undefined) {
+      const amountCheck = checkAmountConstraint(base, decoded.amount, config.maxApprovalAmount);
+      if (amountCheck) return amountCheck;
+    }
+  }
+  return null;
 }
 
 type ContractSelectorConstraint = NonNullable<
@@ -1532,10 +1625,34 @@ function evaluateEvmSelectorConstraint(
         checkAmountConstraint(base, amount, constraint.maxAmount) ?? { ...base, passed: true }
       );
     }
-    case "0x095ea7b3": {
+    case "0x095ea7b3":
+    case "0x39509351": {
       const spender = decodeAbiAddress(calldataWord(data, 0) ?? "");
       const amount = decodeAbiUint256(calldataWord(data, 1) ?? "");
       return (
+        checkAddressConstraint(
+          base,
+          "spender",
+          spender,
+          constraint.spenderAllowlist,
+          constraint.spenderBlocklist,
+        ) ??
+        checkAmountConstraint(base, amount, constraint.maxAmount) ?? { ...base, passed: true }
+      );
+    }
+    // EIP-2612 permit(address owner, address spender, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s)
+    case "0xd505accf": {
+      const owner = decodeAbiAddress(calldataWord(data, 0) ?? "");
+      const spender = decodeAbiAddress(calldataWord(data, 1) ?? "");
+      const amount = decodeAbiUint256(calldataWord(data, 2) ?? "");
+      return (
+        checkAddressConstraint(
+          base,
+          "from",
+          owner,
+          constraint.fromAllowlist,
+          constraint.fromBlocklist,
+        ) ??
         checkAddressConstraint(
           base,
           "spender",

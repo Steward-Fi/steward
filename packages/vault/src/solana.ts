@@ -1,20 +1,26 @@
 import { Buffer } from "node:buffer";
-import { createPrivateKey, sign as cryptoSign } from "node:crypto";
+import { createHash, createPrivateKey, sign as cryptoSign } from "node:crypto";
 import {
   ComputeBudgetProgram,
   Connection,
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
+  SendTransactionError,
   type Signer,
   SystemProgram,
   Transaction,
   type TransactionInstruction,
 } from "@solana/web3.js";
-
 import { getKnownToken } from "@stwd/shared";
+import bs58 from "bs58";
+import {
+  ExternalBroadcastOutcomeUnknownError,
+  SolanaBroadcastNotSubmittedError,
+} from "./external-key-custody";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
+  extractSolanaLookupTableAddresses,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from "./solana-instructions";
@@ -65,6 +71,63 @@ function transactionToBase64(tx: Transaction): string {
       String.fromCharCode(b),
     ).join(""),
   );
+}
+
+function readSolanaShortVec(bytes: Uint8Array, offset: number): [number, number] {
+  let value = 0;
+  let shift = 0;
+  let cursor = offset;
+  for (let index = 0; index < 5; index += 1) {
+    const byte = bytes[cursor];
+    if (byte === undefined) throw new Error("Solana transaction has a truncated shortvec");
+    cursor += 1;
+    value |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return [value, cursor];
+    shift += 7;
+  }
+  throw new Error("Solana transaction has an oversized shortvec");
+}
+
+/**
+ * Hash the complete caller-controlled Solana message while deliberately
+ * excluding only transaction signatures and the recent blockhash. A refreshed
+ * blockhash therefore preserves idempotency, but changing a memo, compute-budget
+ * instruction, account, program, or instruction byte produces a new digest.
+ */
+export function normalizedSolanaMessageDigest(transaction: string): string {
+  let bytes: Uint8Array;
+  try {
+    const decoded = atob(transaction);
+    bytes = Uint8Array.from(decoded, (character) => character.charCodeAt(0));
+  } catch {
+    return createHash("sha256").update("opaque-solana-text\0").update(transaction).digest("hex");
+  }
+  try {
+    const [signatureCount, messageOffset] = readSolanaShortVec(bytes, 0);
+    const messageStart = messageOffset + signatureCount * 64;
+    if (messageStart >= bytes.length) throw new Error("Solana transaction message is missing");
+
+    let cursor = messageStart;
+    if ((bytes[cursor] & 0x80) !== 0) cursor += 1;
+    cursor += 3; // message header
+    const [accountCount, accountsOffset] = readSolanaShortVec(bytes, cursor);
+    const recentBlockhashOffset = accountsOffset + accountCount * 32;
+    if (recentBlockhashOffset + 32 > bytes.length) {
+      throw new Error("Solana transaction recent blockhash is missing");
+    }
+
+    const normalizedMessage = bytes.slice(messageStart);
+    normalizedMessage.fill(
+      0,
+      recentBlockhashOffset - messageStart,
+      recentBlockhashOffset - messageStart + 32,
+    );
+    return createHash("sha256").update(normalizedMessage).digest("hex");
+  } catch {
+    // Unsafe blind-sign mode can deliberately carry bytes the parser cannot
+    // interpret. Bind those bytes exactly rather than weakening idempotency.
+    return createHash("sha256").update("opaque-solana-bytes\0").update(bytes).digest("hex");
+  }
 }
 
 // ─── Key Generation ────────────────────────────────────────────────────────
@@ -385,19 +448,41 @@ export async function signSolanaTransaction(
   to: string,
   lamports: bigint,
   rpcUrl: string,
-  options: { broadcast?: boolean; computeBudget?: ComputeBudgetOptions | boolean } = {},
-): Promise<string> {
+  options: {
+    broadcast?: boolean;
+    computeBudget?: ComputeBudgetOptions | boolean;
+    onBroadcastPrepared?: (checkpoint: {
+      signature: string;
+      recentBlockhash: string;
+      blockhashKind: "recent";
+      lastValidBlockHeight: number;
+    }) => Promise<void>;
+  } = {},
+): Promise<{
+  result: string;
+  evidence: {
+    artifactSignature: string;
+    signer: string;
+    recentBlockhash: string;
+    blockhashKind: "recent";
+    lastValidBlockHeight: number;
+    rawIntentDigest: string;
+  };
+}> {
   const keypair = restoreSolanaKeypair(secretKeyHex);
   const connection = new Connection(rpcUrl, "confirmed");
   const shouldBroadcast = options.broadcast !== false;
   const toPubkey = new PublicKey(to);
+  if (lamports < 0n || lamports > 18_446_744_073_709_551_615n) {
+    throw new Error("SOL transfer amount must fit in uint64 lamports");
+  }
 
   const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
 
   const transferIx = SystemProgram.transfer({
     fromPubkey: keypair.publicKey,
     toPubkey,
-    lamports: Number(lamports),
+    lamports,
   });
 
   const instructions: TransactionInstruction[] = [];
@@ -429,19 +514,59 @@ export async function signSolanaTransaction(
     feePayer: keypair.publicKey,
   }).add(...instructions);
 
+  tx.sign(keypair);
+  if (!tx.signature) throw new Error("Solana transfer did not produce a signer signature");
+  const preparedSignature = bs58.encode(tx.signature);
+  const signedBytes = tx.serialize();
+  const evidence = {
+    artifactSignature: preparedSignature,
+    signer: keypair.publicKey.toBase58(),
+    recentBlockhash: blockhash,
+    blockhashKind: "recent" as const,
+    lastValidBlockHeight,
+    rawIntentDigest: createHash("sha256").update(tx.serializeMessage()).digest("hex"),
+  };
+
   if (!shouldBroadcast) {
-    tx.sign(keypair);
-    return btoa(Array.from(tx.serialize(), (b) => String.fromCharCode(b)).join(""));
+    return {
+      result: btoa(Array.from(signedBytes, (b) => String.fromCharCode(b)).join("")),
+      evidence,
+    };
   }
 
-  const signature = await connection.sendTransaction(tx, [keypair], {
-    skipPreflight: false,
-    preflightCommitment: "confirmed",
+  // The caller must make the deterministic signature durable before the first
+  // RPC write. A failed checkpoint is therefore a safe, definitely-not-sent
+  // failure and aborts before sendRawTransaction.
+  if (!options.onBroadcastPrepared) {
+    throw new Error("Solana broadcast requires a durable onBroadcastPrepared checkpoint");
+  }
+  await options.onBroadcastPrepared({
+    signature: preparedSignature,
+    recentBlockhash: blockhash,
+    blockhashKind: "recent",
+    lastValidBlockHeight,
   });
+  try {
+    const signature = await connection.sendRawTransaction(signedBytes, {
+      skipPreflight: false,
+      preflightCommitment: "confirmed",
+      maxRetries: 0,
+    });
+    if (signature !== preparedSignature) {
+      throw new Error("Solana RPC returned a signature that does not match the signed bytes");
+    }
+    await connection.confirmTransaction(
+      { signature, blockhash, lastValidBlockHeight },
+      "confirmed",
+    );
+  } catch (error) {
+    if (error instanceof SendTransactionError && error.message.startsWith("Simulation failed.")) {
+      throw new SolanaBroadcastNotSubmittedError(preparedSignature, { cause: error });
+    }
+    throw new ExternalBroadcastOutcomeUnknownError(preparedSignature, { cause: error });
+  }
 
-  await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, "confirmed");
-
-  return signature;
+  return { result: preparedSignature, evidence };
 }
 
 export interface SolanaSplTransferTransaction {
@@ -802,4 +927,30 @@ export function assertSolanaTransferTransactionMatches(
   if (lamports !== expected.lamports) {
     throw new Error("Solana transfer amount does not match the policy envelope");
   }
+}
+
+/**
+ * Load all Address Lookup Tables referenced by a v0 Solana transaction directly
+ * from a trusted Solana RPC endpoint. Returns `undefined` without issuing any
+ * RPC call when the transaction references no lookup tables. Throws fail-closed
+ * if any referenced table cannot be fetched or decoded.
+ */
+export async function resolveSolanaLookupTables(
+  serialized: string,
+  rpcUrl: string,
+): Promise<Record<string, string[]> | undefined> {
+  const tableAddresses = extractSolanaLookupTableAddresses(serialized);
+  if (tableAddresses.length === 0) return undefined;
+
+  const connection = new Connection(rpcUrl, "confirmed");
+  const resolved: Record<string, string[]> = {};
+  for (const address of tableAddresses) {
+    const response = await connection.getAddressLookupTable(new PublicKey(address));
+    const table = response.value;
+    if (!table) {
+      throw new Error(`Address lookup table ${address} was not found on Solana RPC`);
+    }
+    resolved[address] = table.state.addresses.map((key) => key.toBase58());
+  }
+  return resolved;
 }

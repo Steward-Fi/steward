@@ -53,7 +53,43 @@ const approveBuilderFeePrimaryType = "HyperliquidTransaction:ApproveBuilderFee";
 // or a much larger percentage would let a compromised builder configuration
 // charge materially more than Steward itself will stamp on an order.
 const MAX_APPROVED_BUILDER_FEE_PERCENT = 0.1;
-const DEFAULT_FETCH_TIMEOUT_MS = Number(process.env.HYPERLIQUID_FETCH_TIMEOUT_MS ?? 10_000);
+// Hyperliquid HTTP timeout bounds. The trade route refreshes a 30 s recovery
+// lease (EFFECT_LEASE_MS in plugin-trading) immediately before the /exchange
+// call, and another worker may take the row over once the lease expires. The
+// venue call must therefore finish well inside the lease. The ceiling leaves a
+// 10 s margin for the post-call checkpoint write, event-loop stalls and
+// host/database clock skew. This package cannot import plugin-trading (that
+// dependency runs the other way), so plugin-trading asserts
+// HYPERLIQUID_FETCH_TIMEOUT_MAX_MS + margin <= EFFECT_LEASE_MS in a test.
+export const HYPERLIQUID_FETCH_TIMEOUT_DEFAULT_MS = 10_000;
+export const HYPERLIQUID_FETCH_TIMEOUT_MIN_MS = 1_000;
+export const HYPERLIQUID_FETCH_TIMEOUT_MAX_MS = 20_000;
+
+/**
+ * Parse HYPERLIQUID_FETCH_TIMEOUT_MS. Unset or blank uses the default. Any
+ * other value must be a plain decimal integer within the bounds above;
+ * anything else throws, so a bad deployment fails at boot instead of running
+ * with a disabled or lease-breaking timeout.
+ */
+export function parseHyperliquidFetchTimeoutMs(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return HYPERLIQUID_FETCH_TIMEOUT_DEFAULT_MS;
+  const trimmed = raw.trim();
+  const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < HYPERLIQUID_FETCH_TIMEOUT_MIN_MS ||
+    parsed > HYPERLIQUID_FETCH_TIMEOUT_MAX_MS
+  ) {
+    throw new Error(
+      `HYPERLIQUID_FETCH_TIMEOUT_MS must be an integer from ${HYPERLIQUID_FETCH_TIMEOUT_MIN_MS} to ${HYPERLIQUID_FETCH_TIMEOUT_MAX_MS}`,
+    );
+  }
+  return parsed;
+}
+
+const DEFAULT_FETCH_TIMEOUT_MS = parseHyperliquidFetchTimeoutMs(
+  process.env.HYPERLIQUID_FETCH_TIMEOUT_MS,
+);
 
 const BUILDER_PERP_ASSET_ID_OFFSET = 100_000;
 const BUILDER_PERP_DEX_STRIDE = 10_000;
@@ -136,6 +172,13 @@ export const hyperliquidOrderSchema = z.object({
   reduceOnly: z.boolean().default(false),
   leverage: z.number().positive().max(50).optional(),
   nonce: z.number().int().positive().optional(),
+  // Stable 16-byte client order id. The hosted route derives this from its
+  // durable recovery identity so an ambiguous transport loss can be queried
+  // from the venue without submitting again.
+  clientOrderId: z
+    .string()
+    .regex(/^0x[0-9a-fA-F]{32}$/)
+    .optional(),
   // SEC-186 precedence: an order-supplied builder OVERRIDES the
   // HL_BUILDER_ADDRESS / HL_BUILDER_FEE_TENTHS_BP env config (see
   // exchangeActionFromNormalized). The hosted trade route never forwards a
@@ -174,7 +217,18 @@ export const signedOrderSchema = z.object({
   expiresAfter: z.number().int().positive().optional(),
 });
 export type SignedOrder = z.infer<typeof signedOrderSchema>;
+/**
+ * How a Hyperliquid order submission response classifies:
+ *   - `accepted`: the venue positively reported the order as filled or resting;
+ *   - `rejected`: the venue returned a documented per-order error
+ *     (`response.data.statuses[0].error`), so the order was not placed;
+ *   - `unknown`: anything else, including a bare `{status:"err"}` with no
+ *     per-order statuses. The order may or may not exist at the venue.
+ */
+export const orderResultKindSchema = z.enum(["accepted", "rejected", "unknown"]);
+export type OrderResultKind = z.infer<typeof orderResultKindSchema>;
 export const orderResultSchema = z.object({
+  kind: orderResultKindSchema,
   orderId: z.string().optional(),
   status: z.string(),
   filledQty: z.number().optional(),
@@ -333,7 +387,7 @@ function nextNonce(): number {
 }
 
 function withTimeoutSignal(init: RequestInit): RequestInit {
-  if (init.signal || DEFAULT_FETCH_TIMEOUT_MS <= 0) return init;
+  if (init.signal) return init;
   return { ...init, signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS) };
 }
 
@@ -536,6 +590,7 @@ function normalized(order: HyperliquidOrder) {
     reduceOnly: p.reduceOnly ?? false,
     tif: p.orderType?.limit?.tif ?? "Ioc",
     nonce: p.nonce,
+    clientOrderId: p.clientOrderId,
     builder: p.builder,
   };
 }
@@ -609,6 +664,7 @@ function exchangeActionFromNormalized(
         s: formatSizeForAsset(o.sz, asset),
         r: o.reduceOnly,
         t: { limit: { tif: o.tif } },
+        ...(o.clientOrderId ? { c: o.clientOrderId.toLowerCase() } : {}),
       },
     ],
     grouping: "na",
@@ -1277,6 +1333,25 @@ export async function getOpenOrders(
     openOrderSchema.parse({ ...(o as Record<string, unknown>), raw: o }),
   );
 }
+
+/** Query one order by immutable venue identity (numeric oid or client cloid). */
+export async function getOrderStatus(
+  userAddress: string,
+  orderIdentity: string,
+  options: { transport?: HyperliquidTransport; baseUrl?: string } = {},
+): Promise<unknown> {
+  const r = await (options.transport ?? { fetch }).fetch(
+    `${options.baseUrl ?? DEFAULT_BASE_URL}/info`,
+    withTimeoutSignal({
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "orderStatus", user: userAddress, oid: orderIdentity }),
+    }),
+  );
+  const body = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(`Hyperliquid info returned ${r.status}`);
+  return body;
+}
 export async function cancelOrder(
   walletPrivateKey: Hex,
   input: CancelOrderInput,
@@ -1509,6 +1584,12 @@ export class HyperliquidAdapter {
   getOpenOrders(userAddress = this.walletAddress) {
     return getOpenOrders(userAddress, { transport: this.transport, baseUrl: this.baseUrl });
   }
+  getOrderStatus(orderIdentity: string, userAddress = this.walletAddress) {
+    return getOrderStatus(userAddress, orderIdentity, {
+      transport: this.transport,
+      baseUrl: this.baseUrl,
+    });
+  }
   async cancelOrder(input: CancelOrderInput) {
     const nonce = input.nonce ?? nextNonce();
     const action = await toResolvedCancelAction(input, {
@@ -1616,26 +1697,82 @@ function firstStatus(raw: unknown) {
   const data = ((raw as any).response?.data?.statuses ?? []) as unknown[];
   return data[0];
 }
-function normalizeOrderResult(raw: unknown): OrderResult {
-  const st = firstStatus(raw);
-  if (st && typeof st === "object" && "error" in st)
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function venueOid(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+  return undefined;
+}
+/**
+ * Classify a raw `/exchange` order response by allow-list. Only the documented
+ * per-order shapes decide the outcome; every other HTTP 200 body is `unknown`
+ * and must be treated as possibly placed.
+ *
+ *   `{status:"ok",response:{type:"order",data:{statuses:[S]}}}` with exactly one S
+ *   carrying exactly one of the outcome keys error/filled/resting:
+ *     S = {error: non-blank string}        -> rejected
+ *     S = {filled: {oid: number, ...}}     -> accepted, status "filled"
+ *     S = {resting: {oid: number}}         -> accepted, status "resting"
+ *     more than one outcome key, or none   -> unknown (contradictory or empty)
+ *     anything else                        -> unknown
+ *   `{status:"err", response}` (no statuses) -> unknown, status "err"
+ *   any other body                         -> unknown
+ */
+export function normalizeOrderResult(raw: unknown): OrderResult {
+  const unknown = (status: string, error?: string) =>
+    orderResultSchema.parse({ kind: "unknown", status, txHash: null, raw, error });
+  if (!isPlainRecord(raw)) return unknown("unknown");
+  if (raw.status === "err") {
+    const detail = raw.response;
+    return unknown("err", typeof detail === "string" ? detail : JSON.stringify(detail ?? null));
+  }
+  if (raw.status !== "ok" || !isPlainRecord(raw.response) || raw.response.type !== "order") {
+    return unknown("unknown");
+  }
+  const data = raw.response.data;
+  const statuses = isPlainRecord(data) ? data.statuses : undefined;
+  if (!Array.isArray(statuses) || statuses.length !== 1) return unknown("unknown");
+  const st = statuses[0];
+  if (!isPlainRecord(st)) return unknown("unknown");
+  // Exactly one outcome key. A status carrying more than one of error/filled/
+  // resting is contradictory (it may have executed), so it is unknown even if
+  // one payload is malformed.
+  const outcomeKeys = ["error", "filled", "resting"].filter((k) => k in st);
+  if (outcomeKeys.length !== 1) return unknown("unknown");
+  if (typeof st.error === "string" && st.error.trim().length > 0) {
     return orderResultSchema.parse({
+      kind: "rejected",
       status: "rejected",
-      error: String((st as any).error),
+      error: st.error,
       txHash: null,
       raw,
     });
-  const resting = (st as any)?.resting,
-    filled = (st as any)?.filled,
-    src = filled ?? resting ?? {};
-  return orderResultSchema.parse({
-    orderId: src.oid !== undefined ? String(src.oid) : undefined,
-    status: filled ? "filled" : resting ? "resting" : String((raw as any).status ?? "submitted"),
-    filledQty: filled?.totalSz ? Number(filled.totalSz) : undefined,
-    avgPrice: filled?.avgPx ? Number(filled.avgPx) : undefined,
-    txHash: null,
-    raw,
-  });
+  }
+  if (isPlainRecord(st.filled) && venueOid(st.filled.oid) !== undefined) {
+    const filled = st.filled;
+    const totalSz = Number(filled.totalSz);
+    const avgPx = Number(filled.avgPx);
+    return orderResultSchema.parse({
+      kind: "accepted",
+      orderId: venueOid(filled.oid),
+      status: "filled",
+      filledQty: filled.totalSz !== undefined && Number.isFinite(totalSz) ? totalSz : undefined,
+      avgPrice: filled.avgPx !== undefined && Number.isFinite(avgPx) ? avgPx : undefined,
+      txHash: null,
+      raw,
+    });
+  }
+  if (isPlainRecord(st.resting) && venueOid(st.resting.oid) !== undefined) {
+    return orderResultSchema.parse({
+      kind: "accepted",
+      orderId: venueOid(st.resting.oid),
+      status: "resting",
+      txHash: null,
+      raw,
+    });
+  }
+  return unknown("unknown");
 }
 function normalizeCancelResult(raw: unknown, orderId: string): CancelResult {
   const st = firstStatus(raw);

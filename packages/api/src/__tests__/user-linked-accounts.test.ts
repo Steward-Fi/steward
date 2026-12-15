@@ -19,7 +19,7 @@ import {
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import bs58 from "bs58";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 type RedisEntry = { value: string; expiresAt: number };
@@ -251,9 +251,8 @@ describe("user linked account routes", () => {
         { userId: bulkWalletViolationUserId, tenantId: TENANT_ID, role: "member" },
         { userId: bulkWalletOnlyUserId, tenantId: TENANT_ID, role: "member" },
       ]);
-    await getDb()
-      .insert(tenants)
-      .values([
+    await getDb().transaction(async (tx) => {
+      await tx.insert(tenants).values([
         {
           id: `personal-${userId}`,
           name: "Linked Account Personal Tenant",
@@ -265,12 +264,11 @@ describe("user linked account routes", () => {
           apiKeyHash: "personal-account-only-hash",
         },
       ]);
-    await getDb()
-      .insert(userTenants)
-      .values([
+      await tx.insert(userTenants).values([
         { userId, tenantId: `personal-${userId}`, role: "owner" },
         { userId: accountOnlyUserId, tenantId: `personal-${accountOnlyUserId}`, role: "owner" },
       ]);
+    });
     await getDb()
       .insert(tenantConfigs)
       .values([
@@ -1066,6 +1064,93 @@ describe("user linked account routes", () => {
     );
   });
 
+  it("rolls back tenant wallet remediation when its completion audit fails after cutoff", async () => {
+    const suffix = crypto.randomUUID().replaceAll("-", "");
+    const [target] = await getDb()
+      .insert(users)
+      .values({ email: `remediation-atomic-${suffix}@example.test`, emailVerified: true })
+      .returning({ id: users.id });
+    await getDb()
+      .insert(userTenants)
+      .values({ userId: target.id, tenantId: TENANT_ID, role: "member" });
+    const [wallet] = await getDb()
+      .insert(accounts)
+      .values({
+        userId: target.id,
+        provider: "wallet:solana",
+        providerAccountId: `SoAtomic${suffix}`,
+      })
+      .returning({ id: accounts.id });
+    await getDb()
+      .insert(refreshTokens)
+      .values({
+        id: `remediation-atomic-refresh-${suffix}`,
+        userId: target.id,
+        tenantId: TENANT_ID,
+        tokenHash: `remediation-atomic-refresh-hash-${suffix}`,
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+    await getDb().execute(
+      sql.raw(`
+      CREATE OR REPLACE FUNCTION fail_wallet_remediation_audit_${suffix}()
+      RETURNS trigger AS $$
+      BEGIN
+        IF NEW.tenant_id = '${TENANT_ID}' AND NEW.action = 'tenant.wallet_policy.remediation' THEN
+          RAISE EXCEPTION 'forced wallet remediation audit failure';
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql
+    `),
+    );
+    await getDb().execute(
+      sql.raw(`
+      CREATE TRIGGER fail_wallet_remediation_audit_${suffix}
+      BEFORE INSERT ON audit_events
+      FOR EACH ROW EXECUTE FUNCTION fail_wallet_remediation_audit_${suffix}()
+    `),
+    );
+
+    try {
+      const response = await userRoutes.request(
+        `/me/tenants/${TENANT_ID}/users/${target.id}/wallet-policy/wallets/${wallet.id}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${await tenantAdminTokenFor(tenantOwnerUserId)}` },
+        },
+      );
+      expect(response.status).toBe(500);
+      expect(await response.json()).toMatchObject({
+        ok: false,
+        data: { accountUnlinked: false, sessionsRevoked: true },
+      });
+      expect(
+        await getDb().select({ id: accounts.id }).from(accounts).where(eq(accounts.id, wallet.id)),
+      ).toEqual([{ id: wallet.id }]);
+      expect(
+        await getDb().select().from(refreshTokens).where(eq(refreshTokens.userId, target.id)),
+      ).toHaveLength(1);
+      expect(
+        await getDb()
+          .select()
+          .from(auditEvents)
+          .where(
+            and(
+              eq(auditEvents.action, "tenant.wallet_policy.remediation"),
+              eq(auditEvents.resourceId, target.id),
+            ),
+          ),
+      ).toHaveLength(0);
+    } finally {
+      await getDb().execute(
+        sql.raw(`DROP TRIGGER IF EXISTS fail_wallet_remediation_audit_${suffix} ON audit_events`),
+      );
+      await getDb().execute(
+        sql.raw(`DROP FUNCTION IF EXISTS fail_wallet_remediation_audit_${suffix}()`),
+      );
+    }
+  });
+
   it("lets tenant admins bulk remediate selected wallet-policy violations with per-item results", async () => {
     const bulkWallets = await getDb()
       .select({ id: accounts.id, provider: accounts.provider })
@@ -1493,6 +1578,42 @@ describe("user linked account routes", () => {
     }
   });
 
+  it("codes exhausted phone link verification attempts as a temporary budget", async () => {
+    process.env.SMS_PROVIDER = "mock";
+    process.env.STEWARD_TEST_INBOX = "true";
+    MockSmsInbox.clear();
+    try {
+      const phone = "+14155550124";
+      const token = await tokenFor(userId);
+      const post = (path: string, body: object) =>
+        userRoutes.request(path, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      expect((await post("/me/accounts/phone/sms/send", { phone })).status).toBe(200);
+      const code = MockSmsInbox.last(phone)?.code;
+      const wrongCode = code === "000000" ? "111111" : "000000";
+      for (let i = 0; i < 5; i++) {
+        expect(
+          (await post("/me/accounts/phone/sms/verify", { phone, code: wrongCode })).status,
+        ).toBe(401);
+      }
+      // The budget is exhausted, so even the correct code is refused with the coded body.
+      const exhausted = await post("/me/accounts/phone/sms/verify", { phone, code });
+      expect(exhausted.status).toBe(429);
+      expect(await exhausted.json()).toEqual({
+        ok: false,
+        code: "mfa_code_attempts_exhausted",
+        error: "Too many invalid codes. Request a new code and try again later.",
+      });
+    } finally {
+      MockSmsInbox.clear();
+      delete process.env.SMS_PROVIDER;
+      delete process.env.STEWARD_TEST_INBOX;
+    }
+  });
+
   it("routes phone account-link sends through the requested Twilio Verify channel", async () => {
     const originalFetch = globalThis.fetch;
     delete process.env.SMS_PROVIDER;
@@ -1881,6 +2002,117 @@ describe("user linked account routes", () => {
       .from(refreshTokens)
       .where(eq(refreshTokens.userId, userId));
     expect(remainingRefreshTokens).toHaveLength(0);
+  });
+
+  it("keeps account credentials committed when the completion audit fails after cutoff", async () => {
+    const auditFailureUserId = crypto.randomUUID();
+    const personalTenantId = `personal-${auditFailureUserId}`;
+    const providerAccountId = "audit-failure-linked";
+    const refreshTokenId = `audit-failure-refresh-${auditFailureUserId}`;
+    await getDb().transaction(async (tx) => {
+      await tx.insert(users).values({
+        id: auditFailureUserId,
+        email: "audit-failure@example.test",
+        emailVerified: true,
+      });
+      await tx.insert(tenants).values({
+        id: personalTenantId,
+        name: "Audit Failure Personal Tenant",
+        apiKeyHash: `audit-failure-${auditFailureUserId}`,
+      });
+      await tx
+        .insert(userTenants)
+        .values({ userId: auditFailureUserId, tenantId: personalTenantId, role: "owner" });
+    });
+    const [linkedAccount] = await getDb()
+      .insert(accounts)
+      .values({ userId: auditFailureUserId, provider: "google", providerAccountId })
+      .returning({ id: accounts.id });
+    await getDb()
+      .insert(refreshTokens)
+      .values({
+        id: refreshTokenId,
+        userId: auditFailureUserId,
+        tenantId: personalTenantId,
+        tokenHash: `audit-failure-hash-${auditFailureUserId}`,
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+    await getDb().execute(
+      sql.raw(`
+        CREATE OR REPLACE FUNCTION fail_user_account_unlink_completion_audit()
+        RETURNS trigger AS $$
+        BEGIN
+          IF NEW.tenant_id = '${personalTenantId}' AND NEW.action = 'user.account.unlink' THEN
+            RAISE EXCEPTION 'forced unlink completion audit failure';
+          END IF;
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql
+      `),
+    );
+    await getDb().execute(
+      sql.raw(`
+        CREATE TRIGGER user_account_unlink_completion_audit_failure
+        BEFORE INSERT ON audit_events
+        FOR EACH ROW EXECUTE FUNCTION fail_user_account_unlink_completion_audit()
+      `),
+    );
+
+    const token = await tokenFor(auditFailureUserId);
+    try {
+      const response = await userRoutes.request(`/me/accounts/google/${providerAccountId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(response.status).toBe(500);
+      await expect(response.json()).resolves.toEqual({
+        ok: false,
+        error: "Internal server error",
+        data: {
+          accountUnlinked: false,
+          sessionsRevoked: true,
+          issuedBefore: expect.any(Number),
+        },
+      });
+
+      expect(
+        await getDb()
+          .select({ id: accounts.id })
+          .from(accounts)
+          .where(eq(accounts.id, linkedAccount.id)),
+      ).toEqual([{ id: linkedAccount.id }]);
+      expect(
+        await getDb()
+          .select({ id: refreshTokens.id })
+          .from(refreshTokens)
+          .where(eq(refreshTokens.id, refreshTokenId)),
+      ).toEqual([{ id: refreshTokenId }]);
+      expect(
+        await getDb()
+          .select({ id: auditEvents.id })
+          .from(auditEvents)
+          .where(
+            and(
+              eq(auditEvents.tenantId, personalTenantId),
+              eq(auditEvents.action, "user.account.unlink"),
+            ),
+          ),
+      ).toHaveLength(0);
+
+      const revokedSession = await userRoutes.request("/me/accounts", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(revokedSession.status).toBe(401);
+    } finally {
+      await getDb().execute(
+        sql.raw(
+          "DROP TRIGGER IF EXISTS user_account_unlink_completion_audit_failure ON audit_events",
+        ),
+      );
+      await getDb().execute(
+        sql.raw("DROP FUNCTION IF EXISTS fail_user_account_unlink_completion_audit()"),
+      );
+    }
   });
 
   it("does not unlink a user's last login method", async () => {

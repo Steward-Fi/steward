@@ -8,8 +8,8 @@
  * exclusively in-process (proxy credential injection, provider refresh), never
  * read back by a caller.
  *
- * Technique: byte-level scan of the route source (same as secrets-audit-order
- * and secret-routes-validation), asserting the structural invariants:
+ * Technique: byte-level scan of the route source, asserting the structural
+ * invariants:
  *
  *   1. The routes module never imports or calls the decrypt methods.
  *   2. Every success response body is built from SecretMetadata/route shapes;

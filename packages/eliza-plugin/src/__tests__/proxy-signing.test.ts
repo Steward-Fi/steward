@@ -10,6 +10,7 @@ import type { StewardPluginConfig } from "../types.js";
 const SIGNING_SECRET = "eliza-plugin-proxy-signing-secret-with-enough-bytes";
 const JWT_SECRET = "eliza-plugin-proxy-jwt-secret-with-enough-bytes";
 const PROXY_URL = "https://proxy.eliza-plugin.test";
+const PGLITE_SETUP_TIMEOUT_MS = 30_000;
 const PROXY_TEST_ENV_KEYS = [
   "STEWARD_PGLITE_MEMORY",
   "STEWARD_JWT_SECRET",
@@ -26,6 +27,12 @@ let proxyApp: Hono;
 let lastProxyRequest: Request | null = null;
 const realFetch = globalThis.fetch;
 
+// Read through a function so control-flow narrowing after `lastProxyRequest = null`
+// does not hide the assignment made inside the fetch stub.
+function capturedProxyRequest(): Request | null {
+  return lastProxyRequest;
+}
+
 function configuredService(overrides: Partial<StewardPluginConfig> = {}): StewardService {
   const pluginConfig: StewardPluginConfig = {
     apiUrl: "https://api.steward.test",
@@ -35,7 +42,6 @@ function configuredService(overrides: Partial<StewardPluginConfig> = {}): Stewar
     tenantId,
     agentId,
     autoRegister: false,
-    fallbackLocal: false,
     ...overrides,
   };
   const service = new StewardService({} as never);
@@ -72,11 +78,10 @@ beforeAll(async () => {
     const url =
       typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     if (!url.startsWith(PROXY_URL)) return realFetch(input as RequestInfo, init);
-    const path = url.slice(PROXY_URL.length) || "/";
     lastProxyRequest = new Request(url, init);
-    return proxyApp.request(path, init as RequestInit);
+    return proxyApp.request(url, init as RequestInit);
   }) as typeof fetch;
-});
+}, PGLITE_SETUP_TIMEOUT_MS);
 
 afterAll(async () => {
   globalThis.fetch = realFetch;
@@ -99,9 +104,29 @@ describe("Eliza plugin proxy request signing", () => {
 
     expect(result.status).toBe(200);
     expect(lastProxyRequest).not.toBeNull();
-    expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
-    expect(lastProxyRequest?.headers.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
-    expect(lastProxyRequest?.headers.get("idempotency-key")).toMatch(/^[0-9a-f-]{36}$/);
+    expect(capturedProxyRequest()?.headers.get("x-steward-signature")).toMatch(/^v2=[0-9a-f]{64}$/);
+    expect(capturedProxyRequest()?.headers.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
+    expect(capturedProxyRequest()?.headers.get("idempotency-key")).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it("preserves application headers but drops caller transport credentials", async () => {
+    await configuredService().callGovernedApi({
+      url: "https://api.example.com/items",
+      method: "POST",
+      headers: {
+        Host: "fixture.invalid",
+        Authorization: "fixture",
+        "X-Steward-Fixture": "fixture",
+        "Idempotency-Key": "fixture",
+        Accept: "text/plain",
+      },
+    });
+    const headers = lastProxyRequest!.headers;
+    expect(headers.has("x-steward-fixture")).toBe(false);
+    expect(headers.get("host")).not.toBe("fixture.invalid");
+    expect(headers.get("authorization")).not.toBe("fixture");
+    expect(headers.get("idempotency-key")).not.toBe("fixture");
+    expect(headers.get("accept")).toBe("text/plain");
   });
 
   it("rejects the same request when signature headers are dropped", async () => {
@@ -144,8 +169,10 @@ describe("Eliza plugin proxy request signing", () => {
       });
 
       expect(result.status).toBe(200);
-      expect(lastProxyRequest?.headers.get("x-steward-signature")).toMatch(/^v1=[0-9a-f]{64}$/);
-      expect(lastProxyRequest?.headers.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
+      expect(capturedProxyRequest()?.headers.get("x-steward-signature")).toMatch(
+        /^v2=[0-9a-f]{64}$/,
+      );
+      expect(capturedProxyRequest()?.headers.get("x-steward-request-timestamp")).toMatch(/^\d+$/);
     } finally {
       process.env.STEWARD_PROXY_REQUIRE_REQUEST_SIGNATURE = "true";
     }
@@ -171,7 +198,7 @@ describe("Eliza plugin proxy request signing", () => {
         }).callGovernedApi({ url: "https://api.example.com/v1/items" });
 
         expect(result.status).toBe(200);
-        expect(lastProxyRequest?.headers.get("x-steward-signature")).toBeNull();
+        expect(capturedProxyRequest()?.headers.get("x-steward-signature")).toBeNull();
       } finally {
         delete process.env.STEWARD_PROXY_DEV_MODE;
       }

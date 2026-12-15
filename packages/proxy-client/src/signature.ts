@@ -12,10 +12,10 @@
  * changes, those tests fail and force this file to be updated in lockstep.
  */
 
-const SIGNATURE_PREFIX = "v1=";
+const SIGNATURE_PREFIX = "v2=";
 
 /** Canonical-form domain separator. Must match the proxy verifier. */
-const CANONICAL_VERSION = "steward-proxy-request-signature-v1";
+const CANONICAL_VERSION = "steward-proxy-request-signature-v2";
 
 /** Placeholder base used only to parse a relative request path/search. */
 const RELATIVE_URL_BASE = "https://steward-proxy.local";
@@ -59,12 +59,12 @@ async function sha256Hex(input: ArrayBuffer): Promise<string> {
 async function hmacSha256Hex(secret: string, canonical: string): Promise<string> {
   const key = await crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(secret),
+    toArrayBuffer(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
   );
-  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
+  const signature = await crypto.subtle.sign("HMAC", key, toArrayBuffer(canonical));
   return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
@@ -89,11 +89,12 @@ export async function buildCanonicalRequest(input: ProxySignatureInput): Promise
     input.expiresAt ?? "",
     input.idempotencyKey ?? "",
     bodyHash,
+    url.host.toLowerCase(),
   ].join("\n");
 }
 
 /**
- * Produce the `X-Steward-Signature` header value: `v1=<hex hmac>`.
+ * Produce the `X-Steward-Signature` header value: `v2=<hex hmac>`.
  */
 export async function signProxyRequest(
   input: ProxySignatureInput,

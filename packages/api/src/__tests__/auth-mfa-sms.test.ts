@@ -1,8 +1,7 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
-import { generateTotp, hashSha256Hex } from "@stwd/auth";
-import { closeDb, getDb, users } from "@stwd/db";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { generateTotp, hashSha256Hex, verifyTotp } from "@stwd/auth";
+import { closeDb } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
-import { eq } from "drizzle-orm";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 type WebhookDispatch = {
@@ -34,7 +33,8 @@ process.env.STEWARD_JWT_SECRET =
 process.env.STEWARD_AUDIT_HMAC_KEY =
   process.env.STEWARD_AUDIT_HMAC_KEY ?? "mfa-sms-test-audit-hmac-key-with-enough-entropy-32b";
 
-const { authRoutes, verifySessionToken } = await import("../routes/auth");
+const { authRoutes, verifySessionToken, _getAuthMfaBackendForTests, clearSmsVerifyFailures } =
+  await import("../routes/auth");
 
 beforeAll(async () => {
   const { db, client } = await createPGLiteDb("memory://");
@@ -295,45 +295,45 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
     });
     expect(blockedSmsEnroll.status).toBe(401);
 
-    const account = privateKeyToAccount(generatePrivateKey());
-    await getDb()
-      .update(users)
-      .set({ walletAddress: account.address.toLowerCase(), walletChain: "ethereum" })
-      .where(eq(users.id, auth.user.id));
-    const siweNonce = await fetchSiweNonce();
-    const siweMessage = buildSiweMessage(account.address, siweNonce);
-    const siweSignature = await account.signMessage({ message: siweMessage });
-    const siweRes = await authRoutes.request("/verify", {
+    const firstSendRes = await authRoutes.request("/sms/send", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Origin: "https://steward.fi" },
-      body: JSON.stringify({ message: siweMessage, signature: siweSignature }),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone }),
     });
-    expect(siweRes.status).toBe(200);
-    const siweMfaRequired = (await siweRes.json()) as {
+    expect(firstSendRes.status).toBe(200);
+    const firstInboxRes = await authRoutes.request(`/test/sms-inbox/${encodeURIComponent(phone)}`);
+    const firstInbox = (await firstInboxRes.json()) as { code: string };
+    const firstVerifyRes = await authRoutes.request("/sms/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone, code: firstInbox.code }),
+    });
+    expect(firstVerifyRes.status).toBe(200);
+    const firstMfaRequired = (await firstVerifyRes.json()) as {
       token?: string;
       refreshToken?: string;
       mfaRequired: boolean;
       mfa: { type: string; challengeId: string };
     };
-    expect(siweMfaRequired.mfaRequired).toBe(true);
-    expect(siweMfaRequired.mfa.type).toBe("totp");
-    expect(siweMfaRequired.token).toBeUndefined();
-    expect(siweMfaRequired.refreshToken).toBeUndefined();
+    expect(firstMfaRequired.mfaRequired).toBe(true);
+    expect(firstMfaRequired.mfa.type).toBe("totp");
+    expect(firstMfaRequired.token).toBeUndefined();
+    expect(firstMfaRequired.refreshToken).toBeUndefined();
 
     await Bun.sleep(1100);
-    const siweCompleteRes = await authRoutes.request("/mfa/totp/complete", {
+    const firstCompleteRes = await authRoutes.request("/mfa/totp/complete", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        challengeId: siweMfaRequired.mfa.challengeId,
+        challengeId: firstMfaRequired.mfa.challengeId,
         recoveryCode: mfaVerify.recoveryCodes[1],
       }),
     });
-    expect(siweCompleteRes.status).toBe(200);
-    const siweCompletedToken = ((await siweCompleteRes.json()) as { token: string }).token;
+    expect(firstCompleteRes.status).toBe(200);
+    const firstCompletedToken = ((await firstCompleteRes.json()) as { token: string }).token;
 
     const recoveryStatusRes = await authRoutes.request("/mfa/recovery-codes/status", {
-      headers: { Authorization: `Bearer ${siweCompletedToken!}` },
+      headers: { Authorization: `Bearer ${firstCompletedToken!}` },
     });
     expect(recoveryStatusRes.status).toBe(200);
     const recoveryStatus = (await recoveryStatusRes.json()) as {
@@ -345,17 +345,12 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
     const replayRes = await authRoutes.request("/mfa/totp/verify", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${siweCompletedToken!}`,
+        Authorization: `Bearer ${firstCompletedToken!}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ code }),
     });
     expect(replayRes.status).toBe(401);
-
-    await getDb()
-      .update(users)
-      .set({ walletAddress: `phone:${hashSha256Hex(phone)}`, walletChain: "ethereum" })
-      .where(eq(users.id, auth.user.id));
 
     const secondSendRes = await authRoutes.request("/sms/send", {
       method: "POST",
@@ -381,6 +376,37 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
     expect(mfaRequired.mfaRequired).toBe(true);
     expect(mfaRequired.token).toBeUndefined();
     expect(mfaRequired.refreshToken).toBeUndefined();
+
+    const wrongRecoveryRes = await authRoutes.request("/mfa/totp/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        challengeId: mfaRequired.mfa.challengeId,
+        recoveryCode: "ABCDE-ABCDE-ABCD",
+      }),
+    });
+    expect(wrongRecoveryRes.status).toBe(401);
+
+    const mfaBackend = _getAuthMfaBackendForTests();
+    const originalConsume = mfaBackend.consume.bind(mfaBackend);
+    const challengeKey = `auth:challenge:${mfaRequired.mfa.challengeId}`;
+    const consumeFailure = spyOn(mfaBackend, "consume").mockImplementation(async (key) =>
+      key === challengeKey ? null : originalConsume(key),
+    );
+    const lostChallengeRes = await authRoutes.request("/mfa/totp/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        challengeId: mfaRequired.mfa.challengeId,
+        recoveryCode: mfaVerify.recoveryCodes[0],
+      }),
+    });
+    expect(lostChallengeRes.status).toBe(401);
+    consumeFailure.mockRestore();
+    const statusAfterConsumeFailure = await authRoutes.request("/mfa/recovery-codes/status", {
+      headers: { Authorization: `Bearer ${firstCompletedToken}` },
+    });
+    expect(await statusAfterConsumeFailure.json()).toMatchObject({ remaining: 9 });
 
     const completeRes = await authRoutes.request("/mfa/totp/complete", {
       method: "POST",
@@ -514,6 +540,70 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
     } finally {
       Date.now = originalNow;
     }
+  });
+
+  it("requires TOTP MFA for a returning SIWE user", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    const signIn = async () => {
+      const nonce = await fetchSiweNonce();
+      const message = buildSiweMessage(account.address, nonce);
+      const signature = await account.signMessage({ message });
+      return authRoutes.request("/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://steward.fi" },
+        body: JSON.stringify({ message, signature }),
+      });
+    };
+
+    const initialRes = await signIn();
+    expect(initialRes.status).toBe(200);
+    const initial = (await initialRes.json()) as { token: string; userId: string };
+    expect(initial.token).toBeTruthy();
+
+    const enrollRes = await authRoutes.request("/mfa/totp/enroll", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${initial.token}` },
+    });
+    expect(enrollRes.status).toBe(200);
+    const enrollment = (await enrollRes.json()) as { secret: string };
+    const verifyRes = await authRoutes.request("/mfa/totp/verify", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${initial.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ code: await generateTotp(enrollment.secret) }),
+    });
+    expect(verifyRes.status).toBe(200);
+    const verified = (await verifyRes.json()) as { recoveryCodes: string[] };
+
+    const returningRes = await signIn();
+    expect(returningRes.status).toBe(200);
+    const returning = (await returningRes.json()) as {
+      token?: string;
+      refreshToken?: string;
+      mfaRequired: boolean;
+      mfa: { type: string; challengeId: string };
+    };
+    expect(returning).toMatchObject({ mfaRequired: true, mfa: { type: "totp" } });
+    expect(returning.token).toBeUndefined();
+    expect(returning.refreshToken).toBeUndefined();
+
+    await Bun.sleep(1100);
+    const completeRes = await authRoutes.request("/mfa/totp/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        challengeId: returning.mfa.challengeId,
+        recoveryCode: verified.recoveryCodes[0],
+      }),
+    });
+    expect(completeRes.status).toBe(200);
+    const completed = (await completeRes.json()) as { token: string };
+    expect(await verifySessionToken(completed.token)).toMatchObject({
+      userId: initial.userId,
+      mfaMethod: "recovery_code",
+    });
   });
 
   it("enrolls and completes SMS MFA challenges", async () => {
@@ -831,5 +921,460 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
       body: JSON.stringify({ phone, code: wrongCode }),
     });
     expect(afterRes.status).toBe(429);
+    expect(await afterRes.json()).toEqual({
+      ok: false,
+      code: "mfa_code_attempts_exhausted",
+      error: "Too many invalid codes. Request a new code and try again later.",
+    });
+  });
+});
+
+describe("MFA code exhaustion", () => {
+  const retry = "mfa_code_attempts_exhausted";
+  const restart = "mfa_challenge_exhausted";
+  const restartError = "Too many invalid codes. Start a new MFA challenge.";
+  const smsError = "Too many invalid codes. Request a new code and try again later.";
+  const smsVerifyError = "Too many invalid SMS verification attempts. Request a new code.";
+
+  function post(path: string, body: object, token?: string) {
+    return authRoutes.request(path, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function inbox(phone: string) {
+    const res = await authRoutes.request(`/test/sms-inbox/${encodeURIComponent(phone)}`);
+    return ((await res.json()) as { code: string }).code;
+  }
+
+  async function login(phone: string) {
+    expect((await post("/sms/send", { phone })).status).toBe(200);
+    const res = await post("/sms/verify", { phone, code: await inbox(phone) });
+    expect(res.status).toBe(200);
+    return (await res.json()) as {
+      token: string;
+      user: { id: string };
+      mfa: { challengeId: string };
+    };
+  }
+
+  async function expectChallengeError(res: Response, status: 401 | 429, error: string) {
+    expect(res.status).toBe(status);
+    const body: unknown = await res.json();
+    expect(body).toEqual(
+      status === 429 ? { ok: false, code: restart, error } : { ok: false, error },
+    );
+  }
+
+  async function exhaust(path: string, body: object, code: string, error: string, token?: string) {
+    for (let i = 0; i < 5; i++) {
+      expect((await post(path, body, token)).status).toBe(401);
+    }
+    const res = await post(path, body, token);
+    expect(res.status).toBe(429);
+    expect(await res.json()).toEqual({ ok: false, code, error });
+  }
+
+  it("counts concurrent TOTP failures and exhausts step-up at exactly five", async () => {
+    // No stored factor, so the code cannot accidentally verify.
+    const { token, user } = await login("+14155550908");
+    const key = `totp-verify-attempts:${hashSha256Hex(`step-up:${user.id}`)}`;
+    const backend = _getAuthMfaBackendForTests();
+    const attempt = () => post("/mfa/totp/step-up", { code: "000000" }, token);
+    // Hold any non-atomic counter writes until all four have read their snapshots.
+    // Atomic backend operations do not go through this separate set call.
+    const set = backend.set.bind(backend);
+    let writes = 0;
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const spy = spyOn(backend, "set").mockImplementation(async (k, value, ttl) => {
+      if (k === key) {
+        if (++writes === 4) release();
+        await ready;
+      }
+      return set(k, value, ttl);
+    });
+    const responses = await Promise.all(Array.from({ length: 4 }, attempt)).finally(() =>
+      spy.mockRestore(),
+    );
+    expect(responses.map((res) => res.status)).toEqual([401, 401, 401, 401]);
+    expect(await backend.get(key)).toBe("4");
+    expect((await attempt()).status).toBe(401);
+    expect(await backend.get(key)).toBe("5");
+    const exhausted = await attempt();
+    expect(exhausted.status).toBe(429);
+    expect(await exhausted.json()).toMatchObject({ code: retry });
+    expect(await backend.get(key)).toBe("5");
+  });
+
+  // Reserve-before-verify harness. Every TOTP path reads the attempt counter
+  // once (the pre-check) and reads the stored factor once per verification, so
+  // holding counter reads lines requests up on the same snapshot and counting
+  // factor reads counts verifications.
+  async function until(condition: () => boolean) {
+    for (let i = 0; i < 5000 && !condition(); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(condition()).toBe(true);
+  }
+
+  function raceHarness(scope: string, userId: string) {
+    const backend = _getAuthMfaBackendForTests();
+    const key = `totp-verify-attempts:${hashSha256Hex(scope)}`;
+    const get = backend.get.bind(backend);
+    const del = backend.delete.bind(backend);
+    const heldReads: Array<() => void> = [];
+    const heldClears: Array<() => void> = [];
+    let holdClears = false;
+    let clears = 0;
+    let holdReads = true;
+    let verifications = 0;
+    const getSpy = spyOn(backend, "get").mockImplementation(async (k) => {
+      if (k === `totp:enabled:${userId}`) verifications++;
+      if (k !== key) return get(k);
+      const snapshot = await get(k);
+      if (holdReads) await new Promise<void>((resolve) => heldReads.push(resolve));
+      return snapshot;
+    });
+    const deleteSpy = spyOn(backend, "delete").mockImplementation(async (k) => {
+      if (k === key) {
+        clears++;
+        if (holdClears) {
+          await new Promise<void>((resolve) => heldClears.push(resolve));
+        }
+      }
+      return del(k);
+    });
+    return {
+      heldReads,
+      heldClears,
+      stopHoldingReads: () => {
+        holdReads = false;
+      },
+      holdClearsOnSuccess: () => {
+        holdClears = true;
+      },
+      clears: () => clears,
+      verifications: () => verifications,
+      count: () => get(key),
+      restore: () => {
+        getSpy.mockRestore();
+        deleteSpy.mockRestore();
+      },
+    };
+  }
+
+  async function enrollTotp(token: string) {
+    const enroll = await post("/mfa/totp/enroll", {}, token);
+    const { secret } = (await enroll.json()) as { secret: string };
+    expect(
+      (await post("/mfa/totp/verify", { code: await generateTotp(secret) }, token)).status,
+    ).toBe(200);
+    // Exclude the verification window plus one step in case the clock rolls over.
+    let wrong = "000000";
+    while ((await verifyTotp(secret, wrong, { windowSteps: 2 })).valid) {
+      wrong = String(Number(wrong) + 1).padStart(6, "0");
+    }
+    return { secret, wrong };
+  }
+
+  it("reserves login TOTP attempts before verifying: eight concurrent wrong codes verify five", async () => {
+    const phone = "+14155550911";
+    const { token } = await login(phone);
+    const { wrong } = await enrollTotp(token);
+    const { mfa, user } = await login(phone);
+    const race = raceHarness(`login:${user.id}:${mfa.challengeId}`, user.id);
+    try {
+      const pending = Array.from({ length: 8 }, () =>
+        post("/mfa/totp/complete", { challengeId: mfa.challengeId, code: wrong }),
+      );
+      // All eight pass the pre-check on the same empty snapshot.
+      await until(() => race.heldReads.length === 8);
+      for (const release of race.heldReads) release();
+      const responses = await Promise.all(pending);
+      const bodies = await Promise.all(responses.map((res) => res.json()));
+      expect(race.verifications()).toBe(5);
+      expect(responses.filter((res) => res.status === 401)).toHaveLength(4);
+      expect(responses.filter((res) => res.status === 429)).toHaveLength(4);
+      for (const body of bodies) {
+        expect(body).toEqual(
+          (body as { code?: string }).code
+            ? { ok: false, code: restart, error: restartError }
+            : { ok: false, error: "Invalid code" },
+        );
+      }
+      expect(await race.count()).toBe("8");
+    } finally {
+      race.restore();
+    }
+    await expectChallengeError(
+      await post("/mfa/totp/complete", { challengeId: mfa.challengeId, code: wrong }),
+      401,
+      "Invalid or expired MFA challenge",
+    );
+  });
+
+  for (const [phone, path, scope] of [
+    ["+14155550912", "totp/step-up", "step-up"],
+    ["+14155550915", "recovery-codes/regenerate", "manage:%s:recovery-regenerate"],
+    ["+14155550916", "totp/unenroll", "manage:%s:totp-unenroll"],
+  ] as const) {
+    it(`reserves ${path} attempts before verifying: eight concurrent wrong codes verify five`, async () => {
+      // No stored factor, so the code cannot accidentally verify.
+      const { token, user } = await login(phone);
+      const attemptScope =
+        scope === "step-up" ? `step-up:${user.id}` : scope.replace("%s", user.id);
+      const race = raceHarness(attemptScope, user.id);
+      try {
+        const pending = Array.from({ length: 8 }, () =>
+          post(`/mfa/${path}`, { code: "000000" }, token),
+        );
+        await until(() => race.heldReads.length === 8);
+        for (const release of race.heldReads) release();
+        const responses = await Promise.all(pending);
+        expect(race.verifications()).toBe(5);
+        expect(responses.filter((res) => res.status === 401)).toHaveLength(5);
+        const refused = responses.filter((res) => res.status === 429);
+        expect(refused).toHaveLength(3);
+        for (const res of refused) {
+          const body: unknown = await res.json();
+          expect(body).toEqual({
+            ok: false,
+            code: retry,
+            error: "Too many invalid codes. Please try again later.",
+          });
+        }
+        expect(await race.count()).toBe("8");
+        // Sequential requests after exhaustion are refused by the read-only
+        // pre-check without verifying and do not grow the counter.
+        race.stopHoldingReads();
+        expect((await post(`/mfa/${path}`, { code: "000000" }, token)).status).toBe(429);
+        expect(race.verifications()).toBe(5);
+        expect(await race.count()).toBe("8");
+      } finally {
+        race.restore();
+      }
+    });
+  }
+
+  it("keeps the reservation when verification fails closed on a store error", async () => {
+    const { token, user } = await login("+14155550917");
+    const backend = _getAuthMfaBackendForTests();
+    const key = `totp-verify-attempts:${hashSha256Hex(`step-up:${user.id}`)}`;
+    const get = backend.get.bind(backend);
+    const spy = spyOn(backend, "get").mockImplementation(async (k) => {
+      if (k === `totp:enabled:${user.id}`) throw new Error("store unavailable");
+      return get(k);
+    });
+    try {
+      const res = await post("/mfa/totp/step-up", { code: "000000" }, token);
+      expect(res.status).toBe(500);
+      expect(await get(key)).toBe("1");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  for (const [phone, winner] of [
+    ["+14155550913", "correct"],
+    ["+14155550914", "wrong"],
+  ] as const) {
+    it(`gives the fifth step-up slot to exactly one racing code (${winner} first)`, async () => {
+      const enrolled = await login(phone);
+      const { secret } = await enrollTotp(enrolled.token);
+      // Enabling TOTP revokes earlier sessions; complete a fresh MFA login on
+      // the next step so neither code replays the enrollment step.
+      const { mfa, user } = await login(phone);
+      const originalNow = Date.now;
+      const start = originalNow();
+      const time = start + 90_000;
+      let wrong = "000000";
+      while (
+        (await verifyTotp(secret, wrong, { windowSteps: 2 })).valid ||
+        (await verifyTotp(secret, wrong, { time, windowSteps: 2 })).valid
+      ) {
+        wrong = String(Number(wrong) + 1).padStart(6, "0");
+      }
+      let race: ReturnType<typeof raceHarness> | undefined;
+      try {
+        Date.now = () => start + 30_000;
+        const completed = await post("/mfa/totp/complete", {
+          challengeId: mfa.challengeId,
+          code: await generateTotp(secret, { time: start + 30_000 }),
+        });
+        expect(completed.status).toBe(200);
+        const { token } = (await completed.json()) as { token: string };
+        for (let i = 0; i < 4; i++) {
+          expect((await post("/mfa/totp/step-up", { code: wrong }, token)).status).toBe(401);
+        }
+        const correct = await generateTotp(secret, { time });
+        Date.now = () => time;
+        const held = raceHarness(`step-up:${user.id}`, user.id);
+        race = held;
+        // A held clear from a later correct code would deadlock Promise.all(rest).
+        if (winner === "correct") held.holdClearsOnSuccess();
+        const first = post(
+          "/mfa/totp/step-up",
+          { code: winner === "correct" ? correct : wrong },
+          token,
+        );
+        await until(() => held.heldReads.length === 1);
+        const rest = [
+          ...(winner === "correct" ? [] : [post("/mfa/totp/step-up", { code: correct }, token)]),
+          ...Array.from({ length: winner === "correct" ? 3 : 2 }, () =>
+            post("/mfa/totp/step-up", { code: wrong }, token),
+          ),
+        ];
+        // All four read the same "4" snapshot and pass the pre-check.
+        await until(() => held.heldReads.length === 4);
+        held.heldReads[0]?.();
+        if (winner === "correct") {
+          // The correct code reserved slot 5, verified, and is about to clear.
+          await until(() => held.heldClears.length === 1);
+        } else {
+          expect((await first).status).toBe(401);
+        }
+        for (const release of held.heldReads.slice(1)) release();
+        const restResponses = await Promise.all(rest);
+        for (const release of held.heldClears) release();
+        const firstResponse = await first;
+        // Only the holder of slot 5 ever reaches verification.
+        expect(held.clears()).toBe(winner === "correct" ? 1 : 0);
+        expect(held.verifications()).toBe(1);
+        if (winner === "correct") {
+          expect(firstResponse.status).toBe(200);
+          expect(restResponses.map((res) => res.status)).toEqual([429, 429, 429]);
+          expect(await held.count()).toBeNull();
+        } else {
+          // The correct code arrived after the budget was spent and is refused
+          // without being verified or burned.
+          expect(restResponses.map((res) => res.status)).toEqual([429, 429, 429]);
+          expect(await restResponses[0]?.json()).toMatchObject({ code: retry });
+          expect(await held.count()).toBe("8");
+        }
+      } finally {
+        race?.restore();
+        Date.now = originalNow;
+      }
+    });
+  }
+
+  it("leaves TOTP management retryable after exhaustion", async () => {
+    const phone = "+14155550903";
+    const { token } = await login(phone);
+    // No stored factor yet, so a six-digit value cannot accidentally verify.
+    for (const path of ["totp/step-up", "recovery-codes/regenerate", "totp/unenroll"]) {
+      await exhaust(
+        `/mfa/${path}`,
+        { code: "000000" },
+        retry,
+        "Too many invalid codes. Please try again later.",
+        token,
+      );
+    }
+  });
+
+  for (const [phone, sequence] of [
+    ["+14155550905", "TTTTT"],
+    ["+14155550906", "RRRRR"],
+    ["+14155550907", "RTRTT"],
+    ["+14155550908", "TRTRR"],
+  ] as const) {
+    it(`exhausts the shared TOTP and recovery budget on failure five (${sequence})`, async () => {
+      const { token } = await login(phone);
+      const enroll = await post("/mfa/totp/enroll", {}, token);
+      const { secret } = (await enroll.json()) as { secret: string };
+      expect(
+        (await post("/mfa/totp/verify", { code: await generateTotp(secret) }, token)).status,
+      ).toBe(200);
+      const { mfa } = await login(phone);
+      // Exclude the verification window plus one step in case the clock rolls over.
+      let code = "000000";
+      while ((await verifyTotp(secret, code, { windowSteps: 2 })).valid) {
+        code = String(Number(code) + 1).padStart(6, "0");
+      }
+      const complete = (kind: string) =>
+        post("/mfa/totp/complete", {
+          challengeId: mfa.challengeId,
+          ...(kind === "T" ? { code } : { recoveryCode: "invalid" }),
+        });
+      for (const kind of sequence.slice(0, 4)) {
+        await expectChallengeError(await complete(kind), 401, "Invalid code");
+      }
+      await expectChallengeError(await complete(sequence.slice(4)), 429, restartError);
+      await expectChallengeError(await complete("T"), 401, "Invalid or expired MFA challenge");
+    });
+  }
+
+  it("distinguishes SMS login challenges from enrollment and shared management limits", async () => {
+    const phone = "+14155550904";
+    const { token, user } = await login(phone);
+    expect((await post("/mfa/sms/enroll", { phone }, token)).status).toBe(200);
+    const code = await inbox(phone);
+    await exhaust(
+      "/mfa/sms/verify",
+      { code: code === "000000" ? "000001" : "000000" },
+      retry,
+      smsVerifyError,
+      token,
+    );
+    await clearSmsVerifyFailures(phone, `mfa:sms:enroll:${user.id}`);
+    expect((await post("/mfa/sms/verify", { code }, token)).status).toBe(200);
+    const { mfa } = await login(phone);
+    const challengeCode = await inbox(phone);
+    await exhaust(
+      "/mfa/sms/complete",
+      { challengeId: mfa.challengeId, code: challengeCode === "000000" ? "000001" : "000000" },
+      restart,
+      restartError,
+    );
+    const blocked = await post("/mfa/sms/complete", {
+      challengeId: mfa.challengeId,
+      code: challengeCode,
+    });
+    await expectChallengeError(blocked, 429, restartError);
+    const fresh = await login(phone);
+    await Bun.sleep(1100);
+    const complete = await post("/mfa/sms/complete", {
+      challengeId: fresh.mfa.challengeId,
+      code: await inbox(phone),
+    });
+    expect(complete.status).toBe(200);
+    const session = (await complete.json()) as { token: string };
+    await exhaust("/mfa/sms/step-up", { code: "000000" }, retry, smsVerifyError, session.token);
+    const res = await post("/mfa/sms/unenroll", { code: "000000" }, session.token);
+    expect(res.status).toBe(429);
+    expect(await res.json()).toEqual({ ok: false, code: retry, error: smsError });
+  });
+
+  it("does not tag generic throttling as code exhaustion", async () => {
+    const redis = await import("../middleware/redis");
+    const limiter = await import("@stwd/redis");
+    const client = spyOn(redis, "getRedisClient").mockReturnValue(
+      {} as NonNullable<ReturnType<typeof redis.getRedisClient>>,
+    );
+    const limit = spyOn(limiter, "checkRateLimit").mockResolvedValue({
+      allowed: false,
+      remaining: 0,
+      resetMs: 60000,
+    });
+    try {
+      const res = await post("/mfa/totp/complete", {});
+      expect(res.status).toBe(429);
+      expect(await res.json()).toEqual({
+        ok: false,
+        error: "Too many requests. Please try again later.",
+      });
+    } finally {
+      limit.mockRestore();
+      client.mockRestore();
+    }
   });
 });

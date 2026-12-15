@@ -6,9 +6,17 @@ export type {
 export { PersistentQueue } from "./persistent-queue";
 export { RetryQueue } from "./queue";
 export {
+  currentWebhookRuntimeAuthority,
+  type WebhookRuntimeAuthority,
+} from "./runtime-authority";
+export type { WebhookSecretAuthority } from "./secret-codec";
+export {
   decryptWebhookSecret,
   encryptWebhookSecret,
   isEncryptedWebhookSecret,
+  resolveWebhookSecretAuthority,
+  WebhookSecretAuthenticationError,
+  WebhookSecretFormatError,
 } from "./secret-codec";
 export type {
   QueuedWebhookDelivery,

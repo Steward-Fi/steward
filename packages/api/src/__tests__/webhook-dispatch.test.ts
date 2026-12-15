@@ -1,12 +1,15 @@
 import { afterAll, beforeEach, describe, expect, it, mock } from "bun:test";
 import type { WebhookEvent } from "@stwd/shared";
+import { withRuntimeEnvironment } from "@stwd/shared/runtime-env";
 // Captured before mock.module replaces @stwd/webhooks, so these hold the REAL
 // secret-codec functions; the mock re-exports them so dispatched secrets keep
 // the real `stwd_whsec_v1:` envelope format.
 import {
+  currentWebhookRuntimeAuthority,
   decryptWebhookSecret,
   encryptWebhookSecret,
   isEncryptedWebhookSecret,
+  resolveWebhookSecretAuthority,
 } from "@stwd/webhooks";
 
 type StoredWebhookConfig = {
@@ -23,7 +26,12 @@ type DispatchRecord = {
   event: WebhookEvent;
   webhook: { url: string; secret: string; events?: string[] } | string;
 };
-type DispatcherOptions = { maxRetries?: number; retryDelayMs?: number };
+type DispatcherOptions = {
+  maxRetries?: number;
+  retryDelayMs?: number;
+  allowPrivateNetwork?: boolean;
+  allowInsecureHttp?: boolean;
+};
 type DispatchResult = {
   success: boolean;
   attempts: number;
@@ -37,6 +45,9 @@ const updatedDeliveries: Record<string, unknown>[] = [];
 const dispatches: DispatchRecord[] = [];
 const dispatcherOptions: DispatcherOptions[] = [];
 const tenantConfigs = new Map<string, { webhookUrl?: string }>();
+const persistedDeliveries = new Map<string, Record<string, unknown>>();
+const webhookConfigsTable = { tenantId: "tenantId", enabled: "enabled" };
+const webhookDeliveriesTable = { id: "id" };
 let nextDispatchResult: DispatchResult = {
   success: true,
   attempts: 1,
@@ -47,14 +58,31 @@ process.env.STEWARD_MASTER_PASSWORD = "webhook-dispatch-test-master-password";
 
 const db = {
   select: () => ({
-    from: () => ({
-      where: () => Promise.resolve(webhookRows.filter((row) => row.enabled)),
-    }),
+    from: (table: unknown) =>
+      table === webhookDeliveriesTable
+        ? {
+            where: () => ({
+              limit: () => Promise.resolve([...persistedDeliveries.values()].slice(0, 1)),
+            }),
+          }
+        : {
+            where: () => Promise.resolve(webhookRows.filter((row) => row.enabled)),
+          },
   }),
   insert: () => ({
     values: (value: Record<string, unknown>) => {
-      insertedDeliveries.push(value);
-      return { returning: () => Promise.resolve([{ id: "delivery-1" }]) };
+      const insert = () => {
+        insertedDeliveries.push(value);
+        persistedDeliveries.set(String(value.id), value);
+        return [{ id: value.id ?? "delivery-1" }];
+      };
+      return {
+        returning: () => Promise.resolve(insert()),
+        onConflictDoNothing: () => ({
+          returning: () =>
+            Promise.resolve(persistedDeliveries.has(String(value.id)) ? [] : insert()),
+        }),
+      };
     },
   }),
   update: () => ({
@@ -82,8 +110,8 @@ mock.module("../services/context", () => ({ db, tenantConfigs }));
 mock.module("@stwd/db", () => ({
   and: () => true,
   eq: () => true,
-  webhookConfigs: { tenantId: "tenantId", enabled: "enabled" },
-  webhookDeliveries: { id: "id" },
+  webhookConfigs: webhookConfigsTable,
+  webhookDeliveries: webhookDeliveriesTable,
 }));
 // NOTE: bun's mock.module replaces the ENTIRE module and is sticky per-process,
 // so this mock must re-export every binding the module-under-test (and any
@@ -92,6 +120,7 @@ mock.module("@stwd/db", () => ({
 // failures across the webhook + approvals API suites. We mock only the
 // dispatcher and pass the real secret-codec functions through.
 mock.module("@stwd/webhooks", () => ({
+  currentWebhookRuntimeAuthority,
   WebhookDispatcher: class {
     constructor(options: DispatcherOptions) {
       dispatcherOptions.push(options);
@@ -108,6 +137,7 @@ mock.module("@stwd/webhooks", () => ({
   decryptWebhookSecret,
   encryptWebhookSecret,
   isEncryptedWebhookSecret,
+  resolveWebhookSecretAuthority,
 }));
 
 // SEC-017 delivery-time re-validation resolves the destination hostname via
@@ -118,7 +148,7 @@ mock.module("node:dns/promises", () => ({
   lookup: async () => [{ address: "93.184.216.34", family: 4 }],
 }));
 
-const { dispatchWebhook } = await import("../services/webhook-dispatch");
+const { dispatchWebhook, dispatchWebhookDurably } = await import("../services/webhook-dispatch");
 const { webhookEventRegistry } = await import("../services/webhook-events");
 
 beforeEach(() => {
@@ -127,6 +157,7 @@ beforeEach(() => {
   updatedDeliveries.length = 0;
   dispatches.length = 0;
   dispatcherOptions.length = 0;
+  persistedDeliveries.clear();
   tenantConfigs.clear();
   nextDispatchResult = {
     success: true,
@@ -140,6 +171,36 @@ afterAll(() => {
 });
 
 describe("dispatchWebhook", () => {
+  it("creates a stable durable delivery only once across recovery retries", async () => {
+    webhookRows.push({
+      tenantId: "tenant-1",
+      url: "https://example.com/signed",
+      secret: "whsec_signed",
+      events: ["tx.signed"],
+      enabled: true,
+      maxRetries: 2,
+      retryBackoffMs: 1000,
+    });
+
+    await dispatchWebhookDurably(
+      "tenant-1",
+      "agent-1",
+      "tx_signed",
+      { txId: "tx-1" },
+      "solana:tx-1:signature-1",
+    );
+    await dispatchWebhookDurably(
+      "tenant-1",
+      "agent-1",
+      "tx_signed",
+      { txId: "tx-1" },
+      "solana:tx-1:signature-1",
+    );
+
+    expect(insertedDeliveries).toHaveLength(1);
+    expect(dispatches).toHaveLength(1);
+  });
+
   it("dispatches subscribed persisted webhook configs with their own secret", async () => {
     webhookRows.push(
       {
@@ -166,7 +227,12 @@ describe("dispatchWebhook", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(dispatches).toHaveLength(1);
-    expect(dispatcherOptions[0]).toEqual({ maxRetries: 0, retryDelayMs: 0 });
+    expect(dispatcherOptions[0]).toEqual({
+      maxRetries: 0,
+      retryDelayMs: 0,
+      allowPrivateNetwork: false,
+      allowInsecureHttp: false,
+    });
     expect(dispatches[0]?.event.type).toBe("tx.signed");
     expect(dispatches[0]?.event.deliveryId).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
@@ -200,6 +266,42 @@ describe("dispatchWebhook", () => {
       status: "delivered",
       attempts: 1,
       lastError: null,
+    });
+  });
+
+  it("threads one mounted request policy through destination validation and dispatch", async () => {
+    webhookRows.push({
+      tenantId: "tenant-1",
+      url: "http://127.0.0.1/signed",
+      secret: "whsec_signed",
+      events: ["tx.signed"],
+      enabled: true,
+      maxRetries: 0,
+      retryBackoffMs: 1000,
+    });
+
+    await withRuntimeEnvironment(
+      {
+        STEWARD_ALLOW_INSECURE_WEBHOOK_URLS: "true",
+        STEWARD_ALLOW_PRIVATE_WEBHOOK_NETWORKS: "true",
+        STEWARD_MASTER_PASSWORD: "webhook-dispatch-test-master-password",
+      },
+      () =>
+        dispatchWebhookDurably(
+          "tenant-1",
+          "agent-1",
+          "tx_signed",
+          { txId: "tx-policy" },
+          "runtime-policy-enabled",
+        ),
+    );
+
+    expect(dispatches).toHaveLength(1);
+    expect(dispatcherOptions[0]).toEqual({
+      maxRetries: 0,
+      retryDelayMs: 0,
+      allowPrivateNetwork: true,
+      allowInsecureHttp: true,
     });
   });
 

@@ -13,11 +13,14 @@
   "scripts": {
     "dev": "NODE_ENV=development bun --watch src/index.ts",
     "build": "tsc --noEmit",
+    "migrate": "bun src/migrate.ts",
     "start": "bun src/index.ts",
+    "migrate:production:core": "bun scripts/migrate-production.ts core",
+    "migrate:production:plugins": "bun scripts/migrate-production.ts plugins",
     "openapi:generate": "bun scripts/generate-openapi.ts",
     "sdk:types": "bun scripts/generate-sdk-types.ts",
     "openapi": "bun scripts/generate-openapi.ts && bun scripts/generate-sdk-types.ts",
-    "openapi:check": "bun run openapi && git diff --exit-code -- ../../docs/api-reference/openapi.json ../sdk/src/generated/api-types.ts",
+    "openapi:check": "bun scripts/check-openapi.ts",
     "test": "bun scripts/run-tests-isolated.ts",
     "test:single": "bun test --timeout 30000 src/__tests__/",
     "wrangler:dev": "wrangler dev",
@@ -26,6 +29,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-kms": "^3.700.0",
+    "@node-saml/node-saml": "5.1.0",
     "@scure/btc-signer": "^2.2.0",
     "@stwd/adapters": "workspace:*",
     "@stwd/attestation": "workspace:*",
@@ -51,7 +55,7 @@
     "jose": "^6.2.1",
     "siwe": "^3.0.0",
     "viem": "^2.30.0",
-    "zod": "^4.3.6"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20241218.0",
