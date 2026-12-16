@@ -81,6 +81,7 @@ import {
   hasRecentOwnMfaStepUp,
   IdentityJwtConfigurationError,
   InMemoryRecoveryCodeStore,
+  isAsymmetricIdentityJwtConfigured,
   isBuiltInProvider,
   isValidE164,
   type LoginMethodName,
@@ -949,10 +950,27 @@ export async function isActiveTenantMember(userId: string, tenantId: string): Pr
   });
 }
 
+async function optionalStepUpIdentityToken(
+  userId: string,
+  tenantId: string,
+  claims: { mfaVerifiedAt?: number; mfaMethod?: string },
+): Promise<string | undefined> {
+  if (!isAsymmetricIdentityJwtConfigured()) return undefined;
+  try {
+    return await createIdentityToken(await buildIdentityClaims(userId, tenantId, claims));
+  } catch {
+    // The factor is spent. Return the session so clients can retry GET /auth/identity-token.
+    return undefined;
+  }
+}
+
 async function buildIdentityClaims(
   userId: string,
   tenantId: string,
+  session: { mfaVerifiedAt?: number; mfaMethod?: string },
 ): Promise<{
+  mfaVerifiedAt?: number;
+  amr?: string[];
   sub: string;
   userId: string;
   tenantId: string;
@@ -976,6 +994,12 @@ async function buildIdentityClaims(
     if (!tenantMembership) throw new Error("Not a member of this tenant");
 
     return {
+      ...(session.mfaMethod &&
+      session.mfaVerifiedAt !== undefined &&
+      Number.isSafeInteger(session.mfaVerifiedAt) &&
+      session.mfaVerifiedAt > 0
+        ? { mfaVerifiedAt: session.mfaVerifiedAt, amr: [session.mfaMethod] }
+        : {}),
       sub: user.id,
       userId: user.id,
       tenantId,
@@ -1000,6 +1024,8 @@ async function createIdentityToken(
   return signIdentityJwtPayload(
     {
       typ: "identity",
+      mfaVerifiedAt: claims.mfaVerifiedAt,
+      amr: claims.amr,
       sub: claims.sub,
       address: claims.walletAddress ?? "",
       userId: claims.userId,
@@ -3813,14 +3839,20 @@ async function currentSessionMfaStepUpResponse(
     mfaClaims,
   );
 
-  return c.json(
-    buildAuthResponse(token, refreshToken, {
+  const identityToken = await optionalStepUpIdentityToken(
+    session.payload.userId,
+    session.payload.tenantId,
+    mfaClaims,
+  );
+  return c.json({
+    identityToken,
+    ...buildAuthResponse(token, refreshToken, {
       id: user?.id ?? session.payload.userId,
       email: user?.email ?? session.payload.email ?? "",
       walletAddress: user?.walletAddress ?? session.payload.address,
       walletChain: user?.walletChain ?? undefined,
     }),
-  );
+  });
 }
 
 async function createMfaAuthChallenge(payload: Omit<PendingMfaAuth, "expiresAt">): Promise<{
@@ -7551,7 +7583,11 @@ auth.get("/identity-token", async (c) => {
   if (!session.ok) return session.response;
 
   try {
-    const claims = await buildIdentityClaims(session.payload.userId, session.payload.tenantId);
+    const claims = await buildIdentityClaims(
+      session.payload.userId,
+      session.payload.tenantId,
+      session.payload,
+    );
     const token = await createIdentityToken(claims);
     return c.json({
       ok: true,
@@ -8564,14 +8600,20 @@ const completePasskeyMfaHandler = async (c: Context) => {
     mfaClaims,
   );
 
-  return c.json(
-    buildAuthResponse(token, refreshToken, {
+  const identityToken = await optionalStepUpIdentityToken(
+    session.payload.userId,
+    session.payload.tenantId,
+    mfaClaims,
+  );
+  return c.json({
+    identityToken,
+    ...buildAuthResponse(token, refreshToken, {
       id: user?.id ?? session.payload.userId,
       email: user?.email ?? session.payload.email ?? "",
       walletAddress: user?.walletAddress ?? session.payload.address,
       walletChain: user?.walletChain ?? undefined,
     }),
-  );
+  });
 };
 
 auth.post("/mfa/passkey/complete", completePasskeyMfaHandler);

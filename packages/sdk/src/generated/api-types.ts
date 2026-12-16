@@ -54,6 +54,8 @@ export interface paths {
                             /** @constant */
                             ok: true;
                             token: string;
+                            /** @description On authenticated MFA step-up with asymmetric signing configured, an optional signed identity JWT. amr contains the Steward factor name (totp, sms, passkey, or recovery_code); mfaVerifiedAt is the original verification time in epoch milliseconds. */
+                            identityToken?: string;
                             refreshToken: string;
                             expiresIn: number;
                             user?: {
@@ -228,6 +230,8 @@ export interface paths {
                             /** @constant */
                             ok: true;
                             token: string;
+                            /** @description On authenticated MFA step-up with asymmetric signing configured, an optional signed identity JWT. amr contains the Steward factor name (totp, sms, passkey, or recovery_code); mfaVerifiedAt is the original verification time in epoch milliseconds. */
+                            identityToken?: string;
                             refreshToken: string;
                             expiresIn: number;
                             user?: {
@@ -852,6 +856,8 @@ export interface paths {
                             /** @constant */
                             ok: true;
                             token: string;
+                            /** @description On authenticated MFA step-up with asymmetric signing configured, an optional signed identity JWT. amr contains the Steward factor name (totp, sms, passkey, or recovery_code); mfaVerifiedAt is the original verification time in epoch milliseconds. */
+                            identityToken?: string;
                             refreshToken: string;
                             expiresIn: number;
                             user?: {
@@ -1014,6 +1020,8 @@ export interface paths {
                             /** @constant */
                             ok: true;
                             token: string;
+                            /** @description On authenticated MFA step-up with asymmetric signing configured, an optional signed identity JWT. amr contains the Steward factor name (totp, sms, passkey, or recovery_code); mfaVerifiedAt is the original verification time in epoch milliseconds. */
+                            identityToken?: string;
                             refreshToken: string;
                             expiresIn: number;
                             user?: {
@@ -1824,6 +1832,8 @@ export interface paths {
                             /** @constant */
                             ok: true;
                             token: string;
+                            /** @description On authenticated MFA step-up with asymmetric signing configured, an optional signed identity JWT. amr contains the Steward factor name (totp, sms, passkey, or recovery_code); mfaVerifiedAt is the original verification time in epoch milliseconds. */
+                            identityToken?: string;
                             refreshToken: string;
                             expiresIn: number;
                             user?: {
@@ -1985,6 +1995,8 @@ export interface paths {
                             /** @constant */
                             ok: true;
                             token: string;
+                            /** @description On authenticated MFA step-up with asymmetric signing configured, an optional signed identity JWT. amr contains the Steward factor name (totp, sms, passkey, or recovery_code); mfaVerifiedAt is the original verification time in epoch milliseconds. */
+                            identityToken?: string;
                             refreshToken: string;
                             expiresIn: number;
                             user?: {
@@ -2454,6 +2466,8 @@ export interface paths {
                             /** @constant */
                             ok: true;
                             token: string;
+                            /** @description On authenticated MFA step-up with asymmetric signing configured, an optional signed identity JWT. amr contains the Steward factor name (totp, sms, passkey, or recovery_code); mfaVerifiedAt is the original verification time in epoch milliseconds. */
+                            identityToken?: string;
                             refreshToken: string;
                             expiresIn: number;
                             user?: {
@@ -2613,6 +2627,8 @@ export interface paths {
                             /** @constant */
                             ok: true;
                             token: string;
+                            /** @description On authenticated MFA step-up with asymmetric signing configured, an optional signed identity JWT. amr contains the Steward factor name (totp, sms, passkey, or recovery_code); mfaVerifiedAt is the original verification time in epoch milliseconds. */
+                            identityToken?: string;
                             refreshToken: string;
                             expiresIn: number;
                             user?: {
@@ -3374,6 +3390,8 @@ export interface paths {
                             /** @constant */
                             ok: true;
                             token: string;
+                            /** @description On authenticated MFA step-up with asymmetric signing configured, an optional signed identity JWT. amr contains the Steward factor name (totp, sms, passkey, or recovery_code); mfaVerifiedAt is the original verification time in epoch milliseconds. */
+                            identityToken?: string;
                             refreshToken: string;
                             expiresIn: number;
                             user?: {

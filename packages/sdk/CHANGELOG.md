@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- Generated API types include an optional `identityToken` on MFA step-up and passkey MFA completion responses. When asymmetric identity signing is configured, this signed identity JWT carries the Steward factor name in `amr` and the original verification time in epoch milliseconds in `mfaVerifiedAt`.
+
 ## 0.12.0 - 2026-12-15
 
 ### Internal
