@@ -8,7 +8,7 @@ import { StewardApiError } from "../client";
 type Captured = { url: string; body?: Record<string, unknown>; redirect?: RequestRedirect };
 let captured: Captured[];
 let originalFetch: typeof fetch;
-let originalWindow: unknown;
+let originalWindow: PropertyDescriptor | undefined;
 
 const REG_OPTIONS = {
   challenge: "abc",
@@ -52,14 +52,16 @@ function installFetch(): void {
 }
 
 function installBrowserShim(): void {
-  // @ts-expect-error — only present in browser
-  originalWindow = globalThis.window;
-  // @ts-expect-error — minimal shim so isBrowser() passes
-  globalThis.window = { document: {} };
+  originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    writable: true,
+    value: { document: {} },
+  });
 }
 function restoreBrowserShim(): void {
-  // @ts-expect-error — restore
-  globalThis.window = originalWindow;
+  if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
+  else Reflect.deleteProperty(globalThis, "window");
 }
 
 mock.module("@simplewebauthn/browser", () => ({

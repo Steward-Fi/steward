@@ -142,8 +142,8 @@ afterEach(() => {
 
 describe("Test account helper", () => {
   it("does not persist refresh tokens to browser localStorage by default", async () => {
-    const originalWindow = (globalThis as { window?: unknown }).window;
-    const originalNavigator = (globalThis as { navigator?: unknown }).navigator;
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     const localStore = new TestStorage();
     const fakeWindow = {
       document: {},
@@ -185,22 +185,10 @@ describe("Test account helper", () => {
       expect(localStore.getItem("steward_session_token")).toBeNull();
       expect(localStore.getItem("steward_refresh_token")).toBeNull();
     } finally {
-      if (originalWindow === undefined) {
-        Reflect.deleteProperty(globalThis, "window");
-      } else {
-        Object.defineProperty(globalThis, "window", {
-          configurable: true,
-          value: originalWindow,
-        });
-      }
-      if (originalNavigator === undefined) {
-        Reflect.deleteProperty(globalThis, "navigator");
-      } else {
-        Object.defineProperty(globalThis, "navigator", {
-          configurable: true,
-          value: originalNavigator,
-        });
-      }
+      if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
+      else Reflect.deleteProperty(globalThis, "window");
+      if (originalNavigator) Object.defineProperty(globalThis, "navigator", originalNavigator);
+      else Reflect.deleteProperty(globalThis, "navigator");
     }
   });
 
