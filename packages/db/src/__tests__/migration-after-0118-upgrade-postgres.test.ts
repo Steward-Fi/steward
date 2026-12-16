@@ -7,6 +7,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import postgres from "postgres";
 import { runMigrations } from "../migrate";
+import { catalogSnapshot, firstCatalogDifference } from "./catalog-snapshot";
 
 setDefaultTimeout(180_000);
 
@@ -123,6 +124,16 @@ testWithPostgres("upgrades the exact shipped 0118 ledger without rewriting histo
       expect((await runMigrations()).applied).toEqual(tags);
       expect(await ledger(fresh)).toEqual(expectedLedger);
       expect(await publicColumns(target)).toEqual(await publicColumns(fresh));
+      // Columns alone miss index, constraint, policy, trigger, routine, enum,
+      // grant and RLS flag drift. Compare the full catalog and throw a
+      // multi-line report naming only the first differing category.
+      const drift = firstCatalogDifference(
+        "upgraded",
+        await catalogSnapshot(target),
+        "fresh",
+        await catalogSnapshot(fresh),
+      );
+      if (drift !== null) throw new Error(drift);
 
       const [shape] = await target<
         {
