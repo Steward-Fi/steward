@@ -20,27 +20,29 @@
  * and would still guess at Bun's linking rules. Running the file is exact: Bun
  * itself links the mocked module against every importer. So this script:
  *   1. finds every workspace package whose bunfig.toml declares a test preload,
- *   2. computes the static import graph of each preload (workspace sources and
- *      built `dist` files; node_modules and builtins are not followed),
+ *   2. follows static and literal dynamic imports through workspace sources and
+ *      built `dist` files (node_modules and builtins are not followed),
  *   3. selects every workspace test file whose `mock.module("<specifier>")`
- *      resolves into one of those graphs, i.e. every mock the preload can mask,
+ *      resolves into one of those graphs. A computed import could load another
+ *      workspace module, so also select all workspace mocks in that preload
+ *      package, trading extra standalone runs for coverage,
  *   4. runs each selected file standalone with `bun test ./<file>` from the
  *      repository root, where no package bunfig.toml applies.
  * A missing factory export then fails with a message naming the file, the
  * mocked specifier and the export.
  *
- * Limits: mocks of modules outside the preload graphs are already exact under
- * the package runner and are not re-run here. A test that statically imports
+ * Limits: mock.module calls need a literal specifier. A test that statically imports
  * the real module before mocking it masks its own gap in either mode; that is
  * a test-authoring bug this check does not claim to catch.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { dirname, relative, resolve, sep } from "node:path";
+import ts from "typescript";
 
 export interface MockedFile {
   /** Repository-relative test file path. */
   file: string;
-  /** Mocked specifiers in that file that resolve into a preload graph. */
+  /** Mocked specifiers selected for standalone checking. */
   specifiers: string[];
 }
 
@@ -52,7 +54,6 @@ export interface StandaloneFailure {
 const TEST_FILE_GLOB = "src/**/*.{test,spec}.{ts,tsx}";
 const SOURCE_FILE = /\.[cm]?[jt]sx?$/;
 const MOCK_MODULE_CALL = /\bmock\.module\(\s*(["'`])([^"'`]+)\1/g;
-const PRELOAD_LINE = /^\s*preload\s*=\s*\[([^\]]*)\]/m;
 const MISSING_EXPORT = /Export named '([^']+)' not found in module '([^']+)'/g;
 
 function workspaceDirectories(rootDir: string): string[] {
@@ -77,11 +78,15 @@ function workspaceDirectories(rootDir: string): string[] {
 export function packagePreloads(rootDir: string, packageDir: string): string[] {
   const bunfig = resolve(rootDir, packageDir, "bunfig.toml");
   if (!existsSync(bunfig)) return [];
-  const match = PRELOAD_LINE.exec(readFileSync(bunfig, "utf8"));
-  if (!match) return [];
-  return [...match[1].matchAll(/["']([^"']+)["']/g)].map(([, entry]) =>
-    resolve(rootDir, packageDir, entry),
-  );
+  // Top-level preload applies to `bun run`, not `bun test`.
+  const config = Bun.TOML.parse(readFileSync(bunfig, "utf8")) as { test?: { preload?: unknown } };
+  const preload = config.test?.preload;
+  if (preload === undefined) return [];
+  const entries = Array.isArray(preload) ? preload : [preload];
+  return entries.map((entry) => {
+    if (typeof entry !== "string") throw new Error(`${bunfig}: expected a string in test.preload`);
+    return resolve(rootDir, packageDir, entry);
+  });
 }
 
 function isFollowable(path: string): boolean {
@@ -92,7 +97,26 @@ function tryResolve(specifier: string, fromFile: string): string | undefined {
   try {
     return Bun.resolveSync(specifier, dirname(fromFile));
   } catch {
-    return undefined;
+    // Prefer Bun's runtime entry (not a package's declaration file). For aliases
+    // Bun.resolveSync misses, let TypeScript handle paths, baseUrl and extends.
+    if (specifier.startsWith(".") || specifier.startsWith("/")) return undefined;
+    const config = ts.findConfigFile(dirname(fromFile), ts.sys.fileExists);
+    if (!config) return undefined;
+    const { options } = ts.parseJsonConfigFileContent(
+      ts.readConfigFile(config, ts.sys.readFile).config,
+      { ...ts.sys, readDirectory: () => [] }, // Only compiler options, not the project file list.
+      dirname(config),
+    );
+    if (!options.paths) return undefined;
+    const target = ts.resolveModuleName(specifier, fromFile, options, ts.sys).resolvedModule;
+    if (
+      !target ||
+      target.isExternalLibraryImport ||
+      /\.d\.[cm]?ts$/.test(target.resolvedFileName)
+    ) {
+      return undefined;
+    }
+    return target.resolvedFileName;
   }
 }
 
@@ -102,17 +126,29 @@ const transpilers = {
   js: new Bun.Transpiler({ loader: "js" }),
 };
 
-function scanImportPaths(file: string): string[] {
+// Bun's scanImports includes literal import() calls but omits computed ones.
+// Use syntax nodes to avoid widening selection for comments or string contents.
+function hasComputedImport(node: ts.Node): boolean {
+  if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+    return !ts.isStringLiteralLike(node.arguments[0]);
+  }
+  return ts.forEachChild(node, hasComputedImport) ?? false;
+}
+
+function scanImportPaths(file: string, source: string): string[] {
   const transpiler = file.endsWith(".tsx")
     ? transpilers.tsx
     : /\.[cm]?ts$/.test(file)
       ? transpilers.ts
       : transpilers.js;
-  return transpiler.scanImports(readFileSync(file, "utf8")).map((entry) => entry.path);
+  return transpiler.scanImports(source).map((entry) => entry.path);
 }
 
 /** Absolute paths of every module statically reachable from the entries. */
-export function moduleGraph(entries: readonly string[]): Set<string> {
+export function moduleGraph(
+  entries: readonly string[],
+  onComputedImport?: () => void,
+): Set<string> {
   const seen = new Set<string>();
   const queue = [...entries];
   while (queue.length > 0) {
@@ -120,7 +156,15 @@ export function moduleGraph(entries: readonly string[]): Set<string> {
     if (file === undefined || seen.has(file)) continue;
     seen.add(file);
     if (!isFollowable(file)) continue;
-    for (const specifier of scanImportPaths(file)) {
+    const source = readFileSync(file, "utf8");
+    if (
+      onComputedImport &&
+      /\bimport\s*[(/]/.test(source) &&
+      hasComputedImport(ts.createSourceFile(file, source, ts.ScriptTarget.Latest))
+    ) {
+      onComputedImport();
+    }
+    for (const specifier of scanImportPaths(file, source)) {
       const target = tryResolve(specifier, file);
       if (target && !seen.has(target)) queue.push(target);
     }
@@ -131,8 +175,15 @@ export function moduleGraph(entries: readonly string[]): Set<string> {
 /** Test files whose module mocks target something a package preload loads. */
 export function findPreloadMaskedMocks(rootDir: string): MockedFile[] {
   const packages = workspaceDirectories(rootDir);
-  const preloads = packages.flatMap((packageDir) => packagePreloads(rootDir, packageDir));
-  const graph = moduleGraph(preloads);
+  const workspaceRoots = packages.map((dir) => resolve(rootDir, dir) + sep);
+  const graph = new Set<string>();
+  const conservative = new Set<string>();
+  for (const packageDir of packages) {
+    const files = moduleGraph(packagePreloads(rootDir, packageDir), () =>
+      conservative.add(packageDir),
+    );
+    for (const file of files) graph.add(file);
+  }
   const found: MockedFile[] = [];
   for (const packageDir of packages) {
     const cwd = resolve(rootDir, packageDir);
@@ -142,7 +193,13 @@ export function findPreloadMaskedMocks(rootDir: string): MockedFile[] {
       const specifiers = new Set<string>();
       for (const [, , specifier] of source.matchAll(MOCK_MODULE_CALL)) {
         const target = tryResolve(specifier, file);
-        if (target && isFollowable(target) && graph.has(target)) specifiers.add(specifier);
+        if (!target || !isFollowable(target)) continue;
+        if (
+          graph.has(target) ||
+          (conservative.has(packageDir) && workspaceRoots.some((dir) => target.startsWith(dir)))
+        ) {
+          specifiers.add(specifier);
+        }
       }
       if (specifiers.size > 0) {
         found.push({ file: relative(rootDir, file), specifiers: [...specifiers].sort() });
@@ -158,15 +215,27 @@ export function describeStandaloneFailure(
   mocked: MockedFile,
   output: string,
 ): string {
-  const missing = [...output.matchAll(MISSING_EXPORT)].map(
-    ([, name, module]) => `'${name}' (from ${relative(rootDir, module)})`,
-  );
-  const mocks = mocked.specifiers.map((specifier) => `"${specifier}"`).join(", ");
-  if (missing.length > 0) {
-    return `${mocked.file}: mock.module(${mocks}) factory omits export ${[...new Set(missing)].join(", ")} that the code under test imports. The package preload masks this; add the export to the factory or spread the real module.`;
+  const file = resolve(rootDir, mocked.file);
+  const targets = mocked.specifiers.map((specifier) => ({
+    specifier,
+    path: tryResolve(specifier, file),
+  }));
+  const missing = new Set<string>();
+  const mocks = new Set<string>();
+  for (const [, name, module] of output.matchAll(MISSING_EXPORT)) {
+    const path = tryResolve(module, file);
+    if (!path) continue;
+    const target = targets.find((entry) => entry.path === path);
+    if (!target) continue;
+    mocks.add(`"${target.specifier}"`);
+    missing.add(`'${name}' (from ${relative(rootDir, path)})`);
   }
-  const tail = output.trimEnd().split("\n").slice(-20).join("\n");
-  return `${mocked.file}: fails when run standalone from the repository root (mocks ${mocks}), so its module mocks may depend on the package preload.\n${tail}`;
+  if (missing.size > 0) {
+    return `${mocked.file}: mock.module(${[...mocks].join(", ")}) factory omits export ${[...missing].join(", ")} that the code under test imports. The package preload masks this; add the export to the factory or spread the real module.`;
+  }
+  const lines = output.trim().split("\n");
+  const firstError = lines.find((line) => /^\s*\w*error:/i.test(line));
+  return `${mocked.file}: standalone run failed: ${firstError?.trim() ?? lines.slice(-20).join("\n")}`;
 }
 
 export async function runStandalone(
