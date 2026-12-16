@@ -81,6 +81,76 @@ describe("module mock export check", () => {
     expect(packagePreloads(root, "packages/other")).toEqual([]);
   });
 
+  test("a scalar test preload masks an incomplete factory", async () => {
+    const root = fixture(INCOMPLETE, {
+      "packages/pkg/bunfig.toml": '[test]\npreload = "./test-preload.ts"\n',
+    });
+    const masked = Bun.spawnSync(["bun", "test"], { cwd: join(root, "packages/pkg") });
+    expect(masked.exitCode).toBe(0);
+    expect(await checkModuleMocks(root)).toHaveLength(1);
+  });
+
+  test("reads inline test tables, ignoring runtime and unrelated preload keys", () => {
+    const root = fixture(COMPLETE, {
+      "packages/pkg/bunfig.toml": [
+        'preload = ["./runtime.ts"]',
+        'test = { preload = ["./test-preload.ts"] }',
+      ].join("\n"),
+      "packages/other/bunfig.toml": '[other]\npreload = ["./other.ts"]',
+    });
+    expect(packagePreloads(root, "packages/pkg")).toEqual([
+      join(root, "packages/pkg/test-preload.ts"),
+    ]);
+    expect(packagePreloads(root, "packages/other")).toEqual([]);
+  });
+
+  test("a literal aliased import masks a mock of the same target under another alias", async () => {
+    const file = "packages/pkg/src/__tests__/subject.test.ts";
+    const root = fixture(INCOMPLETE, {
+      "packages/pkg/tsconfig.json": JSON.stringify({
+        compilerOptions: { paths: { "@alias/*": ["./src/*"], "@dep": ["./src/dep.ts"] } },
+      }),
+      "packages/pkg/test-preload.ts": 'await import("@alias/dep");',
+    });
+    const testPath = join(root, file);
+    writeFileSync(testPath, readFileSync(testPath, "utf8").replace("../dep", "@dep"));
+    const masked = Bun.spawnSync(["bun", "test"], { cwd: join(root, "packages/pkg") });
+    expect(masked.exitCode).toBe(0);
+    const failures = await checkModuleMocks(root);
+    expect(failures).toHaveLength(1);
+    expect(failures[0].message).toContain(`mock.module("@dep") factory omits export 'extra'`);
+  });
+
+  test("falls back to tsconfig-relative paths when Bun.resolveSync misses aliases", () => {
+    const file = "packages/pkg/src/__tests__/subject.test.ts";
+    const root = fixture(COMPLETE, {
+      "packages/pkg/tsconfig.json": JSON.stringify({
+        compilerOptions: { paths: { "@alias/*": ["src/*"], "@dep": ["src/dep.ts"] } },
+      }),
+      "packages/pkg/test-preload.ts": 'await import("@alias/dep");',
+      [file]: `import { mock } from "bun:test"; mock.module("@dep", ${COMPLETE});`,
+      "packages/pkg/src/miss.test.ts": `mock.module("@alias/unmocked", ${COMPLETE});`,
+    });
+    expect(findPreloadMaskedMocks(root)).toEqual([{ file, specifiers: ["@dep"] }]);
+  });
+
+  test("a computed import widens selection only in its preload package", () => {
+    const root = fixture(COMPLETE, {
+      "packages/pkg/test-preload.ts": 'import "./src/bootstrap";',
+      "packages/pkg/src/bootstrap.ts": 'const path = "./dep"; await import(path);',
+      "packages/pkg/src/extra.test.ts": `mock.module("./unmocked", ${COMPLETE});`,
+      "packages/pkg/src/builtin.test.ts": 'mock.module("node:fs", () => ({}));',
+      "support.ts": "export const value = 1;",
+      "packages/pkg/src/external.test.ts": 'mock.module("../../../support", () => ({}));',
+      "packages/other/bunfig.toml": '[test]\npreload = ["./init.ts"]',
+      "packages/other/init.ts": "// await import(path)",
+    });
+    expect(findPreloadMaskedMocks(root).map((entry) => entry.specifiers)).toEqual([
+      ["../dep"],
+      ["./unmocked"],
+    ]);
+  });
+
   test("selects only mocks of modules a preload loads", () => {
     const root = fixture(COMPLETE, {
       "packages/pkg/src/__tests__/unmocked.test.ts": [
@@ -130,7 +200,21 @@ describe("module mock export check", () => {
     expect(failures[0].message).toContain("'extra' (from packages/pkg/src/dep.ts)");
   });
 
-  test("other standalone failures are reported with the output tail", async () => {
+  test("a missing export from a different module is a standalone failure", async () => {
+    const root = fixture(COMPLETE, {
+      "packages/pkg/src/subject.ts":
+        'import { absent } from "./unmocked"; export const run = absent;',
+    });
+    const failures = await checkModuleMocks(root);
+    expect(failures).toHaveLength(1);
+    expect(failures[0].message).toContain(
+      "standalone run failed: SyntaxError: Export named 'absent'",
+    );
+    expect(failures[0].message).toContain("unmocked.ts");
+    expect(failures[0].message).not.toContain("factory omits");
+  });
+
+  test("other standalone failures are reported with their first error line", async () => {
     const root = fixture(COMPLETE);
     const file = "packages/pkg/src/__tests__/subject.test.ts";
     writeFileSync(
@@ -138,23 +222,24 @@ describe("module mock export check", () => {
       `${readFileSync(join(root, file), "utf8")}test("boom", () => { throw new Error("boom-marker"); });\n`,
     );
     const failure = await runStandalone(root, { file, specifiers: ["../dep"] });
-    expect(failure?.message).toContain("fails when run standalone");
-    expect(failure?.message).toContain("boom-marker");
+    expect(failure?.message).toContain("standalone run failed: error: boom-marker");
+    expect(failure?.message).not.toContain("factory omits");
   });
 
   test("describes multiple missing exports once each", () => {
+    const root = fixture(COMPLETE);
     const output = [
-      "SyntaxError: Export named 'a' not found in module '/repo/packages/db/src/index.ts'.",
-      "SyntaxError: Export named 'a' not found in module '/repo/packages/db/src/index.ts'.",
-      "SyntaxError: Export named 'b' not found in module '/repo/packages/db/src/index.ts'.",
+      `SyntaxError: Export named 'a' not found in module '${root}/packages/pkg/src/dep.ts'.`,
+      `SyntaxError: Export named 'a' not found in module '${root}/packages/pkg/src/dep.ts'.`,
+      "SyntaxError: Export named 'b' not found in module './dep'.",
     ].join("\n");
     const message = describeStandaloneFailure(
-      "/repo",
-      { file: "packages/api/x.test.ts", specifiers: ["@stwd/db"] },
+      root,
+      { file: "packages/pkg/src/x.test.ts", specifiers: ["./unmocked", "./dep"] },
       output,
     );
     expect(message).toBe(
-      "packages/api/x.test.ts: mock.module(\"@stwd/db\") factory omits export 'a' (from packages/db/src/index.ts), 'b' (from packages/db/src/index.ts) that the code under test imports. The package preload masks this; add the export to the factory or spread the real module.",
+      "packages/pkg/src/x.test.ts: mock.module(\"./dep\") factory omits export 'a' (from packages/pkg/src/dep.ts), 'b' (from packages/pkg/src/dep.ts) that the code under test imports. The package preload masks this; add the export to the factory or spread the real module.",
     );
   });
 
@@ -163,26 +248,23 @@ describe("module mock export check", () => {
     await expect(checkModuleMocks(root)).rejects.toThrow("repository-root bunfig.toml");
   });
 
-  test("the repository selects every @stwd/db mock and nothing outside preload graphs", () => {
-    const selected = findPreloadMaskedMocks(join(import.meta.dir, "../.."));
-    expect(selected).toEqual([
-      {
-        file: "packages/api/src/__tests__/tenant-cors-development.test.ts",
-        specifiers: ["@stwd/db"],
-      },
-      {
-        file: "packages/api/src/__tests__/tenant-cors-preflight-cache.test.ts",
-        specifiers: ["@stwd/db"],
-      },
-      { file: "packages/api/src/__tests__/webhook-dispatch.test.ts", specifiers: ["@stwd/db"] },
-      {
-        file: "packages/proxy/src/__tests__/zz-proxy-spend-limit.test.ts",
-        specifiers: ["@stwd/db"],
-      },
-      {
-        file: "packages/webhooks/src/__tests__/persistent-queue.test.ts",
-        specifiers: ["@stwd/db"],
-      },
-    ]);
+  test("the repository selects the known @stwd/db mocks and limits additions to preload packages", () => {
+    const root = join(import.meta.dir, "../..");
+    const selected = findPreloadMaskedMocks(root);
+    const known = [
+      "packages/api/src/__tests__/tenant-cors-development.test.ts",
+      "packages/api/src/__tests__/tenant-cors-preflight-cache.test.ts",
+      "packages/api/src/__tests__/webhook-dispatch.test.ts",
+      "packages/proxy/src/__tests__/zz-proxy-spend-limit.test.ts",
+      "packages/webhooks/src/__tests__/persistent-queue.test.ts",
+    ];
+    for (const file of known) {
+      expect(selected.find((entry) => entry.file === file)?.specifiers).toContain("@stwd/db");
+    }
+    // Proxy and webhooks mock the same preloaded module from outside preload packages.
+    for (const { file } of selected) {
+      if (known.includes(file)) continue;
+      expect(packagePreloads(root, file.split("/src/")[0]).length).toBeGreaterThan(0);
+    }
   });
 });
