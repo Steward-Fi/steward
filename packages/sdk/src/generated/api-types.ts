@@ -50489,7 +50489,47 @@ export interface paths {
                             /** @constant */
                             ok: true;
                             data: {
-                                [key: string]: unknown;
+                                id: string;
+                                safeAccountId: string;
+                                safeTxHash: string;
+                                /** @enum {string} */
+                                status: "pending" | "ready" | "executed" | "cancelled" | "rejected";
+                                requiredThreshold: number;
+                                transaction: {
+                                    to: string;
+                                    value: string;
+                                    data: string;
+                                    /** @enum {integer} */
+                                    operation: 0 | 1;
+                                    safeTxGas: string;
+                                    baseGas: string;
+                                    gasPrice: string;
+                                    gasToken: string;
+                                    refundReceiver: string;
+                                    nonce: string;
+                                };
+                                decodedSummary: {
+                                    [key: string]: unknown;
+                                };
+                                signatures: {
+                                    owner: string;
+                                    /** @enum {string} */
+                                    kind: "eip712" | "eth_sign" | "contract";
+                                    /** @enum {string} */
+                                    source: "steward" | "external";
+                                    /** @enum {string} */
+                                    signerKind: "local" | "kms" | "hsm" | "hardware" | "passkey" | "external-eoa" | "contract";
+                                    physicalSignerId?: string;
+                                    /** Format: date-time */
+                                    addedAt: string;
+                                }[];
+                                proposedBy: string;
+                                executionTxHash: string | null;
+                                /** Format: date-time */
+                                createdAt: string;
+                                /** Format: date-time */
+                                updatedAt: string;
+                                readiness: components["schemas"]["SafeProposalReadiness"];
                             };
                         };
                     };
@@ -50616,15 +50656,47 @@ export interface paths {
                             /** @constant */
                             ok: true;
                             data: {
-                                readiness: {
-                                    ready: boolean;
-                                    reason?: string;
-                                    violations?: {
-                                        [key: string]: unknown;
-                                    }[];
+                                id: string;
+                                safeAccountId: string;
+                                safeTxHash: string;
+                                /** @enum {string} */
+                                status: "pending" | "ready" | "executed" | "cancelled" | "rejected";
+                                requiredThreshold: number;
+                                transaction: {
+                                    to: string;
+                                    value: string;
+                                    data: string;
+                                    /** @enum {integer} */
+                                    operation: 0 | 1;
+                                    safeTxGas: string;
+                                    baseGas: string;
+                                    gasPrice: string;
+                                    gasToken: string;
+                                    refundReceiver: string;
+                                    nonce: string;
                                 };
-                            } & {
-                                [key: string]: unknown;
+                                decodedSummary: {
+                                    [key: string]: unknown;
+                                };
+                                signatures: {
+                                    owner: string;
+                                    /** @enum {string} */
+                                    kind: "eip712" | "eth_sign" | "contract";
+                                    /** @enum {string} */
+                                    source: "steward" | "external";
+                                    /** @enum {string} */
+                                    signerKind: "local" | "kms" | "hsm" | "hardware" | "passkey" | "external-eoa" | "contract";
+                                    physicalSignerId?: string;
+                                    /** Format: date-time */
+                                    addedAt: string;
+                                }[];
+                                proposedBy: string;
+                                executionTxHash: string | null;
+                                /** Format: date-time */
+                                createdAt: string;
+                                /** Format: date-time */
+                                updatedAt: string;
+                                readiness: components["schemas"]["SafeProposalReadiness"];
                             };
                         };
                     };
@@ -50941,6 +51013,20 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        SafeReadinessViolation: {
+            /** @description Signer independence rule that failed. Current codes: `invalid_config`, `role_conflict`, `duplicate_physical_signer`, `steward_can_satisfy_threshold`, `insufficient_external_owners`, `insufficient_external_signatures`, `unknown_approver`, `proposer_self_approval`. Treat unknown codes as a failed check. */
+            code: string;
+            message: string;
+            /** @description Owner addresses the violation refers to, when it names specific signers. */
+            subjects?: string[];
+        };
+        SafeProposalReadiness: {
+            ready: boolean;
+            /** @description Present only when `ready` is false and a check failed. `signer_independence` means the collected signatures violate the signer policy and comes with `violations`. A live on-chain preflight failure returns `rpc_unavailable`, `chain_mismatch`, `owners_drift`, `threshold_drift` or `nonce_consumed`. Omitted when the quorum is still short of the threshold, or when a concurrent request moved the proposal out of `pending` during the check. */
+            reason?: string;
+            /** @description Present only with `reason: signer_independence`. */
+            violations?: components["schemas"]["SafeReadinessViolation"][];
+        };
         TradeTokenStatus: {
             agentId: string;
             /** @enum {string} */

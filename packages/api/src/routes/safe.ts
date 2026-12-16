@@ -43,6 +43,7 @@ import {
   parseSignerIndependenceConfig,
   type SignerIndependenceConfig,
   type SignerIndependenceSigner,
+  type SignerIndependenceViolation,
 } from "@stwd/policy-engine";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import {
@@ -1041,7 +1042,11 @@ async function checkReadiness(
   const proposalId = proposal.id;
   const quorum = committed?.quorum ?? evaluateQuorum(account, proposal.signatures ?? []);
   let row = proposal;
-  let readiness: { ready: boolean; reason?: string; violations?: unknown } = { ready: false };
+  let readiness: {
+    ready: boolean;
+    reason?: string;
+    violations?: SignerIndependenceViolation[];
+  } = { ready: false };
   if (proposal.status === "ready") {
     readiness = { ready: true };
   } else if (quorum.passed && quorum.quorum?.satisfied) {
