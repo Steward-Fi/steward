@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Internal
+- Restore the original `window` and `navigator` property descriptors after the auth refresh proxy tests so later passkey tests can install their browser shim. No runtime or published API change.
+
 ### Added
 - Generated API types include an optional `identityToken` on MFA step-up and passkey MFA completion responses. When asymmetric identity signing is configured, this signed identity JWT carries the Steward factor name in `amr` and the original verification time in epoch milliseconds in `mfaVerifiedAt`.
 

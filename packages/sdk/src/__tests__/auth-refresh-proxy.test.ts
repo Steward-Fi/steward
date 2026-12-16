@@ -103,15 +103,15 @@ describe("StewardAuth authProxyUrl (SEC-018: HttpOnly refresh-token custody)", (
   let requests: CapturedRequest[];
   let server: { baseUrl: string; close: () => Promise<void> } | null = null;
   let proxyDepositFails: boolean;
-  let originalWindow: typeof globalThis.window | undefined;
-  let originalNavigator: typeof globalThis.navigator | undefined;
+  let originalWindow: PropertyDescriptor | undefined;
+  let originalNavigator: PropertyDescriptor | undefined;
   let logoutEpoch: string | null;
   let storageListeners: Array<(event: Pick<StorageEvent, "key">) => void>;
   let lockTail: Promise<void>;
 
   beforeEach(async () => {
-    originalWindow = globalThis.window;
-    originalNavigator = globalThis.navigator;
+    originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     logoutEpoch = null;
     storageListeners = [];
     lockTail = Promise.resolve();
@@ -195,17 +195,17 @@ describe("StewardAuth authProxyUrl (SEC-018: HttpOnly refresh-token custody)", (
   });
 
   afterEach(async () => {
-    storage.clear();
-    await server?.close();
-    server = null;
-    Object.defineProperty(globalThis, "window", {
-      configurable: true,
-      value: originalWindow,
-    });
-    Object.defineProperty(globalThis, "navigator", {
-      configurable: true,
-      value: originalNavigator,
-    });
+    try {
+      storage.clear();
+      await server?.close();
+    } finally {
+      server = null;
+      // Restoring only the value can leave a read-only window on non-browser runtimes.
+      if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
+      else Reflect.deleteProperty(globalThis, "window");
+      if (originalNavigator) Object.defineProperty(globalThis, "navigator", originalNavigator);
+      else Reflect.deleteProperty(globalThis, "navigator");
+    }
   });
 
   function proxyRequests(path: string, method?: string): CapturedRequest[] {
