@@ -145,6 +145,53 @@
       }
     },
     "schemas": {
+      "SafeReadinessViolation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Signer independence rule that failed. Current codes: `invalid_config`, `role_conflict`, `duplicate_physical_signer`, `steward_can_satisfy_threshold`, `insufficient_external_owners`, `insufficient_external_signatures`, `unknown_approver`, `proposer_self_approval`. Treat unknown codes as a failed check."
+          },
+          "message": {
+            "type": "string"
+          },
+          "subjects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Owner addresses the violation refers to, when it names specific signers."
+          }
+        }
+      },
+      "SafeProposalReadiness": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ready"
+        ],
+        "properties": {
+          "ready": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Present only when `ready` is false and a check failed. `signer_independence` means the collected signatures violate the signer policy and comes with `violations`. A live on-chain preflight failure returns `rpc_unavailable`, `chain_mismatch`, `owners_drift`, `threshold_drift` or `nonce_consumed`. Omitted when the quorum is still short of the threshold, or when a concurrent request moved the proposal out of `pending` during the check."
+          },
+          "violations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SafeReadinessViolation"
+            },
+            "description": "Present only with `reason: signer_independence`."
+          }
+        }
+      },
       "TradeTokenStatus": {
         "type": "object",
         "required": [
@@ -109708,7 +109755,176 @@
                     },
                     "data": {
                       "type": "object",
-                      "additionalProperties": true
+                      "additionalProperties": false,
+                      "required": [
+                        "id",
+                        "safeAccountId",
+                        "safeTxHash",
+                        "status",
+                        "requiredThreshold",
+                        "transaction",
+                        "decodedSummary",
+                        "signatures",
+                        "proposedBy",
+                        "executionTxHash",
+                        "createdAt",
+                        "updatedAt",
+                        "readiness"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "safeAccountId": {
+                          "type": "string"
+                        },
+                        "safeTxHash": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "pending",
+                            "ready",
+                            "executed",
+                            "cancelled",
+                            "rejected"
+                          ]
+                        },
+                        "requiredThreshold": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "transaction": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "to",
+                            "value",
+                            "data",
+                            "operation",
+                            "safeTxGas",
+                            "baseGas",
+                            "gasPrice",
+                            "gasToken",
+                            "refundReceiver",
+                            "nonce"
+                          ],
+                          "properties": {
+                            "to": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            },
+                            "data": {
+                              "type": "string"
+                            },
+                            "operation": {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            "safeTxGas": {
+                              "type": "string"
+                            },
+                            "baseGas": {
+                              "type": "string"
+                            },
+                            "gasPrice": {
+                              "type": "string"
+                            },
+                            "gasToken": {
+                              "type": "string"
+                            },
+                            "refundReceiver": {
+                              "type": "string"
+                            },
+                            "nonce": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "decodedSummary": {
+                          "type": "object",
+                          "additionalProperties": true
+                        },
+                        "signatures": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "owner",
+                              "kind",
+                              "source",
+                              "signerKind",
+                              "addedAt"
+                            ],
+                            "properties": {
+                              "owner": {
+                                "type": "string"
+                              },
+                              "kind": {
+                                "type": "string",
+                                "enum": [
+                                  "eip712",
+                                  "eth_sign",
+                                  "contract"
+                                ]
+                              },
+                              "source": {
+                                "type": "string",
+                                "enum": [
+                                  "steward",
+                                  "external"
+                                ]
+                              },
+                              "signerKind": {
+                                "type": "string",
+                                "enum": [
+                                  "local",
+                                  "kms",
+                                  "hsm",
+                                  "hardware",
+                                  "passkey",
+                                  "external-eoa",
+                                  "contract"
+                                ]
+                              },
+                              "physicalSignerId": {
+                                "type": "string"
+                              },
+                              "addedAt": {
+                                "type": "string",
+                                "format": "date-time"
+                              }
+                            }
+                          }
+                        },
+                        "proposedBy": {
+                          "type": "string"
+                        },
+                        "executionTxHash": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "createdAt": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "updatedAt": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "readiness": {
+                          "$ref": "#/components/schemas/SafeProposalReadiness"
+                        }
+                      }
                     }
                   }
                 }
@@ -109896,31 +110112,174 @@
                     },
                     "data": {
                       "type": "object",
-                      "additionalProperties": true,
+                      "additionalProperties": false,
                       "required": [
+                        "id",
+                        "safeAccountId",
+                        "safeTxHash",
+                        "status",
+                        "requiredThreshold",
+                        "transaction",
+                        "decodedSummary",
+                        "signatures",
+                        "proposedBy",
+                        "executionTxHash",
+                        "createdAt",
+                        "updatedAt",
                         "readiness"
                       ],
                       "properties": {
-                        "readiness": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "safeAccountId": {
+                          "type": "string"
+                        },
+                        "safeTxHash": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "pending",
+                            "ready",
+                            "executed",
+                            "cancelled",
+                            "rejected"
+                          ]
+                        },
+                        "requiredThreshold": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "transaction": {
                           "type": "object",
+                          "additionalProperties": false,
                           "required": [
-                            "ready"
+                            "to",
+                            "value",
+                            "data",
+                            "operation",
+                            "safeTxGas",
+                            "baseGas",
+                            "gasPrice",
+                            "gasToken",
+                            "refundReceiver",
+                            "nonce"
                           ],
                           "properties": {
-                            "ready": {
-                              "type": "boolean"
-                            },
-                            "reason": {
+                            "to": {
                               "type": "string"
                             },
-                            "violations": {
-                              "type": "array",
-                              "items": {
-                                "type": "object",
-                                "additionalProperties": true
+                            "value": {
+                              "type": "string"
+                            },
+                            "data": {
+                              "type": "string"
+                            },
+                            "operation": {
+                              "type": "integer",
+                              "enum": [
+                                0,
+                                1
+                              ]
+                            },
+                            "safeTxGas": {
+                              "type": "string"
+                            },
+                            "baseGas": {
+                              "type": "string"
+                            },
+                            "gasPrice": {
+                              "type": "string"
+                            },
+                            "gasToken": {
+                              "type": "string"
+                            },
+                            "refundReceiver": {
+                              "type": "string"
+                            },
+                            "nonce": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "decodedSummary": {
+                          "type": "object",
+                          "additionalProperties": true
+                        },
+                        "signatures": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "owner",
+                              "kind",
+                              "source",
+                              "signerKind",
+                              "addedAt"
+                            ],
+                            "properties": {
+                              "owner": {
+                                "type": "string"
+                              },
+                              "kind": {
+                                "type": "string",
+                                "enum": [
+                                  "eip712",
+                                  "eth_sign",
+                                  "contract"
+                                ]
+                              },
+                              "source": {
+                                "type": "string",
+                                "enum": [
+                                  "steward",
+                                  "external"
+                                ]
+                              },
+                              "signerKind": {
+                                "type": "string",
+                                "enum": [
+                                  "local",
+                                  "kms",
+                                  "hsm",
+                                  "hardware",
+                                  "passkey",
+                                  "external-eoa",
+                                  "contract"
+                                ]
+                              },
+                              "physicalSignerId": {
+                                "type": "string"
+                              },
+                              "addedAt": {
+                                "type": "string",
+                                "format": "date-time"
                               }
                             }
                           }
+                        },
+                        "proposedBy": {
+                          "type": "string"
+                        },
+                        "executionTxHash": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "createdAt": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "updatedAt": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "readiness": {
+                          "$ref": "#/components/schemas/SafeProposalReadiness"
                         }
                       }
                     }
