@@ -7,6 +7,8 @@ const originalNodeEnv = process.env.NODE_ENV;
 
 mock.module("@stwd/db", () => ({
   getDatabaseIdentity: () => runtimeEnvironmentIdentity(),
+  // No embedded override: NODE_ENV alone must select the wildcard before lookup.
+  hasPGLiteOverride: () => false,
   getDb: () => {
     databaseReads += 1;
     throw new Error("database deliberately unavailable");
