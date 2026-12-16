@@ -13,6 +13,14 @@ setDefaultTimeout(180_000);
 const migrations = new URL("../../drizzle", import.meta.url).pathname;
 const testWithPostgres = process.env.DATABASE_URL ? test : test.skip;
 
+// The fixture and expected ledger both read today's SQL. Pin deployed identities
+// independently so an in-place edit cannot change both sides of the comparison.
+const shippedCollisionHashes = [
+  "23e8e38317bd4caf9f4391f38c980db2ae9aceecd0b0c3dc527f05ef4d5f82e5", // 0114 durable wallet claim
+  "461795532713e46ace4cafed8396e5a90ac5f587cd7873a046e6668c299c63c3", // 0118 delete fence
+];
+const passkeyHash = "b14347901c5a2fba9e3b302c0a0754b061423f01733edc46c78aa2d3f9a34d38";
+
 const recoveryTags = [
   "0119_signed_artifact_retirement",
   "0120_monero_pre_relay_lifecycle",
@@ -42,7 +50,8 @@ testWithPostgres("upgrades the exact shipped 0118 ledger without rewriting histo
   const originalDatabaseUrl = process.env.DATABASE_URL!;
   const maintenanceUrl = new URL(originalDatabaseUrl);
   maintenanceUrl.pathname = "/postgres";
-  const admin = postgres(maintenanceUrl.toString(), { max: 1 });
+  const clientOptions = { max: 1, onnotice: () => {} };
+  const admin = postgres(maintenanceUrl.toString(), clientOptions);
   const created: string[] = [];
   async function createDatabase(label: string) {
     const name = `steward_${label}_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -78,6 +87,13 @@ testWithPostgres("upgrades the exact shipped 0118 ledger without rewriting histo
       ({ hash, folderMillis }) => ({ hash, created_at: String(folderMillis) }),
     );
 
+    const passkeyIndex = tags.indexOf("0114_passkey_rp_provenance");
+    expect(passkeyIndex).toBeGreaterThan(tip);
+    expect(expectedLedger[passkeyIndex].hash).toBe(passkeyHash);
+    expect(expectedLedger.slice(tip - 1, tip + 1).map(({ hash }) => hash)).toEqual(
+      shippedCollisionHashes,
+    );
+
     await cp(migrations, migrationsAt0118, { recursive: true });
     await writeFile(
       join(migrationsAt0118, "meta", "_journal.json"),
@@ -86,16 +102,22 @@ testWithPostgres("upgrades the exact shipped 0118 ledger without rewriting histo
 
     const targetUrl = await createDatabase("after_0118");
     const freshUrl = await createDatabase("fresh");
-    const target = postgres(targetUrl, { max: 1 });
-    const fresh = postgres(freshUrl, { max: 1 });
+    const target = postgres(targetUrl, clientOptions);
+    const fresh = postgres(freshUrl, clientOptions);
     try {
       await migrate(drizzle(target), { migrationsFolder: migrationsAt0118 });
-      expect(await ledger(target)).toEqual(expectedLedger.slice(0, shippedEntries.length));
+      const fixture = await ledger(target);
+      expect(fixture.slice(-shippedCollisionHashes.length).map(({ hash }) => hash)).toEqual(
+        shippedCollisionHashes,
+      );
+      expect(fixture).toEqual(expectedLedger.slice(0, shippedEntries.length));
 
       process.env.DATABASE_URL = targetUrl;
       expect((await runMigrations()).applied).toEqual(pending);
       expect((await runMigrations()).applied).toEqual([]);
-      expect(await ledger(target)).toEqual(expectedLedger);
+      const upgraded = await ledger(target);
+      expect(upgraded[passkeyIndex].hash).toBe(passkeyHash);
+      expect(upgraded).toEqual(expectedLedger);
 
       process.env.DATABASE_URL = freshUrl;
       expect((await runMigrations()).applied).toEqual(tags);
