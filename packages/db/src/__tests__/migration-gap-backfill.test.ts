@@ -18,12 +18,28 @@ const migrationsFolder = join(import.meta.dir, "..", "..", "drizzle");
 const SHIPPED_TIP_TAG = "0118_generic_intent_execution_delete_fence";
 const SHIPPED_0114_TAG = "0114_durable_wallet_claim_account_audit";
 const LATE_0114_TAG = "0114_passkey_rp_provenance";
-const RECOVERY_PREFIX = [
+// Shipped history: the post-0118 migrations already released, in journal
+// order. Never edit or reorder these entries; only append a tag here once its
+// migration ships in a release. Unreleased migrations appended after the last
+// entry are covered by the journal-derived checks below without editing this.
+const SHIPPED_PENDING_PREFIX = [
   "0119_signed_artifact_retirement",
   "0120_monero_pre_relay_lifecycle",
   "0121_trade_order_recovery",
   "0122_provider_action_audit_outbox_delivery",
+  "0123_personal_lifecycle_invariants",
+  LATE_0114_TAG,
+  "0124_personal_lifecycle_rls_followup",
+  "0125_transactions_execution_ref",
+  "0126_agents_protected_signer",
+  "0127_application_principals",
+  "0128_safe_orchestrator",
+  "0129_delegation_chains",
+  "0130_personal_tenant_protected_agent_guard",
+  "0131_agents_generation",
+  "0132_delegation_grantor_type",
 ];
+const RECOVERY_PREFIX = SHIPPED_PENDING_PREFIX.slice(0, 4);
 
 function describeEntry(entry: JournalEntry): string {
   return `${entry.tag} (when ${entry.when})`;
@@ -67,6 +83,10 @@ describe("merged migration gap backfill", () => {
         (entry) => `${describeEntry(entry)} is not after the 0118 tip (when ${existingTip.when})`,
       );
     expect(silentlySkipped).toEqual([]);
+
+    // Shipped history is preserved: no released post-0118 migration may be
+    // deleted, renamed, or reordered.
+    expect(pending.slice(0, SHIPPED_PENDING_PREFIX.length)).toEqual(SHIPPED_PENDING_PREFIX);
 
     // Recovery ordering: the recovery migrations lead the pending set in this
     // order by both journal position and timestamp.
