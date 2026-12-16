@@ -7,7 +7,7 @@ import { StewardApiError } from "../client";
 type Captured = { url: string; body?: Record<string, unknown> };
 let captured: Captured[];
 let originalFetch: typeof fetch;
-let originalWindow: unknown;
+let originalWindow: PropertyDescriptor | undefined;
 
 const REG_OPTIONS = {
   challenge: "abc",
@@ -58,14 +58,16 @@ function installFetch(): void {
 // `isBrowser()` gate inside the SDK passes and the dynamic
 // `@simplewebauthn/browser` import can be intercepted via `mock.module`.
 function installBrowserShim(): void {
-  // @ts-expect-error — only present in browser
-  originalWindow = globalThis.window;
-  // @ts-expect-error — minimal shim
-  globalThis.window = { document: {} };
+  originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    writable: true,
+    value: { document: {} },
+  });
 }
 function restoreBrowserShim(): void {
-  // @ts-expect-error — restore
-  globalThis.window = originalWindow;
+  if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
+  else Reflect.deleteProperty(globalThis, "window");
 }
 
 const startRegistration = mock(async () => ({
