@@ -54,7 +54,7 @@ export function shouldUsePGLite(): boolean {
  * The `__steward_migrations` table tracks which files have already been applied
  * so restarts with a persistent data dir don't re-run migrations.
  */
-async function runPGLiteMigrations(client: PGlite): Promise<void> {
+export async function runPGLiteMigrations(client: PGlite): Promise<void> {
   const migrationsFolder = new URL("../drizzle", import.meta.url).pathname;
 
   // Create tracking table
@@ -169,41 +169,12 @@ async function createTestClient(): Promise<PGlite> {
   }
 }
 
-function bindPGLite(client: PGlite): { client: PGlite; db: PGLiteDb } {
+export function bindPGLite(client: PGlite): { client: PGlite; db: PGLiteDb } {
   const db = drizzle(client, {
     schema: { ...schema, ...schemaAuth },
   });
 
   return { client, db };
-}
-
-export async function buildReplayTemplate(): Promise<Blob> {
-  const client = new PGlite("memory://");
-  try {
-    await runPGLiteMigrations(client);
-    await client.exec("CHECKPOINT");
-    return await client.dumpDataDir("none");
-  } finally {
-    await client.close();
-  }
-}
-
-/** Each replay harness shares one pristine image, never a caller's database. */
-export function makeReplayDbFactory(buildTemplate = buildReplayTemplate) {
-  let replayTemplate: Promise<Blob> | undefined;
-
-  return async function createReplayPGLiteDb(): Promise<{ client: PGlite; db: PGLiteDb }> {
-    if (!replayTemplate) {
-      const template = buildTemplate().catch((error) => {
-        if (replayTemplate === template) replayTemplate = undefined;
-        throw error;
-      });
-      replayTemplate = template;
-    }
-    const loadDataDir = await replayTemplate;
-    const client = await PGlite.create({ dataDir: "memory://", loadDataDir });
-    return bindPGLite(client);
-  };
 }
 
 /**
