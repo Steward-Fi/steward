@@ -159,10 +159,28 @@ export interface SubmitSafeSignatureInput {
   physicalSignerId?: string;
 }
 
+/**
+ * One signer-independence violation reported when a Safe proposal is not ready.
+ * Mirrors the server's signer-independence violation object.
+ */
+export interface SafeReadinessViolation {
+  /**
+   * Machine-readable violation code. Known codes: `invalid_config`, `role_conflict`,
+   * `duplicate_physical_signer`, `steward_can_satisfy_threshold`,
+   * `insufficient_external_owners`, `insufficient_external_signatures`,
+   * `unknown_approver`, `proposer_self_approval`. Treat unknown codes as violations too.
+   */
+  code: string;
+  /** Human-readable description of the violation. */
+  message: string;
+  /** Signer addresses involved in the violation, when the server can name them. */
+  subjects?: string[];
+}
+
 export interface SafeProposalReadiness {
   ready: boolean;
   reason?: string;
-  violations?: string[];
+  violations?: SafeReadinessViolation[];
 }
 
 export interface SubmitSafeSignatureResult extends SafeProposalRecord {
@@ -170,11 +188,7 @@ export interface SubmitSafeSignatureResult extends SafeProposalRecord {
 }
 
 export interface RecheckSafeReadinessResult extends SafeProposalRecord {
-  readiness: {
-    ready: boolean;
-    reason?: string;
-    violations?: { code: string; message: string; subjects?: string[] }[];
-  };
+  readiness: SafeProposalReadiness;
 }
 
 export interface ExecuteSafeProposalInput {

@@ -214,6 +214,7 @@ export type {
   SafeProposalSignatureRecord,
   SafeProposalStatus,
   SafeProposalTypedData,
+  SafeReadinessViolation,
   SafeSignatureKind,
   SafeSignerCustody,
   SafeSignerIndependencePolicyConfig,
