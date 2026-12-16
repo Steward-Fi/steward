@@ -2001,8 +2001,17 @@ the database deduplicates by tenant, account and hash, not by nonce
   previous `invRace` missed it); promoting the raced set unconditionally also
   lets a reused device become ready, which violates `invReady`. The submitter reaches promotion only after its own live check
   succeeds; the model fixes that snapshot to healthy, so a failing submitter
-  snapshot is the ordinary `sign` path. `raceRejectTest` and
-  `raceRecheckRejectTest` are the rejection witnesses; `raceReachableTest` and
+  snapshot is the ordinary `sign` path. `raceRejectTest`,
+  `raceRecheckRejectTest` and `raceOfflineRacerRejectTest` are the rejection
+  witnesses. The seeded `check:quint` simulation (`0x5157`, 300 samples) does
+  not reach the offline-racer variant, so `raceOfflineRacerRejectTest` drives
+  that exact schedule: A signs, then C submits while B races with an offline
+  snapshot. It asserts the real model leaves the independent set pending, and
+  that the pure `raceAllowed` predicate behind `invRace` rejects the same
+  prior, request and stored set reported ready. In a scratch copy the V3
+  variant fails this witness, as does an `invRace` without the racer-preflight
+  conjunct on the real model, while seeded simulation passes both.
+  `raceReachableTest` and
   `raceRejectedRacerReachableTest` keep both ready paths reachable
   (`safe.ts:1034-1066,1105-1133`).
 - `invPayload`, `invTerminal`: payload generation checks ready status, live
@@ -2046,7 +2055,7 @@ nonce, hash, threshold, status and ordered signature bytes after each step,
 plus packed signatures and calldata on payload success
 (`safe-multisig-adapter.ts:334-579,613-645`).
 
-Sixteen Quint witnesses (`safe_multisig_orchestrator.qnt:216-404`) precede 32
+Seventeen Quint witnesses (`safe_multisig_orchestrator.qnt:217-418`) precede 32
 random schedules. `recheckReachableTest` stores all three signatures, fails
 preflight twice, then recovers and fetches a payload. This is a reachability
 witness, not an eventual RPC availability guarantee. `recheckRejectTest`
@@ -2062,11 +2071,16 @@ and non-owner rejections `:333-361`, pending/duplicate/ready `:363-410`,
 packed payload and stale/offline denial `:412-438`, cancellation `:453-459`
 and threshold refresh rejecting a pending proposal `:461-482` (threshold
 change, not an owner replacement despite the test title). Readiness tests
-at `:524-796` check recovery, idempotent audit, payload preflight, concurrent
+at `:524-830` check recovery, idempotent audit, payload preflight, concurrent
 append and cancellation, a submission racing an unevaluated append (`:613`),
-session gates, tenant isolation and below quorum. The two-backend version of
-that race runs on real PostgreSQL in
-`safe-signature-promotion-race.real-pg.test.ts`.
+a submission whose own live check fails after a concurrent promotion and
+which returns its own pending snapshot with the RPC reason (`:695`), session
+gates, tenant isolation and below quorum. The concurrent append cases with a
+successful submitter preflight also run on real PostgreSQL in
+`safe-signature-promotion-race.real-pg.test.ts`: two real requests overlap
+through the production router and commit separately, and an independently
+connected inspector reads the result. It does not assert that the two writers
+use distinct backend sessions.
 
 ### Mutant inventory
 
@@ -2086,7 +2100,7 @@ Related model properties and observed parity differences:
 - `safe_skip_ready`: present a cancelled proposal with quorum as ready for
   the payload request. The real quorum and nonce checks pass, so the router
   returns executable calldata instead of 409 `notReady` (`invPayload`,
-  `invTerminal`; `safe_multisig_orchestrator.qnt:313-329`). The mutant test
+  `invTerminal`; `safe_multisig_orchestrator.qnt:327-343`). The mutant test
   requires this success-versus-denial divergence, not a changed error reason
   (`src/__tests__/invariants.test.ts:140-143`).
 - `safe_recheck_skip_quorum`: lower the cached and live threshold from three
