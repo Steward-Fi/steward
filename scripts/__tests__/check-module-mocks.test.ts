@@ -198,6 +198,7 @@ describe("module mock export check", () => {
     expect(failures[0].message).toContain("packages/pkg/src/__tests__/subject.test.ts");
     expect(failures[0].message).toContain('mock.module("../dep")');
     expect(failures[0].message).toContain("'extra' (from packages/pkg/src/dep.ts)");
+    expect(failures[0].message).toEndWith("(exit 1)");
   });
 
   test("a missing export from a different module is a standalone failure", async () => {
@@ -223,7 +224,31 @@ describe("module mock export check", () => {
     );
     const failure = await runStandalone(root, { file, specifiers: ["../dep"] });
     expect(failure?.message).toContain("standalone run failed: error: boom-marker");
+    expect(failure?.message).toEndWith("(exit 1)");
     expect(failure?.message).not.toContain("factory omits");
+  });
+
+  test("a standalone run killed without output fails with its exit status", async () => {
+    const root = fixture(COMPLETE);
+    const mocked = { file: "packages/pkg/src/__tests__/subject.test.ts", specifiers: ["../dep"] };
+    const killed = await runStandalone(root, mocked, () => ["sh", "-c", "kill -9 $$"]);
+    expect(killed?.file).toBe(mocked.file);
+    expect(killed?.message).toBe(
+      `${mocked.file}: standalone run failed: no output (signal SIGKILL)`,
+    );
+
+    const exited = await runStandalone(root, mocked, () => ["sh", "-c", "exit 137"]);
+    expect(exited?.message).toBe(`${mocked.file}: standalone run failed: no output (exit 137)`);
+  });
+
+  test("standalone failures with output also report the exit status", () => {
+    const message = describeStandaloneFailure(
+      fixture(COMPLETE),
+      { file: "packages/pkg/src/x.test.ts", specifiers: ["./dep"] },
+      "noise\nerror: boom\n",
+      "exit 1",
+    );
+    expect(message).toBe("packages/pkg/src/x.test.ts: standalone run failed: error: boom (exit 1)");
   });
 
   test("describes multiple missing exports once each", () => {
@@ -240,6 +265,19 @@ describe("module mock export check", () => {
     );
     expect(message).toBe(
       "packages/pkg/src/x.test.ts: mock.module(\"./dep\") factory omits export 'a' (from packages/pkg/src/dep.ts), 'b' (from packages/pkg/src/dep.ts) that the code under test imports. The package preload masks this; add the export to the factory or spread the real module.",
+    );
+  });
+
+  test("a missing-export diagnostic also reports the exit status", () => {
+    const root = fixture(COMPLETE);
+    const message = describeStandaloneFailure(
+      root,
+      { file: "packages/pkg/src/x.test.ts", specifiers: ["./dep"] },
+      `SyntaxError: Export named 'a' not found in module '${root}/packages/pkg/src/dep.ts'.`,
+      "exit 1",
+    );
+    expect(message).toBe(
+      "packages/pkg/src/x.test.ts: mock.module(\"./dep\") factory omits export 'a' (from packages/pkg/src/dep.ts) that the code under test imports. The package preload masks this; add the export to the factory or spread the real module. (exit 1)",
     );
   });
 
