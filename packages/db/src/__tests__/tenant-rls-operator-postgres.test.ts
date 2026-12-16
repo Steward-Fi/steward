@@ -381,10 +381,10 @@ describeWithPostgres("SEC-169 operator lifecycle on the real Steward schema", ()
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = 'public'
       `;
-      // Core contributes 80 policy-bearing relations/82 policies; the enabled
+      // Core contributes 81 policy-bearing relations/83 policies; the enabled
       // capabilities plugin adds four relations with one tenant isolation
       // and one role-bound maintenance policy each (migration 0006).
-      expect(installed).toEqual({ relations: 84, policies: 90 });
+      expect(installed).toEqual({ relations: 85, policies: 91 });
 
       await runOperatorScript("rls-bootstrap.sql");
       await runOperatorScript("rls-upgrade-personal-lifecycle.sql");
@@ -555,7 +555,7 @@ describeWithPostgres("SEC-169 operator lifecycle on the real Steward schema", ()
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = 'public' AND p.polname LIKE 'steward_%'
       `;
-      expect(activated).toEqual({ enabled: 84, forced: 84, maintenance: 84 });
+      expect(activated).toEqual({ enabled: 85, forced: 85, maintenance: 85 });
       const [maintenanceBoundary] = await db<{ wrong_role_count: number }[]>`
         SELECT count(*)::int AS wrong_role_count
         FROM pg_policy policy

@@ -407,6 +407,7 @@ async function assertExactMigrationObjectInventory(db: MigrationQueryExecutor): 
         ('public', 'secrets', 'r'),
         ('public', 'session_signers', 'r'),
         ('public', 'sessions', 'r'),
+        ('public', 'spend_attempts', 'r'),
         ('public', 'sponsored_gas_events', 'r'),
         ('public', 'tenant_app_client_secrets', 'r'),
         ('public', 'tenant_app_clients', 'r'),
@@ -528,7 +529,7 @@ async function assertExactMigrationObjectInventory(db: MigrationQueryExecutor): 
         ('approval_queue_status'), ('chain_family'), ('execution_authorization_status'),
         ('pending_proxy_request_status'), ('policy_type'), ('provider_authority_status'),
         ('provider_environment'), ('provider_principal_type'), ('provider_risk_class'),
-        ('provider_role'), ('secret_route_authority_mode'), ('transaction_status'),
+        ('provider_role'), ('secret_route_authority_mode'), ('spend_attempt_phase'), ('transaction_status'),
         ('webhook_delivery_status')
     ),
     unexpected(kind, identity) AS (

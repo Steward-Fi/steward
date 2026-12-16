@@ -405,6 +405,12 @@ export const EXPECTED_PUBLIC_RELATIONS = [
   },
   {
     "policy_group": "core",
+    "relation_name": "spend_attempts",
+    "relation_kind": "r",
+    "partition_parents": ""
+  },
+  {
+    "policy_group": "core",
     "relation_name": "sponsored_gas_events",
     "relation_kind": "r",
     "partition_parents": ""
@@ -1169,6 +1175,16 @@ export const EXPECTED_RLS_POLICY_DEFINITIONS = [
   {
     "policy_group": "core",
     "relation_name": "session_signers",
+    "policy_name": "steward_tenant_isolation",
+    "command": "*",
+    "permissive": true,
+    "roles": "PUBLIC",
+    "using_expression": "((tenant_id)::text = steward_rls.tenant_id())",
+    "check_expression": "((tenant_id)::text = steward_rls.tenant_id())"
+  },
+  {
+    "policy_group": "core",
+    "relation_name": "spend_attempts",
     "policy_name": "steward_tenant_isolation",
     "command": "*",
     "permissive": true,

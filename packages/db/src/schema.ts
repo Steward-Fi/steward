@@ -3790,3 +3790,31 @@ export const applicationProposals = pgTable(
 );
 
 export type ApplicationProposalRow = typeof applicationProposals.$inferSelect;
+
+export const spendAttemptPhase = pgEnum("spend_attempt_phase", [
+  "admitted",
+  "prepared",
+  "dispatch_committed",
+  "cancelled",
+]);
+
+export const spendAttempts = pgTable(
+  "spend_attempts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    tenantId: varchar("tenant_id", { length: 64 })
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    phase: spendAttemptPhase("phase").notNull().default("admitted"),
+    version: integer("version").notNull().default(0),
+    reservationRef: text("reservation_ref"),
+    nonceOwner: uuid("nonce_owner"),
+    signedHash: text("signed_hash"),
+    leaseOwner: text("lease_owner").notNull(),
+    leaseUntil: timestamp("lease_until", { withTimezone: true }).notNull(),
+    lastActor: text("last_actor").notNull(),
+    dispatchOwner: text("dispatch_owner"),
+    chargeId: uuid("charge_id"),
+  },
+  (t) => [uniqueIndex("spend_attempt_reservation").on(t.tenantId, t.reservationRef)],
+);

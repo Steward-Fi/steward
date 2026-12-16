@@ -971,7 +971,27 @@ intent producers under T2.
   the subset the mounted handlers really exhibit (S2, S3, S7, no latent
   S1/S5 ordering) and `readmitStep` its S7 / lifecycle-ordering subset; both
   are checked against `invCurrentCode` and replayed live.
-- `spend_recovery_planned.qnt`: TARGET Option B (B1 table T1-T6), model-only.
+- `spend_attempt.qnt`: live Option B T1-T3 writer, isolated from legacy
+  route transactions. ITF drives the actual CAS and conflict read on PGlite
+  and compares the outcome, stale/evidence reason and persisted rows, including
+  a second attempt. Only the winning T2 grants dispatch. Six mutants change
+  version, tenant, phase, charge timing, lease expiry or conflict handling. The phase and
+  charge mutants also hit the migration shape constraint. Real Postgres
+  checks lock waits and RLS separately. Admission provides the lease,
+  reservation and trusted preparer evidence; no allocator RPC, legacy
+  sponsorship, approval, accounting drain or handoff is implemented.
+  `nonce_owner` and `charge_id` are attempt-derived markers. B1 stores no
+  allocator nonce. Before wiring an allocator, store and uniquely fence the
+  active (tenant, chain, address, nonce) claim and model competing attempts.
+  The version-to-phase and last_actor = dispatch_owner pins are B1-only.
+  T4-T6 must replace that CHECK with a relaxation accepting all existing rows.
+  The writer keeps its independent source-phase fence for that transition.
+  Before any route writes `spend_attempts`, the tenant-delete pre-check in
+  `packages/api/src/routes/platform.ts:2405-2481` must block deletion for
+  `prepared` or `dispatch_committed` attempts, or the tenant FK must switch
+  to `ON DELETE RESTRICT`. Otherwise the cascade erases reconciliation evidence.
+- `spend_recovery_planned.qnt`: TARGET Option B T4-T6, model-only. Retains
+  an abstract T1-T3 prefix for integrated schedules, not writer parity.
   Checked on `step`, `progressStep` and `--init=initAny` (samples the
   unsupported adapter).
 

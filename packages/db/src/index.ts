@@ -124,6 +124,7 @@ export {
 // bundles can import `@stwd/db` without pulling node:fs/node:path dependencies.
 export * from "./schema";
 export * from "./schema-auth";
+export { type AttemptResult, cancelPrepared, commitDispatch, prepare } from "./spend-attempt";
 export {
   assertTenantRlsDriver,
   deferUntilTenantTransactionsEnd,
