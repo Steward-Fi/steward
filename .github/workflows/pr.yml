@@ -794,6 +794,14 @@ jobs:
           grep -Eq '^[[:space:]]*[1-9][0-9]* pass$' "$RUNNER_TEMP/lock-order.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/lock-order.log"
 
+      - name: Spend attempt dispatch and cancellation race (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/db/src/__tests__/spend-attempt.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/spend-attempt.log"
+          grep -Eq '^[[:space:]]*4 pass$' "$RUNNER_TEMP/spend-attempt.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/spend-attempt.log"
+
       - name: Protected deciding vote and single dispatch (restricted Postgres roles)
         env: *race_postgres_env
         run: |

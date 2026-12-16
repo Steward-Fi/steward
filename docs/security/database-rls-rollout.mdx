@@ -314,8 +314,8 @@ and the capabilities plugin migrations, then refreshes the committed exact relat
 manifest. Run it for every schema or policy change and commit both generated
 outputs. Production startup and `/ready` compare the live role, ownership,
 relation/partition graph, and policy definitions to this manifest before
-serving. The manifest currently pins 88 core public relations. Core is always
-required at exactly 80 policy-bearing relations and 82 policies; the two extra
+serving. The manifest currently pins 89 core public relations. Core is always
+required at exactly 81 policy-bearing relations and 83 policies; the two extra
 policies are the second policy on each hybrid table, `approval_queue` and
 `user_push_subscriptions`. The capabilities plugin is an optional group of four
 relations (`capabilities`, `capability_grants`, `capability_invocations`, and

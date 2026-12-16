@@ -58,6 +58,7 @@ import {
 import { POLICY_MUTANTS, type PolicyMutant, replayPolicyApproval } from "./policy-approval-adapter";
 import { replayProgress, sanitizeErrorMessage } from "./replay-diagnostics";
 import { replaySafe, SAFE_MUTANTS, type SafeMutant } from "./safe-multisig-adapter";
+import { ATTEMPT_MUTANTS, type AttemptMutant, replaySpendAttempt } from "./spend-attempt-adapter";
 import {
   replaySpendRecovery,
   SPEND_RECOVERY_MUTANTS,
@@ -75,6 +76,7 @@ export type ReplayMutant =
   | CredentialProxyMutant
   | AuthMutant
   | SignerMutant
+  | AttemptMutant
   | SpendRecoveryMutant
   | DelegationMutant
   | OidcMutant
@@ -86,6 +88,7 @@ export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...CREDENTIAL_PROXY_MUTANTS,
   ...AUTH_MUTANTS,
   ...SIGNER_MUTANTS,
+  ...ATTEMPT_MUTANTS,
   ...SPEND_RECOVERY_MUTANTS,
   ...DELEGATION_MUTANTS,
   ...OIDC_MUTANTS,
@@ -99,6 +102,7 @@ export interface ReplaySummary {
     | "credential_proxy_capability"
     | "auth_session_tenant_switch"
     | "onchain_protected_signer"
+    | "spend_attempt"
     | "spend_recovery"
     | "delegation_chains_attenuation"
     | "oidc_pkce_auth_code"
@@ -383,6 +387,7 @@ interface TraceCorpus {
   readonly policy: readonly ItfTrace[];
   readonly trading: readonly ItfTrace[];
   readonly credentialProxy: readonly ItfTrace[];
+  readonly spendAttempt: readonly ItfTrace[];
   readonly spendRecovery: readonly ItfTrace[];
   readonly delegation: readonly ItfTrace[];
   readonly oidc: readonly ItfTrace[];
@@ -507,6 +512,10 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         invariant: "invCurrentCode",
       }),
     ]),
+    spendAttempt: [
+      ...generateTestWitnessTraces("spend_attempt.qnt"),
+      ...generateMbtTraces({ spec: "spend_attempt.qnt", seed, traces: 16, maxSteps: 10 }),
+    ],
     spendRecovery: [
       // Full step: signed-only, operator broadcast, replacement, checkpoint failure.
       ...generateMbtTraces({ spec: "spend_recovery.qnt", seed, traces: 30, maxSteps: 20 }),
@@ -749,6 +758,27 @@ export async function replayCorpus(
       protocol: "onchain_protected_signer",
       seed,
       traces: corpus.signer.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
+  if (mutant === "none" || (ATTEMPT_MUTANTS as readonly string[]).includes(mutant)) {
+    const res = await replaySpendAttempt(corpus.spendAttempt, mutant as AttemptMutant);
+    if (mutant === "none")
+      assertCoverage("spend_attempt", res.outcomes, [
+        "T1:won",
+        "T2:won",
+        "T3:won",
+        "T1:missing",
+        "T1:conflict",
+        "T2:conflict",
+        "T3:conflict",
+      ]);
+    summaries.push({
+      protocol: "spend_attempt",
+      seed,
+      traces: corpus.spendAttempt.length,
       stepsReplayed: res.steps,
       mutant,
       outcomes: res.outcomes,

@@ -1,18 +1,18 @@
 // drift_reviewed_s3b_poller: last covered poller or tenant-context change: slice 3b total: per-row units, outbox before audit, monotonic cursor, deferred tenant-context side effects; status/hash CAS, live JSONB merge, hash binding, depth and promote unchanged (DRIFT.md slice 3b poller section)
 // covered_files: docs/design/701-spend-recovery-state-machine.md, packages/api/src/services/vault-accounting-effects.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts, packages/vault/src/local-evm-broadcast.ts, packages/api/src/services/transaction-receipt-poller.ts
 // last_checked_sha: b182a534
+// drift_reviewed: B1 status note only; T4-T6 table and open questions unchanged.
 // drift_reviewed: s3b routes/vault.ts typed WebhookConfigBusyError import + busy return in the Solana-only completeSolanaRecoveryEffects; non-Solana /sign, accounting, /lifecycle and /replace paths unchanged (slice 3b review)
 // drift_reviewed: locked-row failure refusals do not implement planned T5 receipt reconciliation or T6 verified replacement.
 //
 // PLANNED, NOT CURRENT. Target non-Solana spend recovery for #967 / #701,
 // Option B of docs/design/701-spend-recovery-state-machine.md (section 5, B1
-// transition skeleton T1-T6, lines 128-143) with the locked supervisor
+// transition skeleton T1-T6) with the locked supervisor
 // decisions. The design doc is the primary dependency; the code files are
-// the ones the implementation must change. None of these transitions exists
-// at last_checked_sha, so this module is model-only: `quint run
-// --invariant=inv` and `quint test`, no replay adapter. The current behavior
-// is `spend_recovery.qnt`. When #967 lands, the implementation PR must move
-// each transition into the live model and replay in the same PR.
+// integration surfaces. T1-T3 are live in spend_attempt.qnt. Keep their
+// abstract prefix here solely to explore end-to-end T4-T6 schedules and
+// hypothetical handoff, charge and escalation behavior. No route integration
+// or dispatch permit delivery is live. spend_recovery.qnt covers /sign.
 //
 // One versioned attempt record. Every T-command carries the expected version
 // `ev`, the actor, and its evidence; a successful CAS advances the version

@@ -53,6 +53,7 @@ export const DIRECT_TENANT_TABLES = [
   "secret_routes",
   "secrets",
   "session_signers",
+  "spend_attempts",
   "sponsored_gas_events",
   "tenant_app_client_secrets",
   "tenant_app_clients",

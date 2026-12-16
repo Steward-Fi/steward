@@ -11,6 +11,7 @@ const POST_GATE_ENABLED_TABLES = new Set([
   "delegation_grants",
   "safe_accounts",
   "safe_proposals",
+  "spend_attempts",
   "trade_order_recoveries",
 ]);
 
@@ -39,7 +40,7 @@ describe("0111 tenant RLS policy installation", () => {
       WHERE n.nspname = 'public' AND p.polname LIKE 'steward_%'
       ORDER BY c.relname, p.polname
     `);
-    expect(policies.rows).toHaveLength(82);
+    expect(policies.rows).toHaveLength(83);
     expect(
       policies.rows
         .filter((row) => !POST_GATE_ENABLED_TABLES.has(row.relname))
@@ -60,6 +61,7 @@ describe("0111 tenant RLS policy installation", () => {
       { relname: "delegation_grants", rls: true, forced: false },
       { relname: "safe_accounts", rls: true, forced: false },
       { relname: "safe_proposals", rls: true, forced: false },
+      { relname: "spend_attempts", rls: true, forced: false },
       { relname: "trade_order_recoveries", rls: true, forced: false },
     ]);
     expect(
@@ -180,7 +182,7 @@ describe("0111 tenant RLS policy installation", () => {
     );
     expect(bootstrap).toContain("BEGIN;");
     expect(bootstrap).toContain("COMMIT;");
-    expect(inventory).toContain("core 80/82 and optional capabilities 0/0 or 4/4");
+    expect(inventory).toContain("core 81/83 and optional capabilities 0/0 or 4/4");
     expect(inventory).toContain("rls-policy-manifest.sql");
     expect(inventory).toContain("pg_get_expr");
     expect(activate).toContain("\\ir rls-policy-inventory.sql");
