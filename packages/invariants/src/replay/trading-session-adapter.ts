@@ -31,7 +31,8 @@
  * Mutants are adapter-side substitutions for one route or manager step.
  */
 import { agents, closeDb, eq, getDb, tenants, tradeOrderRecoveries, tradeSessions } from "@stwd/db";
-import { createReplayPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { setPGLiteOverride } from "@stwd/db/pglite";
+import { createReplayPGLiteDb } from "@stwd/db/pglite-replay";
 import { evaluateTradeOrder } from "@stwd/policy-engine";
 import {
   type TradeSession,

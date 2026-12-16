@@ -3,7 +3,6 @@ export type { PGLiteDb } from "./pglite";
 export {
   closePGLiteDb,
   createPGLiteDb,
-  createReplayPGLiteDb,
   getDataDir,
   getPGLiteClient,
   getPGLiteDb,

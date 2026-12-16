@@ -7,6 +7,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./pglite": "./src/pglite-entry.ts",
+    "./pglite-replay": "./src/pglite-replay.ts",
     "./steward-core-repair": "./src/steward-core-repair.ts",
     "./steward-release-readiness": "./src/steward-release-readiness.ts",
     "./steward-schema-migrations": "./src/steward-schema-migrations.ts"

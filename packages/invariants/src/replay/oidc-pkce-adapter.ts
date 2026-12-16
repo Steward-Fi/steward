@@ -60,7 +60,8 @@ import { setSystemTime } from "bun:test";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { hashSha256Hex } from "@stwd/auth";
 import { closeDb, getDb, tenants, users, userTenants } from "@stwd/db";
-import { createReplayPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { setPGLiteOverride } from "@stwd/db/pglite";
+import { createReplayPGLiteDb } from "@stwd/db/pglite-replay";
 import { and, eq } from "drizzle-orm";
 import { decodeJwt, exportPKCS8, generateKeyPair } from "jose";
 import {
