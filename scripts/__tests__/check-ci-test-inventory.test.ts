@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   assertCompleteCoverage,
+  assertModuleMockCheck,
   assertRealPgProofInventory,
   assertRealPgProofRegistry,
   assertWalletE2EInventory,
@@ -11,6 +12,7 @@ import {
   extractJob,
   extractUnitMatrix,
   jobExecutesPackageTests,
+  MODULE_MOCK_CHECK,
   REAL_PG_PROOFS,
   type RealPgProofRegistry,
   repositoryTestTargets,
@@ -140,6 +142,37 @@ function expectUnguardedRejected(
 describe("CI test inventory", () => {
   test("the repository workflows cover every test-bearing workspace package", () => {
     expect(() => checkCiTestInventory()).not.toThrow();
+  });
+
+  test("both workflows run the module mock check once, unconditionally, in the lint job", () => {
+    expect(() => assertModuleMockCheck(".")).not.toThrow();
+    const root = mkdtempSync(join(tmpdir(), "steward-module-mock-ci-inventory-"));
+    const step = `      - name: ${MODULE_MOCK_CHECK.name}\n        run: ${MODULE_MOCK_CHECK.run}\n`;
+    const workflow = (job: string, steps: string) =>
+      `jobs:\n  ${job}:\n    steps:\n      - name: Typecheck\n        run: bun run typecheck\n${steps}`;
+    const write = (ci: string, pr: string) => {
+      writeFileSync(join(root, ".github/workflows/ci.yml"), workflow("ci", ci));
+      writeFileSync(join(root, ".github/workflows/pr.yml"), workflow("validate", pr));
+    };
+    try {
+      mkdirSync(join(root, ".github/workflows"), { recursive: true });
+      write(step, step);
+      expect(() => assertModuleMockCheck(root)).not.toThrow();
+      for (const [ci, pr, culprit] of [
+        [step, "", "pr.yml"],
+        ["", step, "ci.yml"],
+        [step + step, step, "ci.yml"],
+        [step, step.replace(MODULE_MOCK_CHECK.name, "Renamed"), "pr.yml"],
+        [`${step}        if: false\n`, step, "ci.yml"],
+        [`${step}        continue-on-error: true\n`, step, "ci.yml"],
+        [step, step.replace("check-module-mocks.ts", "check-module-mocks.ts || true"), "pr.yml"],
+      ] as const) {
+        write(ci, pr);
+        expect(() => assertModuleMockCheck(root)).toThrow(culprit);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("PR and push validation check generated OpenAPI artifacts", () => {
