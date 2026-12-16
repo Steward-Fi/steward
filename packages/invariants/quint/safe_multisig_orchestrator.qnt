@@ -194,14 +194,18 @@ module safe_multisig_orchestrator {
     and store.signed.length() >= store.required and store.signed.indices().exists(i => store.signed[i] != "A")
   val invPreflight = Set("ready", "created").contains(outcome) and request.kind != "raceSign"
     implies Set("ok", "future").contains(request.rpc)
-  // The submitter's own append always commits. A ready outcome is either its
-  // own evaluated set or the racer's evaluated superset, never an unevaluated one.
-  val invRace = request.kind == "raceSign" implies openStatus(prior.status)
-    and store.signed.length() > prior.signed.length()
-    and store.signed.slice(0, prior.signed.length() + 1) == prior.signed.append(signer(request.input))
-    and (outcome == "ready" implies store.status == "ready")
-    and (outcome == "signatures_changed" implies store.status == "pending"
-      and store.signed == prior.signed.append(signer(request.input)).append(signer(request.racer)))
+  // The submitter's own append always commits, and at most the racer's append
+  // follows it. A ready outcome is either the submitter's evaluated set (the
+  // racer appended nothing) or exactly both appends, which only the racer can
+  // promote: its own live preflight succeeded and the full set is independent.
+  val invRace = request.kind == "raceSign" implies {
+    val own = prior.signed.append(signer(request.input))
+    val both = own.append(signer(request.racer))
+    openStatus(prior.status) and (store.signed == own or store.signed == both)
+      and (outcome == "ready" implies store.status == "ready"
+        and (store.signed == own or (preflight(request.rpc) == "ok" and distinct(store.devices))))
+      and (outcome == "signatures_changed" implies store.status == "pending" and store.signed == both)
+  }
   val invPayload = request.kind == "payload" implies store == prior
     and (outcome == "payload" implies prior.status == "ready" and request.rpc == "ok")
   val invTerminal = Set("cancelled", "rejected").contains(prior.status) implies

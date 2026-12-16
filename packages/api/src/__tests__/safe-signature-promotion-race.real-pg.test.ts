@@ -1,11 +1,23 @@
 /**
  * Real-PostgreSQL proof that a Safe signature submission promotes only the
- * signature set it evaluated. Submission A appends its signature and commits,
- * then parks inside its live governance check, outside every lock. Submission
- * B appends on its own pooled backend and commits. A then resumes, takes the
- * advisory and row locks, and must not promote the set that contains B's
- * signature. Both signatures stay committed. Only a later readiness re-check,
- * which evaluates the full set, can promote it.
+ * signature set it evaluated. Two real overlapping requests run through the
+ * production router and transactions, each committing separately. Submission A
+ * appends its signature and commits, then parks inside its live governance
+ * check, outside every lock and transaction. Submission B then runs to
+ * completion and commits its own append. An independent inspector connection
+ * observes the committed rows. A then resumes, takes the advisory and row
+ * locks, and must not promote the set that contains B's signature. Both
+ * signatures stay committed.
+ *
+ * Cases: B breaks independence (nothing is promoted, and a re-check reports
+ * the violation); B's own live check fails (only a later re-check over the
+ * full set promotes); B's own live check succeeds (B promotes the full set
+ * itself without a re-check, and A reports ready without a second audit).
+ *
+ * Excluded schedules: B arriving while A holds its promotion lock (B then
+ * waits on the lock and evaluates the promoted row), a failing live check for
+ * A (A returns its own pending snapshot with the RPC reason), and races with
+ * cancel or refresh. Distinct backend sessions are not asserted.
  *
  * Requires a migrated real-Postgres DATABASE_URL. It fails without one.
  */

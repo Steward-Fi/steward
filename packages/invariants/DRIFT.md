@@ -1992,10 +1992,17 @@ the database deduplicates by tenant, account and hash, not by nonce
   stay committed. The router compares owner, source and physical signer ID
   per position, the inputs to signer independence and quorum, not only the
   count. Appends are the only concurrent signature writes, so a count check
-  would also catch this race; the comparison does not rely on that. A
-  promotion with the raced set violates `invReady` (a reused device becomes
-  ready) and `invRace`. `raceRejectTest` and `raceRecheckRejectTest` are the
-  rejection witnesses; `raceReachableTest` and
+  would also catch this race; the comparison does not rely on that.
+  `invRace` requires the stored set to be the submitter's append, optionally
+  followed by exactly the racer's append. A ready outcome with both appends
+  also requires the racer's own preflight to have succeeded and the full set
+  to be independent. Scratch variants: promoting an independent raced set
+  whose racer was offline violates `invRace` (`invReady` still holds, and the
+  previous `invRace` missed it); promoting the raced set unconditionally also
+  lets a reused device become ready, which violates `invReady`. The submitter reaches promotion only after its own live check
+  succeeds; the model fixes that snapshot to healthy, so a failing submitter
+  snapshot is the ordinary `sign` path. `raceRejectTest` and
+  `raceRecheckRejectTest` are the rejection witnesses; `raceReachableTest` and
   `raceRejectedRacerReachableTest` keep both ready paths reachable
   (`safe.ts:1034-1066,1105-1133`).
 - `invPayload`, `invTerminal`: payload generation checks ready status, live
@@ -2015,8 +2022,11 @@ the database deduplicates by tenant, account and hash, not by nonce
   (`safe.ts:1001-1006,1025-1151`). Below quorum the router checks cached
   owners, not fresh chain membership. A ready row is not a statement about
   the current chain. Refresh does not revive a rejected proposal.
-- The relation does not cover concurrent requests or the gap between the two
-  signature transactions, PostgreSQL advisory/row locks (`safe.ts:450-462`),
+- Apart from `raceSign` (one second signature request between a submission's
+  append and its promotion lock, with a healthy submitter snapshot), the
+  relation does not cover concurrent requests: other interleavings, races
+  with cancel or refresh, more than two signers, PostgreSQL advisory/row locks
+  (`safe.ts:450-462`),
   RLS, malformed RPC data, unsupported versions, list/filter endpoints,
   body limits, audit failure, multiple accounts or competing transactions,
   contract signatures, eth_sign, policy permutations, or out-of-band DB edits.
@@ -2036,7 +2046,7 @@ nonce, hash, threshold, status and ordered signature bytes after each step,
 plus packed signatures and calldata on payload success
 (`safe-multisig-adapter.ts:334-579,613-645`).
 
-Sixteen Quint witnesses (`safe_multisig_orchestrator.qnt:212-400`) precede 32
+Sixteen Quint witnesses (`safe_multisig_orchestrator.qnt:216-404`) precede 32
 random schedules. `recheckReachableTest` stores all three signatures, fails
 preflight twice, then recovers and fetches a payload. This is a reachability
 witness, not an eventual RPC availability guarantee. `recheckRejectTest`
@@ -2076,7 +2086,7 @@ Related model properties and observed parity differences:
 - `safe_skip_ready`: present a cancelled proposal with quorum as ready for
   the payload request. The real quorum and nonce checks pass, so the router
   returns executable calldata instead of 409 `notReady` (`invPayload`,
-  `invTerminal`; `safe_multisig_orchestrator.qnt:309-325`). The mutant test
+  `invTerminal`; `safe_multisig_orchestrator.qnt:313-329`). The mutant test
   requires this success-versus-denial divergence, not a changed error reason
   (`src/__tests__/invariants.test.ts:140-143`).
 - `safe_recheck_skip_quorum`: lower the cached and live threshold from three
