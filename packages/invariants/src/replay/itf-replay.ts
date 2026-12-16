@@ -338,6 +338,8 @@ const REQUIRED_SAFE_OUTCOMES = [
   "propose:owners_drift",
   "propose:rpc_unavailable",
   "propose:threshold_drift",
+  "raceSign:ready",
+  "raceSign:signatures_changed",
   "recheck:ready",
   "recheck:alreadyReady",
   "recheck:rpc_unavailable",

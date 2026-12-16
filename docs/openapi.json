@@ -181,7 +181,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Present only when `ready` is false and a check failed. `signer_independence` means the collected signatures violate the signer policy and comes with `violations`. A live on-chain preflight failure returns `rpc_unavailable`, `chain_mismatch`, `owners_drift`, `threshold_drift` or `nonce_consumed`. Omitted when the quorum is still short of the threshold, or when a concurrent request moved the proposal out of `pending` during the check."
+            "description": "Present only when `ready` is false and a check failed. `signer_independence` means the collected signatures violate the signer policy and comes with `violations`. A live on-chain preflight failure returns `rpc_unavailable`, `chain_mismatch`, `owners_drift`, `threshold_drift` or `nonce_consumed`. On signature submission, `signatures_changed` means this request's live check succeeded but another signature committed before promotion and the proposal is still pending; re-check readiness. Omitted when the quorum is still short of the threshold, or when a concurrent request moved the proposal out of `pending` during the check."
           },
           "violations": {
             "type": "array",
@@ -109686,6 +109686,7 @@
           "Safe"
         ],
         "summary": "Verify and attach a Steward or external owner signature to a Safe proposal",
+        "description": "Requires an owner or admin session with recent MFA. A verified signature is committed even when readiness fails. Readiness is reported for the signature set this request evaluated. If this request's live check fails, it returns 200 with ready=false and that reason. At promotion, after this request's live check succeeds, changed signatures leave the proposal unpromoted: 200 with ready=false and reason signatures_changed if it is still pending (re-check readiness to evaluate the full set), or 200 with ready=true if a concurrent signature already made it ready.",
         "security": [
           {
             "bearerAuth": []

@@ -1,15 +1,18 @@
 // covered_files: packages/api/src/routes/safe.ts, packages/policy-engine/src/signer-independence.ts, packages/vault/src/safe-orchestrator.ts, packages/db/src/schema.ts, packages/auth/src/tenant-switch.ts
-// last_checked_sha: 1397b36f
-// drift_reviewed: checkReadiness now types violations as SignerIndependenceViolation[] (was unknown); type-only, no route, quorum, readiness or state transition change
+// last_checked_sha: 0d567000
 // Sequential route profile. One tenant's Safe, one SafeTx (nonce 7 or 8,
 // unique hash for that account), three owners. A is managed, B and C external;
 // D can replace C. Policy: distinct physical signers and at least one external.
 // A request samples one RPC snapshot; the next request can see another one.
 // No broadcast or execution transition: a payload may be fetched repeatedly.
+// raceSign is the one concurrent schedule: a second signature commits while
+// the first submission's live check runs, before its promotion lock.
 module safe_multisig_orchestrator {
   type Store = { owners: Set[str], threshold: int, status: str, required: int, nonce: int,
     signed: List[str], devices: List[str] }
-  type Request = { kind: str, actor: str, input: str, rpc: str }
+  // For raceSign, input is the submitter, racer the concurrent signer and rpc
+  // the racer's snapshot. The submitter's own snapshot is always healthy.
+  type Request = { kind: str, actor: str, input: str, rpc: str, racer: str }
   pure val emptyStore: Store = { owners: Set(), threshold: 0, status: "absent",
     required: 0, nonce: 0, signed: List(), devices: List() }
   pure val original = Set("A", "B", "C")
@@ -37,7 +40,7 @@ module safe_multisig_orchestrator {
   var outcome: str
   action init = all {
     store' = emptyStore, prior' = emptyStore,
-    request' = { kind: "init", actor: "", input: "", rpc: "" }, outcome' = "init",
+    request' = { kind: "init", actor: "", input: "", rpc: "", racer: "" }, outcome' = "init",
   }
 
   pure def signatureVerdict(s: Store, q: Request): str = {
@@ -109,8 +112,31 @@ module safe_multisig_orchestrator {
       status: if (v == "ready") "ready" else "pending" }
     else s
 
+  // A submission that reaches the live check. Its append commits as pending.
+  pure def raceable(s: Store, i: str): bool =
+    signatureVerdict(s, { kind: "sign", actor: "owner", input: i, rpc: "ok", racer: "" }) == "ready"
+  // The submitter promotes only the set it evaluated. If the racer promoted its
+  // own evaluated superset, the submitter observes ready. Any other change
+  // withholds promotion and leaves the committed signatures pending.
+  pure def raceResult(s: Store, i: str, j: str, r: str): (str, Store) = {
+    val appended = update(s, { kind: "sign", actor: "owner", input: i, rpc: "ok", racer: "" }, "pending")
+    val qb = { kind: "sign", actor: "owner", input: j, rpc: r, racer: "" }
+    val raced = update(appended, qb, verdict(appended, qb))
+    if (raced.status == "ready") ("ready", raced)
+    else if (raced.signed != appended.signed) ("signatures_changed", raced)
+    else ("ready", appended.with("status", "ready"))
+  }
+  action raceSign(i: str, j: str, r: str): bool = {
+    val result = raceResult(store, i, j, r)
+    all {
+      raceable(store, i),
+      prior' = store, outcome' = result._1, store' = result._2,
+      request' = { kind: "raceSign", actor: "owner", input: i, rpc: r, racer: j },
+    }
+  }
+
   action call(k: str, actor: str, input: str, rpc: str): bool = {
-    val q = { kind: k, actor: actor, input: input, rpc: rpc }
+    val q = { kind: k, actor: actor, input: input, rpc: rpc, racer: "" }
     val v = verdict(store, q)
     all {
       // Only the home tenant registers. Discovery uses the original fixture.
@@ -126,6 +152,7 @@ module safe_multisig_orchestrator {
     nondet actor = Set("owner", "admin", "key", "member", "foreign", "stale").oneOf()
     nondet rpc = Set("ok", "offline", "resize", "rotate", "consumed", "future").oneOf()
     nondet who = Set("A", "B", "C", "D", "alias", "spoof", "wrongHash").oneOf()
+    nondet racer = Set("A", "B", "C", "D", "alias", "spoof", "wrongHash").oneOf()
     nondet special = Set(true, false).oneOf()
     nondet focus = 0.to(3).oneOf()
     val k = if (focus == 0) kind else if (store.threshold == 0) "register"
@@ -133,7 +160,9 @@ module safe_multisig_orchestrator {
     val arg = if (k == "sign") who else if (special and focus == 0 and k == "register") "conflict"
       else if (special and focus == 0 and k == "propose") "delegate"
       else if (k == "propose" and special and store.status == "absent") "next" else "ok"
-    call(k, if (focus == 0) actor else "owner", arg,
+    if (k == "sign" and focus == 2 and special and raceable(store, arg))
+      raceSign(arg, racer, if (rpc == "offline") "offline" else "ok")
+    else call(k, if (focus == 0) actor else "owner", arg,
       if (focus == 3 or (k == "register" and rpc != "offline")) "ok" else rpc)
   }
 
@@ -149,7 +178,7 @@ module safe_multisig_orchestrator {
     and (outcome == "created" implies store.nonce == (if (request.input == "next") 8 else 7))
   val invInert = not(Set("registered", "created", "changed", "cancelled").contains(outcome)
     or (request.kind == "sign" and acceptedSign(outcome))
-    or (request.kind == "recheck" and outcome == "ready")) implies store == prior
+    or (request.kind == "recheck" and outcome == "ready") or request.kind == "raceSign") implies store == prior
   val invRecheck = request.kind == "recheck" implies
     (outcome == "ready" implies prior.status == "pending" and store == prior.with("status", "ready"))
     and (outcome == "alreadyReady" implies prior.status == "ready")
@@ -163,13 +192,26 @@ module safe_multisig_orchestrator {
     and (openStatus(store.status) implies store.signed.indices().forall(i => store.owners.contains(store.signed[i])))
   val invReady = store.status == "ready" implies distinct(store.devices)
     and store.signed.length() >= store.required and store.signed.indices().exists(i => store.signed[i] != "A")
-  val invPreflight = Set("ready", "created").contains(outcome) implies Set("ok", "future").contains(request.rpc)
+  val invPreflight = Set("ready", "created").contains(outcome) and request.kind != "raceSign"
+    implies Set("ok", "future").contains(request.rpc)
+  // The submitter's own append always commits, and at most the racer's append
+  // follows it. A ready outcome is either the submitter's evaluated set (the
+  // racer appended nothing) or exactly both appends, which only the racer can
+  // promote: its own live preflight succeeded and the full set is independent.
+  val invRace = request.kind == "raceSign" implies {
+    val own = prior.signed.append(signer(request.input))
+    val both = own.append(signer(request.racer))
+    openStatus(prior.status) and (store.signed == own or store.signed == both)
+      and (outcome == "ready" implies store.status == "ready"
+        and (store.signed == own or (preflight(request.rpc) == "ok" and distinct(store.devices))))
+      and (outcome == "signatures_changed" implies store.status == "pending" and store.signed == both)
+  }
   val invPayload = request.kind == "payload" implies store == prior
     and (outcome == "payload" implies prior.status == "ready" and request.rpc == "ok")
   val invTerminal = Set("cancelled", "rejected").contains(prior.status) implies
     store.status == prior.status and store.signed == prior.signed and store.required == prior.required
   val inv = invAccess and invBinding and invInert and invAccount and invRefresh and invAppend and invSigners and invReady
-    and invPreflight and invPayload and invTerminal and invRecheck
+    and invPreflight and invPayload and invTerminal and invRecheck and invRace
 
   run recheckReachableTest = init
     .then(normal("register")).expect(outcome == "registered" and inv)
@@ -184,6 +226,43 @@ module safe_multisig_orchestrator {
     .then(normal("payload")).expect(outcome == "payload" and inv)
     .then(normal("cancel")).expect(outcome == "cancelled" and inv)
     .then(recheckReadiness("owner", "ok")).expect(outcome == "closed" and inv)
+
+  run raceReachableTest = init
+    .then(normal("register")).expect(outcome == "registered" and inv)
+    .then(normal("propose")).expect(outcome == "created" and inv)
+    .then(sign("A", "ok")).expect(outcome == "pending" and inv)
+    // The racer evaluated and promoted the full set first.
+    .then(raceSign("C", "B", "ok")).expect(outcome == "ready" and store.signed == ["A", "C", "B"] and inv)
+    .then(normal("payload")).expect(outcome == "payload" and inv)
+
+  run raceRejectedRacerReachableTest = init
+    .then(normal("register")).expect(outcome == "registered" and inv)
+    .then(normal("propose")).expect(outcome == "created" and inv)
+    .then(sign("A", "ok")).expect(outcome == "pending" and inv)
+    // A rejected racer appends nothing, so the evaluated set is promoted.
+    .then(raceSign("B", "A", "ok")).expect(outcome == "ready" and store.signed == ["A", "B"] and inv)
+
+  run raceRejectTest = init
+    .then(normal("register")).expect(outcome == "registered" and inv)
+    .then(normal("propose")).expect(outcome == "created" and inv)
+    .then(sign("A", "ok")).expect(outcome == "pending" and inv)
+    // The racer reuses A's device. Promoting here would make ready unindependent.
+    .then(raceSign("C", "alias", "ok")).expect(outcome == "signatures_changed"
+      and store.status == "pending" and store.signed == ["A", "C", "B"] and inv)
+    .then(normal("payload")).expect(outcome == "notReady" and inv)
+    .then(recheckReadiness("owner", "ok")).expect(outcome == "signer_independence" and inv)
+
+  run raceRecheckRejectTest = init
+    .then(normal("register")).expect(outcome == "registered" and inv)
+    .then(normal("propose")).expect(outcome == "created" and inv)
+    .then(sign("A", "ok")).expect(outcome == "pending" and inv)
+    // The racer's own live check fails: nobody evaluated the full set yet.
+    .then(raceSign("C", "B", "offline")).expect(outcome == "signatures_changed"
+      and store.status == "pending" and store.signed == ["A", "C", "B"] and inv)
+    .then(normal("payload")).expect(outcome == "notReady" and inv)
+    // Only a re-check over all three signatures promotes.
+    .then(recheckReadiness("owner", "ok")).expect(outcome == "ready" and inv)
+    .then(normal("payload")).expect(outcome == "payload" and inv)
 
   run recheckRejectTest = init
     .then(recheckReadiness("owner", "ok")).expect(outcome == "noProposal" and inv)
