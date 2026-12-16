@@ -198,14 +198,15 @@ module safe_multisig_orchestrator {
   // follows it. A ready outcome is either the submitter's evaluated set (the
   // racer appended nothing) or exactly both appends, which only the racer can
   // promote: its own live preflight succeeded and the full set is independent.
-  val invRace = request.kind == "raceSign" implies {
-    val own = prior.signed.append(signer(request.input))
-    val both = own.append(signer(request.racer))
-    openStatus(prior.status) and (store.signed == own or store.signed == both)
-      and (outcome == "ready" implies store.status == "ready"
-        and (store.signed == own or (preflight(request.rpc) == "ok" and distinct(store.devices))))
-      and (outcome == "signatures_changed" implies store.status == "pending" and store.signed == both)
+  pure def raceAllowed(p: Store, q: Request, s: Store, o: str): bool = {
+    val own = p.signed.append(signer(q.input))
+    val both = own.append(signer(q.racer))
+    openStatus(p.status) and (s.signed == own or s.signed == both)
+      and (o == "ready" implies s.status == "ready"
+        and (s.signed == own or (preflight(q.rpc) == "ok" and distinct(s.devices))))
+      and (o == "signatures_changed" implies s.status == "pending" and s.signed == both)
   }
+  val invRace = request.kind == "raceSign" implies raceAllowed(prior, request, store, outcome)
   val invPayload = request.kind == "payload" implies store == prior
     and (outcome == "payload" implies prior.status == "ready" and request.rpc == "ok")
   val invTerminal = Set("cancelled", "rejected").contains(prior.status) implies
@@ -263,6 +264,19 @@ module safe_multisig_orchestrator {
     // Only a re-check over all three signatures promotes.
     .then(recheckReadiness("owner", "ok")).expect(outcome == "ready" and inv)
     .then(normal("payload")).expect(outcome == "payload" and inv)
+
+  // The offline-racer schedule that seeded simulation does not reach. Both
+  // appends are independent, so invReady alone would accept promoting them.
+  // The real model withholds promotion, and invRace must reject the variant
+  // that reports ready with the same stored set.
+  run raceOfflineRacerRejectTest = init
+    .then(normal("register")).expect(outcome == "registered" and inv)
+    .then(normal("propose")).expect(outcome == "created" and inv)
+    .then(sign("A", "ok")).expect(outcome == "pending" and inv)
+    .then(raceSign("C", "B", "offline")).expect(outcome == "signatures_changed"
+      and store.status == "pending" and store.signed == ["A", "C", "B"]
+      and distinct(store.devices) and invRace and inv
+      and not(raceAllowed(prior, request, store.with("status", "ready"), "ready")))
 
   run recheckRejectTest = init
     .then(recheckReadiness("owner", "ok")).expect(outcome == "noProposal" and inv)
