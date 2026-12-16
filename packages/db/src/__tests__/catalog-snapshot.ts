@@ -13,9 +13,12 @@ import type postgres from "postgres";
 // means a schema that exists on only one side is itself reported as drift.
 const userSchemas = `
   n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
-  AND n.nspname NOT LIKE 'pg_temp_%'
-  AND n.nspname NOT LIKE 'pg_toast_temp_%'
+  AND NOT starts_with(n.nspname, 'pg_temp_')
+  AND NOT starts_with(n.nspname, 'pg_toast_temp_')
 `;
+
+// Literal prefix checks: in LIKE, "_" is a wildcard and would also hide user
+// schemas such as pgxtempy. Temporary schemas are per-session scratch space.
 
 // Each category selects a text `key` (the object identity) plus the compared
 // attributes. Rows are sorted in JS by key and value so ordering never depends
@@ -45,6 +48,8 @@ const categories: ReadonlyArray<readonly [string, string]> = [
   ],
   [
     "columns",
+    // Standalone composite types (relkind 'c') are included so their
+    // attributes are compared; their other properties live in "types".
     `SELECT format('%I.%I.%I', n.nspname, c.relname, a.attname) AS key,
        a.attnum AS position,
        format_type(a.atttypid, a.atttypmod) AS type,
@@ -57,7 +62,7 @@ const categories: ReadonlyArray<readonly [string, string]> = [
      JOIN pg_class c ON c.oid = a.attrelid
      JOIN pg_namespace n ON n.oid = c.relnamespace
      LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-     WHERE ${userSchemas} AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+     WHERE ${userSchemas} AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'c')
        AND a.attnum > 0 AND NOT a.attisdropped`,
   ],
   [
@@ -123,12 +128,20 @@ const categories: ReadonlyArray<readonly [string, string]> = [
   ],
   [
     "routines",
+    // The key is the call identity. `arguments` adds parameter names, modes
+    // and defaults. SQL-standard bodies (BEGIN ATOMIC, RETURN expr) are stored
+    // parsed in prosqlbody, which embeds OIDs, so the deparsed
+    // pg_get_functiondef is hashed instead. It cannot render aggregates, which
+    // fall back to prosrc (their transition functions are routines too).
     `SELECT format('%I.%I(%s)', n.nspname, p.proname,
          pg_get_function_identity_arguments(p.oid)) AS key,
        p.prokind::text AS kind,
+       pg_get_function_arguments(p.oid) AS arguments,
        pg_get_function_result(p.oid) AS result,
        l.lanname AS language,
        md5(p.prosrc) AS body_md5,
+       CASE WHEN p.prokind = 'a' THEN NULL ELSE md5(pg_get_functiondef(p.oid)) END
+         AS definition_md5,
        p.prosecdef AS security_definer,
        p.proconfig::text AS config,
        p.provolatile::text AS volatility,
@@ -144,7 +157,9 @@ const categories: ReadonlyArray<readonly [string, string]> = [
   [
     "types",
     // Enum labels are aggregated in enumsortorder, so a reordered or added
-    // label is drift. Table row types are implied by "relations" and skipped.
+    // label is drift. Table row types are implied by "relations" and skipped;
+    // standalone composites are kept (attributes compared under "columns").
+    // Range options are rendered by name, never by OID.
     `SELECT format('%I.%I', n.nspname, t.typname) AS key,
        t.typtype::text AS kind,
        CASE WHEN t.typtype = 'd' THEN format_type(t.typbasetype, t.typtypmod) END AS base_type,
@@ -153,10 +168,22 @@ const categories: ReadonlyArray<readonly [string, string]> = [
        ARRAY(
          SELECT e.enumlabel FROM pg_enum e WHERE e.enumtypid = t.oid ORDER BY e.enumsortorder
        )::text AS enum_labels,
+       format_type(r.rngsubtype, NULL) AS range_subtype,
+       CASE WHEN r.rngcollation = 0 THEN NULL ELSE r.rngcollation::regcollation::text END
+         AS range_collation,
+       (
+         SELECT format('%I.%I', opn.nspname, opc.opcname)
+         FROM pg_opclass opc JOIN pg_namespace opn ON opn.oid = opc.opcnamespace
+         WHERE opc.oid = r.rngsubopc
+       ) AS range_opclass,
+       r.rngcanonical::regprocedure::text AS range_canonical,
+       r.rngsubdiff::regprocedure::text AS range_subdiff,
+       format_type(r.rngmultitypid, NULL) AS range_multirange,
        pg_get_userbyid(t.typowner) AS owner
      FROM pg_type t
      JOIN pg_namespace n ON n.oid = t.typnamespace
      LEFT JOIN pg_class c ON c.oid = t.typrelid
+     LEFT JOIN pg_range r ON r.rngtypid = t.oid
      WHERE ${userSchemas}
        AND t.typtype IN ('e', 'd', 'c', 'r', 'm')
        AND (c.oid IS NULL OR c.relkind = 'c')`,
@@ -187,7 +214,9 @@ const categories: ReadonlyArray<readonly [string, string]> = [
     "grants",
     // ACLs are exploded per grantee and privilege. A NULL ACL is normalized to
     // acldefault so "never touched" and "explicitly equal to the default" are
-    // the same effective privileges and do not count as drift.
+    // the same effective privileges and do not count as drift. Column ACLs
+    // are only additions on top of the relation ACL, so a NULL attacl means
+    // "no column grants" and is not normalized.
     `SELECT format('%s %s %s %s', o.object, pg_get_userbyid(a.grantor),
          CASE WHEN a.grantee = 0 THEN 'public' ELSE pg_get_userbyid(a.grantee) END,
          a.privilege_type) AS key,
@@ -211,7 +240,16 @@ const categories: ReadonlyArray<readonly [string, string]> = [
        SELECT 'type ' || format('%I.%I', n.nspname, t.typname),
          COALESCE(t.typacl, acldefault('T', t.typowner))
        FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
-       WHERE ${userSchemas} AND t.typtype IN ('e', 'd', 'c', 'r', 'm') AND t.typrelid = 0
+       LEFT JOIN pg_class c ON c.oid = t.typrelid
+       WHERE ${userSchemas} AND t.typtype IN ('e', 'd', 'c', 'r', 'm')
+         AND (c.oid IS NULL OR c.relkind = 'c')
+       UNION ALL
+       SELECT 'column ' || format('%I.%I.%I', n.nspname, c.relname, att.attname), att.attacl
+       FROM pg_attribute att
+       JOIN pg_class c ON c.oid = att.attrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE ${userSchemas} AND att.attnum > 0 AND NOT att.attisdropped
+         AND att.attacl IS NOT NULL
      ) o, aclexplode(o.acl) a`,
   ],
   [
@@ -266,8 +304,19 @@ function groupByKey(entries: Entry[]) {
   return grouped;
 }
 
+// Bounds for the failure report so a broad drift stays readable.
+const maxReportedKeys = 20;
+const maxValueLength = 400;
+
+function clip(text: string) {
+  return text.length <= maxValueLength
+    ? text
+    : `${text.slice(0, maxValueLength)}... (${text.length - maxValueLength} more chars)`;
+}
+
 // Returns null when equal, otherwise a short report naming the first
-// differing category and only the entries that differ in it.
+// differing category and only the entries that differ in it (at most
+// maxReportedKeys, with an omitted count).
 export function firstCatalogDifference(
   actualLabel: string,
   actual: CatalogSnapshot,
@@ -278,22 +327,28 @@ export function firstCatalogDifference(
     const left = groupByKey(actual[name] ?? []);
     const right = groupByKey(expected[name] ?? []);
     const lines: string[] = [];
+    let differing = 0;
     const keys = [...new Set([...left.keys(), ...right.keys()])].sort(byText);
     for (const key of keys) {
       const a = left.get(key);
       const b = right.get(key);
-      if (!a) lines.push(`  only in ${expectedLabel}: ${key} ${b?.join(" | ")}`);
-      else if (!b) lines.push(`  only in ${actualLabel}: ${key} ${a.join(" | ")}`);
-      else if (a.join("\n") !== b.join("\n")) {
+      if (a && b && a.join("\n") === b.join("\n")) continue;
+      differing += 1;
+      if (differing > maxReportedKeys) continue;
+      if (!a) lines.push(`  only in ${expectedLabel}: ${key} ${clip(b?.join(" | ") ?? "")}`);
+      else if (!b) lines.push(`  only in ${actualLabel}: ${key} ${clip(a.join(" | "))}`);
+      else {
         lines.push(`  changed: ${key}`);
-        lines.push(`    ${actualLabel}: ${a.join(" | ")}`);
-        lines.push(`    ${expectedLabel}: ${b.join(" | ")}`);
+        lines.push(`    ${actualLabel}: ${clip(a.join(" | "))}`);
+        lines.push(`    ${expectedLabel}: ${clip(b.join(" | "))}`);
       }
     }
-    if (lines.length > 0) {
-      return [`catalog drift in "${name}" (${actualLabel} vs ${expectedLabel}):`, ...lines].join(
-        "\n",
-      );
+    if (differing > 0) {
+      if (differing > maxReportedKeys) {
+        lines.push(`  ... ${differing - maxReportedKeys} more differing entries omitted`);
+      }
+      const heading = `catalog drift in "${name}" (${actualLabel} vs ${expectedLabel}), ${differing} differing:`;
+      return [heading, ...lines].join("\n");
     }
   }
   return null;
