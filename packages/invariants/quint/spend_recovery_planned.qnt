@@ -6,13 +6,12 @@
 //
 // PLANNED, NOT CURRENT. Target non-Solana spend recovery for #967 / #701,
 // Option B of docs/design/701-spend-recovery-state-machine.md (section 5, B1
-// transition skeleton T1-T6, lines 128-143) with the locked supervisor
+// transition skeleton T1-T6) with the locked supervisor
 // decisions. The design doc is the primary dependency; the code files are
-// the ones the implementation must change. None of these transitions exists
-// at last_checked_sha, so this module is model-only: `quint run
-// --invariant=inv` and `quint test`, no replay adapter. The current behavior
-// is `spend_recovery.qnt`. When #967 lands, the implementation PR must move
-// each transition into the live model and replay in the same PR.
+// integration surfaces. T1-T3 are live in spend_attempt.qnt. Keep their
+// abstract prefix here solely to explore end-to-end T4-T6 schedules and
+// hypothetical handoff, charge and escalation behavior. No route integration
+// or dispatch permit delivery is live. spend_recovery.qnt covers /sign.
 //
 // One versioned attempt record. Every T-command carries the expected version
 // `ev`, the actor, and its evidence; a successful CAS advances the version
