@@ -692,6 +692,40 @@ describe("Safe proposal readiness re-check", () => {
     });
   }
 
+  test("a submission whose live check fails after a concurrent promotion returns its own pending snapshot and reason", async () => {
+    const { id, sign } = await setup();
+    await sign(stewardOwner);
+    let appended: unknown;
+    // The hardware submission appends and reaches quorum. During its live check
+    // a racing submission appends, passes its own check and promotes. Then this
+    // submission's chain read fails.
+    safeRoutesModule.setSafeReadClientFactoryForTests(() => ({
+      ...makeMockReadClient(),
+      async getChainId() {
+        safeRoutesModule.setSafeReadClientFactoryForTests(() => makeMockReadClient());
+        appended = await sign(recoveryOwner);
+        throw new Error("rpc unavailable");
+      },
+    }));
+    const submitted = (await sign(hardwareOwner)) as {
+      data: { signatures: { owner: string }[] };
+    };
+    expect(appended).toMatchObject({ data: { id, status: "ready", readiness: { ready: true } } });
+    // Not the current row: the snapshot this request committed, with only its own append.
+    expect(submitted).toMatchObject({
+      data: { id, status: "pending", readiness: { ready: false, reason: "rpc_unavailable" } },
+    });
+    expect(submitted.data.signatures.map((s) => s.owner.toLowerCase())).toEqual([
+      stewardOwner.address.toLowerCase(),
+      hardwareOwner.address.toLowerCase(),
+    ]);
+    const [row] = await getDb().select().from(safeProposals).where(eq(safeProposals.id, id));
+    expect(row.status).toBe("ready");
+    expect(row.signatures).toHaveLength(3);
+    const events = await getDb().select().from(auditEvents).where(eq(auditEvents.resourceId, id));
+    expect(events.filter((e) => e.action === "safe_proposal.ready")).toHaveLength(1);
+  });
+
   test("signature and readiness bodies match the OpenAPI schema, including violations", async () => {
     const signaturesPath = "/safe/proposals/{proposalId}/signatures";
     const readinessPath = "/safe/proposals/{proposalId}/readiness";
