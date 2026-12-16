@@ -830,9 +830,39 @@ export function assertRealPgProofInventory(
   }
 }
 
+// Package preloads mask incomplete mock.module() factories (see
+// scripts/check-module-mocks.ts). The standalone re-run must stay a step in the
+// lint job of both workflows, with identical name and command.
+export const MODULE_MOCK_CHECK = {
+  jobs: { ".github/workflows/ci.yml": "ci", ".github/workflows/pr.yml": "validate" },
+  name: "Check module mocks without package preloads",
+  run: "bun scripts/check-module-mocks.ts",
+} as const;
+
+export function assertModuleMockCheck(rootDir: string): void {
+  for (const [workflowPath, jobName] of Object.entries(MODULE_MOCK_CHECK.jobs)) {
+    const parsed = Bun.YAML.parse(readFileSync(resolve(rootDir, workflowPath), "utf8")) as {
+      jobs?: Record<string, { steps?: Array<Record<string, unknown>> }>;
+    };
+    const steps = parsed.jobs?.[jobName]?.steps ?? [];
+    const matches = steps.filter((step) => step.run === MODULE_MOCK_CHECK.run);
+    const [step] = matches;
+    if (
+      matches.length !== 1 ||
+      step.name !== MODULE_MOCK_CHECK.name ||
+      Object.keys(step).some((key) => key !== "name" && key !== "run")
+    ) {
+      throw new Error(
+        `${workflowPath} job ${jobName} must run "${MODULE_MOCK_CHECK.run}" exactly once as an unconditional step named "${MODULE_MOCK_CHECK.name}"`,
+      );
+    }
+  }
+}
+
 export function checkCiTestInventory(rootDir = resolve(import.meta.dir, "..")): void {
   assertWalletE2EInventory(rootDir);
   assertRealPgProofInventory(rootDir);
+  assertModuleMockCheck(rootDir);
   const testTargets = repositoryTestTargets(rootDir);
   const dedicatedPaths = Object.keys(DEDICATED_JOBS);
   let canonicalMatrix: string[] | undefined;

@@ -42,6 +42,15 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      # Package test preloads load real modules (e.g. @stwd/db) first, so a
+      # mock.module() factory that omits an export still passes under the
+      # package runner. Re-run every test file that mocks a preloaded module
+      # standalone from the repository root, without the preload, so a missing
+      # export fails here. Runs after Typecheck so workspace dist is built.
+      # See scripts/check-module-mocks.ts for why this is a runtime check.
+      - name: Check module mocks without package preloads
+        run: bun scripts/check-module-mocks.ts
+
       # Test files are excluded from package builds, so type-check them
       # separately against a per-file error baseline that may only go down.
       # Runs after Typecheck so workspace dist types are already built.
