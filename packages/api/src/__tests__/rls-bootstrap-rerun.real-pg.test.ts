@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { assertRlsDeploymentSafety, createPostgresClient } from "@stwd/db";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { assertRlsPolicySafety } from "../../../db/src/rls-deployment-safety";
 import { isolatedRlsDatabase } from "./isolated-rls-database";
 
 // rls-bootstrap.sql must not deadlock with autovacuum (CI flake F2). Its ACL
@@ -135,22 +134,22 @@ describe("rls-bootstrap re-run ownership pass", () => {
       expectedMigrationRole: roles.migration,
       expectedBootstrapRole: roles.bootstrap,
     };
-    // TODO: After the tenant_set_user_deactivation digest and ledger fixes from
-    // nyx/steward-migrate-collision-ledger-order (90631a64) land, use the full
-    // deployment gate for positive checks too and remove the policy-phase import.
-    const policyReadiness = () => assertRlsPolicySafety(db, expectations, new Set(["core"]));
+    // Positive and negative checks both run the full deployment gate, so a
+    // repaired maintenance policy must also leave roles, ACLs, functions, and
+    // the migration ledger ready, not just the policy catalog.
+    const readiness = () => assertRlsDeploymentSafety(db, expectations);
     const drift = "RLS_DEPLOYMENT_MAINTENANCE_POLICY_DRIFT";
     try {
-      await policyReadiness();
+      await readiness();
       await inspector`ALTER POLICY steward_migration_maintenance ON public.agents TO PUBLIC USING (true)`;
       await expect(assertRlsDeploymentSafety(db, expectations)).rejects.toThrow(drift);
       await inspector`ALTER POLICY steward_migration_maintenance ON public.agents TO ${inspector(roles.migration)}`;
-      await policyReadiness();
+      await readiness();
       await inspector`DROP POLICY steward_migration_maintenance ON public.agents`;
       await expect(assertRlsDeploymentSafety(db, expectations)).rejects.toThrow(drift);
       await inspector`CREATE POLICY steward_migration_maintenance ON public.agents
         FOR ALL TO ${inspector(roles.migration)} USING (true) WITH CHECK (true)`;
-      await policyReadiness();
+      await readiness();
 
       // Removing all parentheses from this false expression would spell "true".
       await inspector`CREATE FUNCTION public.ue() RETURNS boolean LANGUAGE sql AS 'SELECT false'`;
@@ -159,7 +158,7 @@ describe("rls-bootstrap re-run ownership pass", () => {
       await expect(assertRlsDeploymentSafety(db, expectations)).rejects.toThrow(drift);
       // Activation drops and recreates maintenance policies before verifying them.
       await isolated.operator("rls-activate", isolated.login(roles.migration));
-      await policyReadiness();
+      await readiness();
       await inspector`DROP FUNCTION public.tr(boolean), public.ue()`;
     } finally {
       await app.end();
