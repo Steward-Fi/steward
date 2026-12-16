@@ -84,6 +84,7 @@ export const REAL_PG_PROOFS: RealPgProofRegistry = {
     "packages/auth/src/__tests__/email-publish.real-pg.test.ts",
     "packages/auth/src/__tests__/store-backends-compare-delete.real-pg.test.ts",
     "packages/auth/src/__tests__/store-backends-increment.real-pg.test.ts",
+    "packages/db/src/__tests__/migration-after-0118-upgrade-postgres.test.ts",
     "packages/db/src/__tests__/tenant-rls-operator-postgres.test.ts",
     "packages/plugin-trading/src/__tests__/operator-deposit-wallet-race.real-pg.test.ts",
     "packages/plugin-trading/src/__tests__/operator-transfer-real-pg.test.ts",

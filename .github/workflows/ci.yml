@@ -640,6 +640,14 @@ jobs:
           grep -Eq '^[[:space:]]*7 pass$' "$RUNNER_TEMP/trade-pm-cas.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/trade-pm-cas.log"
 
+      - name: Post-0118 migration upgrade proof (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/db/src/__tests__/migration-after-0118-upgrade-postgres.test.ts 2>&1 | tee "$RUNNER_TEMP/migration-after-0118.log"
+          grep -Eq '^[[:space:]]*1 pass$' "$RUNNER_TEMP/migration-after-0118.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/migration-after-0118.log"
+
       - name: Tenant RLS operator repair and lifecycle (restricted Postgres roles)
         env: *race_postgres_env
         run: |
