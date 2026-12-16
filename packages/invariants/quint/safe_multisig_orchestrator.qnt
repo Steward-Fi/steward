@@ -1,5 +1,6 @@
 // covered_files: packages/api/src/routes/safe.ts, packages/policy-engine/src/signer-independence.ts, packages/vault/src/safe-orchestrator.ts, packages/db/src/schema.ts, packages/auth/src/tenant-switch.ts
-// last_checked_sha: 71638b90
+// last_checked_sha: 1397b36f
+// drift_reviewed: checkReadiness now types violations as SignerIndependenceViolation[] (was unknown); type-only, no route, quorum, readiness or state transition change
 // Sequential route profile. One tenant's Safe, one SafeTx (nonce 7 or 8,
 // unique hash for that account), three owners. A is managed, B and C external;
 // D can replace C. Policy: distinct physical signers and at least one external.

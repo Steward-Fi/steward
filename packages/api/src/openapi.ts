@@ -443,6 +443,88 @@ const idempotencyKeyHeader = headerParameter(
   "Required for signed sensitive requests and recommended for all sensitive mutating requests. Replays are scoped to authenticated or explicitly signed contexts.",
 );
 
+// Safe proposal body returned with `readiness` by the signature and readiness
+// routes. These routes omit `typedData`, which only the GET proposal route adds.
+const safeProposalWithReadinessSchema: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "id",
+    "safeAccountId",
+    "safeTxHash",
+    "status",
+    "requiredThreshold",
+    "transaction",
+    "decodedSummary",
+    "signatures",
+    "proposedBy",
+    "executionTxHash",
+    "createdAt",
+    "updatedAt",
+    "readiness",
+  ],
+  properties: {
+    id: stringSchema,
+    safeAccountId: stringSchema,
+    safeTxHash: stringSchema,
+    status: { type: "string", enum: ["pending", "ready", "executed", "cancelled", "rejected"] },
+    requiredThreshold: { type: "integer", minimum: 1 },
+    transaction: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "to",
+        "value",
+        "data",
+        "operation",
+        "safeTxGas",
+        "baseGas",
+        "gasPrice",
+        "gasToken",
+        "refundReceiver",
+        "nonce",
+      ],
+      properties: {
+        to: stringSchema,
+        value: stringSchema,
+        data: stringSchema,
+        operation: { type: "integer", enum: [0, 1] },
+        safeTxGas: stringSchema,
+        baseGas: stringSchema,
+        gasPrice: stringSchema,
+        gasToken: stringSchema,
+        refundReceiver: stringSchema,
+        nonce: stringSchema,
+      },
+    },
+    decodedSummary: metadataSchema,
+    signatures: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["owner", "kind", "source", "signerKind", "addedAt"],
+        properties: {
+          owner: stringSchema,
+          kind: { type: "string", enum: ["eip712", "eth_sign", "contract"] },
+          source: { type: "string", enum: ["steward", "external"] },
+          signerKind: {
+            type: "string",
+            enum: ["local", "kms", "hsm", "hardware", "passkey", "external-eoa", "contract"],
+          },
+          physicalSignerId: stringSchema,
+          addedAt: dateTimeSchema,
+        },
+      },
+    },
+    proposedBy: stringSchema,
+    executionTxHash: nullableStringSchema,
+    createdAt: dateTimeSchema,
+    updatedAt: dateTimeSchema,
+    readiness: { $ref: "#/components/schemas/SafeProposalReadiness" },
+  },
+};
+
 function apiResponse(dataSchema: JsonSchema): JsonSchema {
   return {
     type: "object",
@@ -6948,6 +7030,43 @@ export function getOpenApiSpec() {
         bearerAuth: { type: "http", scheme: "bearer" },
       },
       schemas: {
+        SafeReadinessViolation: {
+          type: "object",
+          additionalProperties: false,
+          required: ["code", "message"],
+          properties: {
+            code: {
+              type: "string",
+              description:
+                "Signer independence rule that failed. Current codes: `invalid_config`, `role_conflict`, `duplicate_physical_signer`, `steward_can_satisfy_threshold`, `insufficient_external_owners`, `insufficient_external_signatures`, `unknown_approver`, `proposer_self_approval`. Treat unknown codes as a failed check.",
+            },
+            message: stringSchema,
+            subjects: {
+              type: "array",
+              items: stringSchema,
+              description:
+                "Owner addresses the violation refers to, when it names specific signers.",
+            },
+          },
+        },
+        SafeProposalReadiness: {
+          type: "object",
+          additionalProperties: false,
+          required: ["ready"],
+          properties: {
+            ready: { type: "boolean" },
+            reason: {
+              type: "string",
+              description:
+                "Present only when `ready` is false and a check failed. `signer_independence` means the collected signatures violate the signer policy and comes with `violations`. A live on-chain preflight failure returns `rpc_unavailable`, `chain_mismatch`, `owners_drift`, `threshold_drift` or `nonce_consumed`. Omitted when the quorum is still short of the threshold, or when a concurrent request moved the proposal out of `pending` during the check.",
+            },
+            violations: {
+              type: "array",
+              items: { $ref: "#/components/schemas/SafeReadinessViolation" },
+              description: "Present only with `reason: signer_independence`.",
+            },
+          },
+        },
         TradeTokenStatus: {
           type: "object",
           required: ["agentId", "status", "exp", "observedAt", "expiresInSeconds"],
@@ -7954,7 +8073,7 @@ export function getOpenApiSpec() {
             },
           }),
           responses: {
-            "200": jsonResponse(apiResponse(metadataSchema)),
+            "200": jsonResponse(apiResponse(safeProposalWithReadinessSchema)),
             "409": jsonResponse(errorResponse()),
             "422": jsonResponse(errorResponse()),
             ...errorResponses(),
@@ -7970,27 +8089,7 @@ export function getOpenApiSpec() {
             "Requires an owner or admin session with recent MFA. Returns the proposal with readiness. Pending proposals must pass signer independence, quorum and live governance checks. A failed re-check preflight returns 200 with ready=false and a reason, even after concurrent signatures. At promotion, changed signatures return 409 if the proposal is still pending, or 200 with ready=true if a concurrent signature made it ready. Already-ready proposals return ready=true without another preflight or audit. Execution payloads still require fresh checks. Missing or foreign proposals return 404; terminal proposals return 409.",
           security: [{ bearerAuth: [] }],
           responses: {
-            "200": jsonResponse(
-              apiResponse({
-                type: "object",
-                additionalProperties: true,
-                required: ["readiness"],
-                properties: {
-                  readiness: {
-                    type: "object",
-                    required: ["ready"],
-                    properties: {
-                      ready: { type: "boolean" },
-                      reason: stringSchema,
-                      violations: {
-                        type: "array",
-                        items: { type: "object", additionalProperties: true },
-                      },
-                    },
-                  },
-                },
-              }),
-            ),
+            "200": jsonResponse(apiResponse(safeProposalWithReadinessSchema)),
             ...errorResponses(),
           },
         },

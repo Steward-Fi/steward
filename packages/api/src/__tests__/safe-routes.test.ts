@@ -12,11 +12,49 @@ import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { encodeFunctionData, getAddress, type Hex, parseAbi } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { fromJSONSchema } from "zod";
+import { getOpenApiSpec } from "../openapi";
 import type { AppVariables } from "../services/context";
+
 import {
   cleanupAgentBehaviorTestDatabase,
   setupAgentBehaviorTestDatabase,
 } from "./agent-behavior-test-database";
+
+type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
+// Inline `#/components/schemas/*` references so the operation schema stands alone.
+function resolveRefs(node: JsonValue, schemas: Record<string, JsonValue>): JsonValue {
+  if (Array.isArray(node)) return node.map((item) => resolveRefs(item, schemas));
+  if (node === null || typeof node !== "object") return node;
+  const ref = node.$ref;
+  if (typeof ref === "string") {
+    const name = ref.replace("#/components/schemas/", "");
+    const target = schemas[name];
+    if (target === undefined) throw new Error(`unresolved OpenAPI ref ${ref}`);
+    return resolveRefs(target, schemas);
+  }
+  return Object.fromEntries(
+    Object.entries(node).map(([key, value]) => [key, resolveRefs(value, schemas)]),
+  );
+}
+
+function safe200Schema(path: string) {
+  const spec = JSON.parse(JSON.stringify(getOpenApiSpec())) as {
+    paths: Record<string, { post: { responses: Record<string, JsonValue> } }>;
+    components: { schemas: Record<string, JsonValue> };
+  };
+  const response = spec.paths[path].post.responses["200"] as {
+    content: { "application/json": { schema: JsonValue } };
+  };
+  const schema = resolveRefs(response.content["application/json"].schema, spec.components.schemas);
+  return fromJSONSchema(schema as Parameters<typeof fromJSONSchema>[0]);
+}
+
+function expectMatchesOpenApi(path: string, body: unknown) {
+  const result = safe200Schema(path).safeParse(body);
+  expect(result.error?.issues ?? []).toEqual([]);
+}
 
 const SUFFIX = crypto.randomUUID().slice(0, 8);
 const TENANT_A = `safe-tenant-a-${SUFFIX}`;
@@ -609,6 +647,90 @@ describe("Safe proposal readiness re-check", () => {
       expect(events.filter((e) => e.action === "safe_proposal.ready")).toHaveLength(1);
     });
   }
+
+  test("signature and readiness bodies match the OpenAPI schema, including violations", async () => {
+    const signaturesPath = "/safe/proposals/{proposalId}/signatures";
+    const readinessPath = "/safe/proposals/{proposalId}/readiness";
+    const { path, post, sign } = await setup();
+    // Below threshold: ready=false with no reason.
+    const below = await sign(stewardOwner);
+    expectMatchesOpenApi(signaturesPath, below);
+    // A second owner presenting the Steward signer's physical id breaks independence.
+    const shared = await (
+      await makeApp({ tenantId: TENANT_A, authMode: "owner-mfa" }).request(`${path}/signatures`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          owner: hardwareOwner.address,
+          kind: "eip712",
+          signature: await hardwareOwner.sign({
+            hash: (below as { data: { safeTxHash: Hex } }).data.safeTxHash,
+          }),
+          source: "external",
+          signerKind: "hardware",
+          physicalSignerId: "steward-kms-1",
+        }),
+      })
+    ).json();
+    const blocked = {
+      data: {
+        status: "pending",
+        readiness: {
+          ready: false,
+          reason: "signer_independence",
+          violations: [
+            {
+              code: "duplicate_physical_signer",
+              message: "the same physical signer approved through two owner addresses",
+              subjects: [stewardOwner.address, hardwareOwner.address],
+            },
+          ],
+        },
+      },
+    };
+    expectMatchesOpenApi(signaturesPath, shared);
+    expect(shared).toMatchObject(blocked);
+    const recheck = await post("readiness");
+    expect(recheck.status).toBe(200);
+    const recheckBody = await recheck.json();
+    expectMatchesOpenApi(readinessPath, recheckBody);
+    expect(recheckBody).toMatchObject(blocked);
+
+    // The schema must reject what the runtime never returns.
+    const { readiness, ...withoutReadiness } = (
+      recheckBody as { data: { readiness: Record<string, unknown> } & Record<string, unknown> }
+    ).data;
+    const malformed = [
+      { ok: true, data: withoutReadiness },
+      { ok: true, data: { ...withoutReadiness, readiness: { ...readiness, violations: [{}] } } },
+      {
+        ok: true,
+        data: { ...withoutReadiness, readiness: { ready: false, violations: [{ code: "x" }] } },
+      },
+    ];
+    for (const routePath of [signaturesPath, readinessPath]) {
+      for (const body of malformed) {
+        expect(safe200Schema(routePath).safeParse(body).success).toBe(false);
+      }
+    }
+  });
+
+  test("preflight failure and ready bodies match the OpenAPI readiness schema", async () => {
+    const readinessPath = "/safe/proposals/{proposalId}/readiness";
+    const { post, sign } = await setup();
+    await sign(stewardOwner);
+    mockState.rpcOffline = true;
+    expectMatchesOpenApi("/safe/proposals/{proposalId}/signatures", await sign(hardwareOwner));
+    const offline = await (await post("readiness")).json();
+    expect(offline).toMatchObject({
+      data: { readiness: { ready: false, reason: "rpc_unavailable" } },
+    });
+    expectMatchesOpenApi(readinessPath, offline);
+    mockState.rpcOffline = false;
+    const ready = await (await post("readiness")).json();
+    expect(ready).toMatchObject({ data: { status: "ready", readiness: { ready: true } } });
+    expectMatchesOpenApi(readinessPath, ready);
+  });
 
   test("requires an authorized tenant session, quorum and an open proposal", async () => {
     const { path, post, sign } = await setup();
