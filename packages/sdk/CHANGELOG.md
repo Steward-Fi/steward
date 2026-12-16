@@ -5,6 +5,9 @@
 ### Added
 - Generated API types include an optional `identityToken` on MFA step-up and passkey MFA completion responses. When asymmetric identity signing is configured, this signed identity JWT carries the Steward factor name in `amr` and the original verification time in epoch milliseconds in `mfaVerifiedAt`.
 
+### Fixed
+- Type-only correction: `SafeProposalReadiness.violations` (returned as `readiness` by `client.safe.submitSignature`) is now `SafeReadinessViolation[]` (`{ code: string; message: string; subjects?: string[] }`) instead of `string[]`, matching the structured signer-independence violations the API already returns. `RecheckSafeReadinessResult` uses the same exported type. No runtime change; code that treated these entries as strings must read `code` or `message` instead.
+
 ## 0.12.0 - 2026-12-15
 
 ### Internal

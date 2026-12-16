@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { StewardApiError, StewardClient, stringifyBigIntSafe } from "../index.ts";
+import {
+  type RecheckSafeReadinessResult,
+  type SafeReadinessViolation,
+  StewardApiError,
+  StewardClient,
+  type SubmitSafeSignatureResult,
+  stringifyBigIntSafe,
+} from "../index.ts";
 
 interface CapturedRequest {
   url: string;
@@ -257,6 +264,89 @@ describe("Institutional StewardClient", () => {
 
       const cancelled = await client.safe.cancelProposal(proposalId);
       expect(cancelled.status).toBe("cancelled");
+    });
+    it("types signer-independence readiness violations as structured objects", async () => {
+      const proposalId = "33333333-3333-4333-8333-333333333333";
+      const violations: SafeReadinessViolation[] = [
+        {
+          code: "insufficient_external_signatures",
+          message: "quorum requires at least 1 external signatures; 0 collected",
+        },
+        {
+          code: "duplicate_physical_signer",
+          message: "the same physical signer approved through two owner addresses",
+          subjects: [
+            "0x3333333333333333333333333333333333333333",
+            "0x5555555555555555555555555555555555555555",
+          ],
+        },
+      ];
+      const proposal = {
+        id: proposalId,
+        safeAccountId: "11111111-1111-4111-8111-111111111111",
+        safeTxHash: "0xdef456",
+        status: "pending",
+        requiredThreshold: 2,
+        transaction: {
+          to: "0x4444444444444444444444444444444444444444",
+          value: "0",
+          data: "0x",
+          operation: 0,
+          safeTxGas: "0",
+          baseGas: "0",
+          gasPrice: "0",
+          gasToken: "0x0000000000000000000000000000000000000000",
+          refundReceiver: "0x0000000000000000000000000000000000000000",
+          nonce: "8",
+        },
+        decodedSummary: { kind: "native_transfer" },
+        signatures: [],
+        proposedBy: "user-1",
+        executionTxHash: null,
+        createdAt: "2026-12-09T00:00:00.000Z",
+        updatedAt: "2026-12-09T00:00:00.000Z",
+      } satisfies Omit<SubmitSafeSignatureResult, "readiness">;
+      const notReady = {
+        ...proposal,
+        readiness: { ready: false, reason: "signer_independence", violations },
+      } satisfies SubmitSafeSignatureResult & RecheckSafeReadinessResult;
+
+      installMockFetch((req) => {
+        const pathname = new URL(req.url).pathname;
+        if (
+          req.method === "POST" &&
+          (pathname === `/safe/proposals/${proposalId}/signatures` ||
+            pathname === `/safe/proposals/${proposalId}/readiness`)
+        ) {
+          return jsonResponse({ ok: true, data: notReady });
+        }
+        return jsonResponse({ ok: false, error: "unexpected" }, 500);
+      });
+
+      const client = makeClient();
+      const signed: SubmitSafeSignatureResult = await client.safe.submitSignature(proposalId, {
+        owner: "0x5555555555555555555555555555555555555555",
+        kind: "eip712",
+        signature: "0x1234",
+        source: "steward",
+        signerKind: "kms",
+      });
+      expect(signed.readiness.ready).toBe(false);
+      expect(signed.readiness.reason).toBe("signer_independence");
+      const signedViolations: SafeReadinessViolation[] = signed.readiness.violations ?? [];
+      expect(signedViolations.map((violation) => violation.code)).toEqual([
+        "insufficient_external_signatures",
+        "duplicate_physical_signer",
+      ]);
+      expect(signedViolations[0]?.subjects).toBeUndefined();
+      expect(signedViolations[1]?.subjects).toEqual([
+        "0x3333333333333333333333333333333333333333",
+        "0x5555555555555555555555555555555555555555",
+      ]);
+
+      const checked: RecheckSafeReadinessResult = await client.safe.recheckReadiness(proposalId);
+      const checkedViolations: SafeReadinessViolation[] = checked.readiness.violations ?? [];
+      expect(checkedViolations).toEqual(signedViolations);
     });
   });
 
