@@ -33,7 +33,15 @@
  *
  * Limits: mock.module calls need a literal specifier. A test that statically imports
  * the real module before mocking it masks its own gap in either mode; that is
- * a test-authoring bug this check does not claim to catch.
+ * a test-authoring bug this check does not claim to catch. TEST_FILE_GLOB only
+ * covers `src/**`; a package bunfig `[test] root` could move discovery elsewhere.
+ *
+ * Cost: on this repository the selection is about 5 files. The computed
+ * import fallback in step 3 is per preload package. For example, if it fires
+ * in the api preload, selection widens to about 22 files (20 api, 1 proxy,
+ * 1 webhooks), roughly 67s of serial standalone runs. Measured once, it was
+ * 9 files for plugin-trading alone and 26 with every preload package firing.
+ * That is acceptable for a CI gate, but expect a slower job when it fires.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
@@ -78,7 +86,8 @@ function workspaceDirectories(rootDir: string): string[] {
 export function packagePreloads(rootDir: string, packageDir: string): string[] {
   const bunfig = resolve(rootDir, packageDir, "bunfig.toml");
   if (!existsSync(bunfig)) return [];
-  // Top-level preload applies to `bun run`, not `bun test`.
+  // Top-level preload applies to `bun run`, not `bun test`. Verified locally on
+  // Bun 1.4.0 (CI workflows pin bun-version "1.3"); re-probe after a Bun upgrade.
   const config = Bun.TOML.parse(readFileSync(bunfig, "utf8")) as { test?: { preload?: unknown } };
   const preload = config.test?.preload;
   if (preload === undefined) return [];
@@ -209,11 +218,18 @@ export function findPreloadMaskedMocks(rootDir: string): MockedFile[] {
   return found.sort((left, right) => left.file.localeCompare(right.file));
 }
 
+/** `exit N` or `signal SIGX` for a finished child, for failure messages. */
+export function exitStatus(exitCode: number | null, signalCode: string | null): string {
+  if (signalCode) return `signal ${signalCode}`;
+  return exitCode === null ? "unknown exit status" : `exit ${exitCode}`;
+}
+
 /** Turn a failed standalone run into a message naming the missing exports. */
 export function describeStandaloneFailure(
   rootDir: string,
   mocked: MockedFile,
   output: string,
+  status?: string,
 ): string {
   const file = resolve(rootDir, mocked.file);
   const targets = mocked.specifiers.map((specifier) => ({
@@ -230,19 +246,34 @@ export function describeStandaloneFailure(
     mocks.add(`"${target.specifier}"`);
     missing.add(`'${name}' (from ${relative(rootDir, path)})`);
   }
+  const suffix = status ? ` (${status})` : "";
   if (missing.size > 0) {
-    return `${mocked.file}: mock.module(${[...mocks].join(", ")}) factory omits export ${[...missing].join(", ")} that the code under test imports. The package preload masks this; add the export to the factory or spread the real module.`;
+    return `${mocked.file}: mock.module(${[...mocks].join(", ")}) factory omits export ${[...missing].join(", ")} that the code under test imports. The package preload masks this; add the export to the factory or spread the real module.${suffix}`;
   }
-  const lines = output.trim().split("\n");
+  const trimmed = output.trim();
+  if (trimmed === "") return `${mocked.file}: standalone run failed: no output${suffix}`;
+  const lines = trimmed.split("\n");
   const firstError = lines.find((line) => /^\s*\w*error:/i.test(line));
-  return `${mocked.file}: standalone run failed: ${firstError?.trim() ?? lines.slice(-20).join("\n")}`;
+  return `${mocked.file}: standalone run failed: ${firstError?.trim() ?? lines.slice(-20).join("\n")}${suffix}`;
 }
+
+/** Command for one standalone run; injectable so tests can simulate a killed child. */
+export type StandaloneCommand = (mocked: MockedFile) => string[];
+
+const bunTestCommand: StandaloneCommand = (mocked) => [
+  "bun",
+  "test",
+  "--timeout",
+  "30000",
+  `./${mocked.file}`,
+];
 
 export async function runStandalone(
   rootDir: string,
   mocked: MockedFile,
+  command: StandaloneCommand = bunTestCommand,
 ): Promise<StandaloneFailure | undefined> {
-  const proc = Bun.spawn(["bun", "test", "--timeout", "30000", `./${mocked.file}`], {
+  const proc = Bun.spawn(command(mocked), {
     cwd: rootDir,
     stdout: "pipe",
     stderr: "pipe",
@@ -253,10 +284,16 @@ export async function runStandalone(
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
-  if (code === 0) return undefined;
+  // A signal-terminated child is a failure even if its exit code reads as 0.
+  if (code === 0 && proc.signalCode === null) return undefined;
   return {
     file: mocked.file,
-    message: describeStandaloneFailure(rootDir, mocked, `${stdout}${stderr}`),
+    message: describeStandaloneFailure(
+      rootDir,
+      mocked,
+      `${stdout}${stderr}`,
+      exitStatus(proc.exitCode, proc.signalCode),
+    ),
   };
 }
 
