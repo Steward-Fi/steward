@@ -993,6 +993,11 @@ const authTokenResponseSchema: JsonSchema = {
   properties: {
     ok: { type: "boolean", const: true },
     token: stringSchema,
+    identityToken: {
+      type: "string",
+      description:
+        "On authenticated MFA step-up with asymmetric signing configured, an optional signed identity JWT. amr contains the Steward factor name (totp, sms, passkey, or recovery_code); mfaVerifiedAt is the original verification time in epoch milliseconds.",
+    },
     refreshToken: stringSchema,
     expiresIn: { type: "integer", minimum: 1 },
     user: { type: "object", additionalProperties: true },

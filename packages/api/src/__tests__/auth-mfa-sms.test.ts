@@ -1,8 +1,20 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  mock,
+  spyOn,
+} from "bun:test";
 import { generateTotp, hashSha256Hex, verifyTotp } from "@stwd/auth";
-import { closeDb } from "@stwd/db";
+import { closeDb, getDb, tenants, userTenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { createLocalJWKSet, exportPKCS8, generateKeyPair, jwtVerify } from "jose";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { identityDiscoveryRoutes } from "../routes/discovery";
 
 type WebhookDispatch = {
   tenantId: string;
@@ -47,10 +59,6 @@ afterAll(async () => {
   await closeDb();
 });
 
-beforeEach(() => {
-  webhookDispatches.length = 0;
-});
-
 async function fetchSiweNonce(): Promise<string> {
   const nonceRes = await authRoutes.request("/nonce", {
     headers: { Origin: "https://steward.fi" },
@@ -76,6 +84,22 @@ function buildSiweMessage(address: string, nonce: string): string {
 }
 
 describe("SMS OTP auth and TOTP MFA routes", () => {
+  beforeEach(() => {
+    webhookDispatches.length = 0;
+  });
+
+  const signingEnv = ["PRIVATE_KEY", "ALG", "KID", "ISSUER", "AUDIENCE"].map(
+    (key) => `STEWARD_IDENTITY_JWT_${key}`,
+  );
+  const originalSigningEnv = signingEnv.map((key) => process.env[key]);
+  afterEach(() => {
+    signingEnv.forEach((key, i) => {
+      const value = originalSigningEnv[i];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    });
+  });
+
   it("dispatches webhooks for TOTP MFA enable and disable", async () => {
     const phone = "+14155550777";
 
@@ -175,6 +199,7 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
     const freshToken = ((await completeRes.json()) as { token: string }).token;
     webhookDispatches.splice(2);
 
+    delete process.env.STEWARD_IDENTITY_JWT_PRIVATE_KEY;
     const recoveryStepUpRes = await authRoutes.request("/mfa/totp/step-up", {
       method: "POST",
       headers: {
@@ -185,6 +210,7 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
     });
     expect(recoveryStepUpRes.status).toBe(200);
     const recoveryStepUp = (await recoveryStepUpRes.json()) as { token: string };
+    expect(recoveryStepUp).not.toHaveProperty("identityToken");
     expect(await verifySessionToken(recoveryStepUp.token)).toMatchObject({
       userId: auth.user.id,
       mfaMethod: "recovery_code",
@@ -262,6 +288,47 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
     };
     expect(auth.refreshToken).toBeTruthy();
     expect(await verifySessionToken(auth.token)).toMatchObject({ userId: auth.user.id });
+
+    const { privateKey } = await generateKeyPair("RS256", { extractable: true });
+    Object.assign(process.env, {
+      STEWARD_IDENTITY_JWT_PRIVATE_KEY: await exportPKCS8(privateKey),
+      STEWARD_IDENTITY_JWT_ALG: "RS256",
+      STEWARD_IDENTITY_JWT_KID: "step-up",
+      STEWARD_IDENTITY_JWT_ISSUER: "https://api.example.test",
+      STEWARD_IDENTITY_JWT_AUDIENCE: "steward-identity",
+    });
+    const jwks = await identityDiscoveryRoutes.request(
+      "https://api.example.test/.well-known/jwks.json",
+    );
+    expect(jwks.status).toBe(200);
+    const keys = createLocalJWKSet((await jwks.json()) as Parameters<typeof createLocalJWKSet>[0]);
+    const tenantId = (await verifySessionToken(auth.token))?.tenantId;
+    const verifyIdentity = async (token: string, expectedTenant = tenantId) => {
+      const { protectedHeader, payload } = await jwtVerify(token, keys, {
+        algorithms: ["RS256"],
+        issuer: `https://api.example.test/tenants/${expectedTenant}`,
+        audience: "steward-identity",
+        subject: auth.user.id,
+      });
+      expect(protectedHeader.kid).toBe("step-up");
+      expect(payload).toMatchObject({
+        typ: "identity",
+        tenantId: expectedTenant,
+        iat: expect.any(Number),
+        exp: expect.any(Number),
+      });
+      return payload;
+    };
+    const exchange = async (token: string, expectedTenant = tenantId) => {
+      const res = await authRoutes.request("/identity-token", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(res.status).toBe(200);
+      return verifyIdentity(((await res.json()) as { token: string }).token, expectedTenant);
+    };
+    const initial = await exchange(auth.token);
+    expect(initial).not.toHaveProperty("mfaVerifiedAt");
+    expect(initial).not.toHaveProperty("amr");
 
     const enrollRes = await authRoutes.request("/mfa/totp/enroll", {
       method: "POST",
@@ -429,6 +496,23 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
     const originalNowForTotpStepUp = Date.now;
     Date.now = () => totpStepUpTime;
     try {
+      let wrong = "000000";
+      while (
+        (await verifyTotp(enrollment.secret, wrong, { time: totpStepUpTime, windowSteps: 2 })).valid
+      ) {
+        wrong = String(Number(wrong) + 1).padStart(6, "0");
+      }
+      const invalid = await authRoutes.request("/mfa/totp/step-up", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${completed.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: wrong,
+        }),
+      });
+      expect(invalid.status).toBe(401);
+      const failure = await invalid.json();
+      expect(failure).not.toHaveProperty("identityToken");
+      expect(failure).not.toHaveProperty("token");
       const totpStepUpRes = await authRoutes.request("/mfa/totp/step-up", {
         method: "POST",
         headers: {
@@ -438,7 +522,38 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
         body: JSON.stringify({ code: totpStepUpCode }),
       });
       expect(totpStepUpRes.status).toBe(200);
-      const totpStepUp = (await totpStepUpRes.json()) as { token: string; refreshToken: string };
+      const totpStepUp = (await totpStepUpRes.json()) as {
+        token: string;
+        refreshToken: string;
+        identityToken: string;
+      };
+      const evidence = { mfaVerifiedAt: totpStepUpTime, amr: ["totp"] };
+      expect(await verifyIdentity(totpStepUp.identityToken)).toMatchObject(evidence);
+      expect(await exchange(totpStepUp.token)).toMatchObject(evidence);
+      Date.now = () => totpStepUpTime + 120_000;
+      const rotated = await authRoutes.request("/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refreshToken: totpStepUp.refreshToken }),
+      });
+      expect(rotated.status).toBe(200);
+      const pair = (await rotated.json()) as { token: string; refreshToken: string };
+      expect(await exchange(pair.token)).toMatchObject(evidence);
+
+      const target = "mfa-switch-target";
+      await getDb().insert(tenants).values({ id: target, name: target, apiKeyHash: target });
+      await getDb()
+        .insert(userTenants)
+        .values({ userId: auth.user.id, tenantId: target, role: "member" });
+      const switched = await authRoutes.request("/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refreshToken: pair.refreshToken, tenantId: target }),
+      });
+      expect(switched.status).toBe(200);
+      const stripped = await exchange(((await switched.json()) as { token: string }).token, target);
+      expect(stripped).not.toHaveProperty("mfaVerifiedAt");
+      expect(stripped).not.toHaveProperty("amr");
       expect(totpStepUp.refreshToken).toBeTruthy();
       expect(await verifySessionToken(totpStepUp.token)).toMatchObject({
         userId: auth.user.id,
@@ -606,7 +721,7 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
     });
   });
 
-  it("enrolls and completes SMS MFA challenges", async () => {
+  it("enrolls and completes SMS MFA and preserves step-up with a broken identity key", async () => {
     const phone = "+14155550999";
 
     const sendRes = await authRoutes.request("/sms/send", {
@@ -815,6 +930,7 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
       `/test/sms-inbox/${encodeURIComponent(phone)}`,
     );
     const smsStepUpInbox = (await smsStepUpInboxRes.json()) as { code: string };
+    process.env.STEWARD_IDENTITY_JWT_PRIVATE_KEY = "invalid-pem";
     const smsStepUpRes = await authRoutes.request("/mfa/sms/step-up", {
       method: "POST",
       headers: {
@@ -825,6 +941,7 @@ describe("SMS OTP auth and TOTP MFA routes", () => {
     });
     expect(smsStepUpRes.status).toBe(200);
     const smsStepUp = (await smsStepUpRes.json()) as { token: string; refreshToken: string };
+    expect(smsStepUp).not.toHaveProperty("identityToken");
     expect(smsStepUp.refreshToken).toBeTruthy();
     expect(await verifySessionToken(smsStepUp.token)).toMatchObject({
       userId: auth.user.id,

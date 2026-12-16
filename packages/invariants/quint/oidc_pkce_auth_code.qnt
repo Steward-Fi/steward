@@ -1,5 +1,5 @@
 // covered_files: packages/api/src/routes/oidc-provider.ts, packages/api/src/routes/auth.ts, packages/auth/src/challenge-store.ts, packages/auth/src/store-backends.ts
-// last_checked_sha: 87ba11a6
+// last_checked_sha: dadb8434
 //
 // Downstream OIDC provider profile: authorization code + S256 PKCE
 // (`/auth/oidc/authorize` and `/auth/oidc/token`). The relation mirrors the
