@@ -3,7 +3,7 @@
  * packing and persistence all run in production code. No broadcast endpoint. */
 import { randomUUID } from "node:crypto";
 import { closeDb, getDb, safeAccounts, safeProposals, tenants } from "@stwd/db";
-import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { createReplayPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { SAFE_TX_EIP712_TYPES, type SafeReadClient } from "@stwd/vault";
 import { Hono } from "hono";
 import { concat, encodeFunctionData, hashTypedData, parseAbi, zeroAddress } from "viem";
@@ -597,7 +597,7 @@ export async function replaySafe(traces: readonly ItfTrace[], mode: Mode) {
   let steps = 0;
   let api: Router | undefined;
   try {
-    const { db, client } = await createPGLiteDb("memory://");
+    const { db, client } = await createReplayPGLiteDb();
     setPGLiteOverride(db, async () => client.close());
     api = (await import(`${API_ROOT}/routes/safe`)) as Router;
     // Promote whatever set is locked, as if the submit path had no set check.

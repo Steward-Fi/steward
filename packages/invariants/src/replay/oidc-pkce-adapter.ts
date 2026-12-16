@@ -60,7 +60,7 @@ import { setSystemTime } from "bun:test";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { hashSha256Hex } from "@stwd/auth";
 import { closeDb, getDb, tenants, users, userTenants } from "@stwd/db";
-import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { createReplayPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { and, eq } from "drizzle-orm";
 import { decodeJwt, exportPKCS8, generateKeyPair } from "jose";
 import {
@@ -628,7 +628,7 @@ export async function replayOidcPkce(
   const outcomes: Record<string, number> = {};
   let steps = 0;
   const api = await loadApi();
-  const { db, client } = await createPGLiteDb("memory://");
+  const { db, client } = await createReplayPGLiteDb();
   setPGLiteOverride(db, async () => client.close());
   const suffix = randomUUID().slice(0, 8);
   const tenantIds = { t1: `oidc-t1-${suffix}`, t2: `oidc-t2-${suffix}` };

@@ -276,8 +276,7 @@ export function defaultGateSpecs(root: string): readonly GateStepSpec[] {
       env: { REPLAY_MUTANT: "0" },
       requiredTool: "quint",
       toolSearchDirs: bins,
-      // The base corpus alone took about 176s of 180s on the mutant run;
-      // each replayed protocol adds generation and replay time.
+      // Three local runs: 158-163s before the PGlite template, 157-160s after.
       timeoutMs: 300_000,
     },
     {
@@ -291,8 +290,7 @@ export function defaultGateSpecs(root: string): readonly GateStepSpec[] {
       expectExitCode: 1,
       requiredTool: "quint",
       toolSearchDirs: bins,
-      // The base corpus alone took about 176s of 180s on the mutant run;
-      // each replayed protocol adds generation and replay time.
+      // Three local runs: 265-269s before the PGlite template, 175-178s after.
       timeoutMs: 300_000,
     },
     {

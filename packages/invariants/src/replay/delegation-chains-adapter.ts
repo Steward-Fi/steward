@@ -53,7 +53,7 @@ import {
   getDb,
   tenants,
 } from "@stwd/db";
-import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { createReplayPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { and, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import {
@@ -673,7 +673,7 @@ export async function replayDelegationChains(
   const outcomes: Record<string, number> = {};
   let steps = 0;
   const api = await loadApi();
-  const { db, client } = await createPGLiteDb("memory://");
+  const { db, client } = await createReplayPGLiteDb();
   setPGLiteOverride(db, async () => client.close());
   const undo = installMutant(api, mutant);
   const bump = (key: string) => {

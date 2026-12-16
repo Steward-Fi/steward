@@ -169,6 +169,37 @@ async function createTestClient(): Promise<PGlite> {
   }
 }
 
+function bindPGLite(client: PGlite): { client: PGlite; db: PGLiteDb } {
+  const db = drizzle(client, {
+    schema: { ...schema, ...schemaAuth },
+  });
+
+  return { client, db };
+}
+
+// Replay runs both inside and outside NODE_ENV=test. Keep only a pristine,
+// process-local image, independent of the on-disk unit test fixture cache.
+let replayTemplate: Promise<Blob> | undefined;
+
+async function buildReplayTemplate(): Promise<Blob> {
+  const client = new PGlite("memory://");
+  try {
+    await runPGLiteMigrations(client);
+    await client.exec("CHECKPOINT");
+    return await client.dumpDataDir("none");
+  } finally {
+    await client.close();
+  }
+}
+
+/** Test harness only. Each caller owns a new database and must close its client. */
+export async function createReplayPGLiteDb(): Promise<{ client: PGlite; db: PGLiteDb }> {
+  replayTemplate ??= buildReplayTemplate();
+  const loadDataDir = await replayTemplate;
+  const client = await PGlite.create({ dataDir: "memory://", loadDataDir });
+  return bindPGLite(client);
+}
+
 /**
  * Create a PGLite-backed Drizzle instance.
  *
@@ -212,11 +243,7 @@ export async function createPGLiteDb(dataDir?: string): Promise<{ client: PGlite
   // Run migrations
   await runPGLiteMigrations(client);
 
-  const db = drizzle(client, {
-    schema: { ...schema, ...schemaAuth },
-  });
-
-  return { client, db };
+  return bindPGLite(client);
 }
 
 /**

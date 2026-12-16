@@ -74,7 +74,7 @@
  *   through the respective 409, restoring the old failure assignment.
  */
 import { agents, auditEvents, closeDb, eq, getDb, tenants, transactions } from "@stwd/db";
-import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { createReplayPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import type { AppVariables } from "@stwd/shared";
 import { ExternalBroadcastOutcomeUnknownError } from "@stwd/vault/src/external-key-custody";
 import { executeLocalEvmBroadcast } from "@stwd/vault/src/local-evm-broadcast";
@@ -1135,7 +1135,7 @@ export async function replaySpendRecovery(
   let sut: SpendRecoverySut | null = null;
   try {
     api = await loadApi();
-    const { db, client } = await createPGLiteDb("memory://");
+    const { db, client } = await createReplayPGLiteDb();
     setPGLiteOverride(db, async () => client.close());
     await getDb()
       .insert(tenants)

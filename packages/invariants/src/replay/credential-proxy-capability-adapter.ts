@@ -16,7 +16,7 @@
 import { join } from "node:path";
 import { signAgentToken } from "@stwd/auth";
 import { agents, closeDb, eq, getDb, runPluginMigrations, tenants } from "@stwd/db";
-import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { createReplayPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import type { StewardAppContext } from "@stwd/plugin-capabilities/context";
 import { createInvokeRoutes } from "@stwd/plugin-capabilities/invoke";
 import { capabilityGrants } from "@stwd/plugin-capabilities/schema";
@@ -282,7 +282,7 @@ class CredentialProxyRuntime {
     process.env.STEWARD_PROXY_ALLOWED_HOSTS = `${HOSTS[0]},${HOSTS[1]}`;
     delete process.env.STEWARD_PROXY_ACCEPT_SIGNATURE_V1;
 
-    const { db, client } = await createPGLiteDb("memory://");
+    const { db, client } = await createReplayPGLiteDb();
     setPGLiteOverride(db, async () => {
       await client.close();
     });
