@@ -131,6 +131,12 @@ describe("ITF replay against real Steward code", () => {
         const expected = r.mutant === "safe_recheck_ignore_terminal" ? "cancelled" : "pending";
         expect(r.detail).toContain(`recheck: proposal status "ready", model "${expected}"`);
       }
+      if (r.mutant === "safe_submit_promote_changed_set") {
+        // Promoting the raced set, not a changed rejection, is the kill.
+        expect(r.detail).toMatch(
+          /raceSign: proposal response \[.*"ready",\d+\], model \[.*"pending",\d+\]/,
+        );
+      }
       if (r.mutant === "safe_skip_ready") {
         // A different rejection reason is not a kill for this status guard.
         expect(r.detail).toContain('payload: outcome "payload", model "notReady"');

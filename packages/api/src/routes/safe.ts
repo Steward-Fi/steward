@@ -1031,6 +1031,40 @@ safeRoutes.post("/proposals/:proposalId/signatures", async (c) => {
   }
 });
 
+/** Signature fields that signer independence and quorum evaluate. */
+function evaluatedApprovals(signatures: readonly SafeProposalSignatureRow[]): string[] {
+  return signatures.map((signature) =>
+    JSON.stringify([
+      signature.owner.toLowerCase(),
+      signature.source,
+      signature.physicalSignerId ?? null,
+    ]),
+  );
+}
+
+/** True when the locked row still holds exactly the approvals that were evaluated. */
+export type SafePromotionSetCheck = (
+  locked: readonly SafeProposalSignatureRow[],
+  evaluated: readonly SafeProposalSignatureRow[],
+) => boolean;
+
+const evaluatedSetUnchanged: SafePromotionSetCheck = (locked, evaluated) => {
+  const current = evaluatedApprovals(locked);
+  const checked = evaluatedApprovals(evaluated);
+  return current.length === checked.length && current.every((entry, i) => entry === checked[i]);
+};
+
+let promotionSetCheck: SafePromotionSetCheck = evaluatedSetUnchanged;
+
+/** Replay seam: substitute the promotion set check. Pass null to restore it.
+ * Installing a substitute is refused outside an explicit test runtime. */
+export function setSafePromotionSetCheckForTests(check: SafePromotionSetCheck | null): void {
+  if (check !== null && process.env.NODE_ENV !== "test") {
+    throw new Error("Safe promotion check substitutes require NODE_ENV=test");
+  }
+  promotionSetCheck = check ?? evaluatedSetUnchanged;
+}
+
 // Signature submission already evaluated the committed approvals for its audit.
 async function checkReadiness(
   c: SafeContext,
@@ -1059,39 +1093,44 @@ async function checkReadiness(
       proposalNonce: committed?.nonce ?? proposalTx(proposal).nonce,
     });
     if (live.ok) {
-      const [readyRow] = await withTenantAuditedTransaction(
-        tenantId,
-        async (txRaw, appendAudit) => {
-          const dbTx = txRaw as typeof db;
-          const locked = await lockProposal(dbTx, tenantId, proposalId);
-          if (locked.status !== "pending") {
-            if (!committed && locked.status !== "ready") {
-              throw new SafeRouteError(`proposal is ${locked.status}`, 409);
-            }
-            return [locked];
+      const promotion = await withTenantAuditedTransaction(tenantId, async (txRaw, appendAudit) => {
+        const dbTx = txRaw as typeof db;
+        const locked = await lockProposal(dbTx, tenantId, proposalId);
+        if (locked.status !== "pending") {
+          if (!committed && locked.status !== "ready") {
+            throw new SafeRouteError(`proposal is ${locked.status}`, 409);
           }
-          // A concurrent append can invalidate independence during the RPC.
-          // Never promote a different signature set on a re-check.
-          if (!committed && locked.signatures.length !== proposal.signatures.length) {
+          return { row: locked, changed: false };
+        }
+        // A concurrent append can invalidate independence during the RPC.
+        // `proposal` holds the evaluated set: the stored row for a re-check,
+        // or the row returned by this submission's own append. Promote only
+        // that set. The re-check refuses with 409. A submission already
+        // committed its signature, so it reports pending for a later re-check.
+        if (!promotionSetCheck(locked.signatures ?? [], proposal.signatures ?? [])) {
+          if (!committed) {
             throw new SafeRouteError("proposal signatures changed; retry readiness", 409);
           }
-          const result = await dbTx
-            .update(safeProposals)
-            .set({ status: "ready", updatedAt: new Date() })
-            .where(and(eq(safeProposals.tenantId, tenantId), eq(safeProposals.id, proposalId)))
-            .returning();
-          await appendAudit({
-            ...auditContext(c),
-            action: "safe_proposal.ready",
-            resourceType: "safe_proposal",
-            resourceId: proposalId,
-            metadata: { safeTxHash: proposal.safeTxHash, collected: locked.signatures.length },
-          });
-          return result;
-        },
-      );
-      row = readyRow;
-      readiness = { ready: row.status === "ready" };
+          return { row: locked, changed: true };
+        }
+        const [result] = await dbTx
+          .update(safeProposals)
+          .set({ status: "ready", updatedAt: new Date() })
+          .where(and(eq(safeProposals.tenantId, tenantId), eq(safeProposals.id, proposalId)))
+          .returning();
+        await appendAudit({
+          ...auditContext(c),
+          action: "safe_proposal.ready",
+          resourceType: "safe_proposal",
+          resourceId: proposalId,
+          metadata: { safeTxHash: proposal.safeTxHash, collected: locked.signatures.length },
+        });
+        return { row: result, changed: false };
+      });
+      row = promotion.row;
+      readiness = promotion.changed
+        ? { ready: false, reason: "signatures_changed" }
+        : { ready: row.status === "ready" };
     } else {
       readiness = { ready: false, reason: live.reason };
     }

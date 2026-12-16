@@ -7058,7 +7058,7 @@ export function getOpenApiSpec() {
             reason: {
               type: "string",
               description:
-                "Present only when `ready` is false and a check failed. `signer_independence` means the collected signatures violate the signer policy and comes with `violations`. A live on-chain preflight failure returns `rpc_unavailable`, `chain_mismatch`, `owners_drift`, `threshold_drift` or `nonce_consumed`. Omitted when the quorum is still short of the threshold, or when a concurrent request moved the proposal out of `pending` during the check.",
+                "Present only when `ready` is false and a check failed. `signer_independence` means the collected signatures violate the signer policy and comes with `violations`. A live on-chain preflight failure returns `rpc_unavailable`, `chain_mismatch`, `owners_drift`, `threshold_drift` or `nonce_consumed`. On signature submission, `signatures_changed` means another signature committed during the live check and the proposal stays pending; re-check readiness. Omitted when the quorum is still short of the threshold, or when a concurrent request moved the proposal out of `pending` during the check.",
             },
             violations: {
               type: "array",
@@ -8059,6 +8059,8 @@ export function getOpenApiSpec() {
         post: {
           tags: ["Safe"],
           summary: "Verify and attach a Steward or external owner signature to a Safe proposal",
+          description:
+            "Requires an owner or admin session with recent MFA. A verified signature is committed even when readiness fails. The response reports readiness for the signature set this request evaluated. If another signature commits during the live governance check and has not itself promoted the proposal, this request leaves it pending and returns 200 with ready=false and reason signatures_changed; re-check readiness to evaluate the full set. If the concurrent signature already promoted the proposal, the response reports ready=true.",
           security: [{ bearerAuth: [] }],
           requestBody: jsonRequestBody({
             type: "object",

@@ -33,6 +33,7 @@ export const SAFE_MUTANTS = [
   "safe_recheck_ignore_terminal",
   "safe_stale_payload",
   "safe_future_payload",
+  "safe_submit_promote_changed_set",
 ] as const;
 export type SafeMutant = (typeof SAFE_MUTANTS)[number];
 type Mode = SafeMutant | "none";
@@ -41,6 +42,7 @@ interface Router {
   setSafeReadClientFactoryForTests(
     factory: ((chainId: number) => SafeReadClient | null) | null,
   ): void;
+  setSafePromotionSetCheckForTests(check: (() => boolean) | null): void;
 }
 const API_ROOT = "../../../api/src";
 const chainId = 8453;
@@ -89,6 +91,7 @@ interface RequestStep {
   actor: string;
   input: string;
   rpc: string;
+  racer: string;
 }
 type Snapshot = Record<string, ItfValue>;
 function owners(s: Snapshot) {
@@ -344,18 +347,26 @@ class SafeSut {
       propose: `${a}/proposals`,
       proposal: p,
       sign: `${p}/signatures`,
+      raceSign: `${p}/signatures`,
       recheck: `${p}/readiness`,
       payload: `${p}/execution-payload`,
       cancel: `${p}/cancel`,
     };
     const path = paths[q.kind];
     if (!path) throw new Error(`unknown Safe request ${q.kind}`);
-    this.api.setSafeReadClientFactoryForTests((id) =>
-      id === chainId ? client(q, prior, this.mode) : null,
-    );
     const app = appFor(this.api, q.actor, this.mode);
     const nonce = txNonce(q, prior);
-    const body = await bodyFor(q, nonce);
+    if (q.kind === "raceSign") {
+      this.raceFactory(q, prior, app, path, nonce);
+    } else {
+      this.api.setSafeReadClientFactoryForTests((id) =>
+        id === chainId ? client(q, prior, this.mode) : null,
+      );
+    }
+    const body = await bodyFor(
+      q.kind === "raceSign" ? { ...q, kind: "sign", rpc: "ok" } : q,
+      nonce,
+    );
     const res = await withRowMutation(q, this.mode, async () =>
       app.request(path, {
         method: q.kind === "account" || q.kind === "proposal" ? "GET" : "POST",
@@ -442,7 +453,7 @@ class SafeSut {
       list(s.signed).map(address),
       "response owners",
     );
-    if (q.kind === "sign" || q.kind === "recheck") {
+    if (q.kind === "sign" || q.kind === "recheck" || q.kind === "raceSign") {
       const ready = d.readiness as { ready: boolean; reason?: string };
       check(ready.ready, d.status === "ready", "readiness");
       if (q.kind === "recheck" && prior.status === "ready" && ready.ready && !ready.reason)
@@ -450,6 +461,40 @@ class SafeSut {
       return ready.reason ?? (ready.ready ? "ready" : "pending");
     }
     return q.kind === "propose" ? "created" : q.kind === "cancel" ? "cancelled" : "found";
+  }
+  /** The submitter's live check is healthy. Its first chain read runs the
+   * racer's complete signature request, on the racer's own RPC snapshot, after
+   * the submitter's append committed and before its promotion lock. */
+  raceFactory(q: RequestStep, prior: Snapshot, app: Hono, path: string, nonce: bigint) {
+    const racer = { ...q, kind: "sign", input: q.racer };
+    const own = client({ ...q, kind: "sign", rpc: "ok" }, prior, this.mode);
+    if (!own) throw new Error("raceSign needs a healthy submitter snapshot");
+    let racing = false;
+    let raced = false;
+    const submitter: SafeReadClient = {
+      ...own,
+      getChainId: async () => {
+        if (!raced) {
+          raced = true;
+          racing = true;
+          try {
+            const res = await app.request(path, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(await bodyFor(racer, nonce)),
+            });
+            if (res.status >= 500 && res.status !== 503)
+              throw new Error(`Safe racer failed: ${res.status}`);
+          } finally {
+            racing = false;
+          }
+        }
+        return chainId;
+      },
+    };
+    this.api.setSafeReadClientFactoryForTests((id) =>
+      id !== chainId ? null : racing ? client(racer, prior, this.mode) : submitter,
+    );
   }
   async parity(s: Snapshot, check: Check) {
     const accounts = await getDb().select().from(safeAccounts);
@@ -537,8 +582,14 @@ class SafeSut {
 }
 
 export async function replaySafe(traces: readonly ItfTrace[], mode: Mode) {
-  const env = ["STEWARD_PGLITE_MEMORY", "STEWARD_MASTER_PASSWORD", "STEWARD_AUDIT_HMAC_KEY"];
+  const env = [
+    "NODE_ENV",
+    "STEWARD_PGLITE_MEMORY",
+    "STEWARD_MASTER_PASSWORD",
+    "STEWARD_AUDIT_HMAC_KEY",
+  ];
   const saved = env.map((k) => process.env[k]);
+  process.env.NODE_ENV = "test";
   process.env.STEWARD_PGLITE_MEMORY = "true";
   process.env.STEWARD_MASTER_PASSWORD ??= randomUUID();
   process.env.STEWARD_AUDIT_HMAC_KEY = randomUUID();
@@ -549,6 +600,9 @@ export async function replaySafe(traces: readonly ItfTrace[], mode: Mode) {
     const { db, client } = await createPGLiteDb("memory://");
     setPGLiteOverride(db, async () => client.close());
     api = (await import(`${API_ROOT}/routes/safe`)) as Router;
+    // Promote whatever set is locked, as if the submit path had no set check.
+    if (mode === "safe_submit_promote_changed_set")
+      api.setSafePromotionSetCheckForTests(() => true);
     const sut = new SafeSut(api, mode);
     await getDb()
       .insert(tenants)
@@ -566,6 +620,7 @@ export async function replaySafe(traces: readonly ItfTrace[], mode: Mode) {
           actor: asStr(r.actor, "actor"),
           input: asStr(r.input, "input"),
           rpc: asStr(r.rpc, "rpc"),
+          racer: asStr(r.racer, "racer"),
         };
         const s = asRecord(state.vars.store, "store");
         const check: Check = (actual, expected, label) => {
@@ -592,6 +647,7 @@ export async function replaySafe(traces: readonly ItfTrace[], mode: Mode) {
     }
   } finally {
     api?.setSafeReadClientFactoryForTests(null);
+    api?.setSafePromotionSetCheckForTests(null);
     await closeDb();
     env.forEach((k, i) => {
       if (saved[i] === undefined) delete process.env[k];

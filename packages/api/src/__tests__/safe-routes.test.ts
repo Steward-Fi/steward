@@ -610,6 +610,50 @@ describe("Safe proposal readiness re-check", () => {
     });
   }
 
+  test("a submission never promotes a concurrent append it did not evaluate", async () => {
+    const { id, path, post, sign } = await setup();
+    await sign(stewardOwner);
+    const app = makeApp({ tenantId: TENANT_A, authMode: "owner-mfa" });
+    const [data] = await getDb().select().from(safeProposals).where(eq(safeProposals.id, id));
+    let racer: unknown;
+    // The hardware submission appends, then its live check runs a racing
+    // submission that reuses the managed signer's device before it promotes.
+    safeRoutesModule.setSafeReadClientFactoryForTests(() => ({
+      ...makeMockReadClient(),
+      async getChainId() {
+        safeRoutesModule.setSafeReadClientFactoryForTests(() => makeMockReadClient());
+        const res = await app.request(`${path}/signatures`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            owner: recoveryOwner.address,
+            kind: "eip712",
+            signature: await recoveryOwner.sign({ hash: data.safeTxHash as Hex }),
+            source: "external",
+            signerKind: "hardware",
+            physicalSignerId: "steward-kms-1",
+          }),
+        });
+        racer = await res.json();
+        return CHAIN_ID;
+      },
+    }));
+    expect(await sign(hardwareOwner)).toMatchObject({
+      data: { id, status: "pending", readiness: { ready: false, reason: "signatures_changed" } },
+    });
+    expect(racer).toMatchObject({
+      data: { status: "pending", readiness: { ready: false, reason: "signer_independence" } },
+    });
+    const [row] = await getDb().select().from(safeProposals).where(eq(safeProposals.id, id));
+    expect(row.status).toBe("pending");
+    expect(row.signatures).toHaveLength(3);
+    const events = await getDb().select().from(auditEvents).where(eq(auditEvents.resourceId, id));
+    expect(events.filter((e) => e.action === "safe_proposal.ready")).toHaveLength(0);
+    expect(await (await post("readiness")).json()).toMatchObject({
+      data: { status: "pending", readiness: { ready: false, reason: "signer_independence" } },
+    });
+  });
+
   for (const preflight of ["healthy", "offline"] as const) {
     test(`a concurrent signature promotes once while the re-check RPC is ${preflight}`, async () => {
       const { id, post, sign } = await setup();

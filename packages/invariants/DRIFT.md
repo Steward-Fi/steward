@@ -1945,25 +1945,25 @@ the database deduplicates by tenant, account and hash, not by nonce
 ### What the relation checks
 
 - `invAccess`, `invInert`: owner or admin session context, plus recent MFA
-  on writes and payload requests (`safe.ts:131-149,496,659,736,934,1107,1122,1209`);
-  single-resource reads omit MFA (`safe.ts:642,861`). Tenant-scoped lookups
-  return not found (`safe.ts:430-460`). Denials leave the modeled rows alone.
+  on writes and payload requests (`safe.ts:132-150,497,660,737,935,1154,1169,1256`);
+  single-resource reads omit MFA (`safe.ts:643,862`). Tenant-scoped lookups
+  return not found (`safe.ts:431-461`). Denials leave the modeled rows alone.
   MFA age is measured from `sessionMfaVerifiedAt` at the handler check,
   inclusive from zero to five minutes (`packages/auth/src/tenant-switch.ts:4-19`).
   Replay sets it to now or six minutes before context setup, not the boundary.
 - `invAccount`, `invRefresh`: discovery validates threshold and owner count,
-  then configuration independence (`safe.ts:508-565`). For the valid RPC
+  then configuration independence (`safe.ts:509-566`). For the valid RPC
   fixtures, refresh keeps retained metadata, defaults new owners to external,
   and rejects pending and ready proposals on owner or threshold change
-  (`safe.ts:664-714`). It does not repeat registration's configuration checks.
+  (`safe.ts:665-715`). It does not repeat registration's configuration checks.
 - `invBinding`, `invPreflight`: proposal creation snapshots threshold and
   stores the transaction, account and canonical hash after policy and live
-  checks (`safe.ts:743-801`). Signature submission recomputes that hash
-  (`safe.ts:962-974`). Preflight rejects a consumed nonce, not a future one
+  checks (`safe.ts:744-802`). Signature submission recomputes that hash
+  (`safe.ts:963-975`). Preflight rejects a consumed nonce, not a future one
   (`packages/vault/src/safe-orchestrator.ts:977-991`).
 - `invAppend`, `invSigners`, `invReady`: custody, cached owner membership,
   EIP-712 recovery and per-owner deduplication precede append
-  (`safe.ts:947-1005`, `safe-orchestrator.ts:626-631,643-669`). One managed
+  (`safe.ts:948-1006`, `safe-orchestrator.ts:626-631,643-669`). One managed
   signer A, external B and C (or D replacing C), threshold two or three,
   one required external, disjoint operator/officer roles and distinct physical
   IDs. Policy checks configuration and approvals
@@ -1971,37 +1971,52 @@ the database deduplicates by tenant, account and hash, not by nonce
   The external-signer clause of `invReady` is not independently exercised:
   A alone cannot meet either threshold. Registration rejects configurations
   with more managed owners than threshold minus the external minimum
-  (`safe.ts:550-565`, `signer-independence.ts:235-253`), and refresh never
+  (`safe.ts:551-566`, `signer-independence.ts:235-253`), and refresh never
   lowers this fixture's threshold below two. `insufficient_external_signatures`
   (`signer-independence.ts:303-310`) is unreachable here, with no dedicated mutant.
   B can submit A's device ID: the signature persists but readiness fails.
-  Explicit IDs take precedence over configured defaults (`safe.ts:958-960`,
+  Explicit IDs take precedence over configured defaults (`safe.ts:959-961`,
   `signer-independence.ts:277-285`); this is not device attestation.
 - `invRecheck`, `invPreflight`: a pending proposal can be promoted without
   another signature only after passing independence, quorum and live checks.
   An already-ready response is inert, not a fresh preflight. Terminal rows
-  cannot be reopened (`safe.ts:1033-1119`). The locked re-check refuses
+  cannot be reopened (`safe.ts:1068-1166`). The locked re-check refuses
   promotion if a signature was appended during RPC. This last condition is
   tested at the API boundary, not by the sequential model.
+- `invRace`, `invReady`: `raceSign` is the one modeled interleaving. A
+  submission that would promote commits its signature, then a second complete
+  signature request runs on its own RPC snapshot before the first takes its
+  promotion lock. The first promotes only the set it evaluated: a changed set
+  returns 200, ready=false, reason `signatures_changed`, and stays pending,
+  unless the racer itself evaluated and promoted the full set. Both appends
+  stay committed. The router compares owner, source and physical signer ID
+  per position, the inputs to signer independence and quorum, not only the
+  count. Appends are the only concurrent signature writes, so a count check
+  would also catch this race; the comparison does not rely on that. A
+  promotion with the raced set violates `invReady` (a reused device becomes
+  ready) and `invRace`. `raceRejectTest` and `raceRecheckRejectTest` are the
+  rejection witnesses; `raceReachableTest` and
+  `raceRejectedRacerReachableTest` keep both ready paths reachable
+  (`safe.ts:1034-1066,1105-1133`).
 - `invPayload`, `invTerminal`: payload generation checks ready status, live
   governance, exact next nonce and quorum, packs signatures and writes an
-  audit event, not a proposal update (`safe.ts:1130-1202`). Cancellation and
-  refresh rejection are terminal here (`safe.ts:702-714,940-942,1217-1225`).
+  audit event, not a proposal update (`safe.ts:1177-1249`). Cancellation and
+  refresh rejection are terminal here (`safe.ts:703-715,941-943,1264-1272`).
 
 ### Important limits and observed behavior
 
 - No execution, broadcast, transaction service or execute-once guard exists
-  in this router (`safe.ts:29-30,1121-1206`). Fetching twice succeeds while
+  in this router (`safe.ts:29-30,1168-1253`). Fetching twice succeeds while
   the nonce stays next. A subsequent consumed nonce blocks the payload.
   The `executed` schema value is not a transition of this model.
 - Readiness is **not monotonic**. A further valid signature resets ready to
   pending before a separate preflight/transaction. Even a failed preflight
   leaves that signature committed, with HTTP 200 and a readiness reason
-  (`safe.ts:1000-1005,1024-1104`). Below quorum the router checks cached
+  (`safe.ts:1001-1006,1025-1151`). Below quorum the router checks cached
   owners, not fresh chain membership. A ready row is not a statement about
   the current chain. Refresh does not revive a rejected proposal.
 - The relation does not cover concurrent requests or the gap between the two
-  signature transactions, PostgreSQL advisory/row locks (`safe.ts:449-461`),
+  signature transactions, PostgreSQL advisory/row locks (`safe.ts:450-462`),
   RLS, malformed RPC data, unsupported versions, list/filter endpoints,
   body limits, audit failure, multiple accounts or competing transactions,
   contract signatures, eth_sign, policy permutations, or out-of-band DB edits.
@@ -2012,23 +2027,23 @@ the database deduplicates by tenant, account and hash, not by nonce
 
 `src/replay/safe-multisig-adapter.ts` mounts the real Hono router on migrated
 in-memory PGlite. It supplies auth context instead of verifying a JWT, and
-uses `setSafeReadClientFactoryForTests` (`safe.ts:79-91`) for chain ID,
+uses `setSafeReadClientFactoryForTests` (`safe.ts:80-92`) for chain ID,
 VERSION, owners, threshold, nonce and offline responses. Each request sees
 one snapshot relative to the cached account and proposed nonce, not a
 monotonic chain history. Ephemeral keys sign real typed data. Replay checks
 HTTP verdict/readiness, persisted account and proposal identity, transfer,
 nonce, hash, threshold, status and ordered signature bytes after each step,
 plus packed signatures and calldata on payload success
-(`safe-multisig-adapter.ts:331-534,559-590`).
+(`safe-multisig-adapter.ts:334-579,613-645`).
 
-Twelve Quint witnesses (`safe_multisig_orchestrator.qnt:173-324`) precede 32
+Sixteen Quint witnesses (`safe_multisig_orchestrator.qnt:212-400`) precede 32
 random schedules. `recheckReachableTest` stores all three signatures, fails
 preflight twice, then recovers and fetches a payload. This is a reachability
 witness, not an eventual RPC availability guarantee. `recheckRejectTest`
 covers missing, foreign, unauthorized, below-quorum, conflicting and rejected
 cases. `payloadReachableTest` checks repeat fetch and denial on nonce advance;
 `demotionReachableTest` checks ready-to-pending demotion. The clean and mutant harness assertions are in
-`src/__tests__/invariants.test.ts:106-120,124-137`.
+`src/__tests__/invariants.test.ts:106-120,124-145`.
 
 Separate API assertions (`packages/api/src/__tests__/safe-routes.test.ts`):
 missing MFA and API key denial `:218-229`, conflicting roles `:231-256`,
@@ -2037,8 +2052,11 @@ and non-owner rejections `:333-361`, pending/duplicate/ready `:363-410`,
 packed payload and stale/offline denial `:412-438`, cancellation `:453-459`
 and threshold refresh rejecting a pending proposal `:461-482` (threshold
 change, not an owner replacement despite the test title). Readiness tests
-at `:486-590` check recovery, idempotent audit, payload preflight, concurrent
-append and cancellation, session gates, tenant isolation and below quorum.
+at `:524-796` check recovery, idempotent audit, payload preflight, concurrent
+append and cancellation, a submission racing an unevaluated append (`:613`),
+session gates, tenant isolation and below quorum. The two-backend version of
+that race runs on real PostgreSQL in
+`safe-signature-promotion-race.real-pg.test.ts`.
 
 ### Mutant inventory
 
@@ -2058,9 +2076,9 @@ Related model properties and observed parity differences:
 - `safe_skip_ready`: present a cancelled proposal with quorum as ready for
   the payload request. The real quorum and nonce checks pass, so the router
   returns executable calldata instead of 409 `notReady` (`invPayload`,
-  `invTerminal`; `safe_multisig_orchestrator.qnt:233-249`). The mutant test
+  `invTerminal`; `safe_multisig_orchestrator.qnt:309-325`). The mutant test
   requires this success-versus-denial divergence, not a changed error reason
-  (`src/__tests__/invariants.test.ts:134-137`).
+  (`src/__tests__/invariants.test.ts:140-143`).
 - `safe_recheck_skip_quorum`: lower the cached and live threshold from three
   to two for the re-check only. Two approvals promote a three-required row.
 - `safe_recheck_skip_live`: supply healthy governance despite an outage on
@@ -2071,6 +2089,11 @@ Related model properties and observed parity differences:
 - `safe_stale_payload`, `safe_future_payload`: report the proposal nonce
   instead of a consumed or not-yet-next nonce. Payload succeeds instead of
   409 (`invPayload`). The stale probe follows successful fetches.
+- `safe_submit_promote_changed_set`: replace the router's promotion set check
+  through `setSafePromotionSetCheckForTests`, so the submitter promotes
+  whatever set it locks. `raceSign` responds ready with status ready instead
+  of `signatures_changed` and pending (`invRace`, `invReady`). The mutant test
+  requires that ready-versus-pending divergence.
 
 No double-execution mutant is possible here. Other gaps: no dedicated
 mutants for the second quorum check, signature packing, hash recomputation,
