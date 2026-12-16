@@ -31,7 +31,7 @@
  * Mutants are adapter-side substitutions for one route or manager step.
  */
 import { agents, closeDb, eq, getDb, tenants, tradeOrderRecoveries, tradeSessions } from "@stwd/db";
-import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { createReplayPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { evaluateTradeOrder } from "@stwd/policy-engine";
 import {
   type TradeSession,
@@ -701,8 +701,8 @@ async function withReplayDb<T>(fn: () => Promise<T>): Promise<T> {
   const savedMemory = process.env.STEWARD_PGLITE_MEMORY;
   const savedStore = process.env.STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY;
   process.env.STEWARD_PGLITE_MEMORY = "true";
-  const { db, client } = await createPGLiteDb("memory://");
-  setPGLiteOverride(db as never, async () => {
+  const { db, client } = await createReplayPGLiteDb();
+  setPGLiteOverride(db, async () => {
     await client.close();
   });
   try {
