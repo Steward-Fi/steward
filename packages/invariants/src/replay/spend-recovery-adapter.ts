@@ -74,7 +74,8 @@
  *   through the respective 409, restoring the old failure assignment.
  */
 import { agents, auditEvents, closeDb, eq, getDb, tenants, transactions } from "@stwd/db";
-import { createReplayPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { setPGLiteOverride } from "@stwd/db/pglite";
+import { createReplayPGLiteDb } from "@stwd/db/pglite-replay";
 import type { AppVariables } from "@stwd/shared";
 import { ExternalBroadcastOutcomeUnknownError } from "@stwd/vault/src/external-key-custody";
 import { executeLocalEvmBroadcast } from "@stwd/vault/src/local-evm-broadcast";

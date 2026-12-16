@@ -16,7 +16,8 @@
 import { join } from "node:path";
 import { signAgentToken } from "@stwd/auth";
 import { agents, closeDb, eq, getDb, runPluginMigrations, tenants } from "@stwd/db";
-import { createReplayPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { setPGLiteOverride } from "@stwd/db/pglite";
+import { createReplayPGLiteDb } from "@stwd/db/pglite-replay";
 import type { StewardAppContext } from "@stwd/plugin-capabilities/context";
 import { createInvokeRoutes } from "@stwd/plugin-capabilities/invoke";
 import { capabilityGrants } from "@stwd/plugin-capabilities/schema";

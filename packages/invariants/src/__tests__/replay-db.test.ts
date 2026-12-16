@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import { tenants } from "@stwd/db";
-import { createReplayPGLiteDb } from "@stwd/db/pglite";
+import { createReplayPGLiteDb } from "@stwd/db/pglite-replay";
 
 it("isolates committed rows between replay databases", async () => {
   const row = { id: "scratch", name: "scratch", apiKeyHash: "scratch" };

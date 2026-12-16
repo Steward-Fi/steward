@@ -177,11 +177,7 @@ function bindPGLite(client: PGlite): { client: PGlite; db: PGLiteDb } {
   return { client, db };
 }
 
-// Replay runs both inside and outside NODE_ENV=test. Keep only a pristine,
-// process-local image, independent of the on-disk unit test fixture cache.
-let replayTemplate: Promise<Blob> | undefined;
-
-async function buildReplayTemplate(): Promise<Blob> {
+export async function buildReplayTemplate(): Promise<Blob> {
   const client = new PGlite("memory://");
   try {
     await runPGLiteMigrations(client);
@@ -192,12 +188,22 @@ async function buildReplayTemplate(): Promise<Blob> {
   }
 }
 
-/** Test harness only. Each caller owns a new database and must close its client. */
-export async function createReplayPGLiteDb(): Promise<{ client: PGlite; db: PGLiteDb }> {
-  replayTemplate ??= buildReplayTemplate();
-  const loadDataDir = await replayTemplate;
-  const client = await PGlite.create({ dataDir: "memory://", loadDataDir });
-  return bindPGLite(client);
+/** Each replay harness shares one pristine image, never a caller's database. */
+export function makeReplayDbFactory(buildTemplate = buildReplayTemplate) {
+  let replayTemplate: Promise<Blob> | undefined;
+
+  return async function createReplayPGLiteDb(): Promise<{ client: PGlite; db: PGLiteDb }> {
+    if (!replayTemplate) {
+      const template = buildTemplate().catch((error) => {
+        if (replayTemplate === template) replayTemplate = undefined;
+        throw error;
+      });
+      replayTemplate = template;
+    }
+    const loadDataDir = await replayTemplate;
+    const client = await PGlite.create({ dataDir: "memory://", loadDataDir });
+    return bindPGLite(client);
+  };
 }
 
 /**

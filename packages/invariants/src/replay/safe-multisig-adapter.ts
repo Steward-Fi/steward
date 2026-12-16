@@ -3,7 +3,8 @@
  * packing and persistence all run in production code. No broadcast endpoint. */
 import { randomUUID } from "node:crypto";
 import { closeDb, getDb, safeAccounts, safeProposals, tenants } from "@stwd/db";
-import { createReplayPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { setPGLiteOverride } from "@stwd/db/pglite";
+import { createReplayPGLiteDb } from "@stwd/db/pglite-replay";
 import { SAFE_TX_EIP712_TYPES, type SafeReadClient } from "@stwd/vault";
 import { Hono } from "hono";
 import { concat, encodeFunctionData, hashTypedData, parseAbi, zeroAddress } from "viem";

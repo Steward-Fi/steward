@@ -53,7 +53,8 @@ import {
   getDb,
   tenants,
 } from "@stwd/db";
-import { createReplayPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { setPGLiteOverride } from "@stwd/db/pglite";
+import { createReplayPGLiteDb } from "@stwd/db/pglite-replay";
 import { and, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import {
