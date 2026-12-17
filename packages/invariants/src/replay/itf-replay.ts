@@ -785,6 +785,7 @@ export async function replayCorpus(
         "legacyConfirm:attempt_bound",
         "legacyConfirm:moved",
         "legacyDrop:attempt_bound",
+        "legacyDrop:moved",
         "drop:conflict",
         "reclaim:conflict",
         "reclaim:moved",

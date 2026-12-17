@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   acknowledgeDispatch,
+  and,
   commitDispatch,
   createDb,
   eq,
@@ -193,6 +194,76 @@ suite("legacy nonce fencing on Postgres", () => {
       await a.db.select().from(evmWalletNonces).where(eq(evmWalletNonces.tenantId, tenantId)),
     ).toMatchObject([{ nextNonce: input.nonce }]);
   });
+  // Before T1 an attempt mint is not a binding, but chain observations alone
+  // must never release it. Only explicit confirm/drop may abandon it.
+  for (const operation of ["confirm", "drop"] as const) {
+    test(`restricted reconciliation refuses an unbound mint; explicit ${operation} abandons it`, async () => {
+      const input = await admit();
+      const owned = eq(evmWalletNonceInflight.attemptId, input.attemptId);
+      const slot = and(
+        eq(evmWalletNonceInflight.tenantId, tenantId),
+        eq(evmWalletNonceInflight.nonce, input.nonce),
+      );
+      const counter = () =>
+        a.db.select().from(evmWalletNonces).where(eq(evmWalletNonces.tenantId, tenantId));
+      const before = await counter();
+      await asTenant(b.db, async (tx) => {
+        // Pending inspection, fallthrough drop and latest-nonce confirm paths.
+        for (const [latest, pending] of [
+          [input.nonce, input.nonce + 1],
+          [input.nonce, input.nonce],
+          [input.nonce + 1, input.nonce + 1],
+        ]) {
+          expect(
+            await reconcileHostedWalletNonce({
+              ...input,
+              db: tx,
+              client: {
+                getTransactionCount: async ({ blockTag }) =>
+                  blockTag === "latest" ? latest : pending,
+              },
+            }),
+          ).toMatchObject({ state: "attempt_bound", canReclaimOrReplace: false });
+          expect(await tx.select().from(evmWalletNonceInflight).where(slot)).toMatchObject([
+            { state: "allocated", attemptId: input.attemptId },
+          ]);
+        }
+        await (operation === "confirm" ? confirmEvmNonce : markEvmNonceDropped)({
+          ...input,
+          db: tx,
+        });
+      });
+      expect(await a.db.select().from(evmWalletNonceInflight).where(slot)).toMatchObject(
+        operation === "confirm" ? [] : [{ state: "dropped", attemptId: null }],
+      );
+      expect(await a.db.select().from(evmWalletNonceInflight).where(owned)).toEqual([]);
+      expect(await counter()).toEqual(before);
+      // T1 cannot bind the abandoned mint; the attempt stays admitted, unbound.
+      expect(await asTenant(a.db, (tx) => prepare(tx, input))).toMatchObject({
+        status: "conflict",
+        reason: "nonce_unavailable",
+        row: { phase: "admitted", version: 0, nonceOwner: null, nonce: null },
+      });
+      expect(await a.db.select().from(evmWalletNonceInflight).where(slot)).toMatchObject(
+        operation === "confirm" ? [] : [{ state: "dropped", attemptId: null }],
+      );
+      if (operation === "drop") {
+        // A fresh mint reclaims the gap without moving the counter, then binds.
+        const nonce = await asTenant(a.db, (tx) =>
+          allocateSpendAttemptNonce({ ...input, db: tx, getPendingNonce: async () => input.nonce }),
+        );
+        expect(nonce).toBe(input.nonce);
+        expect(await counter()).toEqual(before);
+        expect(await asTenant(a.db, (tx) => prepare(tx, input))).toMatchObject({
+          status: "won",
+          row: { id: input.attemptId, phase: "prepared", nonce: input.nonce },
+        });
+        expect(await a.db.select().from(evmWalletNonceInflight).where(slot)).toMatchObject([
+          { state: "bound", attemptId: input.attemptId },
+        ]);
+      }
+    });
+  }
   for (const bindFirst of [true, false]) {
     test(`T1 and legacy confirm serialize on inflight (bindFirst=${bindFirst})`, async () => {
       const input = await admit();

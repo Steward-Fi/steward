@@ -975,9 +975,9 @@ intent producers under T2.
   route transactions. ITF drives the actual CAS and conflict read on PGlite
   and compares the outcome, stale/evidence reason and persisted rows, including
   two contenders and a prepared neighbor. Only the winning T2 grants dispatch.
-  Twenty-six mutants perturb version, tenant, phase, charge timing, lease expiry,
+  Twenty-seven mutants perturb version, tenant, phase, charge timing, lease expiry,
   conflict handling, live uniqueness, provenance, drop, release, the legacy
-  binding guard, global key scope, early/foreign/duplicate ACK, charge loss or post-ACK cancel,
+  binding guard, legacy drop leaving an abandoned mint bindable, global key scope, early/foreign/duplicate ACK, charge loss or post-ACK cancel,
   and for T5 shallow or foreign-hash receipts, a settled flip, a duplicate
   rewrite, charge loss, nonce release, global receipt key scope and the
   duplicate check's block height or block hash alone. The phase and
@@ -1085,6 +1085,7 @@ intent producers under T2.
   stale counter upsert waiting on T1. The helpers avoid an inflight-first
   FK probe against T3 on bound rows. Old or direct SQL writers still can
   deadlock (40P01); retry aborted T3 from fresh state, never hand off.
+  Now covered: ITF replays legacy drop of an unbound mint (dropped, provenance cleared, T1 `nonce_unavailable`) and restricted-role Postgres asserts the pre-T1 reconcile refusal plus confirm/drop abandonment.
   Migration ordering: the parked #765 recovery sweeper carries
   `0133_trade_order_recovery_audit_sweep_idx` (collides with the merged
   `0133_spend_attempts`), `0134_trade_order_recovery_audit_identity` and

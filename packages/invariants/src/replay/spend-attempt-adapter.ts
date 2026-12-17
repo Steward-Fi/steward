@@ -60,6 +60,7 @@ export const ATTEMPT_MUTANTS = [
   "attempt_global_receipt",
   "attempt_ignore_receipt_height",
   "attempt_ignore_receipt_hash",
+  "attempt_legacy_drop_bindable",
 ] as const;
 export type AttemptMutant = (typeof ATTEMPT_MUTANTS)[number] | "none";
 const attemptId = "00000000-0000-4000-8000-000000000001";
@@ -91,6 +92,18 @@ function mutate(query: string, mutant: AttemptMutant, value?: unknown) {
     query.startsWith('update "evm_wallet_nonce_inflight"')
   )
     return query.replace(/"nonce" = (\$\d+)/, '"nonce" = ($1::bigint + 1)');
+  // Legacy drop's UPDATE is keyed by the slot alone (T3 also fences on state):
+  // keep state and provenance so an abandoned pre-T1 mint stays bindable.
+  if (
+    mutant === "attempt_legacy_drop_bindable" &&
+    value === "dropped" &&
+    query.startsWith('update "evm_wallet_nonce_inflight" set "state" = $1, "attempt_id" = $2') &&
+    !query.includes('"evm_wallet_nonce_inflight"."state" =')
+  )
+    return query.replace(
+      '"state" = $1, "attempt_id" = $2',
+      '"state" = COALESCE(NULLIF($1::text, $1::text), "state"), "attempt_id" = COALESCE($2::uuid, "attempt_id")',
+    );
   // The duplicate classifier compares receipt identity in SQL after a settle.
   if (
     mutant === "attempt_ignore_receipt_height" &&
