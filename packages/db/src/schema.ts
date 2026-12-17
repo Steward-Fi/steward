@@ -3811,6 +3811,8 @@ export const spendAttemptPhase = pgEnum("spend_attempt_phase", [
   "dispatch_committed",
   "cancelled",
   "acknowledged",
+  "confirmed",
+  "reverted",
 ]);
 
 export const spendAttempts = pgTable(
@@ -3837,9 +3839,16 @@ export const spendAttempts = pgTable(
     ackKey: text("ack_key"),
     ackProvider: text("ack_provider"),
     ackObservedAt: timestamp("ack_observed_at", { withTimezone: true }),
+    receiptEventKey: text("receipt_event_key"),
+    receiptBlockNumber: bigint("receipt_block_number", { mode: "number" }),
+    receiptBlockHash: text("receipt_block_hash"),
+    receiptDepth: integer("receipt_depth"),
+    receiptStatus: text("receipt_status"),
+    receiptObservedAt: timestamp("receipt_observed_at", { withTimezone: true }),
   },
   (t) => [
     uniqueIndex("spend_attempt_ack_key").on(t.tenantId, t.ackProvider, t.ackKey),
+    uniqueIndex("spend_attempt_receipt_key").on(t.tenantId, t.receiptEventKey),
     uniqueIndex("spend_attempt_reservation").on(t.tenantId, t.reservationRef),
     uniqueIndex("spend_attempt_live_nonce")
       .on(t.tenantId, t.walletAddress, t.chainId, t.nonce)

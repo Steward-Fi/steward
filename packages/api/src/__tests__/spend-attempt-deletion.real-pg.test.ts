@@ -9,6 +9,7 @@ import {
   evmWalletNonceInflight,
   evmWalletNonceOwners,
   prepare,
+  reconcileReceipt,
   secrets,
   spendAttempts,
   tenants,
@@ -118,7 +119,15 @@ suite("platform tenant deletion and spend attempts on Postgres", () => {
     } while (Date.now() < until);
     throw new Error("expected Postgres lock wait not observed");
   }
-  for (const phase of ["prepared", "dispatch_committed", "acknowledged", "cancelled"] as const) {
+  // Settled rows keep blocking: Q2 obligations may still be owed (conservative).
+  for (const phase of [
+    "prepared",
+    "dispatch_committed",
+    "acknowledged",
+    "confirmed",
+    "reverted",
+    "cancelled",
+  ] as const) {
     const expectedStatus = phase === "cancelled" ? 200 : 409;
     test(`${phase} wins: DELETE waits and returns ${expectedStatus}`, async () => {
       const f = await fixture();
@@ -140,6 +149,24 @@ suite("platform tenant deletion and spend attempts on Postgres", () => {
                   lineageHash: "bound",
                   ackKey: crypto.randomUUID(),
                   provider: "rpc",
+                })
+              ).status,
+            ).toBe("won");
+          if (phase === "confirmed" || phase === "reverted")
+            expect(
+              (
+                await reconcileReceipt(tx, {
+                  ...f.prepared,
+                  expectedVersion: 2,
+                  lineageHash: "bound",
+                  requiredDepth: 1,
+                  receipt: {
+                    eventKey: crypto.randomUUID(),
+                    blockNumber: 1,
+                    blockHash: "0xblock",
+                    depth: 1,
+                    status: phase === "confirmed" ? "success" : "reverted",
+                  },
                 })
               ).status,
             ).toBe("won");

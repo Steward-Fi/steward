@@ -7,6 +7,7 @@ import {
   createDb,
   createPostgresClient,
   prepare,
+  reconcileReceipt,
 } from "@stwd/db";
 import { sql } from "drizzle-orm";
 import { applyProtectedAgentPosture } from "../services/protected-agent-creation";
@@ -210,6 +211,35 @@ describe("protected agent deletion under the personal tenant parent lock", () =>
     });
     expect(
       await inspector`select id from spend_attempts where tenant_id=${tenantId} and phase='acknowledged'`,
+    ).toHaveLength(1);
+  });
+
+  // Settled attempts keep blocking: accounting obligations (Q2) may be owed.
+  test("personal preflight and execution retain reverted receipt evidence", async () => {
+    const tenantId = await fixture();
+    const prepared = await (await admit(tenantId))();
+    if (prepared.status !== "won") throw new Error("prepare lost");
+    const input = { tenantId, attemptId: prepared.row.id, actor: "holder", lineageHash: "bound" };
+    await appDb.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('steward.tenant_id',${tenantId},true)`);
+      const dispatch = { ...input, expectedPhase: "prepared" as const, expectedVersion: 1 };
+      expect((await commitDispatch(tx, { ...dispatch, signedHash: "bound" })).status).toBe("won");
+      const receipt = {
+        eventKey: crypto.randomUUID(),
+        blockNumber: 1,
+        blockHash: "0xblock",
+        depth: 1,
+        status: "reverted" as const,
+      };
+      const settled = { ...input, expectedVersion: 2, requiredDepth: 1, receipt };
+      expect((await reconcileReceipt(tx, settled)).status).toBe("won");
+    });
+    await platform.begin(async (tx) => {
+      for (const execute of [false, true])
+        expect(await deletion(tx, tenantId, execute)).toBe("blocked_by_spend_attempt");
+    });
+    expect(
+      await inspector`select id from spend_attempts where tenant_id=${tenantId} and phase::text='reverted'`,
     ).toHaveLength(1);
   });
 

@@ -8,6 +8,9 @@ import {
   cancelPrepared,
   commitDispatch,
   prepare,
+  type ReceiptEvidence,
+  type ReceiptResult,
+  reconcileReceipt,
 } from "../spend-attempt";
 
 const url = process.env.DATABASE_URL;
@@ -141,6 +144,397 @@ suite("spend attempt fencing on Postgres", () => {
       );
       await tx.execute(sql`DROP SCHEMA ${schema} CASCADE`);
     });
+  });
+  test("0139 accepts every 0138 phase unchanged and freezes settled rows", async () => {
+    const schema = sql.identifier(`upgrade139_${tenantId.replaceAll("-", "")}`);
+    await a.db.transaction(async (tx) => {
+      await tx.execute(sql`CREATE SCHEMA ${schema}`);
+      await tx.execute(sql`SET LOCAL search_path TO ${schema}, public`);
+      await tx.execute(sql`CREATE TABLE evm_wallet_nonce_inflight (tenant_id varchar(64),
+        wallet_address varchar(42), chain_id integer, nonce bigint, state varchar(16))`);
+      const apply = async (name: string) => {
+        const ddl = await Bun.file(new URL(`../../drizzle/${name}.sql`, import.meta.url)).text();
+        for (const stmt of ddl.split("--> statement-breakpoint")) await tx.execute(sql.raw(stmt));
+      };
+      for (const name of ["0133_spend_attempts", "0137_spend_attempt_nonce"]) await apply(name);
+      await apply("0138_spend_attempt_ack");
+      await tx.execute(sql`INSERT INTO evm_wallet_nonce_inflight
+        SELECT ${tenantId}, ${walletAddress}, 1, n, 'bound', gen_random_uuid() FROM generate_series(1,3) n`);
+      await tx.execute(sql`INSERT INTO spend_attempts
+        (tenant_id,lease_owner,lease_until,last_actor,phase,version,reservation_ref,signed_hash)
+        VALUES (${tenantId},'x',now(),'y','admitted',0,'a',null), (${tenantId},'x',now(),'y','cancelled',2,null,'h')`);
+      await tx.execute(sql`INSERT INTO spend_attempts
+        (tenant_id,id,lease_owner,lease_until,last_actor,phase,version,reservation_ref,signed_hash,
+         wallet_address,chain_id,nonce,nonce_owner,dispatch_owner,charge_id,ack_key,ack_provider,ack_observed_at)
+        SELECT tenant_id,attempt_id,'x',now(),CASE nonce WHEN 3 THEN 'rpc' ELSE 'x' END,
+          (ARRAY['prepared','dispatch_committed','acknowledged'])[nonce]::text::spend_attempt_phase,
+          nonce,nonce::text,'h',wallet_address,chain_id,nonce,attempt_id,
+          CASE WHEN nonce>1 THEN 'x' END, CASE WHEN nonce>1 THEN attempt_id END,
+          CASE WHEN nonce=3 THEN 'k' END, CASE WHEN nonce=3 THEN 'rpc' END,
+          CASE WHEN nonce=3 THEN now() END FROM evm_wallet_nonce_inflight`);
+      const before = await tx.execute(sql`SELECT * FROM spend_attempts ORDER BY id`);
+      expect(before.map((row) => row.phase).sort()).toEqual([
+        "acknowledged",
+        "admitted",
+        "cancelled",
+        "dispatch_committed",
+        "prepared",
+      ]);
+      await apply("0139_spend_attempt_receipt");
+      const receipt = ["event_key", "block_number", "block_hash", "depth", "status", "observed_at"];
+      expect([...(await tx.execute(sql`SELECT * FROM spend_attempts ORDER BY id`))]).toEqual(
+        before.map((row) => ({
+          ...row,
+          ...Object.fromEntries(receipt.map((column) => [`receipt_${column}`, null])),
+        })),
+      );
+      const settle = (phase: string, version: number) =>
+        tx.execute(sql`UPDATE spend_attempts SET phase=${phase}::text::spend_attempt_phase,
+          version=${version}, receipt_event_key=${phase}, receipt_block_number=1,
+          receipt_block_hash='b', receipt_depth=1,
+          receipt_status=${phase === "confirmed" ? "success" : "reverted"},
+          receipt_observed_at=now() WHERE phase::text=${phase === "confirmed" ? "acknowledged" : "dispatch_committed"}`);
+      await settle("confirmed", 4);
+      await settle("reverted", 3);
+      // Catch inside PL/pgSQL so the outer transaction stays usable.
+      await tx.execute(sql`DO $$ DECLARE c text; BEGIN
+        UPDATE spend_attempts SET receipt_depth = 2 WHERE phase::text = 'confirmed';
+        RAISE EXCEPTION 'settled row was not frozen';
+      EXCEPTION WHEN check_violation THEN
+        GET STACKED DIAGNOSTICS c = CONSTRAINT_NAME;
+        IF c IS DISTINCT FROM 'spend_attempt_settled_immutable' THEN RAISE; END IF;
+      END $$`);
+      await tx.execute(sql`DROP SCHEMA ${schema} CASCADE`);
+    });
+  });
+  async function dispatched(ack: boolean) {
+    const input = await seed();
+    await asTenant(a.db, async (tx) => {
+      expect((await commitDispatch(tx, input)).status).toBe("won");
+      if (ack)
+        expect(
+          (
+            await acknowledgeDispatch(tx, {
+              ...input,
+              expectedVersion: 2,
+              lineageHash: "bound",
+              provider: "rpc",
+              ackKey: crypto.randomUUID(),
+            })
+          ).status,
+        ).toBe("won");
+    });
+    return {
+      tenantId: input.tenantId,
+      attemptId: input.attemptId,
+      actor: "reconciler",
+      expectedVersion: ack ? 3 : 2,
+      lineageHash: "bound",
+      requiredDepth: 12,
+    };
+  }
+  const receiptOf = (
+    status: ReceiptEvidence["status"],
+    eventKey: string = crypto.randomUUID(),
+  ) => ({
+    eventKey,
+    blockNumber: 100,
+    blockHash: "0xaa",
+    depth: 12,
+    status,
+  });
+  for (const ack of [false, true])
+    for (const first of ["success", "reverted"] as const) {
+      test(`T5 ${first} wins from ${ack ? "acknowledged" : "dispatch_committed"}; the rival waits and conflicts`, async () => {
+        const input = await dispatched(ack);
+        const [pid] = await b.client`select pg_backend_pid() as pid`;
+        const second = first === "success" ? "reverted" : "success";
+        let pending: Promise<ReceiptResult> | undefined;
+        const winner = await asTenant(a.db, async (tx) => {
+          const result = await reconcileReceipt(tx, { ...input, receipt: receiptOf(first) });
+          if (result.status !== "won") throw new Error("first receipt lost");
+          pending = asTenant(b.db, (other) =>
+            reconcileReceipt(other, { ...input, receipt: receiptOf(second) }),
+          );
+          await wait(tx, Number(pid?.pid));
+          return result;
+        });
+        expect(winner.row).toMatchObject({
+          phase: first === "success" ? "confirmed" : "reverted",
+          version: input.expectedVersion + 1,
+          receiptStatus: first,
+          receiptDepth: 12,
+          lastActor: "reconciler",
+          chargeId: input.attemptId,
+          nonceOwner: input.attemptId,
+          ackKey: ack ? expect.any(String) : null,
+        });
+        expect(winner.row.receiptObservedAt).toBeInstanceOf(Date);
+        expect(await pending).toEqual({
+          status: "conflict",
+          reason: "receipt_conflict",
+          row: winner.row,
+        });
+        // Depth may grow; the same receipt is idempotent and never rewrites.
+        const again = { ...receiptOf(first, winner.row.receiptEventKey!), depth: 40 };
+        expect(
+          await asTenant(a.db, (tx) => reconcileReceipt(tx, { ...input, receipt: again })),
+        ).toEqual({ status: "conflict", reason: "already_reconciled", row: winner.row });
+        const [binding] = await a.db
+          .select()
+          .from(evmWalletNonceInflight)
+          .where(eq(evmWalletNonceInflight.attemptId, input.attemptId));
+        expect(binding?.state).toBe("bound");
+      });
+    }
+  for (const receiptFirst of [true, false])
+    test(`T5 vs T4: ${receiptFirst ? "receipt" : "ACK"} wins and the rival waits`, async () => {
+      const input = await dispatched(false);
+      const ack = {
+        ...input,
+        actor: "rpc",
+        provider: "rpc",
+        ackKey: crypto.randomUUID(),
+      };
+      const settle = { ...input, receipt: receiptOf("success") };
+      const [pid] = await b.client`select pg_backend_pid() as pid`;
+      let pending: Promise<ReceiptResult | AttemptResult> | undefined;
+      const winner = await asTenant(a.db, async (tx) => {
+        const result = receiptFirst
+          ? await reconcileReceipt(tx, settle)
+          : await acknowledgeDispatch(tx, ack);
+        if (result.status !== "won") throw new Error("first writer lost");
+        pending = asTenant(b.db, (other) =>
+          receiptFirst ? acknowledgeDispatch(other, ack) : reconcileReceipt(other, settle),
+        );
+        await wait(tx, Number(pid?.pid));
+        return result;
+      });
+      expect(await pending).toEqual({ status: "conflict", reason: "stale", row: winner.row });
+      // The loser re-reads the winner: a fresh T5 can still settle an ACK.
+      if (!receiptFirst)
+        expect(
+          (
+            await asTenant(a.db, (tx) =>
+              reconcileReceipt(tx, { ...settle, expectedVersion: winner.row.version }),
+            )
+          ).row,
+        ).toMatchObject({ phase: "confirmed", version: 4, ackKey: ack.ackKey });
+    });
+  test("T5 rejects foreign hashes, shallow, malformed and early receipts with typed reasons", async () => {
+    const prepared = await seed();
+    const input = { ...(await dispatched(false)) };
+    const cancelled = await seed();
+    await asTenant(a.db, async (tx) => {
+      const early = {
+        ...input,
+        attemptId: prepared.attemptId,
+        expectedVersion: 1,
+        receipt: receiptOf("success"),
+      };
+      expect(await reconcileReceipt(tx, early)).toMatchObject({
+        status: "conflict",
+        reason: "stale",
+      });
+      const noSql = new Proxy(tx, {
+        get() {
+          throw new Error("unexpected database access");
+        },
+      });
+      for (const bad of [{ eventKey: "k\0" }, { blockHash: "\uD800" }])
+        expect(
+          await reconcileReceipt(noSql, { ...input, receipt: { ...receiptOf("success"), ...bad } }),
+        ).toEqual({ status: "conflict", reason: "evidence", row: null });
+      const cases: [Partial<typeof input>, Partial<ReceiptEvidence>, string][] = [
+        [{ lineageHash: "foreign" }, {}, "hash_unknown"],
+        [{}, { depth: 11 }, "insufficient_depth"],
+        [{ requiredDepth: 0 }, { depth: 1 }, "evidence"],
+        [{}, { eventKey: " " }, "evidence"],
+        [{}, { eventKey: "k".repeat(257) }, "evidence"],
+        [{}, { blockNumber: -1 }, "evidence"],
+        [{}, { blockHash: "b".repeat(129) }, "evidence"],
+        [{ expectedVersion: 3 }, {}, "stale"],
+      ];
+      for (const [command, receipt, reason] of cases)
+        expect(
+          await reconcileReceipt(tx, {
+            ...input,
+            ...command,
+            receipt: { ...receiptOf("success"), ...receipt },
+          }),
+        ).toMatchObject({
+          status: "conflict",
+          reason,
+          row: { phase: "dispatch_committed", version: 2, receiptEventKey: null },
+        });
+      expect((await cancelPrepared(tx, cancelled)).status).toBe("won");
+      expect(
+        await reconcileReceipt(tx, {
+          ...input,
+          attemptId: cancelled.attemptId,
+          receipt: receiptOf("success"),
+        }),
+      ).toMatchObject({ status: "conflict", reason: "stale", row: { phase: "cancelled" } });
+      const won = await reconcileReceipt(tx, { ...input, receipt: receiptOf("reverted") });
+      if (won.status !== "won") throw new Error("valid receipt rejected");
+      for (const conflict of [
+        { blockNumber: 101 },
+        { blockHash: "0xbb" },
+        { status: "success" as const },
+      ])
+        expect(
+          await reconcileReceipt(tx, {
+            ...input,
+            receipt: { ...receiptOf("reverted", won.row.receiptEventKey!), ...conflict },
+          }),
+        ).toEqual({ status: "conflict", reason: "receipt_conflict", row: won.row });
+    });
+  });
+  test("T5 snapshots its command: later caller mutation changes nothing", async () => {
+    const [shallow, valid] = [await dispatched(false), await dispatched(true)];
+    await asTenant(a.db, async (tx) => {
+      const command = { ...shallow, receipt: { ...receiptOf("success"), depth: 1 } };
+      const pending = reconcileReceipt(tx, command);
+      command.requiredDepth = 0;
+      command.receipt.depth = 99;
+      command.actor = "\0";
+      expect(await pending).toMatchObject({
+        status: "conflict",
+        reason: "insufficient_depth",
+        row: { phase: "dispatch_committed", version: 2 },
+      });
+      const original = receiptOf("reverted");
+      const second = { ...valid, receipt: { ...original } };
+      const settling = reconcileReceipt(tx, second);
+      Object.assign(second.receipt, { eventKey: "other", blockHash: "0xff", status: "success" });
+      second.lineageHash = "foreign";
+      expect((await settling).row).toMatchObject({
+        phase: "reverted",
+        lastActor: "reconciler",
+        receiptEventKey: original.eventKey,
+        receiptBlockHash: original.blockHash,
+        receiptStatus: "reverted",
+      });
+    });
+  });
+  test("T5 refuses unbindable numbers, bad actors and unknown status before casts", async () => {
+    const input = await dispatched(false);
+    await asTenant(a.db, async (tx) => {
+      const cases: [Record<string, unknown>, Record<string, unknown>][] = [
+        [{}, { depth: 1.5 }],
+        [{}, { blockNumber: 1.5 }],
+        [{}, { depth: 2147483648 }],
+        [{}, { blockNumber: Number.MAX_SAFE_INTEGER + 1 }],
+        [{ requiredDepth: 2147483648 }, {}],
+        [{ requiredDepth: 1.5 }, {}],
+        [{}, { status: "unknown" }],
+      ];
+      for (const [command, receipt] of cases)
+        expect(
+          await reconcileReceipt(tx, {
+            ...input,
+            ...command,
+            receipt: { ...receiptOf("success"), ...receipt },
+          } as never),
+        ).toMatchObject({
+          status: "conflict",
+          reason: "evidence",
+          row: { phase: "dispatch_committed", version: 2 },
+        });
+      for (const actor of ["x\uD800", "x\0y", " "]) {
+        const noSql = new Proxy(tx, {
+          get() {
+            throw new Error("unexpected database access");
+          },
+        });
+        const rejected = await reconcileReceipt(noSql, {
+          ...input,
+          actor,
+          receipt: receiptOf("success"),
+        });
+        expect(rejected).toEqual({ status: "conflict", reason: "evidence", row: null });
+        for (const writer of [
+          () =>
+            commitDispatch(noSql, { ...input, actor, expectedPhase: "prepared", signedHash: "b" }),
+          () =>
+            acknowledgeDispatch(noSql, {
+              ...input,
+              actor,
+              provider: "rpc",
+              ackKey: crypto.randomUUID(),
+            }),
+        ])
+          expect(await writer()).toEqual({ status: "conflict", reason: "evidence", row: null });
+      }
+      // The outer transaction is still usable and the row unchanged.
+      const won = await reconcileReceipt(tx, { ...input, receipt: receiptOf("reverted") });
+      if (won.status !== "won") throw new Error("valid receipt rejected");
+      expect(
+        await reconcileReceipt(tx, {
+          ...input,
+          expectedVersion: 3,
+          receipt: {
+            ...receiptOf("reverted", won.row.receiptEventKey!),
+            status: "unknown",
+          } as never,
+        }),
+      ).toMatchObject({ status: "conflict", reason: "receipt_conflict" });
+    });
+  });
+  test("receipt keys are unique per tenant: reuse conflicts in A but not across B", async () => {
+    const other = crypto.randomUUID();
+    const owner = { tenantId: other, walletAddress: `0x${other.replaceAll("-", "")}00000000` };
+    await a.db.insert(tenants).values({ id: other, name: other, apiKeyHash: other });
+    try {
+      await a.db.insert(evmWalletNonceOwners).values({ ...owner, chainId: 1 });
+      const eventKey = crypto.randomUUID();
+      const foreign = await admit(false, 1, "attempt", owner);
+      await asTenant(
+        a.db,
+        async (tx) => {
+          expect((await prepare(tx, foreign)).status).toBe("won");
+          expect(
+            (
+              await commitDispatch(tx, {
+                ...foreign,
+                expectedPhase: "prepared",
+                expectedVersion: 1,
+              })
+            ).status,
+          ).toBe("won");
+          const won = await reconcileReceipt(tx, {
+            ...foreign,
+            expectedVersion: 2,
+            lineageHash: "bound",
+            requiredDepth: 1,
+            receipt: receiptOf("success", eventKey),
+          });
+          expect(won.status).toBe("won");
+        },
+        other,
+      );
+      const [first, second] = [await dispatched(false), await dispatched(false)];
+      await asTenant(a.db, async (tx) => {
+        const won = await reconcileReceipt(tx, {
+          ...first,
+          receipt: receiptOf("success", eventKey),
+        });
+        expect(won.row).toMatchObject({ tenantId, phase: "confirmed" });
+        expect(
+          await reconcileReceipt(tx, { ...second, receipt: receiptOf("success", eventKey) }),
+        ).toMatchObject({
+          status: "conflict",
+          reason: "receipt_conflict",
+          row: { id: second.attemptId, phase: "dispatch_committed", version: 2 },
+        });
+        // The losing savepoint rolled back alone; a fresh key still settles.
+        expect(
+          (await reconcileReceipt(tx, { ...second, receipt: receiptOf("reverted") })).row,
+        ).toMatchObject({ phase: "reverted" });
+      });
+    } finally {
+      await a.db.delete(tenants).where(eq(tenants.id, other));
+    }
   });
   for (const contender of ["adapter-b", "adapter-a", "cancel"]) {
     test(`T4 wins against ${contender} under RLS`, async () => {

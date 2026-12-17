@@ -971,13 +971,16 @@ intent producers under T2.
   the subset the mounted handlers really exhibit (S2, S3, S7, no latent
   S1/S5 ordering) and `readmitStep` its S7 / lifecycle-ordering subset; both
   are checked against `invCurrentCode` and replayed live.
-- `spend_attempt.qnt`: live Option B T1-T4 writer, isolated from legacy
+- `spend_attempt.qnt`: live Option B T1-T5 writer, isolated from legacy
   route transactions. ITF drives the actual CAS and conflict read on PGlite
   and compares the outcome, stale/evidence reason and persisted rows, including
   two contenders and a prepared neighbor. Only the winning T2 grants dispatch.
-  Seventeen mutants perturb version, tenant, phase, charge timing, lease expiry,
+  Twenty-six mutants perturb version, tenant, phase, charge timing, lease expiry,
   conflict handling, live uniqueness, provenance, drop, release, the legacy
-  binding guard, global key scope, early/foreign/duplicate ACK, charge loss or post-ACK cancel. The phase and
+  binding guard, global key scope, early/foreign/duplicate ACK, charge loss or post-ACK cancel,
+  and for T5 shallow or foreign-hash receipts, a settled flip, a duplicate
+  rewrite, charge loss, nonce release, global receipt key scope and the
+  duplicate check's block height or block hash alone. The phase and
   charge mutants also hit the migration shape constraint. Real Postgres
   checks lock waits and RLS separately. Admission provides the lease,
   reservation and trusted preparer evidence; no allocator RPC, legacy
@@ -1000,8 +1003,8 @@ intent producers under T2.
   drop and gap eligibility via SQL, not the RPC provider. No existing signing path
   writes `bound`. The migration rejects unbacked live fixtures; no legacy
   inference. RLS relations, policies and table-level app grants are unchanged.
-  Approval reuse, ACK versus mined, escalation and replacement lineage (Q8)
-  remain deferred.
+  Approval reuse, the events ACK or mined outcome owe (Q2), escalation (Q7)
+  and replacement lineage (Q8) remain deferred.
   0138 retains all four old shapes and adds version 3 with a distinct
   provider actor allowed. The adapter attests positive acceptance of bytes
   handed off for signed_hash (the sole lineage member). This is trusted
@@ -1013,17 +1016,46 @@ intent producers under T2.
   digest-based IDs while keeping the composite index below btree limits.
   Oversize returns `evidence`. Wrong dispatch hash returns `hash_unknown`.
   Exact key/provider/hash retries return `already_acknowledged` with the
-  winner; other stale requests remain `stale`. No charge change, permit or success event. A trigger
-  freezes acknowledged rows against updates. T5/T6 must relax both trigger
-  and CHECK while preserving evidence and accepting every existing shape.
-  T6 must allow increments past the T4-only acknowledged version pin of 3.
+  winner; other stale requests remain `stale`. No charge change, permit or success event. At 0138 a trigger
+  froze acknowledged rows against updates, and later transitions had to
+  relax trigger and CHECK while preserving evidence; 0139 did so for T5.
+  `already_acknowledged` applies only while the row is still acknowledged.
+  T6 must allow increments past the acknowledged version pin of 3.
   The writer keeps its independent source-phase fence for that transition.
+  0139 makes T5 live for signed_hash only. Every writer copies its command
+  (and T5 its receipt) synchronously on entry and never re-reads caller
+  objects; malformed or blank tenant, attempt, actor or lineage text is
+  refused before SQL, and rejected numbers are never bound: T5 classifies
+  them as `evidence` against the locked row. `reconcileReceipt` locks tenant
+  then attempt and settles dispatch_committed or acknowledged as confirmed or
+  reverted in one CAS when the receipt matches the hash and its depth meets
+  `requiredDepth`. It stores a receipt event key unique per tenant (B's key
+  cannot block A), block number and hash, depth, status and DB observation
+  time. Reasons: `stale`, `hash_unknown`, `insufficient_depth`, `evidence`
+  (malformed before SQL; blank, oversized or depth below 1 in the CAS),
+  `receipt_conflict` (different receipt on a settled row, or a key used by
+  another attempt in the tenant) and `already_reconciled` (same key, block
+  height and hash, recognized status, outcome and lineage hash; depth may
+  grow) with the winner. Replay varies block height and hash independently. The CHECK pins settled
+  versions to 3 (from dispatch) or 4 (via ACK); T6 must relax them. The
+  trigger, replaced in place, still freezes ACK fields, lets a T5 settle
+  change only phase, version, last_actor (now the reconciler; the ACK actor is
+  not retained) and receipt fields, and freezes
+  settled rows (`spend_attempt_settled_immutable`). A settled nonce (mined success or EVM revert) was
+  consumed on chain: the binding stays `bound`, legacy helpers refuse it and
+  allocator reclaim cannot reach it. Tenant deletion still refuses settled
+  attempts until Q2 says what they owe. Once routed, one settled spend makes
+  both deletion paths refuse forever; admission wiring first needs an
+  operator escalation path and an audited Q2 discharge or retention
+  condition, never a slot release or guard bypass. T5 emits or discharges no
+  accounting, sponsorship, audit, webhook or success event and does not
+  escalate (Q7). The receipt poller is not wired.
   The platform tenant-delete blocker is closed. The ordinary route and the
   personal lifecycle function (0136) fence FK admission with the tenant lock
   and lock non-cancelled attempts in ID order `FOR UPDATE`, including admitted
-  rows that could still be prepared. Prepared, dispatch_committed and acknowledged block
-  deletion; only admitted and cancelled can cascade. Real Postgres route and
-  restricted-role tests cover deletion, outside the T1-T4 replay boundary.
+  rows that could still be prepared. Prepared, dispatch_committed, acknowledged,
+  confirmed and reverted block deletion; only admitted and cancelled can cascade. Real Postgres route and
+  restricted-role tests cover deletion, outside the T1-T5 replay boundary.
   Route wiring must preserve deletion's lock order: tenant parent (at least
   `FOR KEY SHARE`) before attempt rows (class 9). A writer that locks an
   attempt first and then inserts or locks another tenant child can deadlock
@@ -1038,7 +1070,7 @@ intent producers under T2.
   chain until the binding resolves or the pending nonce passes it. This is
   intentional fail-closed behavior: do not skip the nonce. B1 can retain
   a `dispatch_committed` or `acknowledged` binding forever if the transaction never mines.
-  Escalate to manual operator reconciliation (T5 once implemented).
+  Escalate to manual operator reconciliation (Q7). Settled bindings are permanent.
   Gap recovery locks dropped candidates as defense in depth; cooperating
   reclaimers already serialize under the advisory lock.
   `reconcileHostedWalletNonce` reports `attempt_bound` for any non-null
@@ -1058,10 +1090,10 @@ intent producers under T2.
   `0133_spend_attempts`), `0134_trade_order_recovery_audit_identity` and
   `0135_trade_order_recovery_audit_insert_fence`. On resumption, renumber
   and append all three after the deployed journal tip with strictly increasing
-  `when` values above `1787601400000`. Drizzle uses only the greatest recorded
+  `when` values above `1787601500000`. Drizzle uses only the greatest recorded
   `created_at`, so it would silently skip earlier timestamps on databases at
-  `0138`; `migrate.ts` rejects missing entries below that cutoff.
-- `spend_recovery_planned.qnt`: TARGET Option B T5/T6 and successor ACK (Q8), model-only. Retains
+  `0139`; `migrate.ts` rejects missing entries below that cutoff.
+- `spend_recovery_planned.qnt`: TARGET Option B T6, successor ACK (Q8) and T5 over a replaced lineage, model-only. Retains
   an abstract T1-T4 prefix for integrated schedules, not writer parity.
   Checked on `step`, `progressStep` and `--init=initAny` (samples the
   unsupported adapter).

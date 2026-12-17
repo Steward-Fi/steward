@@ -1,6 +1,8 @@
 // drift_reviewed_s3b_poller: last covered poller or tenant-context change: slice 3b total: per-row units, outbox before audit, monotonic cursor, deferred tenant-context side effects; status/hash CAS, live JSONB merge, hash binding, depth and promote unchanged (DRIFT.md slice 3b poller section)
 // covered_files: docs/design/701-spend-recovery-state-machine.md, packages/api/src/services/vault-accounting-effects.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts, packages/vault/src/local-evm-broadcast.ts, packages/api/src/services/transaction-receipt-poller.ts
 // last_checked_sha: 1e7cfe92
+// drift_reviewed: 701 doc records live T5 (0139) without obligations; planned T5/T6 schedules and Q2/Q7/Q8 unchanged.
+// drift_reviewed: T5 is live only for the original hash (no accounting or events, Q2/Q7 open). T6 and successor receipts stay planned here.
 // drift_reviewed: T4 is live only for the original hash. Q8 still blocks successor ACKs and T6.
 // drift_reviewed: Legacy helpers refuse bound slots; no change to T1-T3 or planned T4-T6.
 // drift_reviewed: 0137 implements the allocator assumption of the abstract prefix; T4-T6 unchanged.
@@ -12,8 +14,9 @@
 // Option B of docs/design/701-spend-recovery-state-machine.md (section 5, B1
 // transition skeleton T1-T6) with the locked supervisor
 // decisions. The design doc is the primary dependency; the code files are
-// integration surfaces. T1-T4 (original hash only) are live in spend_attempt.qnt. Keep their
-// abstract prefix here solely to explore end-to-end T5/T6 schedules and
+// integration surfaces. T1-T5 (original hash only) are live in spend_attempt.qnt. Keep their
+// abstract prefix here solely to explore end-to-end T6 schedules (and T5 over a
+// replaced lineage, still planned) and
 // hypothetical handoff, charge and escalation behavior. No route integration
 // or dispatch permit delivery is live. spend_recovery.qnt covers /sign.
 //
@@ -39,7 +42,7 @@
 //   a lineage hash that was handed off. Persists evidence (immutable ACK key).
 // - T5 dispatch_committed | acknowledged -> confirmed | reverted
 //   (reconciler): matching deep receipt for any lineage hash; immutable
-//   receipt key.
+//   receipt key. Live for signed_hash only; a successor-hash receipt needs T6.
 // - T6 dispatch_committed | acknowledged -> same phase, extended lineage
 //   (lifecycle writer): VERIFIED replacement bound to this attempt (externally
 //   verified successor evidence `successorVerified`), predecessor hash equals
