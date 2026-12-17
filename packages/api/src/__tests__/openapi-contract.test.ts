@@ -1061,9 +1061,13 @@ describe("generated OpenAPI contract", () => {
     ]) {
       const operation = paths[path].post;
       expect(operation.security).toEqual([{ bearerAuth: [] }]);
-      expect(operation.description).toContain("PROTECTED_CLAIM_OWNED");
+      for (const code of ["PROTECTED_CLAIM_OWNED", "SPEND_ATTEMPT_LINKED"])
+        expect(operation.description).toContain(code);
       const conflict = operation.responses["409"].content["application/json"].schema;
-      expect(conflict.properties.code.enum).toEqual(["PROTECTED_CLAIM_OWNED"]);
+      expect(conflict.properties.code.enum).toEqual([
+        "PROTECTED_CLAIM_OWNED",
+        "SPEND_ATTEMPT_LINKED",
+      ]);
       expect(conflict.required).toEqual(["ok", "error"]);
       if (path.endsWith("/lifecycle")) {
         for (const message of [

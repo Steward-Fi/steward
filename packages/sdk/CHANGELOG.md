@@ -7,6 +7,7 @@
 - Restore browser global property descriptors after passkey, email OTP, and OAuth tests. No runtime or published API change.
 
 ### Added
+- Generated API types include `SPEND_ATTEMPT_LINKED` in 409 responses for replacement and lifecycle requests.
 - Generated API types describe the full `POST /safe/proposals/{proposalId}/signatures` and `POST /safe/proposals/{proposalId}/readiness` 200 bodies: the proposal fields plus `readiness`, typed as the new `SafeProposalReadiness` component. Its `violations` entries use the new `SafeReadinessViolation` component (`code`, `message`, optional `subjects`) instead of an untyped object. The signature response was previously an open object.
 - Generated API types include an optional `identityToken` on MFA step-up and passkey MFA completion responses. When asymmetric identity signing is configured, this signed identity JWT carries the Steward factor name in `amr` and the original verification time in epoch milliseconds in `mfaVerifiedAt`.
 

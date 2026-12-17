@@ -1,5 +1,7 @@
-// covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql, packages/db/drizzle/0137_spend_attempt_nonce.sql, packages/db/drizzle/0138_spend_attempt_ack.sql, packages/db/drizzle/0139_spend_attempt_receipt.sql, packages/vault/src/evm-nonce-manager.ts
-// last_checked_sha: 196eec97
+// covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql, packages/db/drizzle/0137_spend_attempt_nonce.sql, packages/db/drizzle/0138_spend_attempt_ack.sql, packages/db/drizzle/0139_spend_attempt_receipt.sql, packages/vault/src/evm-nonce-manager.ts, packages/db/drizzle/0140_spend_attempt_link.sql, packages/api/src/routes/vault.ts
+// last_checked_sha: 129ab4eb
+// drift_reviewed: Agent-before-transaction lock order, deletion and retention are real-PG obligations; link parity unchanged.
+// drift_reviewed: 0140 links at T1; both legacy relabel surfaces refuse even after T3 or settlement. No T6 or Q2.
 // drift_reviewed: r1: writers snapshot commands before awaits; identity text and unbindable numbers are refused before SQL (outside modeled CAS inputs); duplicate identity adds block hash and status.
 // drift_reviewed: 0139 receipt columns, tenant-scoped key, settled CHECK pins 3/4 and freeze; writer reasons match the T5 model.
 // drift_reviewed: T5 settles only the original signed_hash; the nonce stays bound (consumed), no accounting or events (Q2).
@@ -69,11 +71,17 @@ module spend_attempt {
   var reason: str
   var expired: bool
   var permit: bool
+  // Primary T1 opts into a link to an existing signed transaction. A
+  // replacement before T1 invalidates its expected hash. T3 keeps the link.
+  var txHash: int
+  var priorHash: int
+  var signedHash: int
 
   pure val admitted = { phase: "admitted", version: 0, owner: 0, charged: false }
   pure val missing = { phase: "missing", version: -1, owner: 0, charged: false }
   action init = all {
     ackKey' = 0, priorAck' = 0, ackHash' = 0, receipt' = noReceipt, priorReceipt' = noReceipt,
+    txHash' = 1, priorHash' = 1, signedHash' = 0,
     row' = admitted, prior' = admitted, seen' = admitted,
     reservations' = Set(1, 2), rival' = admitted,
     mintedFor' = 1, priorMint' = 1,
@@ -104,22 +112,24 @@ module spend_attempt {
     // becomes dropped with provenance cleared, so T1 can no longer bind it.
     val abandon = op == "legacyDrop" and allocator.get(slot) == "allocated"
     val refusal = (op == "legacyConfirm" or op == "legacyDrop") and not(remove or abandon)
-    val probe = remove or abandon or refusal or op == "drop" or op == "reclaim"
+    val relabel = op == "relabel"
+    val probe = relabel or remove or abandon or refusal or op == "drop" or op == "reclaim"
     val dropping = op == "drop" or abandon
     val available = if (op == "drop") "allocated" else "dropped"
-    val move = remove or abandon or (probe and not(refusal) and allocator.get(slot) == available)
+    val move = remove or abandon or (probe and not(relabel) and not(refusal) and allocator.get(slot) == available)
     val current = if (racing) rival else row
     val sources = if (t5) Set("dispatch_committed", "acknowledged") else Set(source)
     val matches = (if (racing) current.phase == "admitted" else sources.contains(current.phase))
       and ev == current.version
     val bind = op == "T1" or racing
     val key = if (proof == "cross") outside else if (proof == "legacy") legacy else slot
-    val denied = bind and matches and not(other) and Set("ok", "cross", "legacy").contains(proof)
+    val mismatch = op == "T1" and matches and not(other) and txHash != 1 and proof != "nonce"
+    val denied = not(mismatch) and bind and matches and not(other) and Set("ok", "cross", "legacy").contains(proof)
       and (key.wallet != "a" or allocator.get(key) != "allocated" or key == legacy
         or mintedFor != (if (racing) 3 else 1))
     // Expiry models time crossing the deadline before T2 acquires its lock.
     val pastDeadline = expired or proof == "expired"
-    val win = not(other) and not(denied) and not(probe) and matches
+    val win = not(mismatch) and not(other) and not(denied) and not(probe) and matches
       and (if (t4) hash == 1 and not(taken) and provider != 0
         else if (t5) rcpt.key != 0 and hash == 1 and deep and not(receiptsTaken.contains(("A", rcpt.key)))
         else Set("ok", "expired", "cross", "legacy").contains(proof))
@@ -139,6 +149,8 @@ module spend_attempt {
     val contender = if (racing and win) { ...admitted, phase: "prepared", version: 1 } else rival
     val holder = if (racing) row else rival
     all {
+      priorHash' = txHash, txHash' = if (relabel and signedHash == 0) 2 else txHash,
+      signedHash' = if (win and op == "T1") 1 else signedHash,
       priorReceipt' = receipt, receipt' = if (settle) rcpt else receipt,
       priorAck' = ackKey, ackKey' = if (ack) event else ackKey, ackHash' = if (ack) hash else ackHash,
       priorMint' = mintedFor,
@@ -146,12 +158,12 @@ module spend_attempt {
       rival' = contender, priorAllocator' = allocator, priorClaims' = claims,
       command' = op, expected' = ev, foreign' = other, evidence' = proof,
       expired' = pastDeadline,
-      reason' = if (win or other or move or refusal) "none" else if (t5) t5Reason else if (denied and key == slot and allocator.get(slot) == "bound") "nonce_taken"
+      reason' = if (mismatch) "tx_mismatch" else if (relabel or win or other or move or refusal) "none" else if (t5) t5Reason else if (denied and key == slot and allocator.get(slot) == "bound") "nonce_taken"
         else if (denied or probe) "nonce_unavailable" else if (matches and t4 and hash != 1) "hash_unknown"
         else if (matches and t4 and taken) "ack_taken" else if (matches) "evidence"
         else if (retry) "already_acknowledged" else "stale",
       prior' = row, row' = nextRow, permit' = dispatch,
-      result' = if (refusal) "attempt_bound" else if (move) "moved" else if (win) "won" else if (other) "missing" else "conflict",
+      result' = if (relabel) (if (signedHash == 0) "replaced" else "linked") else if (refusal) "attempt_bound" else if (move) "moved" else if (win) "won" else if (other) "missing" else "conflict",
       seen' = if (other) missing else if (denied and key == slot and allocator.get(slot) == "bound") holder
         else if (racing) contender else nextRow,
       dispatchWins' = if (dispatch) dispatchWins.union(Set(ev)) else dispatchWins,
@@ -164,6 +176,7 @@ module spend_attempt {
         if (win and bind) allocator.set(key, "bound") else allocator,
     }
   }
+  action legacyRelabel = applyCas("relabel", 0, false, "ok")
   action prepare = applyCas("T1", 0, false, "ok")
   action commit = applyCas("T2", 1, false, "ok")
   action cancel = applyCas("T3", 1, false, "ok")
@@ -179,7 +192,7 @@ module spend_attempt {
     nondet op = Set("T1", "T2", "T3", "T4", "T5").oneOf()
     nondet ev = Set(0, 1, 2, 3).oneOf()
     nondet rp = Set("ok", "revert", "shallow", "unknown", "fork", "reorg", "rehash", "taken", "invalid").oneOf()
-    any { acknowledge, applyCas("T4", 2, false, "second"), applyCas("T4", 2, false, "unknown"),
+    any { legacyRelabel, acknowledge, applyCas("T4", 2, false, "second"), applyCas("T4", 2, false, "unknown"),
       applyCas("T4", 2, false, "taken"), applyCas("T1", 0, false, "legacy"), prepare, commit, cancel, race, drop, reclaim, legacyConfirm, legacyDrop, applyCas("T1", 0, false, "cross"), applyCas(op, ev, false, "ok"),
       applyCas("T1", 0, false, "nonce"), applyCas("T1", 0, false, "handoff"),
       applyCas("T2", 1, false, "lease"), applyCas("T2", 1, false, "expired"),
@@ -196,11 +209,18 @@ module spend_attempt {
   val duplicate = receiptOf(evidence) == priorReceipt and evidence != "unknown"
   val cancelled = row.phase == "cancelled"
   val legacyProbe = command == "legacyConfirm" or command == "legacyDrop"
-  val primary = not(legacyProbe) and command != "race" and command != "drop" and command != "reclaim"
+  val primary = command != "relabel" and not(legacyProbe) and command != "race" and command != "drop" and command != "reclaim"
   // A settled transaction consumed its nonce on chain: the binding is never
   // released, so the allocator, legacy helpers and rivals keep refusing it.
   val live = row.phase == "prepared" or dispatched
   val inv = and {
+    (reason == "tx_mismatch") == (command == "T1" and prior.phase == "admitted" and expected == 0
+      and not(foreign) and priorHash != 1 and evidence != "nonce"),
+    (signedHash != 0) == (live or cancelled),
+    (live or cancelled) implies (signedHash == 1 and txHash == signedHash),
+    command == "relabel" implies (row == prior and claims == priorClaims and allocator == priorAllocator
+      and mintedFor == priorMint and (if (live or cancelled) result == "linked" and txHash == priorHash
+        else result == "replaced" and txHash == 2)),
     if (acknowledged) Set(1, 2).contains(ackKey) else if (settled) Set(0, 1, 2).contains(ackKey) else ackKey == 0,
     (reason == "already_acknowledged") == (command == "T4" and not(foreign) and prior.phase == "acknowledged" and priorAck == eventKey(evidence)
       and not(Set("invalid", "unknown").contains(evidence))),
@@ -268,7 +288,7 @@ module spend_attempt {
       and (Set("cross", "legacy").contains(evidence) or (evidence == "ok" and (priorMint != 1 or priorAllocator.get(slot) != "allocated")))),
     (command == "T5" and reason == "evidence") == (command == "T5" and not(foreign) and evidence == "invalid"
       and priorReceipt.key == 0 and sourcePhases.contains(prior.phase) and prior.version == expected),
-    command != "T5" implies (reason == "evidence") == (primary and result == "conflict" and not(Set("ok", "cross", "legacy").contains(evidence) and command == "T1") and seen.version == expected
+    command != "T5" implies (reason == "evidence") == (primary and result == "conflict" and reason != "tx_mismatch" and not(Set("ok", "cross", "legacy").contains(evidence) and command == "T1") and seen.version == expected
       and seen.phase == sourcePhase and not(Set("unknown", "taken").contains(evidence))),
     dispatchWins.intersect(cancelWins) == Set(),
     dispatchWins == (if (dispatched) Set(1) else Set()),
@@ -281,6 +301,15 @@ module spend_attempt {
     (primary and reason != "nonce_taken") implies seen == (if (foreign) missing else row),
   }
 
+  run relabelReachableTest = init.then(legacyRelabel).expect(result == "replaced" and inv)
+    .then(prepare).expect(reason == "tx_mismatch" and inv)
+  run relabelRejectTest = init.then(prepare).then(legacyRelabel).expect(result == "linked" and inv)
+    .then(commit).then(legacyRelabel).expect(result == "linked" and inv)
+    .then(acknowledge).then(legacyRelabel).expect(result == "linked" and inv)
+    .then(reconcile(3, "ok")).then(legacyRelabel).expect(result == "linked" and inv)
+  run revertedRelabelRejectTest = init.then(prepare).then(commit).then(reconcile(2, "revert"))
+    .then(legacyRelabel).expect(result == "linked" and inv)
+  run cancelledRelabelRejectTest = init.then(prepare).then(cancel).then(legacyRelabel).expect(result == "linked" and inv)
   run earlyAckRejectTest = init.then(prepare).then(applyCas("T4", 1, false, "ok"))
     .expect(reason == "stale" and inv).then(cancel).then(acknowledge).expect(cancelled and reason == "stale" and inv)
   run badAckRejectTest = init.then(prepare).then(commit)

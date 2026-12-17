@@ -22,6 +22,8 @@ import {
   executionAuthorizationNonces,
   getDatabaseDriver,
   getDb,
+  hasSpendAttemptLink,
+  hasTenantTransactionDatabase,
   lockAgentSpend,
   runInRequestLockOrderScope,
   tenantConfigs as tenantConfigsTable,
@@ -29,6 +31,7 @@ import {
   userTenants,
   withTenantAuditedTransaction,
   withTenantAuditedTransactionOnDb,
+  withTenantTransactionDatabase,
 } from "@stwd/db";
 import { recordAggregationEvent } from "@stwd/redis";
 import {
@@ -7013,6 +7016,45 @@ vaultRoutes.get("/:agentId/transactions/:txId", async (c) => {
   return c.json<ApiResponse>({ ok: true, data: toTransactionResponse(row) });
 });
 
+type LifecycleBody = {
+  type: TransactionLifecycleUpdateEventType;
+  txHash?: unknown;
+  replacementTxHash?: unknown;
+  reason?: unknown;
+  error?: unknown;
+  provider?: unknown;
+  blockNumber?: unknown;
+  confirmations?: unknown;
+  amount?: unknown;
+  asset?: unknown;
+  sender?: unknown;
+  recipient?: unknown;
+};
+type VaultWriterContext = Context<{ Variables: AppVariables }>;
+
+// Request RLS already pins getDb() to a transaction. For standalone
+// handlers pin the same capability across the preflight, audit and CAS.
+// The legacy path locks only the transaction, never the attempt (T1 takes
+// tenant, attempt, transaction). Read the immutable link AFTER the lock.
+async function replacementUnit(tenantId: string, run: () => Promise<Response>) {
+  if (hasTenantTransactionDatabase({ tenantId })) return run();
+  return db.transaction((tx) =>
+    withTenantTransactionDatabase(tx as unknown as typeof db, { tenantId }, run),
+  );
+}
+
+const SPEND_ATTEMPT_LINKED = "SPEND_ATTEMPT_LINKED";
+function attemptLinkedResponse(c: VaultWriterContext) {
+  return c.json(
+    {
+      ok: false,
+      code: SPEND_ATTEMPT_LINKED,
+      error: "Cannot replace a transaction linked to a spend attempt",
+    },
+    409,
+  );
+}
+
 vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
   if (!requireAgentAccess(c)) {
     return c.json<ApiResponse>(
@@ -7038,20 +7080,7 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     return c.json<ApiResponse>({ ok: false, error: "Transaction not found" }, 404);
   }
 
-  const body = await safeJsonParse<{
-    type?: unknown;
-    txHash?: unknown;
-    replacementTxHash?: unknown;
-    reason?: unknown;
-    error?: unknown;
-    provider?: unknown;
-    blockNumber?: unknown;
-    confirmations?: unknown;
-    amount?: unknown;
-    asset?: unknown;
-    sender?: unknown;
-    recipient?: unknown;
-  }>(c);
+  const body = await safeJsonParse<LifecycleBody>(c);
   if (!isTransactionLifecycleEvent(body?.type)) {
     return c.json<ApiResponse>(
       { ok: false, error: "type must be a valid transaction lifecycle event" },
@@ -7059,6 +7088,31 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     );
   }
 
+  const run = () => recordLifecycle(c, tenantId, agentId, txId, agent.walletAddress, body);
+  return canRelabelHash(body) ? replacementUnit(tenantId, run) : run();
+});
+
+// Broadcast and funds events also copy a caller-supplied hash. A different
+// hash is a relabel regardless of the event name. Same-hash events stay live.
+function canRelabelHash(body: LifecycleBody) {
+  return (
+    body.type === "transaction.replaced" ||
+    ((body.type === "transaction.broadcasted" ||
+      body.type === "wallet.funds_deposited" ||
+      body.type === "wallet.funds_withdrawn") &&
+      typeof body.txHash === "string" &&
+      !!body.txHash.trim())
+  );
+}
+
+async function recordLifecycle(
+  c: VaultWriterContext,
+  tenantId: string,
+  agentId: string,
+  txId: string,
+  walletAddress: string,
+  body: LifecycleBody,
+) {
   // Take the linked row before any preflight effect or audit append, in the
   // canonical order (row, then audit chain). Inside a request transaction the
   // lock is held to the end; the write unit below re-checks under its own
@@ -7066,6 +7120,13 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
   const { row, claimOwned } = await lockRowForNonClaimWrite(db, agentId, txId);
   if (!row) return c.json<ApiResponse>({ ok: false, error: "Transaction not found" }, 404);
   if (claimOwned) return protectedClaimOwnedResponse(c);
+  // T1 only binds a matching non-null hash. Trim as the update does.
+  const relabels = (hash: string | null) =>
+    canRelabelHash(body) &&
+    (body.type === "transaction.replaced" ||
+      (typeof body.txHash === "string" && body.txHash.trim() !== hash));
+  if (relabels(row.txHash) && (await hasSpendAttemptLink(db, tenantId, agentId, txId)))
+    return attemptLinkedResponse(c);
   const lifecycleMetadata = readSolanaRecoveryMetadata(row.actionPayload);
 
   const isFailure =
@@ -7298,6 +7359,11 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
           const locked = await lockRowForNonClaimWrite(tx, agentId, txId);
           if (locked.claimOwned) return PROTECTED_CLAIM_OWNED;
           if (!locked.row) return undefined;
+          if (
+            relabels(locked.row.txHash) &&
+            (await hasSpendAttemptLink(tx, tenantId, agentId, txId))
+          )
+            return SPEND_ATTEMPT_LINKED;
           const [written] = await tx
             .update(transactions)
             .set(
@@ -7320,6 +7386,7 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
         })
       : row;
 
+  if (updated === SPEND_ATTEMPT_LINKED) return attemptLinkedResponse(c);
   if (updated === PROTECTED_CLAIM_OWNED) return protectedClaimOwnedResponse(c);
   if (!updated) {
     return c.json<ApiResponse>(
@@ -7364,7 +7431,7 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
   if (body.type === "wallet.funds_deposited" || body.type === "wallet.funds_withdrawn") {
     dispatchWalletFundsWebhook(tenantId, agentId, body.type, updated, {
       txHash: eventTxHash,
-      walletAddress: agent.walletAddress,
+      walletAddress,
       amount,
       asset,
       sender,
@@ -7423,7 +7490,7 @@ vaultRoutes.post("/:agentId/transactions/:txId/lifecycle", async (c) => {
     ok: true,
     data: toTransactionResponse(updated),
   });
-});
+}
 
 vaultRoutes.post("/:agentId/transactions/:txId/replace", async (c) => {
   if (!requireAgentAccess(c)) {
@@ -7473,10 +7540,30 @@ vaultRoutes.post("/:agentId/transactions/:txId/replace", async (c) => {
     .from(transactions)
     .where(and(eq(transactions.id, txId), eq(transactions.agentId, agentId)));
   if (!row) return c.json<ApiResponse>({ ok: false, error: "Transaction not found" }, 404);
+  return replacementUnit(tenantId, () =>
+    recordReplacement(c, tenantId, agentId, txId, body, replacementTxHash, row),
+  );
+});
+
+async function recordReplacement(
+  c: VaultWriterContext,
+  tenantId: string,
+  agentId: string,
+  txId: string,
+  body: Omit<LifecycleBody, "type">,
+  replacementTxHash: string,
+  row: typeof transactions.$inferSelect,
+) {
   // Take the linked row before the audit append, in the canonical order.
   // The write unit below re-checks under its own lock.
-  if ((await lockRowForNonClaimWrite(db, agentId, txId)).claimOwned)
-    return protectedClaimOwnedResponse(c);
+  const locked = await lockRowForNonClaimWrite(db, agentId, txId);
+  if (locked.claimOwned) return protectedClaimOwnedResponse(c);
+  if (!locked.row)
+    return c.json<ApiResponse>(
+      { ok: false, error: "Transaction state changed concurrently; retry" },
+      409,
+    );
+  if (await hasSpendAttemptLink(db, tenantId, agentId, txId)) return attemptLinkedResponse(c);
   if (!["signed", "broadcast"].includes(row.status)) {
     return c.json<ApiResponse>(
       { ok: false, error: "Transaction must be signed or broadcast before replacement" },
@@ -7538,6 +7625,7 @@ vaultRoutes.post("/:agentId/transactions/:txId/replace", async (c) => {
     const locked = await lockRowForNonClaimWrite(tx, agentId, txId);
     if (locked.claimOwned) return PROTECTED_CLAIM_OWNED;
     if (!locked.row) return undefined;
+    if (await hasSpendAttemptLink(tx, tenantId, agentId, txId)) return SPEND_ATTEMPT_LINKED;
     // The payload derives from the live locked row: a completed accounting
     // effect committed after the read above is never written back as pending.
     const liveMetadata = readSolanaRecoveryMetadata(locked.row.actionPayload);
@@ -7566,6 +7654,7 @@ vaultRoutes.post("/:agentId/transactions/:txId/replace", async (c) => {
     return written;
   });
 
+  if (updated === SPEND_ATTEMPT_LINKED) return attemptLinkedResponse(c);
   if (updated === PROTECTED_CLAIM_OWNED) return protectedClaimOwnedResponse(c);
   if (!updated) {
     return c.json<ApiResponse>(
@@ -7611,7 +7700,7 @@ vaultRoutes.post("/:agentId/transactions/:txId/replace", async (c) => {
     ok: true,
     data: toTransactionResponse(updated),
   });
-});
+}
 
 // ─── EIP-712 Typed Data Signing ───────────────────────────────────────────────
 

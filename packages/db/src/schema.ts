@@ -1150,6 +1150,7 @@ export const transactions = pgTable(
     receiptPolledAt: timestamp("receipt_polled_at", { withTimezone: true }),
   },
   (table) => ({
+    agentTxUnique: uniqueIndex("transactions_agent_id_id_idx").on(table.agentId, table.id),
     executionRefUnique: uniqueIndex("transactions_agent_execution_ref_uidx")
       .on(table.agentId, table.executionRef)
       .where(sql`${table.executionRef} IS NOT NULL`),
@@ -3822,6 +3823,8 @@ export const spendAttempts = pgTable(
     tenantId: varchar("tenant_id", { length: 64 })
       .notNull()
       .references(() => tenants.id, { onDelete: "cascade" }),
+    agentId: varchar("agent_id", { length: 64 }),
+    txId: varchar("tx_id", { length: 64 }),
     phase: spendAttemptPhase("phase").notNull().default("admitted"),
     version: integer("version").notNull().default(0),
     reservationRef: text("reservation_ref"),
@@ -3847,6 +3850,24 @@ export const spendAttempts = pgTable(
     receiptObservedAt: timestamp("receipt_observed_at", { withTimezone: true }),
   },
   (t) => [
+    check(
+      "spend_attempt_link_pair",
+      sql`(${t.agentId} IS NULL) = (${t.txId} IS NULL) AND (${t.txId} IS NULL OR ${t.phase} <> 'admitted')`,
+    ),
+    foreignKey({
+      name: "spend_attempt_agent",
+      columns: [t.tenantId, t.agentId],
+      foreignColumns: [agents.tenantId, agents.id],
+    }),
+    foreignKey({
+      name: "spend_attempt_tx",
+      columns: [t.agentId, t.txId],
+      foreignColumns: [transactions.agentId, transactions.id],
+    }),
+    index("spend_attempt_agent_links")
+      .on(t.tenantId, t.agentId)
+      .where(sql`${t.agentId} IS NOT NULL`),
+    uniqueIndex("spend_attempt_tx_unique").on(t.txId).where(sql`${t.txId} IS NOT NULL`),
     uniqueIndex("spend_attempt_ack_key").on(t.tenantId, t.ackProvider, t.ackKey),
     uniqueIndex("spend_attempt_receipt_key").on(t.tenantId, t.receiptEventKey),
     uniqueIndex("spend_attempt_reservation").on(t.tenantId, t.reservationRef),

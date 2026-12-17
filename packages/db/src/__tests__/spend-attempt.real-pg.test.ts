@@ -1,7 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
 import { createDb } from "../client";
-import { evmWalletNonceInflight, evmWalletNonceOwners, spendAttempts, tenants } from "../schema";
+import {
+  agents,
+  evmWalletNonceInflight,
+  evmWalletNonceOwners,
+  spendAttempts,
+  tenants,
+  transactions,
+} from "../schema";
 import {
   type AttemptResult,
   acknowledgeDispatch,
@@ -21,6 +28,7 @@ suite("spend attempt fencing on Postgres", () => {
   const a = createDb(url, options);
   const b = createDb(url, options);
   const tenantId = crypto.randomUUID();
+  const linkedAgent = crypto.randomUUID();
   const role = sql.identifier(`attempt_${tenantId.replaceAll("-", "")}`);
   beforeAll(async () => {
     await a.db.insert(tenants).values({ id: tenantId, name: "attempt", apiKeyHash: tenantId });
@@ -28,12 +36,17 @@ suite("spend attempt fencing on Postgres", () => {
     await a.db.execute(sql`GRANT USAGE ON SCHEMA steward_rls TO ${role}`);
     await a.db.execute(sql`GRANT EXECUTE ON FUNCTION steward_rls.tenant_id() TO ${role}`);
     await a.db.execute(
-      sql`GRANT SELECT, UPDATE ON tenants, spend_attempts, evm_wallet_nonce_inflight TO ${role}`,
+      sql`GRANT SELECT, UPDATE ON tenants, transactions, spend_attempts, evm_wallet_nonce_inflight TO ${role}`,
     );
+    await a.db.execute(sql`GRANT SELECT, UPDATE (id) ON agents TO ${role}`);
     await a.db.insert(evmWalletNonceOwners).values({ tenantId, walletAddress, chainId: 1 });
   });
   afterAll(async () => {
     try {
+      await a.db
+        .update(transactions)
+        .set({ status: "failed" })
+        .where(eq(transactions.agentId, linkedAgent));
       await a.db.delete(tenants).where(eq(tenants.id, tenantId));
       expect(
         await a.db.select().from(spendAttempts).where(eq(spendAttempts.tenantId, tenantId)),
@@ -145,7 +158,7 @@ suite("spend attempt fencing on Postgres", () => {
       await tx.execute(sql`DROP SCHEMA ${schema} CASCADE`);
     });
   });
-  test("0139 accepts every 0138 phase unchanged and freezes settled rows", async () => {
+  test("0139 preserves every phase and freezes settlement; 0140 upgrades all seven phases", async () => {
     const schema = sql.identifier(`upgrade139_${tenantId.replaceAll("-", "")}`);
     await a.db.transaction(async (tx) => {
       await tx.execute(sql`CREATE SCHEMA ${schema}`);
@@ -204,8 +217,124 @@ suite("spend attempt fencing on Postgres", () => {
         GET STACKED DIAGNOSTICS c = CONSTRAINT_NAME;
         IF c IS DISTINCT FROM 'spend_attempt_settled_immutable' THEN RAISE; END IF;
       END $$`);
+      // Restore the two source phases too, so the 0140 upgrade sees all seven.
+      await tx.execute(sql`CREATE TABLE transactions (LIKE public.transactions)`);
+      await tx.execute(sql`INSERT INTO evm_wallet_nonce_inflight
+        SELECT ${tenantId}, ${walletAddress}, 1, n, 'bound', gen_random_uuid() FROM generate_series(4,5) n`);
+      await tx.execute(sql`INSERT INTO spend_attempts
+        (tenant_id,id,lease_owner,lease_until,last_actor,phase,version,reservation_ref,signed_hash,
+         wallet_address,chain_id,nonce,nonce_owner,dispatch_owner,charge_id,ack_key,ack_provider,ack_observed_at)
+        SELECT tenant_id,attempt_id,'x',now(),'x',
+          (CASE nonce WHEN 4 THEN 'dispatch_committed' ELSE 'acknowledged' END)::spend_attempt_phase,
+          nonce-2,nonce::text,'h',wallet_address,chain_id,nonce,attempt_id,'x',attempt_id,
+          CASE WHEN nonce=5 THEN 'other' END, CASE WHEN nonce=5 THEN 'rpc' END,
+          CASE WHEN nonce=5 THEN now() END FROM evm_wallet_nonce_inflight WHERE nonce>3`);
+      const old = await tx.execute(sql`SELECT * FROM spend_attempts ORDER BY id`);
+      expect(new Set(old.map((r) => r.phase)).size).toBe(7);
+      await apply("0140_spend_attempt_link");
+      expect([...(await tx.execute(sql`SELECT * FROM spend_attempts ORDER BY id`))]).toEqual(
+        old.map((row) => ({ ...row, agent_id: null, tx_id: null })),
+      );
       await tx.execute(sql`DROP SCHEMA ${schema} CASCADE`);
     });
+  });
+  test("T1 snapshots and freezes the link; malformed or partial pairs never reach SQL", async () => {
+    const input = await admit();
+    const link = { agentId: linkedAgent, txId: crypto.randomUUID() };
+    const noSql = new Proxy(a.db, {
+      get() {
+        throw new Error("unexpected SQL");
+      },
+    });
+    for (const id of [undefined, " ", "x\0", "\uD800", "a".repeat(65)]) {
+      for (const bad of [{ agentId: id }, { txId: id }])
+        expect(await prepare(noSql, { ...input, ...link, ...bad })).toEqual({
+          status: "conflict",
+          reason: "evidence",
+          row: null,
+        });
+    }
+    await a.db.insert(agents).values({ id: link.agentId, tenantId, name: "holder", walletAddress });
+    await a.db.insert(transactions).values({
+      id: link.txId,
+      agentId: link.agentId,
+      status: "signed",
+      txHash: "bound",
+      chainId: 1,
+      toAddress: walletAddress,
+      value: "1",
+    });
+    const command = { ...input, ...link };
+    await asTenant(a.db, async (tx) => {
+      const pending = prepare(tx, command);
+      Object.assign(command, { agentId: "changed", txId: "changed" });
+      expect(await pending).toMatchObject({ status: "won", row: link });
+    });
+    await expect(
+      a.db
+        .update(spendAttempts)
+        .set({ txId: null, agentId: null })
+        .where(eq(spendAttempts.id, input.attemptId))
+        .execute(),
+    ).rejects.toMatchObject({ cause: { constraint_name: "spend_attempt_link_immutable" } });
+    const second = await admit();
+    expect(await asTenant(a.db, (tx) => prepare(tx, { ...second, ...link }))).toMatchObject({
+      status: "conflict",
+      reason: "tx_mismatch",
+    });
+  });
+  test("tenant and transaction composite FKs independently reject forged links", async () => {
+    const foreign = crypto.randomUUID();
+    await a.db.insert(tenants).values({ id: foreign, name: "foreign", apiKeyHash: foreign });
+    try {
+      for (const id of [tenantId, foreign])
+        await a.db.insert(agents).values({ id, tenantId: id, name: id, walletAddress });
+      await a.db.insert(transactions).values({
+        id: foreign,
+        agentId: foreign,
+        status: "signed",
+        txHash: "bound",
+        chainId: 1,
+        toAddress: walletAddress,
+        value: "1",
+      });
+      const input = await admit();
+      expect(
+        await asTenant(a.db, (tx) => prepare(tx, { ...input, agentId: foreign, txId: foreign })),
+      ).toMatchObject({ status: "conflict", reason: "tx_mismatch" });
+      for (const agentId of [foreign, tenantId]) {
+        await expect(
+          a.db.transaction(async (tx) => {
+            await tx
+              .update(evmWalletNonceInflight)
+              .set({ state: "bound" })
+              .where(eq(evmWalletNonceInflight.attemptId, input.attemptId));
+            await tx
+              .update(spendAttempts)
+              .set({
+                agentId,
+                txId: foreign,
+                phase: "prepared",
+                version: 1,
+                nonceOwner: input.attemptId,
+                walletAddress,
+                chainId: 1,
+                nonce: input.nonce,
+                signedHash: "bound",
+              })
+              .where(eq(spendAttempts.id, input.attemptId));
+          }),
+        ).rejects.toMatchObject({
+          cause: {
+            code: "23503",
+            constraint_name: agentId === foreign ? "spend_attempt_agent" : "spend_attempt_tx",
+          },
+        });
+      }
+    } finally {
+      await a.db.delete(transactions).where(eq(transactions.id, foreign));
+      await a.db.delete(tenants).where(eq(tenants.id, foreign));
+    }
   });
   async function dispatched(ack: boolean) {
     const input = await seed();

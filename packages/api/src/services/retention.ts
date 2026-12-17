@@ -153,12 +153,32 @@ async function sweepRefreshTokens(ctx: RetentionSweepContext): Promise<SweepResu
 async function sweepFailedTransactions(ctx: RetentionSweepContext): Promise<SweepResult> {
   const days = readPositiveInt("STEWARD_RETENTION_FAILED_TX_DAYS") ?? DEFAULT_FAILED_TX_DAYS;
   await writeRetentionAuthorization("transactions", ctx);
-  // Only terminal-failure states. Signed/broadcast/confirmed are kept for ledger continuity.
-  const deleted = await deleteRows(sql`
-    DELETE FROM transactions
-    WHERE status IN ('rejected', 'failed')
-      AND created_at < now() - make_interval(days => ${days})
-  `);
+  // The tenant job holds one READ COMMITTED transaction. A single DELETE
+  // with an anti-join could snapshot before T1 commits, then hit the FK.
+  // Lock bounded pages (skip active writers), then recheck in a fresh
+  // statement. A later T1 cannot link a locked candidate before commit.
+  const eligible = sql`status IN ('rejected', 'failed')
+    AND created_at < now() - make_interval(days => ${days})
+    AND NOT EXISTS (SELECT FROM spend_attempts s
+      WHERE s.agent_id = transactions.agent_id AND s.tx_id = transactions.id)`;
+  let deleted = 0;
+  let cursor: string | null = null;
+  for (;;) {
+    const batch: { id: string }[] = rowsFromExecute(
+      await getDb().execute(sql`
+      SELECT id FROM transactions WHERE ${eligible}
+        AND (${cursor}::text IS NULL OR id > ${cursor})
+      ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED`),
+    );
+    if (!batch.length) break;
+    const ids = sql.join(
+      batch.map(({ id }) => sql`${id}`),
+      sql`, `,
+    );
+    deleted += await deleteRows(sql`DELETE FROM transactions WHERE id IN (${ids}) AND ${eligible}`);
+    if (batch.length < 500) break;
+    cursor = batch[batch.length - 1]!.id;
+  }
   return { table: "transactions", deleted };
 }
 

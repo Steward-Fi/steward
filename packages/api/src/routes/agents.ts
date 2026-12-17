@@ -2311,6 +2311,12 @@ agentRoutes.delete("/:agentId", async (c) => {
       },
     });
 
+    if (deletion === "blocked_by_spend_attempt") {
+      return c.json<ApiResponse & { code: "blocked_by_spend_attempt" }>(
+        { ok: false, code: deletion, error: "Agent has linked spend attempts" },
+        409,
+      );
+    }
     if (deletion === "blocked_by_upstream_lease") {
       return c.json<ApiResponse>(
         { ok: false, error: "Agent has unresolved upstream credential leases" },
