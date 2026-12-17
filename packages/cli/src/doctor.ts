@@ -84,6 +84,117 @@ function hasConfiguredPlatformScope(raw: string | undefined, required: string): 
   }
 }
 
+const RP_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/;
+
+function isLoopbackHostname(hostname: string): boolean {
+  return (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "[::1]" ||
+    hostname.endsWith(".localhost")
+  );
+}
+
+function parsePublicUrl(value: string | undefined): URL | null {
+  if (!value?.trim()) return null;
+  try {
+    return new URL(value.trim());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Public origin settings (APP_URL, PASSKEY_ORIGIN, PASSKEY_RP_ID, EMAIL_FROM,
+ * EMAIL_AUTH_REDIRECT_BASE_URL). Mirrors packages/api/src/config/public-origin.ts:
+ * the API has no hosted-domain fallback, so in a production-like config an
+ * unset value means the API refuses to boot. Outside production the API
+ * derives loopback defaults, so unset values are reported as warnings.
+ */
+export function publicOriginChecks(
+  env: Record<string, string | undefined>,
+  productionLike: boolean,
+): DoctorCheck[] {
+  const problems: string[] = [];
+  const defaulted: string[] = [];
+  const notes: string[] = [];
+  const set = (key: string) => Boolean(env[key]?.trim());
+  const httpsProblem = (name: string, url: URL) =>
+    url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHostname(url.hostname))
+      ? null
+      : `${name} must be https`;
+
+  const appUrl = parsePublicUrl(env.APP_URL);
+  if (!set("APP_URL")) (productionLike ? problems : defaulted).push("APP_URL is not set");
+  else if (!appUrl) problems.push("APP_URL is not an absolute URL");
+  else if (productionLike) {
+    const problem = httpsProblem("APP_URL", appUrl);
+    if (problem) problems.push(problem);
+  }
+
+  const passkeyOrigin = parsePublicUrl(env.PASSKEY_ORIGIN);
+  if (!set("PASSKEY_ORIGIN")) {
+    (productionLike ? problems : defaulted).push("PASSKEY_ORIGIN is not set");
+  } else if (
+    !passkeyOrigin ||
+    passkeyOrigin.origin !== env.PASSKEY_ORIGIN?.trim().replace(/\/$/, "")
+  ) {
+    problems.push("PASSKEY_ORIGIN must be a bare origin (scheme://host[:port])");
+  } else if (productionLike) {
+    const problem = httpsProblem("PASSKEY_ORIGIN", passkeyOrigin);
+    if (problem) problems.push(problem);
+  }
+
+  const rpId = env.PASSKEY_RP_ID?.trim().toLowerCase();
+  if (!rpId) {
+    (productionLike ? problems : defaulted).push("PASSKEY_RP_ID is not set");
+  } else if (!RP_ID_PATTERN.test(rpId)) {
+    problems.push("PASSKEY_RP_ID must be a bare domain");
+  } else {
+    const host = (passkeyOrigin ?? appUrl)?.hostname.toLowerCase();
+    if (host && host !== rpId && !host.endsWith(`.${rpId}`)) {
+      problems.push("PASSKEY_RP_ID must equal the PASSKEY_ORIGIN host or a parent domain of it");
+    }
+  }
+
+  if (!set("EMAIL_FROM")) {
+    if (productionLike && set("RESEND_API_KEY")) {
+      problems.push("EMAIL_FROM is not set but RESEND_API_KEY is");
+    } else {
+      defaulted.push("EMAIL_FROM is not set");
+    }
+  }
+
+  if (set("EMAIL_AUTH_REDIRECT_BASE_URL")) {
+    const redirect = parsePublicUrl(env.EMAIL_AUTH_REDIRECT_BASE_URL);
+    if (!redirect) problems.push("EMAIL_AUTH_REDIRECT_BASE_URL is not an absolute URL");
+    else if (appUrl && redirect.origin !== appUrl.origin) {
+      notes.push(
+        `EMAIL_AUTH_REDIRECT_BASE_URL sends email-login exchange codes to ${redirect.origin}, not the APP_URL origin`,
+      );
+    }
+  }
+
+  const detail =
+    problems.length > 0
+      ? `${problems.join("; ")}. There is no hosted-domain fallback: set these to domains you control.`
+      : defaulted.length > 0
+        ? `${defaulted.join("; ")}: the API uses loopback development defaults (production refuses to boot)`
+        : notes.length > 0
+          ? notes.join("; ")
+          : "explicit APP_URL, passkey origin/RP ID, and mail sender";
+  return [
+    {
+      name: "config:public-origin",
+      ok: problems.length === 0,
+      detail,
+      ...(problems.length === 0 && (defaulted.length > 0 || notes.length > 0)
+        ? { warning: true }
+        : {}),
+    },
+  ];
+}
+
 export async function runDoctor(
   options: DoctorOptions = {},
 ): Promise<{ ok: boolean; checks: DoctorCheck[] }> {
@@ -111,6 +222,9 @@ export async function runDoctor(
       (env.STEWARD_AUDIT_SIGNING_KEY ?? "").includes("BEGIN PRIVATE KEY"),
     detail: "expects PKCS#8 PEM or raw 32-byte hex seed",
   });
+  checks.push(
+    ...publicOriginChecks(env, env.NODE_ENV === "production" || options.institutional === true),
+  );
   if (options.strict) {
     checks.push({
       name: "strict:platform-scopes",

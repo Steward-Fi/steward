@@ -6,6 +6,9 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 process.env.NODE_ENV = "test";
 process.env.FARCASTER_LOGIN_ENABLED = "true";
+// SIWF messages below are signed for steward.fi; bind it explicitly (there is
+// no hosted-domain fallback for the default SIWE domain).
+process.env.APP_URL = "https://steward.fi";
 process.env.STEWARD_MASTER_PASSWORD = "farcaster-auth-master-password";
 process.env.STEWARD_JWT_SECRET = "farcaster-auth-jwt-secret-with-enough-entropy";
 process.env.STEWARD_AUDIT_HMAC_KEY =
@@ -77,6 +80,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await closeDb();
   delete process.env.FARCASTER_LOGIN_ENABLED;
+  delete process.env.APP_URL;
   delete process.env.STEWARD_PGLITE_MEMORY;
   delete process.env.STEWARD_MASTER_PASSWORD;
   delete process.env.STEWARD_JWT_SECRET;

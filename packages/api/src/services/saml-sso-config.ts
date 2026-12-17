@@ -1,5 +1,5 @@
 import type { TenantSamlSsoConfig, TenantSamlSsoUpdate } from "@stwd/shared";
-import { runtimeEnvironmentValue } from "@stwd/shared/runtime-env";
+import { resolveAppUrl } from "../config/public-origin";
 import { validateWebhookUrl } from "./webhook-url";
 
 const MAX_CERTS = 5;
@@ -80,10 +80,8 @@ export function buildSamlServiceProviderUrls(tenantId: string): {
   acsUrl: string;
   metadataUrl: string;
 } {
-  const appUrl = (runtimeEnvironmentValue("APP_URL")?.trim() || "https://steward.fi").replace(
-    /\/$/,
-    "",
-  );
+  // Production without APP_URL fails closed (see config/public-origin.ts).
+  const appUrl = resolveAppUrl();
   const encodedTenant = encodeURIComponent(tenantId);
   const metadataUrl = `${appUrl}/auth/saml/${encodedTenant}/metadata`;
   return {

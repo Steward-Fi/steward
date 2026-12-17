@@ -141,6 +141,12 @@ STEWARD_MASTER_PASSWORD=<run: openssl rand -hex 32>
 
 # Auth — canonical JWT signing secret, server-side only
 STEWARD_JWT_SECRET=<run: openssl rand -hex 32>
+
+# Public origin (required in production; no hosted-domain fallback)
+APP_URL=https://steward.your-domain.example
+PASSKEY_ORIGIN=https://steward.your-domain.example
+PASSKEY_RP_ID=your-domain.example
+# EMAIL_FROM=login@your-domain.example   (required when RESEND_API_KEY is set)
 STEWARD_PLATFORM_KEYS=<run: openssl rand -hex 32>
 
 # RPC
@@ -251,11 +257,11 @@ sudo nginx -t
 | `REDIS_URL` | Production | — | Redis connection string for the production global limiter and spend tracking. Production fails closed without durable global rate-limit state unless the single-instance acknowledgement below is exact `true`; development uses bounded memory. |
 | `STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT` | No | — | Exact `true` permits a guaranteed single-instance production Bun service to use restart-resetting memory for the global limiter. Never use with multiple replicas; Workers ignore it. |
 | `RESEND_API_KEY` | No | — | Resend API key for magic link emails. Without it, tokens print to console (dev mode). |
-| `EMAIL_FROM` | No | `login@localhost` in root Compose; code fallback `login@steward.fi` | From address for magic links. |
-| `APP_URL` | No | `http://localhost:3200` in root Compose; set a public URL for production/OAuth | Base URL for magic link callbacks. |
+| `EMAIL_FROM` | Production with `RESEND_API_KEY` | `login@localhost` in root Compose; no hosted fallback | From address for magic links. Startup fails in production when mail delivery is configured without it. |
+| `APP_URL` | **Yes in production** | `http://localhost:3200` in root Compose; no hosted fallback | Public https base URL for magic links, OAuth/SAML callbacks, and the default SIWE domain. Startup fails in production when unset. |
 | `PASSKEY_RP_NAME` | No | `Steward` | WebAuthn relying party display name. |
-| `PASSKEY_RP_ID` | No | `localhost` in root Compose; code fallback `steward.fi` | WebAuthn relying party ID (must match serving domain). |
-| `PASSKEY_ORIGIN` | No | `http://localhost:3200` in root Compose; code fallback `https://steward.fi` | Allowed WebAuthn origin. |
+| `PASSKEY_RP_ID` | **Yes in production** | `localhost` in root Compose; no hosted fallback | WebAuthn relying party ID: the `PASSKEY_ORIGIN` host or a parent domain of it. |
+| `PASSKEY_ORIGIN` | **Yes in production** | `http://localhost:3200` in root Compose; no hosted fallback | Allowed WebAuthn origin (bare https origin). |
 | `STEWARD_PROXY_PORT` | No | `8080` | Port the proxy gateway listens on. |
 | `STEWARD_PROXY_URL` | No | `http://steward-proxy:8080` in root Compose | Proxy URL used inside the API container; host-side clients normally use `http://localhost:8080`. |
 | `STEWARD_PROXY_REQUEST_SIGNING_SECRET` / `_SECRETS` | **Yes for full API+proxy Compose** | — | Shared HMAC root for signed proxy requests. Generate with `openssl rand -hex 32`; keep distinct from JWT/audit/master secrets. |

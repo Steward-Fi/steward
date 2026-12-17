@@ -163,6 +163,15 @@ import { and, eq, gte, inArray, isNull, lt, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 import { generateNonce, SiweMessage } from "siwe";
 import { getAddress, verifyMessage as viemVerifyMessage } from "viem";
+import {
+  readConfiguredAppUrl,
+  readConfiguredEmailFrom,
+  resolveAppOrigin,
+  resolveAppUrl,
+  resolveEmailAuthRedirectBaseUrl,
+  resolveEmailFrom,
+  resolvePasskeyDefaults,
+} from "../config/public-origin";
 import { formatRateLimitHeaders } from "../middleware/redis-enforcement";
 import { writeAuditEvent } from "../services/audit";
 import {
@@ -2072,8 +2081,7 @@ export type PasskeyRuntimeAuthority = Readonly<{
 
 /** Resolve WebAuthn authority from the active immutable request binding. */
 export function resolvePasskeyRuntimeAuthority(): PasskeyRuntimeAuthority {
-  const defaultRpID = runtimeEnvironmentValue("PASSKEY_RP_ID") || "steward.fi";
-  const defaultOrigin = runtimeEnvironmentValue("PASSKEY_ORIGIN") || "https://steward.fi";
+  const { rpId: defaultRpID, origin: defaultOrigin } = resolvePasskeyDefaults();
   const rpName = runtimeEnvironmentValue("PASSKEY_RP_NAME") || "Steward";
   const allowedOrigins = (runtimeEnvironmentValue("PASSKEY_ALLOWED_ORIGINS") || defaultOrigin)
     .split(",")
@@ -2100,8 +2108,8 @@ function passkeyAuthCache(): Map<string, PasskeyAuth> {
 
 /**
  * Get PasskeyAuth for a specific origin (multi-tenant passkey support).
- * Derives rpID from the Origin header so passkeys work on waifu.fun,
- * elizacloud.ai, or any other tenant domain.
+ * Derives rpID from the Origin header so passkeys work on any allowlisted
+ * tenant domain.
  *
  * Allowed origins: PASSKEY_ALLOWED_ORIGINS env (comma-separated),
  * defaults to PASSKEY_ORIGIN.
@@ -2411,13 +2419,8 @@ function globalEmailMagicLinkBaseUrl(): string {
 
   // An absolute callback path always replaced any APP_URL path, so links are
   // built on its origin. EmailAuth re-validates the result before sending.
-  const appUrl = runtimeEnvironmentValue("APP_URL")?.trim();
-  if (!appUrl) return "https://steward.fi";
-  try {
-    return new URL(appUrl).origin;
-  } catch {
-    return appUrl.replace(/\/$/, "");
-  }
+  // Production without APP_URL fails closed (see config/public-origin.ts).
+  return resolveAppOrigin();
 }
 
 function globalEmailMagicLinkCallbackPath(): string | undefined {
@@ -2451,9 +2454,13 @@ function buildGlobalEmailAuth(overrides?: {
   templates?: TenantEmailConfig["templates"];
 }): EmailAuth {
   const resendKey = runtimeEnvironmentValue("RESEND_API_KEY");
-  const emailFrom = runtimeEnvironmentValue("EMAIL_FROM") || "login@steward.fi";
+  const mockEmail = isMockEmailEnabled();
+  // A delivering provider needs a real sender (EMAIL_FROM is required in
+  // production). Without one, production console delivery is refused by
+  // EmailAuth, so the sender is never used and must not be invented.
+  const emailFrom = resendKey || mockEmail ? resolveEmailFrom() : (readConfiguredEmailFrom() ?? "");
   // Mock takes precedence in non-production for deterministic e2e testing.
-  const provider = isMockEmailEnabled()
+  const provider = mockEmail
     ? new MockEmailProvider()
     : resendKey
       ? new ResendProvider({
@@ -2517,7 +2524,7 @@ async function createEmailAuthForTenant(
   // `magicLinkBaseUrl` we build the link against that origin so the click
   // lands on the tenant's app (e.g. https://waifu.fun/auth/email/verify)
   // instead of Steward's built-in callback (which redirects to
-  // EMAIL_AUTH_REDIRECT_BASE_URL and is hard-defaulted to elizacloud.ai).
+  // EMAIL_AUTH_REDIRECT_BASE_URL, defaulting to this deployment's APP_URL).
   // A validated, allowlisted request origin (see
   // resolveAllowlistedMagicLinkOrigin) may replace the stored base, but only
   // for tenants that already opted into app-hosted callbacks; the tenant's
@@ -2554,7 +2561,7 @@ async function createEmailAuthForTenant(
   // We've already returned via buildGlobalEmailAuth above when apiKeyEncrypted
   // is missing, so it's safe to assume `emailConfig.from + apiKeyEncrypted`
   // are both present here.
-  const from = emailConfig.from || runtimeEnvironmentValue("EMAIL_FROM") || "login@steward.fi";
+  const from = emailConfig.from || resolveEmailFrom();
   const provider =
     emailConfig.provider === "resend" && emailConfig.apiKeyEncrypted
       ? new ResendProvider({
@@ -3166,14 +3173,13 @@ export function getAllowedSiweDomains(): string[] {
     if (domains.length > 0) return domains;
   }
 
-  const appUrl = runtimeEnvironmentValue("APP_URL")?.trim() || "https://steward.fi";
   try {
-    return [new URL(appUrl).host.toLowerCase()];
+    return [new URL(resolveAppUrl()).host.toLowerCase()];
   } catch {
     // SEC-144: fail closed. Never derive allowed SIWE domains from the
-    // request Host header — a missing or invalid APP_URL must not silently
-    // disable domain binding. Set SIWE_ALLOWED_DOMAINS (or a valid APP_URL)
-    // explicitly.
+    // request Host header. A missing (production) or invalid APP_URL must not
+    // silently disable domain binding. Set SIWE_ALLOWED_DOMAINS (or a valid
+    // APP_URL) explicitly.
     return [];
   }
 }
@@ -4703,9 +4709,10 @@ function resolveSamlMappedRole(config: TenantSamlSsoConfig, groups: string[]): s
 }
 
 function getEmailAuthRedirectBaseUrl(): string {
-  return (
-    runtimeEnvironmentValue("EMAIL_AUTH_REDIRECT_BASE_URL") || "https://www.elizacloud.ai"
-  ).replace(/\/$/, "");
+  // Defaults to this deployment's own APP_URL origin: the one-time exchange
+  // code must never leave the configured origin unless the operator names
+  // another one explicitly.
+  return resolveEmailAuthRedirectBaseUrl();
 }
 
 function buildEmailAuthRedirectUrl(params?: Record<string, string | undefined>): string {
@@ -11763,8 +11770,8 @@ async function provisionOAuthUser(opts: {
  * cannot influence the provider redirect_uri.
  */
 export function authCallbackBaseUrl(c: Context): string {
-  const configured = runtimeEnvironmentValue("APP_URL")?.trim();
-  if (configured) return configured.replace(/\/$/, "");
+  const configured = readConfiguredAppUrl();
+  if (configured) return configured;
   if (runtimeEnvironmentValue("NODE_ENV") === "production") {
     throw new Error("APP_URL is required for OAuth/OIDC callback URLs in production");
   }

@@ -209,12 +209,12 @@ Steward backup.
 | `STEWARD_ALLOW_MEMORY_TRADING_IDEMPOTENCY` | Explicit single-instance acknowledgement for restart-unsafe trading idempotency | none | Never enable for multi-instance production. Exact `true` is required when production has no Redis-backed atomic claims. |
 | `STEWARD_ALLOW_MEMORY_TRADING_RATE_LIMITS` | Explicit single-instance acknowledgement for process-local trading order and operator-transfer limits | none | Never enable for multi-instance production. Without Redis, production trading submissions and operator transfers fail closed unless exact `true` is set. |
 | `RESEND_API_KEY` | Email magic-link delivery | none | If absent, email auth logs/dev-returns tokens instead of sending mail. |
-| `EMAIL_FROM` | Magic-link sender | `login@localhost` in `.env.example`/Compose; code fallback is `login@steward.fi` | Must be accepted by your mail provider when email delivery is enabled. |
-| `APP_URL` | Public base URL for auth links/callbacks | `http://localhost:3200` in `.env.example`/Compose; production OAuth requires an explicit public value | Set to your app/API-facing URL for magic links. |
-| `EMAIL_AUTH_REDIRECT_BASE_URL` | Redirect base used by one email-auth callback path | `https://www.elizacloud.ai` | Set if using that callback flow. |
+| `EMAIL_FROM` | Magic-link sender | `login@localhost` in `.env.example`/Compose; no hosted fallback | Required in production when `RESEND_API_KEY` is set (startup fails without it). Must be accepted by your mail provider. Development defaults to `login@localhost`. |
+| `APP_URL` | Public base URL for auth links/callbacks, SAML SP URLs, and the default SIWE domain | `http://localhost:3200` in `.env.example`/Compose; development derives `http://localhost:<PORT>` | Required in production: an `https` URL (plain `http` only for loopback). Startup fails when it is missing or invalid; there is no hosted-domain fallback. |
+| `EMAIL_AUTH_REDIRECT_BASE_URL` | Origin that `GET /auth/callback/email` redirects to (`<origin>/login#code=...`) | the `APP_URL` origin | Optional. The one-time exchange code stays on your own origin unless you set this to another origin you control. Must be a bare origin; `https` in production. |
 | `PASSKEY_RP_NAME` | WebAuthn relying-party display name | `Steward` | Browser-visible string. |
-| `PASSKEY_RP_ID` | WebAuthn relying-party domain | `localhost` in `.env.example`/Compose; code fallback is `steward.fi` | Must match the registration/authentication domain. |
-| `PASSKEY_ORIGIN` | Expected WebAuthn origin | `http://localhost:3200` in `.env.example`/Compose; code fallback is `https://steward.fi` | Must match browser origin. |
+| `PASSKEY_RP_ID` | WebAuthn relying-party domain | `localhost` in `.env.example`/Compose; development derives the `APP_URL` host | Required in production. Must equal the `PASSKEY_ORIGIN` host or a parent domain of it; startup fails otherwise. |
+| `PASSKEY_ORIGIN` | Expected WebAuthn origin | `http://localhost:3200` in `.env.example`/Compose; development derives the `APP_URL` origin | Required in production. Must be a bare origin matching the browser origin. |
 | `PASSKEY_ALLOWED_ORIGINS` | Additional comma-separated passkey origins | falls back to `PASSKEY_ORIGIN` | Must contain exact origins. |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth | none | Required only for Google OAuth. |
 | `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET` | Discord OAuth | none | Required only for Discord OAuth. |

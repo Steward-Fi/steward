@@ -602,11 +602,11 @@ curl -sf "$BASE/platform/tenants" \
 | `STEWARD_NATIVE_PRICE_FALLBACK_USD` | No | `10000` | Positive finite native-token USD valuation used to record spend when the price oracle is unavailable. |
 | `REDIS_URL` | **Yes for the production proxy** | — | Redis for rate limiting + spend tracking; the proxy fails closed without it unless its explicit soft-fail override is enabled. |
 | `RESEND_API_KEY` | No | — | Resend key for magic-link delivery. Without a provider, production email login fails closed. |
-| `EMAIL_FROM` | No | `login@steward.fi` | Magic link sender address |
-| `APP_URL` | No | `https://steward.fi` | Base URL for magic link callbacks |
+| `EMAIL_FROM` | **Yes with `RESEND_API_KEY`** | none (no hosted fallback) | Magic link sender address on a domain you control |
+| `APP_URL` | **Yes** | none (no hosted fallback) | Public https base URL; the API refuses to start in production without it |
 | `PASSKEY_RP_NAME` | No | `Steward` | WebAuthn relying party display name |
-| `PASSKEY_RP_ID` | No | `steward.fi` | WebAuthn relying party ID (your domain) |
-| `PASSKEY_ORIGIN` | No | `https://steward.fi` | Allowed origin for passkey operations |
+| `PASSKEY_RP_ID` | **Yes** | none (no hosted fallback) | WebAuthn relying party ID: the `PASSKEY_ORIGIN` host or a parent domain |
+| `PASSKEY_ORIGIN` | **Yes** | none (no hosted fallback) | Allowed origin for passkey operations (bare https origin) |
 | `GOOGLE_CLIENT_ID` | No | — | Google OAuth client ID |
 | `GOOGLE_CLIENT_SECRET` | No | — | Google OAuth client secret |
 | `DISCORD_CLIENT_ID` | No | — | Discord OAuth client ID |

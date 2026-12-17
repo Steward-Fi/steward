@@ -211,6 +211,16 @@ services:
       # the provisioner writes both into deploy/.env, so pass them through.
       STEWARD_KDF_SALT: "${STEWARD_KDF_SALT:?Set STEWARD_KDF_SALT in .env - generate with: openssl rand -hex 32}"
       STEWARD_EMAIL_CODE_SECRET: "${STEWARD_EMAIL_CODE_SECRET:-}"
+      # Public origin: required in production, no hosted-domain fallback. The
+      # API refuses to boot without them (packages/api/src/config/public-origin.ts).
+      APP_URL: "${APP_URL:?Set APP_URL in .env to this deployment's public https URL}"
+      PASSKEY_ORIGIN: "${PASSKEY_ORIGIN:?Set PASSKEY_ORIGIN in .env to the https origin users register passkeys on}"
+      PASSKEY_RP_ID: "${PASSKEY_RP_ID:?Set PASSKEY_RP_ID in .env to the PASSKEY_ORIGIN host or a parent domain}"
+      PASSKEY_RP_NAME: "${PASSKEY_RP_NAME:-Steward}"
+      # Required when RESEND_API_KEY is set.
+      RESEND_API_KEY: "${RESEND_API_KEY:-}"
+      EMAIL_FROM: "${EMAIL_FROM:-}"
+      EMAIL_AUTH_REDIRECT_BASE_URL: "${EMAIL_AUTH_REDIRECT_BASE_URL:-}"
       STEWARD_PLUGINS: "${STEWARD_PLUGINS:-}"
       WXMR_SOLANA_RPC_URL: "${WXMR_SOLANA_RPC_URL:-}"
       X_CLIENT_ID: "${X_CLIENT_ID:-}"

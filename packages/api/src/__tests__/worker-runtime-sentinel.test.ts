@@ -377,6 +377,9 @@ test("cold Worker cron rejects a hostile database role before starting sweeps", 
     STEWARD_MIGRATION_DATABASE_ROLE: "steward_migrator",
     STEWARD_PLATFORM_DATABASE_ROLE: "steward_platform",
     STEWARD_JWT_SECRET: "worker-hostile-role-secret-at-least-32-chars",
+    APP_URL: "https://workers.test",
+    PASSKEY_ORIGIN: "https://workers.test",
+    PASSKEY_RP_ID: "workers.test",
   };
   const previousEnv = new Map(Object.keys(env).map((key) => [key, process.env[key]] as const));
   __setWorkerInitForTests(null);

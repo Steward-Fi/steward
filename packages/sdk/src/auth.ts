@@ -226,10 +226,39 @@ function normalizeAuthProxyUrl(value: string | undefined): string | undefined {
   return trimmed.startsWith("/") ? trimmed : stripTrailingSlashes(resolved.href);
 }
 
-function getSignInOrigin(): { domain: string; origin: string } {
-  return isBrowser()
-    ? { domain: window.location.host, origin: window.location.origin }
-    : { domain: "steward.fi", origin: "https://steward.fi" };
+/**
+ * Domain + URI bound into SIWE/SIWS messages. Browsers always use the page
+ * origin (that is what the wallet shows the user). Outside a browser the
+ * explicit `signInOrigin` config wins, otherwise the origin of the configured
+ * Steward `baseUrl`. There is no hosted-domain default: a server-side caller
+ * signs for the deployment it actually talks to.
+ */
+function getSignInOrigin(
+  baseUrl: string,
+  signInOrigin?: string,
+): { domain: string; origin: string } {
+  if (isBrowser()) return { domain: window.location.host, origin: window.location.origin };
+  const url = new URL(signInOrigin ?? baseUrl);
+  return { domain: url.host, origin: url.origin };
+}
+
+function normalizeSignInOrigin(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("signInOrigin must be an absolute http(s) origin");
+  }
+  if (
+    !["http:", "https:"].includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    url.origin !== stripTrailingSlashes(value)
+  ) {
+    throw new Error("signInOrigin must be a bare credential-free http(s) origin");
+  }
+  return url.origin;
 }
 
 // Default EVM chain id (Ethereum mainnet) used only when the caller does not
@@ -243,12 +272,13 @@ const DEFAULT_EVM_CHAIN_ID = 1;
 const DEFAULT_SOLANA_CHAIN = "mainnet";
 
 function buildSiweMessage(
+  signIn: { domain: string; origin: string },
   address: string,
   nonce: string,
   issuedAt: string,
   chainId: number = DEFAULT_EVM_CHAIN_ID,
 ): string {
-  const { domain, origin } = getSignInOrigin();
+  const { domain, origin } = signIn;
   return [
     `${domain} wants you to sign in with your Ethereum account:`,
     address,
@@ -264,12 +294,13 @@ function buildSiweMessage(
 }
 
 function buildSiwsMessage(
+  signIn: { domain: string; origin: string },
   publicKey: string,
   nonce: string,
   issuedAt: string,
   chain: string = DEFAULT_SOLANA_CHAIN,
 ): string {
-  const { domain, origin } = getSignInOrigin();
+  const { domain, origin } = signIn;
   return [
     `${domain} wants you to sign in with your Solana account:`,
     publicKey,
@@ -373,6 +404,7 @@ export class StewardAuth {
   private readonly storage: SessionStorage;
   private readonly tenantId: string | undefined;
   private readonly authProxyUrl: string | undefined;
+  private readonly signInOrigin: string | undefined;
   private readonly listeners: Array<(session: StewardSession | null) => void> = [];
   private refreshPromise: Promise<StewardSession | null> | null = null;
   private rotationTail: Promise<void> = Promise.resolve();
@@ -385,11 +417,13 @@ export class StewardAuth {
     tenantId,
     authProxyUrl,
     allowInsecureBaseUrl,
+    signInOrigin,
   }: StewardAuthConfig) {
     assertSecureBaseUrl(baseUrl, allowInsecureBaseUrl);
     this.baseUrl = stripTrailingSlashes(baseUrl);
     this.tenantId = tenantId;
     this.authProxyUrl = normalizeAuthProxyUrl(authProxyUrl);
+    this.signInOrigin = normalizeSignInOrigin(signInOrigin);
 
     // Use caller-provided storage only. Tokens default to memory so a browser
     // XSS cannot read long-lived refresh tokens from localStorage by default.
@@ -415,6 +449,10 @@ export class StewardAuth {
 
   getBaseUrl(): string {
     return this.baseUrl;
+  }
+
+  private signInIdentity(): { domain: string; origin: string } {
+    return getSignInOrigin(this.baseUrl, this.signInOrigin);
   }
 
   /** Returns the configured default tenantId, if any. */
@@ -1849,7 +1887,7 @@ export class StewardAuth {
 
     // 2. Build a minimal SIWE message string (EIP-4361)
     const issuedAt = new Date().toISOString();
-    const siweMessage = buildSiweMessage(address, nonce, issuedAt, chainId);
+    const siweMessage = buildSiweMessage(this.signInIdentity(), address, nonce, issuedAt, chainId);
 
     // 3. Have the caller sign the message
     let signature: string;
@@ -1901,7 +1939,13 @@ export class StewardAuth {
     }
 
     const issuedAt = new Date().toISOString();
-    const message = buildSiwsMessage(publicKey, nonceRes.data.nonce, issuedAt, chain);
+    const message = buildSiwsMessage(
+      this.signInIdentity(),
+      publicKey,
+      nonceRes.data.nonce,
+      issuedAt,
+      chain,
+    );
 
     let signatureBytes: Uint8Array;
     try {

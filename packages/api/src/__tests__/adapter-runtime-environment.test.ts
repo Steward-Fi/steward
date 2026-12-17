@@ -35,8 +35,18 @@ const MANAGED_KEYS = [
   "NODE_ENV",
   "STEWARD_JWT_SECRET",
   "STEWARD_ALLOW_MOCK_ADAPTERS",
+  "APP_URL",
+  "PASSKEY_ORIGIN",
+  "PASSKEY_RP_ID",
   ...CATEGORIES.map((category) => `STEWARD_${category.toUpperCase()}_ADAPTER`),
 ] as const;
+
+// Production Workers refuse to boot without explicit public origin bindings.
+const PUBLIC_ORIGIN_BINDINGS = {
+  APP_URL: "https://workers.test",
+  PASSKEY_ORIGIN: "https://workers.test",
+  PASSKEY_RP_ID: "workers.test",
+} as const;
 
 const savedEnvironment = new Map<string, string | undefined>();
 const originalFetch = globalThis.fetch;
@@ -119,6 +129,7 @@ describe("request-local adapter environment integration", () => {
     const common = {
       NODE_ENV: "production",
       STEWARD_JWT_SECRET: "worker-adapter-runtime-secret-at-least-32-chars",
+      ...PUBLIC_ORIGIN_BINDINGS,
       DATABASE_DRIVER: "bogus",
     };
     const allowed = await captureWorkerSelection({
@@ -153,6 +164,7 @@ describe("request-local adapter environment integration", () => {
     const common = {
       NODE_ENV: "production",
       STEWARD_JWT_SECRET: "worker-adapter-runtime-secret-at-least-32-chars",
+      ...PUBLIC_ORIGIN_BINDINGS,
       DATABASE_DRIVER: "bogus",
       STEWARD_BRIDGE_ADAPTER: provider,
     };

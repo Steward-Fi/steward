@@ -22,7 +22,7 @@ REDIS_DRIVER = "upstash"
 # Non-secret config goes here. Anything sensitive must be set via
 # `wrangler secret put` instead so it doesn't end up in this file.
 # JWT_ISSUER = "steward"  (default in code)
-# EMAIL_AUTH_REDIRECT_BASE_URL = "https://www.elizacloud.ai"
+# EMAIL_AUTH_REDIRECT_BASE_URL = "https://app.example.com"  (default: APP_URL origin)
 
 # Required secrets — set via `wrangler secret put <NAME>`. DO NOT COMMIT VALUES.
 #
@@ -41,9 +41,9 @@ REDIS_DRIVER = "upstash"
 #
 # Email
 #   RESEND_API_KEY                   Magic-link email provider
-#   EMAIL_FROM                       optional: from address (default login@steward.fi)
-#   APP_URL                          canonical HTTPS public base (required unless
-#                                    STEWARD_IDENTITY_JWT_ISSUER is configured)
+#   EMAIL_FROM                       from address; required when RESEND_API_KEY is set
+#   APP_URL                          canonical HTTPS public base (required; the Worker
+#                                    refuses to start without it)
 #   STEWARD_IDENTITY_JWT_ISSUER      optional dedicated canonical HTTPS identity base
 #
 # OAuth providers
@@ -55,7 +55,8 @@ REDIS_DRIVER = "upstash"
 #                                     recovery; distinct from Twitter sign-in
 #
 # Passkeys (WebAuthn)
-#   PASSKEY_RP_ID, PASSKEY_ORIGIN, PASSKEY_RP_NAME
+#   PASSKEY_RP_ID, PASSKEY_ORIGIN    required; RP ID must be the origin host or a parent
+#   PASSKEY_RP_NAME
 #   PASSKEY_ALLOWED_ORIGINS          comma-separated list of accepted origins
 #
 # Client IP trust (auth rate limiting) — non-secret, can live in [vars]

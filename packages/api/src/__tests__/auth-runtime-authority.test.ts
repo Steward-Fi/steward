@@ -68,12 +68,17 @@ describe("auth Worker runtime authority", () => {
     });
     expect(observedA.first).toBe(observedA.second);
     expect(observedA.first).not.toBe(observedB.auth);
+    // No hosted-domain fallback: development derives loopback defaults and
+    // production refuses to resolve without explicit configuration.
     expect(withRuntimeEnvironment({}, resolvePasskeyRuntimeAuthority)).toEqual({
-      defaultRpID: "steward.fi",
-      defaultOrigin: "https://steward.fi",
+      defaultRpID: "localhost",
+      defaultOrigin: "http://localhost:3200",
       rpName: "Steward",
-      allowedOrigins: ["https://steward.fi"],
+      allowedOrigins: ["http://localhost:3200"],
     });
+    expect(() =>
+      withRuntimeEnvironment({ NODE_ENV: "production" }, resolvePasskeyRuntimeAuthority),
+    ).toThrow("PASSKEY_ORIGIN and PASSKEY_RP_ID are required in production");
   });
 
   it("isolates SIWE domains, OAuth redirects, and dynamic provider secrets", async () => {
@@ -116,7 +121,10 @@ describe("auth Worker runtime authority", () => {
       redirects: ["https://b.example/callback"],
       secret: "secret-b",
     });
-    expect(missing).toEqual({ siwe: ["steward.fi"], redirects: [], secret: undefined });
+    expect(missing).toEqual({ siwe: ["localhost:3200"], redirects: [], secret: undefined });
+    expect(
+      withRuntimeEnvironment({ NODE_ENV: "production" }, () => getAllowedSiweDomains()),
+    ).toEqual([]);
   });
 
   it("fails closed for missing production callback and durable-store authority", () => {
