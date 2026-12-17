@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { type AgentProtectedConfig, createDb, createPostgresClient } from "@stwd/db";
+import { setTimeout as sleep } from "node:timers/promises";
+import { type AgentProtectedConfig, createDb, createPostgresClient, prepare } from "@stwd/db";
 import { sql } from "drizzle-orm";
 import { applyProtectedAgentPosture } from "../services/protected-agent-creation";
 import { isolatedRlsDatabase } from "./isolated-rls-database";
@@ -71,7 +72,7 @@ async function blocked(waiter: number, holder: number) {
       where pid = any(${`{${waiter}}`}::int[]) and not granted
         and ${holder}::int = any(pg_blocking_pids(pid))) as blocked`;
     if (row?.blocked) return;
-    await Bun.sleep(15);
+    await sleep(15);
   } while (performance.now() < until);
   throw new Error("Did not observe the expected PostgreSQL lock edge");
 }
@@ -126,6 +127,62 @@ describe("protected agent deletion under the personal tenant parent lock", () =>
     });
     expect(await state(tenant)).toEqual(removed);
   });
+
+  async function admit(tenantId: string) {
+    const attemptId = crypto.randomUUID();
+    await inspector`insert into spend_attempts (tenant_id,id,reservation_ref,lease_owner,lease_until,last_actor)
+      values (${tenantId},${attemptId},${attemptId},'holder',now() + interval '1 minute','holder')`;
+    return () =>
+      appDb.transaction(async (tx) => {
+        await tx.execute(sql`select set_config('steward.tenant_id',${tenantId},true)`);
+        return prepare(tx, {
+          tenantId,
+          attemptId,
+          actor: "holder",
+          expectedPhase: "admitted",
+          expectedVersion: 0,
+          reservationRef: attemptId,
+          nonceOwner: attemptId,
+          signedHash: "bound",
+          noHandoff: true,
+        });
+      });
+  }
+
+  test("personal preflight and execute both retain prepared spend evidence", async () => {
+    const tenant = await fixture();
+    const write = await admit(tenant);
+    expect((await write()).status).toBe("won");
+    await platform.begin(async (tx) => {
+      for (const execute of [false, true]) {
+        expect(await deletion(tx, tenant, execute)).toBe("blocked_by_spend_attempt");
+      }
+    });
+    expect([
+      ...(await inspector`select phase from spend_attempts where tenant_id=${tenant}`),
+    ]).toEqual([{ phase: "prepared" }]);
+  });
+
+  test("personal preflight fences prepare through the admitted cascade", async () => {
+    const tenant = await fixture();
+    const write = await admit(tenant);
+    let pending: ReturnType<typeof write> | undefined;
+    try {
+      await platform.begin(async (tx) => {
+        expect(await deletion(tx, tenant, false)).toBe("prepared");
+        pending = write();
+        pending.catch(() => {});
+        await blocked(appPid, platformPid);
+        expect(await deletion(tx, tenant, true)).toBe("deleted");
+      });
+      expect(await pending).toEqual({ status: "missing", row: null });
+      expect(await inspector`select id from spend_attempts where tenant_id=${tenant}`).toHaveLength(
+        0,
+      );
+    } finally {
+      await pending?.catch(() => {});
+    }
+  }, 20_000);
 
   test("both prepare and execute refuse a protected agent without deleting rows", async () => {
     const tenant = await fixture();

@@ -1,5 +1,6 @@
 // covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql
 // last_checked_sha: 99cad888
+// drift_reviewed: B1 tenant deletion guard documented; outside the modeled attempt transitions.
 // B1 durable writer, not the /sign path. One admitted row, tenant A; B has
 // no such id. Resource 2 belongs to a different prepared attempt in A.
 // The admission binds lease holder 1 and reservation 1. Evidence abstracts

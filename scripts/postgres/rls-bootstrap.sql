@@ -621,6 +621,12 @@ SELECT format(
   'public.provider_action_bindings TO %I',
   :'steward_bootstrap_role'
 ) \gexec
+-- Personal deletion (0136) needs only identity and phase. FOR UPDATE also
+-- requires UPDATE on at least one column; do not grant table-wide writes.
+SELECT format(
+  'GRANT SELECT (id, tenant_id, phase), UPDATE (last_actor) ON public.spend_attempts TO %I',
+  :'steward_bootstrap_role'
+) WHERE to_regclass('public.spend_attempts') IS NOT NULL \gexec
 SELECT format(
   'GRANT DELETE ON public.tenants TO %I',
   :'steward_bootstrap_role'
