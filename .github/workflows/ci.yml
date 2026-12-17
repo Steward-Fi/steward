@@ -710,7 +710,7 @@ jobs:
         run: |
           set -eo pipefail
           NO_COLOR=1 bun test ./packages/vault/src/__tests__/legacy-nonce.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/legacy-nonce.log"
-          grep -Eq '^[[:space:]]*7 pass$' "$RUNNER_TEMP/legacy-nonce.log"
+          grep -Eq '^[[:space:]]*9 pass$' "$RUNNER_TEMP/legacy-nonce.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/legacy-nonce.log"
 
       - name: Protected deciding vote and single dispatch (restricted Postgres roles)

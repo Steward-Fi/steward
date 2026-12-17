@@ -5,6 +5,7 @@
 // drift_reviewed: T5 settles only the original signed_hash; the nonce stays bound (consumed), no accounting or events (Q2).
 // drift_reviewed: Malformed ACK text is rejected before SQL, outside the modeled CAS inputs.
 // drift_reviewed: 0138 stores scoped T4 evidence on the attempt; version 3 remains bound and charged.
+// drift_reviewed: Legacy drop of an unbound mint clears provenance like raw drop; T1 then gets nonce_unavailable.
 // drift_reviewed: Legacy confirm can delete pre-T1 provenance; both helpers refuse bound slots; no change to T1-T3 or planned T4-T6.
 // drift_reviewed: 0137 pins allocator identity, provenance and state; admission is rechecked after RPC; replay fixes the pending nonce.
 // B1 durable writer, not the /sign path. Two admitted contenders in A; B has
@@ -99,10 +100,14 @@ module spend_attempt {
     val source = if (t4) "dispatch_committed" else if (op == "T1") "admitted" else "prepared"
     val racing = op == "race"
     val remove = op == "legacyConfirm" and allocator.get(slot) == "allocated"
-    val refusal = (op == "legacyConfirm" or op == "legacyDrop") and not(remove)
-    val probe = remove or refusal or op == "drop" or op == "reclaim"
+    // Explicit legacy drop abandons an unbound mint like raw drop: the slot
+    // becomes dropped with provenance cleared, so T1 can no longer bind it.
+    val abandon = op == "legacyDrop" and allocator.get(slot) == "allocated"
+    val refusal = (op == "legacyConfirm" or op == "legacyDrop") and not(remove or abandon)
+    val probe = remove or abandon or refusal or op == "drop" or op == "reclaim"
+    val dropping = op == "drop" or abandon
     val available = if (op == "drop") "allocated" else "dropped"
-    val move = remove or (probe and not(refusal) and allocator.get(slot) == available)
+    val move = remove or abandon or (probe and not(refusal) and allocator.get(slot) == available)
     val current = if (racing) rival else row
     val sources = if (t5) Set("dispatch_committed", "acknowledged") else Set(source)
     val matches = (if (racing) current.phase == "admitted" else sources.contains(current.phase))
@@ -137,7 +142,7 @@ module spend_attempt {
       priorReceipt' = receipt, receipt' = if (settle) rcpt else receipt,
       priorAck' = ackKey, ackKey' = if (ack) event else ackKey, ackHash' = if (ack) hash else ackHash,
       priorMint' = mintedFor,
-      mintedFor' = if (remove or cancel or (move and op == "drop")) 0 else if (move) 3 else mintedFor,
+      mintedFor' = if (remove or cancel or (move and dropping)) 0 else if (move) 3 else mintedFor,
       rival' = contender, priorAllocator' = allocator, priorClaims' = claims,
       command' = op, expected' = ev, foreign' = other, evidence' = proof,
       expired' = pastDeadline,
@@ -154,7 +159,7 @@ module spend_attempt {
       reservations' = if (cancel) reservations.exclude(Set(1)) else reservations,
       claims' = if (cancel) claims.keys().exclude(Set(1)).mapBy(i => claims.get(i)) else if (win and bind)
         claims.put(if (racing) 3 else 1, key) else claims,
-      allocator' = if (remove) allocator.set(slot, "absent") else if (move) allocator.set(slot, if (op == "drop") "dropped" else "allocated") else
+      allocator' = if (remove) allocator.set(slot, "absent") else if (move) allocator.set(slot, if (dropping) "dropped" else "allocated") else
         if (cancel) allocator.set(claims.get(1), "dropped") else
         if (win and bind) allocator.set(key, "bound") else allocator,
     }
@@ -169,7 +174,7 @@ module spend_attempt {
   action reclaim = applyCas("reclaim", 0, false, "ok")
   // Separate from raw SQL drop above: exercise the typed helper boundary.
   action legacyConfirm = all { Set("allocated", "bound").contains(allocator.get(slot)), applyCas("legacyConfirm", 0, false, "ok") }
-  action legacyDrop = all { allocator.get(slot) == "bound", applyCas("legacyDrop", 0, false, "ok") }
+  action legacyDrop = all { Set("allocated", "bound").contains(allocator.get(slot)), applyCas("legacyDrop", 0, false, "ok") }
   action step = {
     nondet op = Set("T1", "T2", "T3", "T4", "T5").oneOf()
     nondet ev = Set(0, 1, 2, 3).oneOf()
@@ -228,6 +233,8 @@ module spend_attempt {
     (result == "attempt_bound") implies (mintedFor == priorMint and allocator == priorAllocator and claims == priorClaims),
     (command == "legacyConfirm" and priorAllocator.get(slot) == "allocated") implies
       (result == "moved" and allocator == priorAllocator.set(slot, "absent") and claims == priorClaims),
+    (command == "legacyDrop" and priorAllocator.get(slot) == "allocated") implies
+      (result == "moved" and allocator == priorAllocator.set(slot, "dropped") and mintedFor == 0 and claims == priorClaims),
     allocator.get(legacy) == "allocated",
     live implies mintedFor == 1, rival.phase == "prepared" implies mintedFor == 3,
     Set("dropped", "absent").contains(allocator.get(slot)) == (mintedFor == 0),
@@ -348,6 +355,14 @@ module spend_attempt {
     .then(commit).then(legacyDrop).expect(result == "attempt_bound" and committed and inv)
   run legacyAbandonRejectTest = init.then(legacyConfirm).expect(result == "moved" and allocator.get(slot) == "absent" and inv)
     .then(prepare).expect(reason == "nonce_unavailable" and row == admitted and inv)
+  // Drop-based pre-T1 abandonment: the mint is gone, T1 cannot bind it, and
+  // only a fresh mint (here the rival's gap reclaim) can bind the slot again.
+  run legacyDropAbandonRejectTest = init.then(legacyDrop)
+    .expect(result == "moved" and allocator.get(slot) == "dropped" and mintedFor == 0 and inv)
+    .then(prepare).expect(reason == "nonce_unavailable" and row == admitted and inv)
+    .then(reclaim).expect(result == "moved" and mintedFor == 3 and inv)
+    .then(prepare).expect(reason == "nonce_unavailable" and row == admitted and inv)
+    .then(race).expect(result == "won" and claims.get(3) == slot and inv)
   run reclaimRejectTest = init.then(prepare).then(drop).expect(reason == "nonce_unavailable" and inv)
     .then(commit).then(drop).expect(reason == "nonce_unavailable" and committed and inv)
     .then(reclaim).expect(reason == "nonce_unavailable" and committed and inv)
