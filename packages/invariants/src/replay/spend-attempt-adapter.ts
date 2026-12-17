@@ -12,7 +12,12 @@ import {
   tenants,
 } from "@stwd/db";
 import { createReplayPGLiteDb } from "@stwd/db/pglite-replay";
-import { allocateSpendAttemptNonce } from "@stwd/vault/src/evm-nonce-manager";
+import {
+  allocateSpendAttemptNonce,
+  confirmEvmNonce,
+  EvmNonceAttemptBoundError,
+  markEvmNonceDropped,
+} from "@stwd/vault/src/evm-nonce-manager";
 import {
   asBool,
   asInt,
@@ -36,6 +41,7 @@ export const ATTEMPT_MUTANTS = [
   "attempt_ignore_provenance",
   "attempt_reclaim_committed",
   "attempt_release_neighbor",
+  "attempt_ignore_bound",
 ] as const;
 export type AttemptMutant = (typeof ATTEMPT_MUTANTS)[number] | "none";
 const attemptId = "00000000-0000-4000-8000-000000000001";
@@ -49,6 +55,13 @@ const slot = { tenantId: "A", walletAddress, chainId: 1, nonce: 7 };
 // Perturb only the writer's SQL on this private PGlite connection. Preserve
 // placeholder numbers/types, and leave the observer's SELECT untouched.
 function mutate(query: string, mutant: AttemptMutant, value?: unknown) {
+  // Make only the locked helper read see an unbound allocation.
+  if (
+    mutant === "attempt_ignore_bound" &&
+    query.startsWith('select "state", "attempt_id" from "evm_wallet_nonce_inflight"') &&
+    query.endsWith("for update")
+  )
+    return query.replace('"state"', "'allocated' AS state");
   if (mutant === "attempt_ignore_tenant" && query.startsWith('update "evm_wallet_nonce_inflight"'))
     return query.replace(
       /"evm_wallet_nonce_inflight"\."tenant_id" = (\$\d+)/,
@@ -182,9 +195,35 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
           new ReplayDivergence(
             `[spend_attempt] divergence in ${trace.source} at state ${state.index} (${op}): ${why}`,
           );
-        let result: AttemptResult | { status: "moved"; row: NonNullable<AttemptResult["row"]> };
+        let result:
+          | AttemptResult
+          | { status: "moved" | "attempt_bound"; row: NonNullable<AttemptResult["row"]> };
         try {
-          if (op === "drop" || op === "reclaim") {
+          if (op === "legacyConfirm" || op === "legacyDrop") {
+            const helper = op === "legacyConfirm" ? confirmEvmNonce : markEvmNonceDropped;
+            const owner = asInt(v.priorMint, "priorMint") === 1 ? attemptId : rival;
+            let status: "moved" | "attempt_bound" = "moved";
+            try {
+              await helper({ ...slot, db: db as unknown as ReturnType<typeof getDb> });
+            } catch (error) {
+              if (!(error instanceof EvmNonceAttemptBoundError)) {
+                if (
+                  error instanceof Error &&
+                  (error.cause as { constraint?: string })?.constraint === "spend_attempt_inflight"
+                )
+                  throw divergence("legacy writer reached the FK instead of refusing");
+                throw error;
+              }
+              status = "attempt_bound";
+              if (error.attemptId !== owner) throw divergence("wrong binding owner");
+            }
+            result = {
+              status,
+              row: (
+                await db.select().from(spendAttempts).where(eq(spendAttempts.id, attemptId))
+              )[0]!,
+            };
+          } else if (op === "drop" || op === "reclaim") {
             const committed = asRecord(v.row, "row").phase === "dispatch_committed";
             if (mutant === "attempt_reclaim_committed" && committed && op === "drop")
               await client.exec(
@@ -292,9 +331,15 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
         )
           throw divergence("neighbor");
         const allocations = await db.select().from(inflight);
-        if (allocations.length !== 4) throw divergence("inflight count");
+        const allocator = asMap(v.allocator, "allocator");
+        if (
+          allocations.length !==
+          [...allocator.values()].filter((state) => state !== "absent").length
+        )
+          throw divergence("inflight count");
         const minted = [null, attemptId, neighbor, rival][asInt(v.mintedFor, "mintedFor")];
-        for (const [k, state] of asMap(v.allocator, "allocator")) {
+        for (const [k, state] of allocator) {
+          if (state === "absent") continue;
           const key = asRecord(k, "key");
           const owner =
             key.wallet !== "a" || key.nonce === 9 ? null : key.nonce === 8 ? neighbor : minted;

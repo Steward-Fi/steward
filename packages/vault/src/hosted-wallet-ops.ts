@@ -1,6 +1,6 @@
 import type { getDb } from "@stwd/db";
 import { type Address, getAddress, type Hex, isAddress } from "viem";
-import { confirmEvmNonce, markEvmNonceDropped } from "./evm-nonce-manager";
+import { EvmNonceAttemptBoundError, reconcileLegacyEvmNonce } from "./evm-nonce-manager";
 
 export interface HostedWalletRpcClient {
   getTransactionCount(args: { address: Address; blockTag: "latest" | "pending" }): Promise<number>;
@@ -17,7 +17,12 @@ export interface HostedWalletRpcClient {
   } | null>;
 }
 
-export type NonceReconciliationState = "confirmed" | "pending" | "replaced" | "dropped";
+export type NonceReconciliationState =
+  | "confirmed"
+  | "pending"
+  | "replaced"
+  | "dropped"
+  | "attempt_bound";
 
 export interface ReconcileHostedWalletNonceInput {
   tenantId: string;
@@ -27,7 +32,7 @@ export interface ReconcileHostedWalletNonceInput {
   /** Optional pre-broadcast checkpointed txHash (e.g. from ExternalBroadcastOutcomeUnknownError). */
   txHash?: Hex;
   client: HostedWalletRpcClient;
-  db?: ReturnType<typeof getDb>;
+  db?: Pick<ReturnType<typeof getDb>, "transaction" | "select">;
 }
 
 export interface ReconcileHostedWalletNonceResult {
@@ -57,22 +62,26 @@ export async function reconcileHostedWalletNonce(
   }
   const walletAddress = getAddress(input.walletAddress);
 
+  async function attemptBound(operation: "confirm" | "drop" | "inspect") {
+    try {
+      await reconcileLegacyEvmNonce({ ...input, walletAddress }, operation);
+      return false;
+    } catch (error) {
+      if (error instanceof EvmNonceAttemptBoundError) return true;
+      throw error;
+    }
+  }
+
   if (input.txHash && input.client.getTransactionReceipt) {
     const receipt = await input.client.getTransactionReceipt({ hash: input.txHash });
     if (receipt) {
-      await confirmEvmNonce({
-        tenantId: input.tenantId,
-        walletAddress,
-        chainId: input.chainId,
-        nonce: input.nonce,
-        db: input.db,
-      });
+      const bound = await attemptBound("confirm");
       const [latestNonce, pendingNonce] = await Promise.all([
         input.client.getTransactionCount({ address: walletAddress, blockTag: "latest" }),
         input.client.getTransactionCount({ address: walletAddress, blockTag: "pending" }),
       ]);
       return {
-        state: "confirmed",
+        state: bound ? "attempt_bound" : "confirmed",
         nonce: input.nonce,
         latestNonce,
         pendingNonce,
@@ -98,15 +107,9 @@ export async function reconcileHostedWalletNonce(
   }
 
   if (latestNonce > input.nonce) {
-    await confirmEvmNonce({
-      tenantId: input.tenantId,
-      walletAddress,
-      chainId: input.chainId,
-      nonce: input.nonce,
-      db: input.db,
-    });
+    const bound = await attemptBound("confirm");
     return {
-      state: input.txHash ? "replaced" : "confirmed",
+      state: bound ? "attempt_bound" : input.txHash ? "replaced" : "confirmed",
       nonce: input.nonce,
       latestNonce,
       pendingNonce,
@@ -122,15 +125,9 @@ export async function reconcileHostedWalletNonce(
         throw new Error("Checkpointed transaction does not match wallet address and nonce");
       }
       if (tx.blockNumber !== null) {
-        await confirmEvmNonce({
-          tenantId: input.tenantId,
-          walletAddress,
-          chainId: input.chainId,
-          nonce: input.nonce,
-          db: input.db,
-        });
+        const bound = await attemptBound("confirm");
         return {
-          state: "confirmed",
+          state: bound ? "attempt_bound" : "confirmed",
           nonce: input.nonce,
           latestNonce,
           pendingNonce,
@@ -139,42 +136,38 @@ export async function reconcileHostedWalletNonce(
           canReclaimOrReplace: false,
         };
       }
+      const bound = await attemptBound("inspect");
       return {
-        state: "pending",
+        state: bound ? "attempt_bound" : "pending",
         nonce: input.nonce,
         latestNonce,
         pendingNonce,
         txHash: tx.hash,
-        canReclaimOrReplace: true,
+        canReclaimOrReplace: !bound,
       };
     }
   }
 
   if (pendingNonce > input.nonce) {
+    const bound = await attemptBound("inspect");
     return {
-      state: "pending",
+      state: bound ? "attempt_bound" : "pending",
       nonce: input.nonce,
       latestNonce,
       pendingNonce,
       ...(input.txHash ? { txHash: input.txHash } : {}),
-      canReclaimOrReplace: true,
+      canReclaimOrReplace: !bound,
     };
   }
 
-  await markEvmNonceDropped({
-    tenantId: input.tenantId,
-    walletAddress,
-    chainId: input.chainId,
-    nonce: input.nonce,
-    db: input.db,
-  });
+  const bound = await attemptBound("drop");
   return {
-    state: "dropped",
+    state: bound ? "attempt_bound" : "dropped",
     nonce: input.nonce,
     latestNonce,
     pendingNonce,
     ...(input.txHash ? { txHash: input.txHash } : {}),
-    canReclaimOrReplace: true,
+    canReclaimOrReplace: !bound,
   };
 }
 
@@ -219,11 +212,11 @@ function bumpFee(original: bigint, bumpBps: bigint): bigint {
 /**
  * Construct a policy-bounded same-nonce RBF replacement ("speed-up") or
  * zero-value self-transfer ("cancel") transaction for a stuck hosted-wallet
- * transaction. Fails closed if the nonce is already confirmed/replaced or if
+ * transaction. Fails closed if the nonce is already confirmed, replaced, attempt-bound or if
  * the required fee bump exceeds `maxFeePerGasCap`.
  */
 export function buildSafeRbfReplacement(input: SafeRbfReplacementInput): SafeRbfReplacementTx {
-  if (input.reconciliationState === "confirmed" || input.reconciliationState === "replaced") {
+  if (input.reconciliationState !== "pending" && input.reconciliationState !== "dropped") {
     throw new Error(
       `Cannot build RBF replacement for nonce ${input.nonce}: state is already ${input.reconciliationState}`,
     );

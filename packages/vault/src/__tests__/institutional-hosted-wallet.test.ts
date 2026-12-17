@@ -297,20 +297,21 @@ describe("Hosted wallet nonce reconciliation and safe RBF replacements", () => {
       }),
     ).toThrow("exceeds policy maxFeePerGasCap");
 
-    // Rejects already-confirmed nonce
-    expect(() =>
-      buildSafeRbfReplacement({
-        mode: "cancel",
-        reconciliationState: "confirmed",
-        chainId: 8453,
-        sender: WALLET_ADDR,
-        nonce: 5,
-        originalTo: RECIPIENT,
-        originalValue: 1_000n,
-        originalMaxFeePerGas: 10_000_000_000n,
-        originalMaxPriorityFeePerGas: 1_000_000_000n,
-        maxFeePerGasCap: 50_000_000_000n,
-      }),
-    ).toThrow("already confirmed");
+    for (const state of ["confirmed", "attempt_bound"] as const) {
+      expect(() =>
+        buildSafeRbfReplacement({
+          mode: "cancel",
+          reconciliationState: state,
+          chainId: 8453,
+          sender: WALLET_ADDR,
+          nonce: 5,
+          originalTo: RECIPIENT,
+          originalValue: 1_000n,
+          originalMaxFeePerGas: 10_000_000_000n,
+          originalMaxPriorityFeePerGas: 1_000_000_000n,
+          maxFeePerGasCap: 50_000_000_000n,
+        }),
+      ).toThrow(`already ${state}`);
+    }
   });
 });

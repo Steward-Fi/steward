@@ -45,7 +45,7 @@ type AllocationInput = {
   walletAddress: Address;
   chainId: number;
   getPendingNonce: PendingNonceReader;
-  db?: ReturnType<typeof getDb>;
+  db?: Pick<ReturnType<typeof getDb>, "transaction" | "select">;
 };
 export function allocateEvmNonce(input: AllocationInput): Promise<number> {
   return allocate(input, null);
@@ -149,7 +149,9 @@ async function allocate(input: AllocationInput, attemptId: string | null): Promi
         .orderBy(asc(evmWalletNonceInflight.nonce))
         .limit(1);
 
-      const [reclaimable] = await (attemptId === null ? gap : gap.for("update"));
+      // Defense in depth: cooperating reclaimers already serialize under
+      // the wallet advisory lock. Pin the selected gap through the update.
+      const [reclaimable] = await gap.for("update");
       if (reclaimable) {
         await tx
           .update(evmWalletNonceInflight)
@@ -207,87 +209,112 @@ async function allocate(input: AllocationInput, attemptId: string | null): Promi
       });
       // Never relabel a live legacy allocation, even with a stale counter.
       if (attemptId !== null) await insert;
-      else
-        await insert.onConflictDoUpdate({
-          target: [
-            evmWalletNonceInflight.tenantId,
-            evmWalletNonceInflight.walletAddress,
-            evmWalletNonceInflight.chainId,
-            evmWalletNonceInflight.nonce,
-          ],
-          set: { state: "allocated", attemptId: null, updatedAt: new Date() },
-        });
+      else {
+        // ON CONFLICT locks the current row before evaluating setWhere, even
+        // if T1 won during the insert. Refuse a stale counter atomically:
+        // don't advance past a slot whose owner hasn't resolved it yet.
+        const [allocated] = await insert
+          .onConflictDoUpdate({
+            target: [
+              evmWalletNonceInflight.tenantId,
+              evmWalletNonceInflight.walletAddress,
+              evmWalletNonceInflight.chainId,
+              evmWalletNonceInflight.nonce,
+            ],
+            set: { state: "allocated", attemptId: null, updatedAt: new Date() },
+            setWhere: sql`${evmWalletNonceInflight.state} <> 'bound'`,
+          })
+          .returning({ nonce: evmWalletNonceInflight.nonce });
+        if (!allocated) {
+          const [owner] = await tx
+            .select({ attemptId: evmWalletNonceInflight.attemptId })
+            .from(evmWalletNonceInflight)
+            .where(nonceKey({ ...input, walletAddress, nonce }));
+          throw new EvmNonceAttemptBoundError(owner?.attemptId ?? null);
+        }
+      }
 
       return nonce;
     });
   });
 }
 
-/**
- * Mark an allocated-but-failed nonce as reclaimable so the next allocation for
- * the same (wallet, chain) reuses it instead of leaving a permanent hole that
- * wedges the wallet behind a stuck nonce. Best-effort: a failure here must not
- * break the caller's error handling.
- */
-export async function markEvmNonceDropped(input: {
-  tenantId: string;
-  walletAddress: Address;
-  chainId: number;
-  nonce: number;
-  db?: ReturnType<typeof getDb>;
-}): Promise<void> {
-  const walletAddress = input.walletAddress.toLowerCase() as Address;
-  const lockKey = `${input.chainId}:${walletAddress}`;
+export class EvmNonceAttemptBoundError extends Error {
+  override readonly name = "EvmNonceAttemptBoundError";
+  constructor(readonly attemptId: string | null) {
+    super("EVM nonce is bound to a spend attempt");
+  }
+}
 
+type NonceInput = Omit<AllocationInput, "getPendingNonce"> & { nonce: number };
+
+function nonceKey(input: NonceInput) {
+  return and(
+    eq(evmWalletNonceInflight.tenantId, input.tenantId),
+    eq(evmWalletNonceInflight.walletAddress, input.walletAddress.toLowerCase()),
+    eq(evmWalletNonceInflight.chainId, input.chainId),
+    eq(evmWalletNonceInflight.nonce, input.nonce),
+  );
+}
+
+async function legacyNonce(
+  input: NonceInput,
+  operation: "confirm" | "drop",
+  source: "direct" | "reconcile",
+): Promise<void> {
+  const lockKey = `${input.chainId}:${input.walletAddress.toLowerCase()}`;
   await withNonceLock(lockKey, async () => {
     await (input.db ?? getDb()).transaction(async (tx) => {
       if (usesAdvisoryLock()) {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`evm-nonce:${lockKey}`}))`);
       }
-      await tx
-        .update(evmWalletNonceInflight)
-        .set({ state: "dropped", attemptId: null, updatedAt: new Date() })
-        .where(
-          and(
-            eq(evmWalletNonceInflight.tenantId, input.tenantId),
-            eq(evmWalletNonceInflight.walletAddress, walletAddress),
-            eq(evmWalletNonceInflight.chainId, input.chainId),
-            eq(evmWalletNonceInflight.nonce, input.nonce),
-          ),
-        );
+      // T1 doesn't take the advisory lock. Serialize on inflight, without
+      // ever reaching back to lock the attempt. Pre-T1 provenance alone
+      // isn't a binding: an allocated nonce may still be abandoned.
+      const key = nonceKey(input);
+      const [row] = await tx
+        .select({
+          state: evmWalletNonceInflight.state,
+          attemptId: evmWalletNonceInflight.attemptId,
+        })
+        .from(evmWalletNonceInflight)
+        .where(key)
+        .for("update");
+      if (!row) return;
+      // Only explicit cleanup may abandon a pre-T1 mint. Chain observations
+      // alone must never release an attempt-owned nonce for replacement.
+      if (row.state === "bound" || (source === "reconcile" && row.attemptId !== null))
+        throw new EvmNonceAttemptBoundError(row.attemptId);
+      if (operation === "confirm") await tx.delete(evmWalletNonceInflight).where(key);
+      if (operation === "drop")
+        await tx
+          .update(evmWalletNonceInflight)
+          .set({ state: "dropped", attemptId: null, updatedAt: new Date() })
+          .where(key);
     });
   });
 }
 
-/**
- * Clear an in-flight nonce once its transaction is confirmed/broadcast
- * successfully. Best-effort: a failure here must not break a successful send.
- */
-export async function confirmEvmNonce(input: {
-  tenantId: string;
-  walletAddress: Address;
-  chainId: number;
-  nonce: number;
-  db?: ReturnType<typeof getDb>;
-}): Promise<void> {
-  const walletAddress = input.walletAddress.toLowerCase() as Address;
-  const lockKey = `${input.chainId}:${walletAddress}`;
+/** Mark a failed allocation reclaimable unless owned by a live attempt. */
+export function markEvmNonceDropped(input: NonceInput) {
+  return legacyNonce(input, "drop", "direct");
+}
 
-  await withNonceLock(lockKey, async () => {
-    await (input.db ?? getDb()).transaction(async (tx) => {
-      if (usesAdvisoryLock()) {
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`evm-nonce:${lockKey}`}))`);
-      }
-      await tx
-        .delete(evmWalletNonceInflight)
-        .where(
-          and(
-            eq(evmWalletNonceInflight.tenantId, input.tenantId),
-            eq(evmWalletNonceInflight.walletAddress, walletAddress),
-            eq(evmWalletNonceInflight.chainId, input.chainId),
-            eq(evmWalletNonceInflight.nonce, input.nonce),
-          ),
-        );
-    });
-  });
+/** Clear a confirmed allocation unless owned by a live attempt. */
+export function confirmEvmNonce(input: NonceInput) {
+  return legacyNonce(input, "confirm", "direct");
+}
+
+/** Inspection is advisory. Mutating reconciliation checks ownership under the write lock. */
+export async function reconcileLegacyEvmNonce(
+  input: NonceInput,
+  operation: "confirm" | "drop" | "inspect",
+) {
+  if (operation !== "inspect") return legacyNonce(input, operation, "reconcile");
+  const [row] = await (input.db ?? getDb())
+    .select({ state: evmWalletNonceInflight.state, attemptId: evmWalletNonceInflight.attemptId })
+    .from(evmWalletNonceInflight)
+    .where(nonceKey(input));
+  if (row && (row.state === "bound" || row.attemptId !== null))
+    throw new EvmNonceAttemptBoundError(row.attemptId);
 }
