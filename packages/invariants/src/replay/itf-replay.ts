@@ -782,6 +782,8 @@ export async function replayCorpus(
         "T3:conflict",
         "race:won",
         "race:conflict",
+        "relabel:linked",
+        "relabel:replaced",
         "legacyConfirm:attempt_bound",
         "legacyConfirm:moved",
         "legacyDrop:attempt_bound",

@@ -12,6 +12,7 @@ import {
   policies,
   providerActionBindings,
   secretRoutes,
+  spendAttempts,
   transactions,
   upstreamCredentialLeaseEvents,
   upstreamCredentialLeases,
@@ -29,6 +30,7 @@ export type AgentDeletionResult =
   | "deleted"
   | "missing"
   | "protected"
+  | "blocked_by_spend_attempt"
   | "blocked_by_upstream_lease"
   | "blocked_by_executing_proxy"
   | "blocked_by_unresolved_execution";
@@ -129,7 +131,19 @@ export async function deleteAgentAuthority(
     },
     async (txOrdered, locks, queueAudit): Promise<AgentDeletionResult> => {
       const tx = txOrdered as unknown as ReturnType<typeof getDb>;
-      // Authorization evidence is queued for every outcome and appended
+      // T1 takes KEY SHARE on the agent before binding. After our UPDATE
+      // lock wait a fresh statement sees every committed link. Even a T3
+      // cancellation retains its immutable link: unlike tenant deletion,
+      // deleting just the agent cannot cascade the attempt with its parent.
+      if (locks.agents.has(agentId)) {
+        const [linked] = await tx
+          .select({ id: spendAttempts.id })
+          .from(spendAttempts)
+          .where(and(eq(spendAttempts.tenantId, tenantId), eq(spendAttempts.agentId, agentId)))
+          .limit(1);
+        if (linked) return "blocked_by_spend_attempt";
+      }
+      // Authorization evidence for the remaining outcomes is appended
       // after the mutation, before the completion audit.
       for (const event of authorizationEvents()) await queueAudit(event);
       // A refused authorized request still leaves its attempt evidence; it is

@@ -203,6 +203,7 @@ const REPLAYED_SOURCES = [
   "packages/db/drizzle/0137_spend_attempt_nonce.sql",
   "packages/db/drizzle/0138_spend_attempt_ack.sql",
   "packages/db/drizzle/0139_spend_attempt_receipt.sql",
+  "packages/db/drizzle/0140_spend_attempt_link.sql",
   "packages/db/src/spend-attempt.ts",
   "packages/vault/src/evm-nonce-manager.ts",
   "bun.lock",

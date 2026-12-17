@@ -971,11 +971,10 @@ intent producers under T2.
   the subset the mounted handlers really exhibit (S2, S3, S7, no latent
   S1/S5 ordering) and `readmitStep` its S7 / lifecycle-ordering subset; both
   are checked against `invCurrentCode` and replayed live.
-- `spend_attempt.qnt`: live Option B T1-T5 writer, isolated from legacy
-  route transactions. ITF drives the actual CAS and conflict read on PGlite
+- `spend_attempt.qnt`: live Option B T1-T5 writer and S1 legacy relabel guard. ITF drives the actual CAS and conflict read on PGlite
   and compares the outcome, stale/evidence reason and persisted rows, including
   two contenders and a prepared neighbor. Only the winning T2 grants dispatch.
-  Twenty-seven mutants perturb version, tenant, phase, charge timing, lease expiry,
+  Twenty-eight mutants perturb the transaction link guard, version, tenant, phase, charge timing, lease expiry,
   conflict handling, live uniqueness, provenance, drop, release, the legacy
   binding guard, legacy drop leaving an abandoned mint bindable, global key scope, early/foreign/duplicate ACK, charge loss or post-ACK cancel,
   and for T5 shallow or foreign-hash receipts, a settled flip, a duplicate
@@ -991,8 +990,8 @@ intent producers under T2.
   RPC-before-transaction, serialization, gap and counter logic. It locks an
   admitted attempt, mints `attempt_id` at insert or reclaim and never upserts
   over a legacy slot. Legacy allocations have NULL provenance. Upgrade all
-  allocator writers before wiring. T1 and T3 lock tenant, attempt, then
-  inflight. T1 provisionally sets `bound`; the FK requires both that state
+  allocator writers before wiring. Unlinked T1 and T3 lock tenant, attempt, then
+  inflight. Linked T1 also locks agent and transaction before attempt (0140). T1 provisionally sets `bound`; the FK requires both that state
   and `attempt_id = nonce_owner` (0133 pins the latter to the attempt ID).
   Savepoint rollback undoes rejected changes. `nonce_taken` returns the
   live winner; `nonce_unavailable` returns the caller's row for a missing,
@@ -1050,6 +1049,40 @@ intent producers under T2.
   condition, never a slot release or guard bypass. T5 emits or discharges no
   accounting, sponsorship, audit, webhook or success event and does not
   escalate (Q7). The receipt poller is not wired.
+  S1 (0140): optional T1 agent/transaction pair, no backfill. A composite
+  FK to agents binds tenant, another to transactions binds agent; one
+  immutable link per transaction. Admission cannot link. Linked T1 locks tenant (class 3),
+  agent FOR KEY SHARE (7), transaction FOR UPDATE (8), then attempt (9)
+  and inflight. Taking the agent lock explicitly before the transaction
+  avoids the agent FK's late KEY SHARE inverting agent deletion's 7 -> 8. It checks tenant, agent,
+  chain, signed hash and absence of an existing link (`tx_mismatch` on
+  conflict). No other attempt locks are taken. The legacy writer locks
+  **only** the transaction (class 8), then reads the link without locking
+  the attempt (class 9). At READ COMMITTED the
+  second statement sees a T1 that won during the wait. Conversely T1 sees
+  the new hash if replacement won. Both routes hold the lock through CAS.
+  `/replace` and lifecycle `transaction.replaced` return 409
+  `SPEND_ATTEMPT_LINKED` before accounting, audit or writes, including
+  settled rows. A different hash supplied on broadcast or funds events
+  cannot bypass this guard. This deliberate scope extension fits Q8-a
+  without foreclosing Q8-b via T6. S6 (lineage) and any external-custody
+  slice must revisit it, especially for provider-normalized first hashes.
+  T3 releases the nonce, not the link: no handoff
+  means there is no broadcast to replace. The existing tenant-delete
+  guards still apply independently to attempts and legacy transactions.
+  Once T1 links an attempt, single-agent deletion returns 409
+  `blocked_by_spend_attempt` before revocation in every linked phase,
+  including cancelled and settled. Signed-artifact retirement terminalizes
+  the transaction but does not release the link or unblock agent deletion.
+  Only a permitted tenant deletion can remove the link today. Agent-level
+  release is an open S6 question alongside Q2/Q7, not a current operation.
+  Failed transaction retention skips linked evidence.
+  Replay drives the shared guard and an abstract legacy hash update, not
+  the routes or their lock order. `spend-attempt-deletion.real-pg.test.ts`
+  owns both HTTP guards and lock-order parity, including T1 races with
+  replacement and agent deletion. Removing T1's transaction lock fails
+  the replacement-first race. No producer,
+  T6 lineage (Q8) or Q2 obligations are wired by S1.
   The platform tenant-delete blocker is closed. The ordinary route and the
   personal lifecycle function (0136) fence FK admission with the tenant lock
   and lock non-cancelled attempts in ID order `FOR UPDATE`, including admitted
@@ -1091,9 +1124,9 @@ intent producers under T2.
   `0133_spend_attempts`), `0134_trade_order_recovery_audit_identity` and
   `0135_trade_order_recovery_audit_insert_fence`. On resumption, renumber
   and append all three after the deployed journal tip with strictly increasing
-  `when` values above `1787601500000`. Drizzle uses only the greatest recorded
+  `when` values above `1787601600000`. Drizzle uses only the greatest recorded
   `created_at`, so it would silently skip earlier timestamps on databases at
-  `0139`; `migrate.ts` rejects missing entries below that cutoff.
+  `0140`; `migrate.ts` rejects missing entries below that cutoff.
 - `spend_recovery_planned.qnt`: TARGET Option B T6, successor ACK (Q8) and T5 over a replaced lineage, model-only. Retains
   an abstract T1-T4 prefix for integrated schedules, not writer parity.
   Checked on `step`, `progressStep` and `--init=initAny` (samples the
@@ -1274,7 +1307,7 @@ which a stutter only approximates.
 | S3 flip | P1 | Fixed | Failure on `confirmed` or with a conflicting stored hash returns 409 (`routes/vault.ts:7095-7103`) before accounting, audit or write. Witnesses `s3OperatorFlipConfirmedRejectTest`, `s3FailureHashConflictRejectTest`; live replay requires poller-confirmed refusal and a conflict on an accountable pending envelope. |
 | S4 | n/a | Fixed on develop | `/replace` derives the payload from the live locked row (`:7534-7550`), lifecycle merges into the live row (`:7294-7302`), the poller merges live (`transaction-receipt-poller.ts:238`). Removed from `gapStep`; `casMonotonic` covers it in `inv`. |
 | S5 | P2 latent | Present (rebuild); no demonstrated mounted-route race | The terminal writes rebuild the payload instead of merging (`:3345`, `:3486`). Same precondition as S1. Witness `s5LateCompleteResetGapTest`. |
-| S6 | P2 | Present (liveness) | `/replace` needs no chain evidence and the poller follows only the current hash. If the predecessor mines, the CAS loses and no later poll reconciles it; the row stays `broadcast` (DB-held within the stats window). `racedPoll` hooks the replacement at the receipt client's head read: a CAS-unit approximation of the production window between the candidate SELECT (:630) and the CAS, or before the next poll. Witness `s6RacedPollStuckGapTest`. |
+| S6 | P2 | Present (liveness) | On **unlinked** rows `/replace` and `transaction.replaced` still overwrite `txHash` with an unchecked caller value. The status/hash CAS is not chain evidence and the poller follows only the current hash. If the predecessor mines, the CAS loses and no later poll reconciles it; the row stays `broadcast` (DB-held within the stats window). `racedPoll` hooks the replacement at the receipt client's head read: a CAS-unit approximation of the production window between the candidate SELECT (:630) and the CAS, or before the next poll. Witness `s6RacedPollStuckGapTest`. |
 | S7 | P1, confirmed reachable (r2) | Present | Ordinary local no-venue `/sign` runs entirely inside the tenant request transaction (`app.ts:217,344`, `context.ts:968-995`, `tenant-rls-context.ts:133-138,187-188`): the fresh anchor (`routes/vault.ts:3221-3271`), checkpoint and send (`vault.ts:2484-2529`, `:2912-2970`, `local-evm-broadcast.ts:58-89`), the terminal write and the in-request completion (`:3333-3398`, `:3478-3517`). The completion awaits the Redis spend and aggregation BEFORE finishing the DB claim (`vault-accounting-effects.ts:131-170`), and Redis is not enlisted in the PostgreSQL transaction. Failure window: the RPC accepts, the Redis debit succeeds, then the process or DB session dies before PostgreSQL receives COMMIT. PostgreSQL aborts; the submission can survive on chain; the anchor and the idempotency record (`:2818-2854`, `execution-authorization.ts:160-163,196-213,227-243`) are gone; the Redis debit stays for its window. A retry is admitted under a fresh id (`:3134`), sends again and is charged again. An earlier crash (after handoff, before the spend) leaves neither row nor debit. Bounds: an ordinary caught exception or HTTP 500 does not imply rollback; a lost COMMIT acknowledgment alone is ambiguous; this is loss of reconciliation and potential duplicate execution, not proof that a second transfer always lands. No mounted crash test; replay emulates the request transaction. Witnesses `s7RollbackAfterSendGapTest`, `s7RollbackInFlightGapTest`, `s7OrphanDebitUnsentGapTest`, `s7ReadmitFreshIdentityGapTest` (rollback, readmission under a fresh id, both charged, orphan debit visible). Fix direction: Q10. |
 
 ### Replay boundary

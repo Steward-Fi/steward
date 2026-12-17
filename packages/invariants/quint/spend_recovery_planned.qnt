@@ -1,6 +1,7 @@
 // drift_reviewed_s3b_poller: last covered poller or tenant-context change: slice 3b total: per-row units, outbox before audit, monotonic cursor, deferred tenant-context side effects; status/hash CAS, live JSONB merge, hash binding, depth and promote unchanged (DRIFT.md slice 3b poller section)
 // covered_files: docs/design/701-spend-recovery-state-machine.md, packages/api/src/services/vault-accounting-effects.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts, packages/vault/src/local-evm-broadcast.ts, packages/api/src/services/transaction-receipt-poller.ts
-// last_checked_sha: 1e7cfe92
+// last_checked_sha: 129ab4eb
+// drift_reviewed: 0140 and route guards implement no successor, T6 or accounting obligations. Planned schedules unchanged.
 // drift_reviewed: 701 doc records live T5 (0139) without obligations; planned T5/T6 schedules and Q2/Q7/Q8 unchanged.
 // drift_reviewed: T5 is live only for the original hash (no accounting or events, Q2/Q7 open). T6 and successor receipts stay planned here.
 // drift_reviewed: T4 is live only for the original hash. Q8 still blocks successor ACKs and T6.

@@ -550,10 +550,10 @@ function errorResponse(code?: JsonSchema): JsonSchema {
 
 /**
  * 409 from a generic transaction writer that reached a row owned by a
- * consumed protected proposal. Other 409 conflicts on the same operation
+ * consumed protected proposal or linked to a spend attempt. Other 409 conflicts on the same operation
  * (stale state, hash mismatch) omit `code`.
  */
-function protectedClaimOwnedErrorResponse(error: JsonSchema = stringSchema): JsonSchema {
+function transactionWriterConflictResponse(error: JsonSchema = stringSchema): JsonSchema {
   return {
     type: "object",
     required: ["ok", "error"],
@@ -562,9 +562,9 @@ function protectedClaimOwnedErrorResponse(error: JsonSchema = stringSchema): Jso
       error,
       code: {
         type: "string",
-        enum: ["PROTECTED_CLAIM_OWNED"],
+        enum: ["PROTECTED_CLAIM_OWNED", "SPEND_ATTEMPT_LINKED"],
         description:
-          "Present when the transaction belongs to a consumed protected proposal; only the protected claim path may change its outcome.",
+          "PROTECTED_CLAIM_OWNED reserves the outcome for the protected claim path. SPEND_ATTEMPT_LINKED refuses replacement of a transaction linked to a spend attempt, including cancelled and settled attempts.",
       },
     },
   };
@@ -7781,7 +7781,7 @@ export function getOpenApiSpec() {
           tags: ["Vault"],
           summary: "Record a generic transaction lifecycle event",
           description:
-            "Requires an owner/admin browser session with recent MFA. Records an externally observed lifecycle event for an ordinary vault transaction. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing (no state change, audit, or webhook). For transaction.failed, transaction.provider_error, and transaction.execution_reverted, a confirmed transaction returns 409 (Confirmed transactions cannot be relabeled as failed), as does a supplied txHash that conflicts with the stored hash (txHash does not match transaction).",
+            "Requires an owner/admin browser session with recent MFA. Records an externally observed lifecycle event for an ordinary vault transaction. A legacy replacement or hash relabel on a spend attempt returns 409 SPEND_ATTEMPT_LINKED without changes. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing (no state change, audit, or webhook). For transaction.failed, transaction.provider_error, and transaction.execution_reverted, a confirmed transaction returns 409 (Confirmed transactions cannot be relabeled as failed), as does a supplied txHash that conflicts with the stored hash (txHash does not match transaction).",
           security: [{ bearerAuth: [] }],
           requestBody: jsonRequestBody({
             type: "object",
@@ -7818,7 +7818,7 @@ export function getOpenApiSpec() {
             "200": jsonResponse(apiResponse({ type: "object", additionalProperties: true })),
             ...errorResponses(),
             "409": jsonResponse(
-              protectedClaimOwnedErrorResponse({
+              transactionWriterConflictResponse({
                 ...stringSchema,
                 examples: [
                   "Confirmed transactions cannot be relabeled as failed",
@@ -7835,7 +7835,7 @@ export function getOpenApiSpec() {
           tags: ["Vault"],
           summary: "Record an ordinary transaction replacement",
           description:
-            "Requires an owner/admin browser session with recent MFA. Records that an ordinary broadcast transaction was replaced by replacementTxHash. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing, even after its accounting completes.",
+            "Requires an owner/admin browser session with recent MFA. Records that an ordinary broadcast transaction was replaced by replacementTxHash. A legacy replacement or hash relabel on a spend attempt returns 409 SPEND_ATTEMPT_LINKED without changes. A transaction that belongs to a consumed protected proposal is owned by the protected claim path: this endpoint refuses it with 409 and code PROTECTED_CLAIM_OWNED and changes nothing, even after its accounting completes.",
           security: [{ bearerAuth: [] }],
           requestBody: jsonRequestBody({
             type: "object",
@@ -7851,7 +7851,7 @@ export function getOpenApiSpec() {
           responses: {
             "200": jsonResponse(apiResponse({ type: "object", additionalProperties: true })),
             ...errorResponses(),
-            "409": jsonResponse(protectedClaimOwnedErrorResponse()),
+            "409": jsonResponse(transactionWriterConflictResponse()),
           },
         },
       },

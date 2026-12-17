@@ -1,18 +1,21 @@
 import {
   type AttemptResult,
   acknowledgeDispatch,
+  agents,
   cancelPrepared,
   commitDispatch,
   eq,
   evmWalletNonceOwners,
   evmWalletNonces,
   type getDb,
+  hasSpendAttemptLink,
   evmWalletNonceInflight as inflight,
   prepare,
   type ReceiptResult,
   reconcileReceipt,
   spendAttempts,
   tenants,
+  transactions,
 } from "@stwd/db";
 import { createReplayPGLiteDb } from "@stwd/db/pglite-replay";
 import {
@@ -34,6 +37,7 @@ import {
 import { noteReplayStep } from "./replay-diagnostics";
 
 export const ATTEMPT_MUTANTS = [
+  "attempt_ignore_link",
   "attempt_ignore_version",
   "attempt_ignore_expiry",
   "attempt_cancel_committed",
@@ -74,6 +78,8 @@ const slot = { tenantId: "A", walletAddress, chainId: 1, nonce: 7 };
 // Perturb only the writer's SQL on this private PGlite connection. Preserve
 // placeholder numbers/types, and leave the observer's SELECT untouched.
 function mutate(query: string, mutant: AttemptMutant, value?: unknown) {
+  if (mutant === "attempt_ignore_link" && query.startsWith('select "tx_id" from "spend_attempts"'))
+    return `${query} AND false`;
   // Make only the locked helper read see an unbound allocation.
   if (
     mutant === "attempt_ignore_bound" &&
@@ -233,6 +239,16 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
     if (mutant === "attempt_duplicate_nonce")
       await client.exec("DROP INDEX spend_attempt_live_nonce");
     await db.insert(tenants).values(["A", "B"].map((id) => ({ id, name: id, apiKeyHash: id })));
+    const link = { agentId: "agent", txId: "tx" };
+    await db.insert(agents).values({ id: link.agentId, tenantId: "A", name: "one", walletAddress });
+    await db.insert(transactions).values({
+      id: link.txId,
+      agentId: link.agentId,
+      status: "signed",
+      chainId: 1,
+      toAddress: walletAddress,
+      value: "1",
+    });
     await db.insert(evmWalletNonceOwners).values([
       { tenantId: "A", walletAddress, chainId: 1 },
       { tenantId: "B", walletAddress: foreignWallet, chainId: 1 },
@@ -265,6 +281,7 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
     ];
     for (const trace of traces) {
       await db.delete(spendAttempts);
+      await db.update(transactions).set({ txHash: "bound" });
       await db.delete(inflight);
       await db.delete(evmWalletNonces);
       await db.insert(inflight).values([
@@ -345,9 +362,32 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
         let result:
           | AttemptResult
           | ReceiptResult
-          | { status: "moved" | "attempt_bound"; row: NonNullable<AttemptResult["row"]> };
+          | {
+              status: "moved" | "attempt_bound" | "linked" | "replaced";
+              row: NonNullable<AttemptResult["row"]>;
+            };
         try {
-          if (op === "legacyConfirm" || op === "legacyDrop") {
+          if (op === "relabel") {
+            result = await db.transaction(async (tx) => {
+              await tx
+                .select()
+                .from(transactions)
+                .where(eq(transactions.id, link.txId))
+                .for("update");
+              const blocked = await hasSpendAttemptLink(tx, "A", link.agentId, link.txId);
+              if (!blocked)
+                await tx
+                  .update(transactions)
+                  .set({ txHash: "other" })
+                  .where(eq(transactions.id, link.txId));
+              return {
+                status: blocked ? ("linked" as const) : ("replaced" as const),
+                row: (
+                  await tx.select().from(spendAttempts).where(eq(spendAttempts.id, attemptId))
+                )[0]!,
+              };
+            });
+          } else if (op === "legacyConfirm" || op === "legacyDrop") {
             const helper = op === "legacyConfirm" ? confirmEvmNonce : markEvmNonceDropped;
             const owner = asInt(v.priorMint, "priorMint") === 1 ? attemptId : rival;
             let status: "moved" | "attempt_bound" = "moved";
@@ -412,6 +452,7 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
           } else if (op === "T1" || op === "race")
             result = await prepare(db, {
               ...input,
+              ...(op === "T1" ? link : {}),
               expectedPhase: "admitted",
               noHandoff: proof !== "handoff",
               reservationRef: op === "race" ? "third" : proof === "invalid" ? "second" : "first",
@@ -505,6 +546,9 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
         const reason = result.status === "conflict" ? result.reason : "none";
         if (result.status !== v.result || permit !== v.permit || reason !== v.reason)
           throw divergence(`result ${result.status}, reason ${reason}, dispatch ${permit}`);
+        const [legacyTx] = await db.select().from(transactions);
+        if (legacyTx?.txHash !== (asInt(v.txHash, "txHash") === 1 ? "bound" : "other"))
+          throw divergence("legacy tx hash");
         const allRows = await db.select().from(spendAttempts);
         for (const fixture of reserved) {
           if (allRows.find((r) => r.id === fixture.id)?.ackKey !== fixture.ackKey)
@@ -599,6 +643,9 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
           if (
             !row ||
             row.id !== id ||
+            row.txId !== (id === attemptId && model.phase !== "admitted" ? link.txId : null) ||
+            row.agentId !==
+              (id === attemptId && model.phase !== "admitted" ? link.agentId : null) ||
             row.tenantId !== "A" ||
             row.phase !== model.phase ||
             row.version !== model.version ||

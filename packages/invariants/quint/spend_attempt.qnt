@@ -1,5 +1,7 @@
-// covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql, packages/db/drizzle/0137_spend_attempt_nonce.sql, packages/db/drizzle/0138_spend_attempt_ack.sql, packages/db/drizzle/0139_spend_attempt_receipt.sql, packages/vault/src/evm-nonce-manager.ts
-// last_checked_sha: 196eec97
+// covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql, packages/db/drizzle/0137_spend_attempt_nonce.sql, packages/db/drizzle/0138_spend_attempt_ack.sql, packages/db/drizzle/0139_spend_attempt_receipt.sql, packages/vault/src/evm-nonce-manager.ts, packages/db/drizzle/0140_spend_attempt_link.sql, packages/api/src/routes/vault.ts
+// last_checked_sha: 129ab4eb
+// drift_reviewed: Agent-before-transaction lock order, deletion and retention are real-PG obligations; link parity unchanged.
+// drift_reviewed: 0140 links at T1; both legacy relabel surfaces refuse even after T3 or settlement. No T6 or Q2.
 // drift_reviewed: r1: writers snapshot commands before awaits; identity text and unbindable numbers are refused before SQL (outside modeled CAS inputs); duplicate identity adds block hash and status.
 // drift_reviewed: 0139 receipt columns, tenant-scoped key, settled CHECK pins 3/4 and freeze; writer reasons match the T5 model.
 // drift_reviewed: T5 settles only the original signed_hash; the nonce stays bound (consumed), no accounting or events (Q2).

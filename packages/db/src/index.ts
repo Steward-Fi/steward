@@ -129,6 +129,7 @@ export {
   acknowledgeDispatch,
   cancelPrepared,
   commitDispatch,
+  hasSpendAttemptLink,
   prepare,
   type ReceiptEvidence,
   type ReceiptResult,

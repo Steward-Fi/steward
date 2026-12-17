@@ -1,7 +1,13 @@
 import { and, eq, inArray, type SQL, sql } from "drizzle-orm";
 import type { Database } from "./client";
 import type { PGLiteDb } from "./pglite";
-import { spendAttempts as attempts, evmWalletNonceInflight as inflight, tenants } from "./schema";
+import {
+  agents,
+  spendAttempts as attempts,
+  evmWalletNonceInflight as inflight,
+  tenants,
+  transactions,
+} from "./schema";
 
 type WriterDb = Pick<Database | PGLiteDb, "select" | "update">;
 type AtomicDb = Pick<Database | PGLiteDb, "transaction" | "select">;
@@ -24,6 +30,7 @@ type CasResult =
         | "ack_immutable"
         | "stale"
         | "evidence"
+        | "tx_mismatch"
         | "nonce_taken"
         | "nonce_unavailable";
       row: Attempt;
@@ -108,18 +115,43 @@ function slot(table: typeof attempts | typeof inflight, tenantId: string, key: A
     eq(table.nonce, key.nonce),
   );
 }
-async function lock(db: WriterDb, c: Pick<Command<Attempt["phase"]>, "tenantId" | "attemptId">) {
+type Identity = Pick<Command<Attempt["phase"]>, "tenantId" | "attemptId">;
+async function lock(db: WriterDb, c: Identity) {
+  await lockTenant(db, c);
+  return lockAttempt(db, c);
+}
+async function lockTenant(db: WriterDb, c: Identity) {
   await db
     .select({ id: tenants.id })
     .from(tenants)
     .where(eq(tenants.id, c.tenantId))
     .for("key share");
+}
+async function lockAttempt(db: WriterDb, c: Identity) {
   const [row] = await db
     .select()
     .from(attempts)
     .where(and(eq(attempts.tenantId, c.tenantId), eq(attempts.id, c.attemptId)))
     .for("update");
   return row;
+}
+
+// Call only AFTER locking the transaction FOR UPDATE. At READ COMMITTED
+// this separate statement sees a T1 that committed during the lock wait.
+// Never lock the attempt in reverse order. Even cancelled links are final.
+export async function hasSpendAttemptLink(
+  db: Pick<WriterDb, "select">,
+  tenantId: string,
+  agentId: string,
+  txId: string,
+) {
+  const [link] = await db
+    .select({ txId: attempts.txId })
+    .from(attempts)
+    .where(
+      and(eq(attempts.tenantId, tenantId), eq(attempts.agentId, agentId), eq(attempts.txId, txId)),
+    );
+  return !!link;
 }
 
 // The FK compares the allocator-minted attempt_id with nonce_owner (= id).
@@ -130,6 +162,8 @@ export async function prepare(
   db: AtomicDb,
   input: Command<"admitted"> &
     Allocation & {
+      agentId?: string;
+      txId?: string;
       reservationRef: string;
       signedHash: string;
       noHandoff: boolean;
@@ -137,11 +171,40 @@ export async function prepare(
 ): Promise<AttemptResult> {
   const c = snapshot(input);
   if (!c) return refused();
+  let link: { agentId: string; txId: string } | undefined;
+  if (c.agentId !== undefined || c.txId !== undefined) {
+    if (
+      !text(c.agentId) ||
+      [...c.agentId].length > 64 ||
+      !text(c.txId) ||
+      [...c.txId].length > 64 ||
+      !text(c.signedHash)
+    )
+      return refused();
+    link = { agentId: c.agentId, txId: c.txId };
+  }
   const lost = new Error("rollback provisional allocation");
   let rejected: CasResult | undefined;
   try {
     return await db.transaction(async (tx): Promise<CasResult> => {
-      const row = await lock(tx, c);
+      await lockTenant(tx, c);
+      // Match deletion's class 7 -> 8 -> 9 order. Otherwise the agent FK
+      // would first request KEY SHARE after locking the transaction.
+      let target: { hash: string | null; chainId: number } | undefined;
+      if (link) {
+        const [agent] = await tx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.tenantId, c.tenantId), eq(agents.id, link.agentId)))
+          .for("key share");
+        if (agent)
+          [target] = await tx
+            .select({ hash: transactions.txHash, chainId: transactions.chainId })
+            .from(transactions)
+            .where(and(eq(transactions.agentId, link.agentId), eq(transactions.id, link.txId)))
+            .for("update", { of: transactions });
+      }
+      const row = await lockAttempt(tx, c);
       if (!row) return { status: "missing", row: null };
       if (
         !Number.isSafeInteger(c.nonce) ||
@@ -157,6 +220,16 @@ export async function prepare(
             row.phase === "admitted" && row.version === c.expectedVersion ? "evidence" : "stale",
           row,
         };
+      if (
+        link &&
+        row.phase === "admitted" &&
+        row.version === c.expectedVersion &&
+        (!target ||
+          target.hash !== c.signedHash ||
+          target.chainId !== c.chainId ||
+          (await hasSpendAttemptLink(tx, c.tenantId, link.agentId, link.txId)))
+      )
+        return { status: "conflict", reason: "tx_mismatch", row };
       await tx
         .update(inflight)
         .set({ state: "bound" })
@@ -168,6 +241,7 @@ export async function prepare(
         sql`${attempts.reservationRef} = ${c.reservationRef} AND ${c.noHandoff === true && !!c.signedHash.trim()}`,
         {
           phase: "prepared",
+          ...link,
           signedHash: c.signedHash,
           nonceOwner: c.attemptId,
           walletAddress: c.walletAddress,
