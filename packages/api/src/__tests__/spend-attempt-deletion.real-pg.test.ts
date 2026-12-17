@@ -5,6 +5,8 @@ import {
   cancelPrepared,
   commitDispatch,
   createDb,
+  evmWalletNonceInflight,
+  evmWalletNonceOwners,
   prepare,
   secrets,
   spendAttempts,
@@ -66,6 +68,15 @@ suite("platform tenant deletion and spend attempts on Postgres", () => {
       });
     }
     await insertAttempt(attemptId);
+    const allocation = {
+      walletAddress: `0x${attemptId.replaceAll("-", "")}00000000`,
+      chainId: 1,
+      nonce: 7,
+    };
+    await writer.db
+      .insert(evmWalletNonceOwners)
+      .values({ tenantId, walletAddress: allocation.walletAddress, chainId: 1 });
+    await writer.db.insert(evmWalletNonceInflight).values({ tenantId, attemptId, ...allocation });
     const common = { tenantId, attemptId, actor, signedHash: "bound", noHandoff: true };
     return {
       tenantId,
@@ -75,7 +86,7 @@ suite("platform tenant deletion and spend attempts on Postgres", () => {
         expectedPhase: "admitted" as const,
         expectedVersion: 0,
         reservationRef: attemptId,
-        nonceOwner: attemptId,
+        ...allocation,
       },
       prepared: { ...common, expectedPhase: "prepared" as const, expectedVersion: 1 },
       remove: async () =>

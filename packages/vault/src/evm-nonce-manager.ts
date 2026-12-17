@@ -6,7 +6,9 @@ import {
   evmWalletNonceOwners,
   evmWalletNonces,
   getDb,
+  spendAttempts,
   sql,
+  tenants,
 } from "@stwd/db";
 import type { Address } from "viem";
 
@@ -38,23 +40,65 @@ async function withNonceLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
-export async function allocateEvmNonce(input: {
+type AllocationInput = {
   tenantId: string;
   walletAddress: Address;
   chainId: number;
   getPendingNonce: PendingNonceReader;
   db?: ReturnType<typeof getDb>;
-}): Promise<number> {
+};
+export function allocateEvmNonce(input: AllocationInput): Promise<number> {
+  return allocate(input, null);
+}
+
+// Separate entry point: legacy callers cannot opt in by spreading extra keys.
+export function allocateSpendAttemptNonce(
+  input: AllocationInput & { attemptId: string },
+): Promise<number> {
+  return allocate(input, input.attemptId);
+}
+
+async function allocate(input: AllocationInput, attemptId: string | null): Promise<number> {
   const walletAddress = input.walletAddress.toLowerCase() as Address;
   const lockKey = `${input.chainId}:${walletAddress}`;
 
   return withNonceLock(lockKey, async () => {
+    const admission =
+      attemptId === null
+        ? undefined
+        : and(
+            eq(spendAttempts.tenantId, input.tenantId),
+            eq(spendAttempts.id, attemptId),
+            eq(spendAttempts.phase, "admitted"),
+          );
+    // Avoid unnecessary RPC, but never hold a transaction across it. Recheck
+    // under lock below because preparation or deletion can win during RPC.
+    if (admission) {
+      const [row] = await (input.db ?? getDb())
+        .select({ id: spendAttempts.id })
+        .from(spendAttempts)
+        .where(admission);
+      if (!row) throw new Error("Nonce allocation requires an admitted spend attempt");
+    }
     const pendingNonce = await input.getPendingNonce(walletAddress);
     if (!Number.isSafeInteger(pendingNonce) || pendingNonce < 0) {
       throw new Error("RPC returned an invalid pending nonce");
     }
 
     return (input.db ?? getDb()).transaction(async (tx) => {
+      if (admission) {
+        await tx
+          .select({ id: tenants.id })
+          .from(tenants)
+          .where(eq(tenants.id, input.tenantId))
+          .for("key share");
+        const [admitted] = await tx
+          .select({ id: spendAttempts.id })
+          .from(spendAttempts)
+          .where(admission)
+          .for("update");
+        if (!admitted) throw new Error("Nonce allocation requires an admitted spend attempt");
+      }
       if (usesAdvisoryLock()) {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`evm-nonce:${lockKey}`}))`);
       }
@@ -90,7 +134,7 @@ export async function allocateEvmNonce(input: {
       // at or ahead of the chain's pending nonce. Dropped nonces below the
       // pending nonce are already consumed/replaced on-chain and must not be
       // reused, so they are skipped (the row is harmless and ignored).
-      const [reclaimable] = await tx
+      const gap = tx
         .select({ nonce: evmWalletNonceInflight.nonce })
         .from(evmWalletNonceInflight)
         .where(
@@ -105,10 +149,11 @@ export async function allocateEvmNonce(input: {
         .orderBy(asc(evmWalletNonceInflight.nonce))
         .limit(1);
 
+      const [reclaimable] = await (attemptId === null ? gap : gap.for("update"));
       if (reclaimable) {
         await tx
           .update(evmWalletNonceInflight)
-          .set({ state: "allocated", updatedAt: new Date() })
+          .set({ state: "allocated", attemptId, updatedAt: new Date() })
           .where(
             and(
               eq(evmWalletNonceInflight.tenantId, input.tenantId),
@@ -151,24 +196,26 @@ export async function allocateEvmNonce(input: {
           set: { nextNonce: nonce + 1, updatedAt: new Date() },
         });
 
-      await tx
-        .insert(evmWalletNonceInflight)
-        .values({
-          tenantId: input.tenantId,
-          walletAddress,
-          chainId: input.chainId,
-          nonce,
-          state: "allocated",
-          updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
+      const insert = tx.insert(evmWalletNonceInflight).values({
+        tenantId: input.tenantId,
+        walletAddress,
+        chainId: input.chainId,
+        nonce,
+        state: "allocated",
+        attemptId,
+        updatedAt: new Date(),
+      });
+      // Never relabel a live legacy allocation, even with a stale counter.
+      if (attemptId !== null) await insert;
+      else
+        await insert.onConflictDoUpdate({
           target: [
             evmWalletNonceInflight.tenantId,
             evmWalletNonceInflight.walletAddress,
             evmWalletNonceInflight.chainId,
             evmWalletNonceInflight.nonce,
           ],
-          set: { state: "allocated", updatedAt: new Date() },
+          set: { state: "allocated", attemptId: null, updatedAt: new Date() },
         });
 
       return nonce;
@@ -199,7 +246,7 @@ export async function markEvmNonceDropped(input: {
       }
       await tx
         .update(evmWalletNonceInflight)
-        .set({ state: "dropped", updatedAt: new Date() })
+        .set({ state: "dropped", attemptId: null, updatedAt: new Date() })
         .where(
           and(
             eq(evmWalletNonceInflight.tenantId, input.tenantId),

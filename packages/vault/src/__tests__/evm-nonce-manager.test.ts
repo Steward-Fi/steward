@@ -1,15 +1,23 @@
 import { afterAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import {
   and,
+  cancelPrepared,
   eq,
   evmWalletNonceInflight,
   evmWalletNonceOwners,
   evmWalletNonces,
   getDb,
+  prepare,
+  spendAttempts,
   tenants,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
-import { allocateEvmNonce, confirmEvmNonce, markEvmNonceDropped } from "../evm-nonce-manager";
+import {
+  allocateEvmNonce,
+  allocateSpendAttemptNonce,
+  confirmEvmNonce,
+  markEvmNonceDropped,
+} from "../evm-nonce-manager";
 
 setDefaultTimeout(30000);
 
@@ -45,6 +53,65 @@ describe("EVM nonce manager", () => {
     delete process.env.STEWARD_PGLITE_MEMORY;
   });
 
+  test("only the minting attempt can bind; legacy reuse clears provenance", async () => {
+    const db = getDb();
+    const attemptId = crypto.randomUUID();
+    const tenantId = TENANT_A;
+    const request = {
+      tenantId,
+      walletAddress: "0x1111111111111111111111111111111111111111" as const,
+      chainId: 1,
+      getPendingNonce: async () => 7,
+      attemptId,
+    };
+    await db.insert(spendAttempts).values({
+      tenantId,
+      id: attemptId,
+      reservationRef: attemptId,
+      lastActor: "holder",
+      leaseOwner: "holder",
+      leaseUntil: new Date(Date.now() + 60000),
+    });
+    const input = {
+      ...request,
+      reservationRef: attemptId,
+      actor: "holder",
+      signedHash: "hash",
+      noHandoff: true,
+      expectedPhase: "admitted" as const,
+      expectedVersion: 0,
+    };
+    const fresh = await allocateSpendAttemptNonce(request);
+    expect(fresh).toBe(7);
+    expect((await db.select().from(evmWalletNonceInflight))[0]?.attemptId).toBe(attemptId);
+    await markEvmNonceDropped({ ...request, nonce: fresh });
+    const nonce = await allocateEvmNonce(request);
+    expect(nonce).toBe(fresh);
+    expect(await prepare(db, { ...input, nonce })).toMatchObject({ reason: "nonce_unavailable" });
+    await markEvmNonceDropped({ ...request, nonce });
+    expect(await allocateSpendAttemptNonce(request)).toBe(nonce);
+    expect((await prepare(db, { ...input, nonce })).status).toBe("won");
+    let calls = 0;
+    await expect(
+      allocateSpendAttemptNonce({
+        ...request,
+        getPendingNonce: async () => {
+          calls++;
+          return 7;
+        },
+      }),
+    ).rejects.toThrow("requires an admitted spend attempt");
+    expect(calls).toBe(0);
+    expect(
+      (await cancelPrepared(db, { ...input, expectedPhase: "prepared", expectedVersion: 1 }))
+        .status,
+    ).toBe("won");
+    expect(await allocateEvmNonce(request)).toBe(nonce);
+    expect((await db.select().from(evmWalletNonceInflight))[0]).toMatchObject({
+      state: "allocated",
+      attemptId: null,
+    });
+  });
   test("allocates distinct monotonic nonces for concurrent requests from one wallet", async () => {
     const walletAddress = "0x1111111111111111111111111111111111111111";
     const allocations = await Promise.all(
