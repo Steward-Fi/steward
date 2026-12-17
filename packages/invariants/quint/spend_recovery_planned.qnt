@@ -11,8 +11,8 @@
 // Option B of docs/design/701-spend-recovery-state-machine.md (section 5, B1
 // transition skeleton T1-T6) with the locked supervisor
 // decisions. The design doc is the primary dependency; the code files are
-// integration surfaces. T1-T3 are live in spend_attempt.qnt. Keep their
-// abstract prefix here solely to explore end-to-end T4-T6 schedules and
+// integration surfaces. T1-T4 (original hash only) are live in spend_attempt.qnt. Keep their
+// abstract prefix here solely to explore end-to-end T5/T6 schedules and
 // hypothetical handoff, charge and escalation behavior. No route integration
 // or dispatch permit delivery is live. spend_recovery.qnt covers /sign.
 //
