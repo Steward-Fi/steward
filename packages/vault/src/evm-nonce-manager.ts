@@ -58,7 +58,9 @@ export function allocateSpendAttemptNonce(
   return allocate(input, input.attemptId);
 }
 
-async function allocate(input: AllocationInput, attemptId: string | null): Promise<number> {
+async function allocate(caller: AllocationInput, attemptId: string | null): Promise<number> {
+  // Copy before the first await: later caller mutation cannot redirect the slot.
+  const input = { ...caller };
   const walletAddress = input.walletAddress.toLowerCase() as Address;
   const lockKey = `${input.chainId}:${walletAddress}`;
 
@@ -258,10 +260,11 @@ function nonceKey(input: NonceInput) {
 }
 
 async function legacyNonce(
-  input: NonceInput,
+  caller: NonceInput,
   operation: "confirm" | "drop",
   source: "direct" | "reconcile",
 ): Promise<void> {
+  const input = { ...caller };
   const lockKey = `${input.chainId}:${input.walletAddress.toLowerCase()}`;
   await withNonceLock(lockKey, async () => {
     await (input.db ?? getDb()).transaction(async (tx) => {

@@ -1,5 +1,7 @@
-// covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql, packages/db/drizzle/0137_spend_attempt_nonce.sql, packages/db/drizzle/0138_spend_attempt_ack.sql, packages/vault/src/evm-nonce-manager.ts
-// last_checked_sha: 1e7cfe92
+// covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql, packages/db/drizzle/0137_spend_attempt_nonce.sql, packages/db/drizzle/0138_spend_attempt_ack.sql, packages/db/drizzle/0139_spend_attempt_receipt.sql, packages/vault/src/evm-nonce-manager.ts
+// last_checked_sha: 196eec97
+// drift_reviewed: r1: writers snapshot commands before awaits; identity text and unbindable numbers are refused before SQL (outside modeled CAS inputs); duplicate identity adds block hash and status.
+// drift_reviewed: 0139 receipt columns, tenant-scoped key, settled CHECK pins 3/4 and freeze; writer reasons match the T5 model.
 // drift_reviewed: T5 settles only the original signed_hash; the nonce stays bound (consumed), no accounting or events (Q2).
 // drift_reviewed: Malformed ACK text is rejected before SQL, outside the modeled CAS inputs.
 // drift_reviewed: 0138 stores scoped T4 evidence on the attempt; version 3 remains bound and charged.

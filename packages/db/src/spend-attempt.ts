@@ -1,4 +1,4 @@
-import { and, eq, type SQL, sql } from "drizzle-orm";
+import { and, eq, inArray, type SQL, sql } from "drizzle-orm";
 import type { Database } from "./client";
 import type { PGLiteDb } from "./pglite";
 import { spendAttempts as attempts, evmWalletNonceInflight as inflight, tenants } from "./schema";
@@ -30,16 +30,51 @@ type CasResult =
     }
   | { status: "missing"; row: null };
 
+// PostgreSQL rejects NUL; UTF-8 encoding replaces lone surrogates. In
+// Unicode mode a valid surrogate pair is one code point outside this range.
+const malformed = (id: unknown) =>
+  typeof id !== "string" || id.includes("\0") || /[\uD800-\uDFFF]/u.test(id);
+const bytes = (id: string) => new TextEncoder().encode(id).byteLength;
+const text = (id: unknown): id is string => !malformed(id) && !!(id as string).trim();
+const int4 = (n: unknown, min: number) =>
+  Number.isSafeInteger(n) && (n as number) >= min && (n as number) <= 2147483647;
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/**
+ * Writers copy their command synchronously on entry and never read the
+ * caller's objects again, so mutation after invocation cannot change what is
+ * validated, written or classified. Identity text that SQL would reject or
+ * rewrite (NUL, lone surrogates, blank) is refused before any statement.
+ */
+function snapshot<C extends Omit<Command<Attempt["phase"]>, "expectedPhase">>(input: C) {
+  const c = { ...input };
+  const sane =
+    text(c.tenantId) &&
+    bytes(c.tenantId) <= 64 &&
+    typeof c.attemptId === "string" &&
+    uuid.test(c.attemptId) &&
+    text(c.actor) &&
+    int4(c.expectedVersion, 0) &&
+    Object.values(c).every((v) => typeof v !== "string" || !malformed(v));
+  return sane ? c : null;
+}
+// A fresh object per refusal: callers may mutate results, and a frozen shared
+// constant would turn such a mutation into a TypeError in strict mode.
+const refused = () => ({ status: "conflict", reason: "evidence", row: null }) as const;
+
 // Use a tenant-scoped READ COMMITTED handle. A separate statement sees the
 // committed winner after a lock wait. Never hand off until the outer commit;
 // only commitDispatch's own 'won' result grants that right, never row.dispatchOwner.
-async function cas<P extends "admitted" | "prepared" | "dispatch_committed">(
+async function cas<P extends "admitted" | "prepared" | "dispatch_committed" | "acknowledged">(
   db: WriterDb,
   c: Command<P>,
-  source: P,
+  source: P | readonly P[],
   evidence: SQL,
-  patch: Partial<Omit<Attempt, "ackObservedAt">> & { ackObservedAt?: SQL },
+  patch: Partial<Omit<Attempt, "ackObservedAt" | "receiptObservedAt">> & {
+    ackObservedAt?: SQL;
+    receiptObservedAt?: SQL;
+  },
 ): Promise<CasResult> {
+  const sources: readonly Attempt["phase"][] = typeof source === "string" ? [source] : source;
   const identity = and(eq(attempts.tenantId, c.tenantId), eq(attempts.id, c.attemptId));
   const [won] = await db
     .update(attempts)
@@ -48,9 +83,9 @@ async function cas<P extends "admitted" | "prepared" | "dispatch_committed">(
       and(
         identity,
         // Keep the phase fence independent of the temporary B1 version pin.
-        eq(attempts.phase, source),
+        sources.length === 1 ? eq(attempts.phase, sources[0]!) : inArray(attempts.phase, sources),
         eq(attempts.version, c.expectedVersion),
-        sql`${c.expectedPhase === source && !!c.actor.trim()}`,
+        sql`${sources.includes(c.expectedPhase) && !!c.actor.trim()}`,
         evidence,
       ),
     )
@@ -59,7 +94,8 @@ async function cas<P extends "admitted" | "prepared" | "dispatch_committed">(
   const [row] = await db.select().from(attempts).where(identity);
   if (!row) return { status: "missing", row: null };
   // Classify the fresh snapshot, not the history of competing commands.
-  const reason = row.phase === source && row.version === c.expectedVersion ? "evidence" : "stale";
+  const reason =
+    sources.includes(row.phase) && row.version === c.expectedVersion ? "evidence" : "stale";
   return { status: "conflict", reason, row };
 }
 
@@ -72,7 +108,7 @@ function slot(table: typeof attempts | typeof inflight, tenantId: string, key: A
     eq(table.nonce, key.nonce),
   );
 }
-async function lock(db: WriterDb, c: Command<"admitted" | "prepared" | "dispatch_committed">) {
+async function lock(db: WriterDb, c: Pick<Command<Attempt["phase"]>, "tenantId" | "attemptId">) {
   await db
     .select({ id: tenants.id })
     .from(tenants)
@@ -92,13 +128,15 @@ async function lock(db: WriterDb, c: Command<"admitted" | "prepared" | "dispatch
 // A competing live binding hits the partial unique index before the FK.
 export async function prepare(
   db: AtomicDb,
-  c: Command<"admitted"> &
+  input: Command<"admitted"> &
     Allocation & {
       reservationRef: string;
       signedHash: string;
       noHandoff: boolean;
     },
-): Promise<CasResult> {
+): Promise<AttemptResult> {
+  const c = snapshot(input);
+  if (!c) return refused();
   const lost = new Error("rollback provisional allocation");
   let rejected: CasResult | undefined;
   try {
@@ -169,7 +207,12 @@ export async function prepare(
   }
 }
 
-export function commitDispatch(db: WriterDb, c: Command<"prepared"> & { signedHash: string }) {
+export async function commitDispatch(
+  db: WriterDb,
+  input: Command<"prepared"> & { signedHash: string },
+): Promise<AttemptResult> {
+  const c = snapshot(input);
+  if (!c) return refused();
   // Check wall time AFTER locking, even if another transaction holds a lock
   // without changing the version. The charge namespace is one UUID per attempt.
   const lease = sql`EXISTS (SELECT 1 FROM (
@@ -183,7 +226,12 @@ export function commitDispatch(db: WriterDb, c: Command<"prepared"> & { signedHa
   });
 }
 
-export function cancelPrepared(db: AtomicDb, c: Command<"prepared"> & { noHandoff: boolean }) {
+export async function cancelPrepared(
+  db: AtomicDb,
+  input: Command<"prepared"> & { noHandoff: boolean },
+): Promise<AttemptResult> {
+  const c = snapshot(input);
+  if (!c) return refused();
   // The phase fence is the durable proof: the protocol permits no handoff
   // before T2. A caller's assertion alone cannot cancel a committed dispatch.
   return db.transaction(async (tx) => {
@@ -219,6 +267,13 @@ export function cancelPrepared(db: AtomicDb, c: Command<"prepared"> & { noHandof
   });
 }
 
+function constraintOf(error: unknown) {
+  const cause = (
+    error as { cause?: { code?: string; constraint_name?: string; constraint?: string } }
+  ).cause;
+  return { code: cause?.code, name: cause?.constraint_name ?? cause?.constraint };
+}
+
 // Malformed ACK identifiers are rejected before SQL, so there is no row snapshot.
 export type AttemptResult = CasResult | { status: "conflict"; reason: "evidence"; row: null };
 
@@ -236,18 +291,12 @@ export async function acknowledgeDispatch(
     provider: string;
   },
 ): Promise<AttemptResult> {
-  // PostgreSQL rejects NUL; UTF-8 encoding replaces lone surrogates. In
-  // Unicode mode a valid surrogate pair is one code point outside this range.
-  const malformed = (id: string) => id.includes("\0") || /[\uD800-\uDFFF]/u.test(id);
-  if (malformed(input.ackKey) || malformed(input.provider))
-    return { status: "conflict", reason: "evidence", row: null };
-  const c = { ...input, expectedPhase: "dispatch_committed" as const };
+  const copy = snapshot(input);
+  if (!copy || !text(copy.lineageHash)) return refused();
+  const c = { ...copy, expectedPhase: "dispatch_committed" as const };
   // Byte bounds match 0138 and keep even multibyte IDs below btree limits.
   const valid =
-    !!c.ackKey.trim() &&
-    !!c.provider.trim() &&
-    new TextEncoder().encode(c.ackKey).byteLength <= 256 &&
-    new TextEncoder().encode(c.provider).byteLength <= 64;
+    !!c.ackKey.trim() && !!c.provider.trim() && bytes(c.ackKey) <= 256 && bytes(c.provider) <= 64;
   const retry = (row: Attempt) =>
     row.phase === "acknowledged" &&
     row.ackKey === c.ackKey &&
@@ -299,5 +348,141 @@ export async function acknowledgeDispatch(
           ? "ack_taken"
           : "stale";
     return { status: "conflict", reason, row };
+  }
+}
+
+export type ReceiptEvidence = {
+  /** Opaque receipt event identity, unique within the tenant. */
+  eventKey: string;
+  blockNumber: number;
+  blockHash: string;
+  /** Confirmations observed for this receipt, at least 1. */
+  depth: number;
+  status: "success" | "reverted";
+};
+export type ReceiptResult =
+  | CasResult
+  | {
+      status: "conflict";
+      reason: "insufficient_depth" | "receipt_conflict" | "already_reconciled";
+      row: Attempt;
+    }
+  | { status: "conflict"; reason: "evidence"; row: null };
+
+/**
+ * T5: a matching receipt at the required depth settles a dispatched attempt
+ * (dispatch_committed or acknowledged) as confirmed or reverted. Only the
+ * original lineage (signed_hash) is accepted until T6 exists. No receipt is
+ * not evidence, and this writer never charges, mints a permit, re-dispatches,
+ * releases the nonce or emits accounting, sponsorship, audit or webhook events.
+ * Settled rows are absorbing. On the fresh row an exact duplicate (event key,
+ * block, outcome and lineage; depth may have grown) is `already_reconciled`
+ * with the winner; any other receipt there is `receipt_conflict`.
+ */
+export async function reconcileReceipt(
+  db: AtomicDb,
+  input: Omit<Command<"dispatch_committed">, "expectedPhase"> & {
+    lineageHash: string;
+    receipt: ReceiptEvidence;
+    requiredDepth: number;
+  },
+): Promise<ReceiptResult> {
+  // Copy the command and its all-primitive receipt before anything else.
+  const copy = snapshot(input);
+  const r: ReceiptEvidence = { ...input.receipt };
+  if (!copy || !text(copy.lineageHash) || malformed(r.eventKey) || malformed(r.blockHash))
+    return refused();
+  const c = { ...copy, receipt: r, expectedPhase: "dispatch_committed" as const };
+  const settled = r.status === "success" ? "confirmed" : "reverted";
+  // Bounds match 0139 and int4/bigint. A rejected value never reaches SQL:
+  // invalid input is classified against the locked row without an UPDATE.
+  const valid =
+    (r.status === "success" || r.status === "reverted") &&
+    !!r.eventKey.trim() &&
+    bytes(r.eventKey) <= 256 &&
+    !!r.blockHash.trim() &&
+    bytes(r.blockHash) <= 128 &&
+    Number.isSafeInteger(r.blockNumber) &&
+    r.blockNumber >= 0 &&
+    int4(r.depth, 1) &&
+    int4(c.requiredDepth, 1);
+  // Identity is compared in SQL (key, block height and hash, outcome, hash
+  // lineage), never depth. Invalid input is never a duplicate.
+  const classify = async (
+    handle: Pick<WriterDb, "select">,
+    row: Attempt,
+    fallback: ReceiptResult & { status: "conflict" },
+  ): Promise<ReceiptResult> => {
+    if (row.phase !== "confirmed" && row.phase !== "reverted") return fallback;
+    const [same] = valid
+      ? await handle
+          .select({ id: attempts.id })
+          .from(attempts)
+          .where(
+            and(
+              eq(attempts.tenantId, c.tenantId),
+              eq(attempts.id, c.attemptId),
+              eq(attempts.phase, settled),
+              eq(attempts.receiptStatus, r.status),
+              eq(attempts.receiptEventKey, r.eventKey),
+              eq(attempts.receiptBlockNumber, r.blockNumber),
+              eq(attempts.receiptBlockHash, r.blockHash),
+              eq(attempts.signedHash, c.lineageHash),
+            ),
+          )
+      : [];
+    return { status: "conflict", reason: same ? "already_reconciled" : "receipt_conflict", row };
+  };
+  try {
+    return await db.transaction(async (tx): Promise<ReceiptResult> => {
+      const locked = await lock(tx, c);
+      if (!locked) return { status: "missing", row: null };
+      if (!valid) {
+        const open =
+          (locked.phase === "dispatch_committed" || locked.phase === "acknowledged") &&
+          locked.version === c.expectedVersion;
+        return classify(tx, locked, {
+          status: "conflict",
+          reason: open ? "evidence" : "stale",
+          row: locked,
+        });
+      }
+      const result = await cas(
+        tx,
+        c,
+        ["dispatch_committed", "acknowledged"],
+        // Depth stays in SQL so the replay can perturb this guard alone.
+        sql`${attempts.signedHash} = ${c.lineageHash} AND ${r.depth}::integer >= ${c.requiredDepth}::integer`,
+        {
+          phase: settled,
+          receiptEventKey: r.eventKey,
+          receiptBlockNumber: r.blockNumber,
+          receiptBlockHash: r.blockHash,
+          receiptDepth: r.depth,
+          receiptStatus: r.status,
+          receiptObservedAt: sql`clock_timestamp()`,
+        },
+      );
+      if (result.status !== "conflict") return result;
+      if (result.reason !== "evidence") return classify(tx, result.row, result);
+      const reason =
+        result.row.signedHash !== c.lineageHash
+          ? "hash_unknown"
+          : r.depth < c.requiredDepth
+            ? "insufficient_depth"
+            : "evidence";
+      return { ...result, reason };
+    });
+  } catch (error) {
+    // The savepoint is rolled back. Re-read and return only the caller's row.
+    // The settled freeze stays an exception: the phase fence must keep it unreachable.
+    const { code, name } = constraintOf(error);
+    if (!(code === "23505" && name === "spend_attempt_receipt_key")) throw error;
+    const [row] = await db
+      .select()
+      .from(attempts)
+      .where(and(eq(attempts.tenantId, c.tenantId), eq(attempts.id, c.attemptId)));
+    if (!row) return { status: "missing", row: null };
+    return classify(db, row, { status: "conflict", reason: "receipt_conflict", row });
   }
 }

@@ -8,6 +8,7 @@ import {
   evmWalletNonceOwners,
   evmWalletNonces,
   prepare,
+  reconcileReceipt,
   spendAttempts,
   sql,
   tenants,
@@ -110,11 +111,12 @@ suite("legacy nonce fencing on Postgres", () => {
     }
     throw new Error("second writer did not wait on the first");
   }
-  for (const phase of ["prepared", "acknowledged"]) {
+  // A settled transaction consumed its nonce on chain: it stays bound forever.
+  for (const phase of ["prepared", "acknowledged", "confirmed", "reverted"]) {
     test(`restricted legacy writers and reconciliation refuse a ${phase} binding`, async () => {
       const input = await admit();
       expect((await asTenant(a.db, (tx) => prepare(tx, input))).status).toBe("won");
-      if (phase === "acknowledged")
+      if (phase !== "prepared")
         await asTenant(a.db, async (tx) => {
           expect(
             (await commitDispatch(tx, { ...input, expectedPhase: "prepared", expectedVersion: 1 }))
@@ -131,6 +133,24 @@ suite("legacy nonce fencing on Postgres", () => {
               })
             ).status,
           ).toBe("won");
+          if (phase !== "acknowledged")
+            expect(
+              (
+                await reconcileReceipt(tx, {
+                  ...input,
+                  expectedVersion: 3,
+                  lineageHash: "bound",
+                  requiredDepth: 1,
+                  receipt: {
+                    eventKey: crypto.randomUUID(),
+                    blockNumber: 1,
+                    blockHash: "0xblock",
+                    depth: 1,
+                    status: phase === "confirmed" ? "success" : "reverted",
+                  },
+                })
+              ).status,
+            ).toBe("won");
         });
       await asTenant(b.db, async (tx) => {
         const request = { ...input, db: tx };

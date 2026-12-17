@@ -130,6 +130,9 @@ export {
   cancelPrepared,
   commitDispatch,
   prepare,
+  type ReceiptEvidence,
+  type ReceiptResult,
+  reconcileReceipt,
 } from "./spend-attempt";
 export {
   assertTenantRlsDriver,

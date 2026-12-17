@@ -9,6 +9,8 @@ import {
   type getDb,
   evmWalletNonceInflight as inflight,
   prepare,
+  type ReceiptResult,
+  reconcileReceipt,
   spendAttempts,
   tenants,
 } from "@stwd/db";
@@ -49,6 +51,15 @@ export const ATTEMPT_MUTANTS = [
   "attempt_duplicate_ack",
   "attempt_ack_charge",
   "attempt_cancel_ack",
+  "attempt_shallow_receipt",
+  "attempt_foreign_receipt",
+  "attempt_settled_flip",
+  "attempt_duplicate_receipt",
+  "attempt_receipt_charge",
+  "attempt_receipt_release",
+  "attempt_global_receipt",
+  "attempt_ignore_receipt_height",
+  "attempt_ignore_receipt_hash",
 ] as const;
 export type AttemptMutant = (typeof ATTEMPT_MUTANTS)[number] | "none";
 const attemptId = "00000000-0000-4000-8000-000000000001";
@@ -80,13 +91,63 @@ function mutate(query: string, mutant: AttemptMutant, value?: unknown) {
     query.startsWith('update "evm_wallet_nonce_inflight"')
   )
     return query.replace(/"nonce" = (\$\d+)/, '"nonce" = ($1::bigint + 1)');
+  // The duplicate classifier compares receipt identity in SQL after a settle.
+  if (
+    mutant === "attempt_ignore_receipt_height" &&
+    query.startsWith('select "id" from "spend_attempts"')
+  )
+    return query.replace(
+      /"spend_attempts"\."receipt_block_number" = (\$\d+)/,
+      "$1::bigint IS NOT NULL",
+    );
+  if (
+    mutant === "attempt_ignore_receipt_hash" &&
+    query.startsWith('select "id" from "spend_attempts"')
+  )
+    return query.replace(
+      /"spend_attempts"\."receipt_block_hash" = (\$\d+)/,
+      "$1::text IS NOT NULL",
+    );
   if (
     !query.startsWith('update "spend_attempts"') &&
     !(mutant === "attempt_ignore_tenant" && query.endsWith("for update"))
   )
     return query;
   const ack = query.includes(', "ack_key" =');
+  const receipt = query.includes(', "receipt_event_key" =');
   switch (mutant) {
+    case "attempt_shallow_receipt":
+      return receipt
+        ? query.replace(/::integer >= (\$\d+)::integer/, "::integer >= 0 + 0 * $1::integer")
+        : query;
+    case "attempt_foreign_receipt":
+      return receipt
+        ? query.replace(/"spend_attempts"\."signed_hash" = (\$\d+)/, "$1::text IS NOT NULL")
+        : query;
+    case "attempt_settled_flip":
+      return receipt
+        ? query.replace(
+            /"spend_attempts"\."phase" in \((\$\d+), (\$\d+)\)/,
+            `"spend_attempts"."phase" in ($1, $2, 'confirmed', 'reverted')`,
+          )
+        : query;
+    case "attempt_duplicate_receipt":
+      // Rewrite a settled row when the same receipt key arrives again.
+      return receipt
+        ? query.replace(
+            /("spend_attempts"\."phase" in \(\$\d+, \$\d+\))/,
+            '($1 OR "spend_attempts"."receipt_event_key" = $$3)',
+          )
+        : query;
+    case "attempt_receipt_charge":
+      return receipt ? query.replace(" set ", ' set "charge_id" = NULL, ') : query;
+    case "attempt_receipt_release":
+      return receipt
+        ? query.replace(
+            " set ",
+            ' set "nonce_owner" = NULL, "wallet_address" = NULL, "chain_id" = NULL, "nonce" = NULL, ',
+          )
+        : query;
     case "attempt_early_ack":
     case "attempt_duplicate_ack":
     case "attempt_cancel_ack": {
@@ -143,6 +204,9 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
             original(mutate(text, mutant, params?.[0]), params, opts);
           return callback(tx);
         });
+    if (mutant === "attempt_global_receipt")
+      await client.exec(`DROP INDEX spend_attempt_receipt_key;
+        CREATE UNIQUE INDEX spend_attempt_receipt_key ON spend_attempts(receipt_event_key)`);
     if (mutant === "attempt_global_ack")
       await client.exec(`DROP INDEX spend_attempt_ack_key;
         CREATE UNIQUE INDEX spend_attempt_ack_key ON spend_attempts(ack_key)`);
@@ -176,6 +240,7 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
         getPendingNonce: async () => 7,
       });
     // A consumed provider-3/key-3; B's provider-1/key-1 must not fence A.
+    // Both are settled with receipt keys 3 (A) and 1 (B) for the same reason.
     const reserved = [
       { id: "00000000-0000-4000-8000-000000000004", tenantId: "A", walletAddress, ackKey: "3" },
       {
@@ -209,8 +274,14 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
           ...r,
           nonce: 10,
           reservationRef: r.id,
-          phase: "acknowledged" as const,
-          version: 3,
+          phase: "confirmed" as const,
+          version: 4,
+          receiptEventKey: r.ackKey,
+          receiptBlockNumber: 1,
+          receiptBlockHash: "0x1",
+          receiptDepth: 12,
+          receiptStatus: "success",
+          receiptObservedAt: new Date(0),
           nonceOwner: r.id,
           signedHash: "reserved",
           dispatchOwner: "one",
@@ -235,6 +306,7 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
       if ((await allocate(attemptId)) !== slot.nonce)
         throw new ReplayDivergence("[spend_attempt] wrong initial nonce");
       let observed: number | undefined;
+      let settledAt: number | undefined;
       let snapshot: AttemptResult | undefined;
       for (const state of trace.states.slice(1)) {
         noteReplayStep("spend_attempt", trace, state);
@@ -259,6 +331,7 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
           );
         let result:
           | AttemptResult
+          | ReceiptResult
           | { status: "moved" | "attempt_bound"; row: NonNullable<AttemptResult["row"]> };
         try {
           if (op === "legacyConfirm" || op === "legacyDrop") {
@@ -355,15 +428,47 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
               provider: proof === "invalid" ? " " : `provider-${adapter}`,
               lineageHash: proof === "unknown" ? "other" : "bound",
             });
+          } else if (op === "T5") {
+            const known = [
+              "ok",
+              "revert",
+              "fork",
+              "reorg",
+              "rehash",
+              "taken",
+              "invalid",
+              "shallow",
+              "unknown",
+            ];
+            if (!known.includes(proof)) throw new Error(`unexpected receipt proof ${proof}`);
+            const key =
+              proof === "fork" ? "2" : proof === "taken" ? "3" : proof === "invalid" ? " " : "1";
+            const block = proof === "fork" || proof === "reorg" ? 2 : 1;
+            const hash = proof === "fork" || proof === "rehash" ? 2 : 1;
+            result = await reconcileReceipt(db, {
+              ...input,
+              actor: "reconciler",
+              lineageHash: proof === "unknown" ? "other" : "bound",
+              requiredDepth: 12,
+              receipt: {
+                eventKey: key,
+                blockNumber: block,
+                blockHash: `0x${hash}`,
+                depth: proof === "shallow" ? 11 : 12,
+                status: proof === "revert" ? "reverted" : "success",
+              },
+            });
           } else throw new Error("unexpected attempt command");
         } catch (error) {
           // These illegal writes must never even be attempted. Only the
           // precise shape constraint is a semantic rejection, not arbitrary SQL errors.
-          if (
-            error instanceof Error &&
-            (error.cause as { constraint?: string })?.constraint === "spend_attempt_shape"
-          )
-            throw divergence("illegal attempt shape");
+          const constraint =
+            error instanceof Error
+              ? (error.cause as { constraint?: string })?.constraint
+              : undefined;
+          if (constraint === "spend_attempt_shape") throw divergence("illegal attempt shape");
+          if (constraint === "spend_attempt_settled_immutable")
+            throw divergence("rewrote a settled attempt");
           if (
             mutant === "attempt_release_neighbor" &&
             op === "T3" &&
@@ -445,6 +550,7 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
           if (model.phase === "missing" && row === null) continue;
           const ack = id === attemptId ? asInt(v.ackKey, "ackKey") : 0;
           if (ack && observed === undefined) observed = row?.ackObservedAt?.getTime();
+          const settled = model.phase === "confirmed" || model.phase === "reverted";
           if (
             row &&
             (row.ackKey !== (ack ? String(ack) : null) ||
@@ -452,10 +558,30 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
               (ack
                 ? !observed ||
                   row.ackObservedAt?.getTime() !== observed ||
-                  row.lastActor !== `adapter-${ack}`
+                  row.lastActor !== (settled ? "reconciler" : `adapter-${ack}`)
                 : row.ackObservedAt !== null))
           )
             throw divergence("ACK evidence");
+          const rc = asRecord(v.receipt, "receipt");
+          const rk = settled ? asInt(rc.key, "receipt.key") : 0;
+          const block = settled ? asInt(rc.block, "receipt.block") : 0;
+          const hash = settled ? asInt(rc.blockHash, "receipt.blockHash") : 0;
+          if (rk && settledAt === undefined) settledAt = row?.receiptObservedAt?.getTime();
+          if (
+            row &&
+            (row.receiptEventKey !== (rk ? String(rk) : null) ||
+              row.receiptBlockNumber !== (rk ? block : null) ||
+              row.receiptBlockHash !== (rk ? `0x${hash}` : null) ||
+              row.receiptDepth !== (rk ? 12 : null) ||
+              row.receiptStatus !==
+                (rk ? (asBool(rc.ok, "receipt.ok") ? "success" : "reverted") : null) ||
+              (rk
+                ? !settledAt ||
+                  row.receiptObservedAt?.getTime() !== settledAt ||
+                  row.lastActor !== "reconciler"
+                : row.receiptObservedAt !== null))
+          )
+            throw divergence("receipt evidence");
           const bound = claims.has(id === rival ? 3 : 1);
           if (
             !row ||
