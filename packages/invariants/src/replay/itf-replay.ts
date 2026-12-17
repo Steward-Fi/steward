@@ -774,6 +774,11 @@ export async function replayCorpus(
         "T1:conflict",
         "T2:conflict",
         "T3:conflict",
+        "race:won",
+        "race:conflict",
+        "drop:conflict",
+        "reclaim:conflict",
+        "reclaim:moved",
       ]);
     summaries.push({
       protocol: "spend_attempt",

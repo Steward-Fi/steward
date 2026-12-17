@@ -665,6 +665,8 @@ export const evmWalletNonces = pgTable(
  * cleared (deleted) on confirmation; on a dropped/failed broadcast it is marked
  * `dropped` so the allocator can reclaim it instead of leaving a permanent hole
  * that wedges the wallet behind a stuck nonce. See `evm-nonce-manager.ts`.
+ * The isolated spend writer pins `bound` via a state-bearing FK until T3;
+ * legacy allocations never enter that state.
  */
 export const evmWalletNonceInflight = pgTable(
   "evm_wallet_nonce_inflight",
@@ -674,6 +676,7 @@ export const evmWalletNonceInflight = pgTable(
     chainId: integer("chain_id").notNull(),
     nonce: bigint("nonce", { mode: "number" }).notNull(),
     state: varchar("state", { length: 16 }).notNull().default("allocated"),
+    attemptId: uuid("attempt_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
@@ -687,6 +690,17 @@ export const evmWalletNonceInflight = pgTable(
       table.chainId,
       table.nonce,
     ),
+    binding: uniqueIndex("evm_inflight_binding").on(
+      table.tenantId,
+      table.walletAddress,
+      table.chainId,
+      table.nonce,
+      table.state,
+      table.attemptId,
+    ),
+    attempt: uniqueIndex("evm_inflight_attempt")
+      .on(table.tenantId, table.attemptId)
+      .where(sql`${table.attemptId} IS NOT NULL`),
     reclaimIdx: index("evm_wallet_nonce_inflight_reclaim_idx").on(
       table.tenantId,
       table.walletAddress,
@@ -3809,6 +3823,10 @@ export const spendAttempts = pgTable(
     version: integer("version").notNull().default(0),
     reservationRef: text("reservation_ref"),
     nonceOwner: uuid("nonce_owner"),
+    walletAddress: varchar("wallet_address", { length: 42 }),
+    chainId: integer("chain_id"),
+    nonce: bigint("nonce", { mode: "number" }),
+    bindingState: varchar("binding_state", { length: 16 }).generatedAlwaysAs(sql`'bound'::varchar`),
     signedHash: text("signed_hash"),
     leaseOwner: text("lease_owner").notNull(),
     leaseUntil: timestamp("lease_until", { withTimezone: true }).notNull(),
@@ -3816,5 +3834,22 @@ export const spendAttempts = pgTable(
     dispatchOwner: text("dispatch_owner"),
     chargeId: uuid("charge_id"),
   },
-  (t) => [uniqueIndex("spend_attempt_reservation").on(t.tenantId, t.reservationRef)],
+  (t) => [
+    uniqueIndex("spend_attempt_reservation").on(t.tenantId, t.reservationRef),
+    uniqueIndex("spend_attempt_live_nonce")
+      .on(t.tenantId, t.walletAddress, t.chainId, t.nonce)
+      .where(sql`${t.phase} <> 'cancelled'`),
+    foreignKey({
+      name: "spend_attempt_inflight",
+      columns: [t.tenantId, t.walletAddress, t.chainId, t.nonce, t.bindingState, t.nonceOwner],
+      foreignColumns: [
+        evmWalletNonceInflight.tenantId,
+        evmWalletNonceInflight.walletAddress,
+        evmWalletNonceInflight.chainId,
+        evmWalletNonceInflight.nonce,
+        evmWalletNonceInflight.state,
+        evmWalletNonceInflight.attemptId,
+      ],
+    }),
+  ],
 );

@@ -974,15 +974,33 @@ intent producers under T2.
 - `spend_attempt.qnt`: live Option B T1-T3 writer, isolated from legacy
   route transactions. ITF drives the actual CAS and conflict read on PGlite
   and compares the outcome, stale/evidence reason and persisted rows, including
-  a second attempt. Only the winning T2 grants dispatch. Six mutants change
-  version, tenant, phase, charge timing, lease expiry or conflict handling. The phase and
+  two contenders and a prepared neighbor. Only the winning T2 grants dispatch.
+  Ten mutants perturb version, tenant, phase, charge timing, lease expiry,
+  conflict handling, live uniqueness, provenance, drop or release. The phase and
   charge mutants also hit the migration shape constraint. Real Postgres
   checks lock waits and RLS separately. Admission provides the lease,
   reservation and trusted preparer evidence; no allocator RPC, legacy
   sponsorship, approval, accounting drain or handoff is implemented.
-  `nonce_owner` and `charge_id` are attempt-derived markers. B1 stores no
-  allocator nonce. Before wiring an allocator, store and uniquely fence the
-  active (tenant, chain, address, nonce) claim and model competing attempts.
+  Blocker 2 closed (0137): a partial unique index fences active (tenant,
+  wallet, chain, nonce) claims. Global wallet/chain ownership prevents a
+  second tenant namespace. `allocateSpendAttemptNonce` shares the allocator's
+  RPC-before-transaction, serialization, gap and counter logic. It locks an
+  admitted attempt, mints `attempt_id` at insert or reclaim and never upserts
+  over a legacy slot. Legacy allocations have NULL provenance. Upgrade all
+  allocator writers before wiring. T1 and T3 lock tenant, attempt, then
+  inflight. T1 provisionally sets `bound`; the FK requires both that state
+  and `attempt_id = nonce_owner` (0133 pins the latter to the attempt ID).
+  Savepoint rollback undoes rejected changes. `nonce_taken` returns the
+  live winner; `nonce_unavailable` returns the caller's row for a missing,
+  dropped, legacy or foreign allocation or a vanished winner. T3 nulls the
+  tuple to detach the FK before marking only its own slot `dropped` in the
+  same transaction. T2 never releases it. Replay calls the real allocator
+  for initial allocation and gap reuse with a stub pending nonce. It probes
+  drop and gap eligibility via SQL, not the RPC provider. No existing signing path
+  writes `bound`. The migration rejects unbacked live fixtures; no legacy
+  inference. RLS relations, policies and table-level app grants are unchanged.
+  Approval reuse, ACK versus mined, escalation and replacement lineage (Q8)
+  remain deferred.
   The version-to-phase and last_actor = dispatch_owner pins are B1-only.
   T4-T6 must replace that CHECK with a relaxation accepting all existing rows.
   The writer keeps its independent source-phase fence for that transition.
@@ -997,14 +1015,23 @@ intent producers under T2.
   attempt first and then inserts or locks another tenant child can deadlock
   with deletion and must retry the aborted transaction. This is fail-safe:
   a rolled-back `prepare` never handed off bytes.
+  Legacy confirm, drop and upsert on bound rows throw 23503
+  `spend_attempt_inflight` (upsert rolls back the counter too). Wiring must
+  skip bound rows or expose a typed refusal: `reconcileHostedWalletNonce`
+  in `hosted-wallet-ops.ts` would throw every pass at uncaught
+  `confirmEvmNonce` (63, 101, 125) or `markEvmNonceDropped` (164).
+  Legacy inflight-first writes can deadlock with T3's attempt-first release
+  when the FK probes the attempt (40P01 reproduced). Aborting the legacy
+  write preserves the fence; aborting T3 leaves a prepared, never-sent row
+  for a fresh fenced retry and the legacy mutation fails its FK.
   Migration ordering: the parked #765 recovery sweeper carries
   `0133_trade_order_recovery_audit_sweep_idx` (collides with the merged
   `0133_spend_attempts`), `0134_trade_order_recovery_audit_identity` and
   `0135_trade_order_recovery_audit_insert_fence`. On resumption, renumber
   and append all three after the deployed journal tip with strictly increasing
-  `when` values above `1787601200000`. Drizzle uses only the greatest recorded
+  `when` values above `1787601300000`. Drizzle uses only the greatest recorded
   `created_at`, so it would silently skip earlier timestamps on databases at
-  `0136`; `migrate.ts` rejects missing entries below that cutoff.
+  `0137`; `migrate.ts` rejects missing entries below that cutoff.
 - `spend_recovery_planned.qnt`: TARGET Option B T4-T6, model-only. Retains
   an abstract T1-T3 prefix for integrated schedules, not writer parity.
   Checked on `step`, `progressStep` and `--init=initAny` (samples the

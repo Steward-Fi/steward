@@ -200,7 +200,9 @@ const REPLAYED_SOURCES = [
   "packages/db/drizzle/0129_delegation_chains.sql",
   "packages/db/drizzle/0132_delegation_grantor_type.sql",
   "packages/db/drizzle/0133_spend_attempts.sql",
+  "packages/db/drizzle/0137_spend_attempt_nonce.sql",
   "packages/db/src/spend-attempt.ts",
+  "packages/vault/src/evm-nonce-manager.ts",
   "bun.lock",
 ];
 

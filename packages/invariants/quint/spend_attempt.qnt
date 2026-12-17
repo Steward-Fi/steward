@@ -1,6 +1,6 @@
-// covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql
-// last_checked_sha: 99cad888
-// drift_reviewed: B1 tenant deletion guard documented; outside the modeled attempt transitions.
+// covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql, packages/db/drizzle/0137_spend_attempt_nonce.sql, packages/vault/src/evm-nonce-manager.ts
+// last_checked_sha: 95eda6c5
+// drift_reviewed: 0137 pins allocator identity, provenance and state; admission is rechecked after RPC; replay fixes the pending nonce.
 // B1 durable writer, not the /sign path. Two admitted contenders in A; B has
 // no such id. Resource 2 belongs to a different prepared attempt in A.
 // The admission binds lease holder 1 and reservation 1. Evidence abstracts

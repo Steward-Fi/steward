@@ -130,6 +130,9 @@ describe("protected agent deletion under the personal tenant parent lock", () =>
 
   async function admit(tenantId: string) {
     const attemptId = crypto.randomUUID();
+    const walletAddress = `0x${attemptId.replaceAll("-", "")}00000000`;
+    await inspector`insert into evm_wallet_nonce_owners (tenant_id,wallet_address,chain_id) values (${tenantId},${walletAddress},1)`;
+    await inspector`insert into evm_wallet_nonce_inflight (tenant_id,wallet_address,chain_id,nonce,attempt_id) values (${tenantId},${walletAddress},1,7,${attemptId})`;
     await inspector`insert into spend_attempts (tenant_id,id,reservation_ref,lease_owner,lease_until,last_actor)
       values (${tenantId},${attemptId},${attemptId},'holder',now() + interval '1 minute','holder')`;
     return () =>
@@ -142,7 +145,9 @@ describe("protected agent deletion under the personal tenant parent lock", () =>
           expectedPhase: "admitted",
           expectedVersion: 0,
           reservationRef: attemptId,
-          nonceOwner: attemptId,
+          walletAddress,
+          chainId: 1,
+          nonce: 7,
           signedHash: "bound",
           noHandoff: true,
         });

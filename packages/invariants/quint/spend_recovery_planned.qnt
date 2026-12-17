@@ -1,7 +1,7 @@
 // drift_reviewed_s3b_poller: last covered poller or tenant-context change: slice 3b total: per-row units, outbox before audit, monotonic cursor, deferred tenant-context side effects; status/hash CAS, live JSONB merge, hash binding, depth and promote unchanged (DRIFT.md slice 3b poller section)
 // covered_files: docs/design/701-spend-recovery-state-machine.md, packages/api/src/services/vault-accounting-effects.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts, packages/vault/src/local-evm-broadcast.ts, packages/api/src/services/transaction-receipt-poller.ts
-// last_checked_sha: b182a534
-// drift_reviewed: B1 tenant deletion guard documented; outside the modeled attempt transitions.
+// last_checked_sha: 95eda6c5
+// drift_reviewed: 0137 implements the allocator assumption of the abstract prefix; T4-T6 unchanged.
 // drift_reviewed: B1 status note only; T4-T6 table and open questions unchanged.
 // drift_reviewed: s3b routes/vault.ts typed WebhookConfigBusyError import + busy return in the Solana-only completeSolanaRecoveryEffects; non-Solana /sign, accounting, /lifecycle and /replace paths unchanged (slice 3b review)
 // drift_reviewed: locked-row failure refusals do not implement planned T5 receipt reconciliation or T6 verified replacement.
@@ -59,8 +59,8 @@
 //   allocator reservation and it matches this attempt. T1 checks only the
 //   phase and version and then records `reservationHeld`. A mismatched
 //   reservation, a foreign nonce owner or a caller-supplied nonce cannot be
-//   represented here, so this module proves nothing about them. The B2 slice
-//   must model the allocator before it claims T1's "matching reservation".
+//   represented here. spend_attempt.qnt models and replays allocator identity,
+//   provenance and uniqueness; this planned prefix still assumes them.
 // - No production equivalence is claimed for any planned transition.
 //
 // handoff(actor): consumes the one-use permit; only the dispatch owner with a
