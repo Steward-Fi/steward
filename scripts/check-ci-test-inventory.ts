@@ -94,6 +94,7 @@ export const REAL_PG_PROOFS: RealPgProofRegistry = {
     "packages/plugin-trading/src/__tests__/trade-polymarket-loser.real-pg.test.ts",
     "packages/plugin-trading/src/__tests__/trade-reconcile-cas.real-pg.test.ts",
     "packages/vault/src/__tests__/custody-transition-race.real-pg.test.ts",
+    "packages/vault/src/__tests__/legacy-nonce.real-pg.test.ts",
     ROTATION_FILE,
     "packages/vault/src/__tests__/transaction-id-race.real-pg.test.ts",
     "packages/webhooks/src/__tests__/persistent-queue-real-pg.test.ts",

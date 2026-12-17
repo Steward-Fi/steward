@@ -975,8 +975,9 @@ intent producers under T2.
   route transactions. ITF drives the actual CAS and conflict read on PGlite
   and compares the outcome, stale/evidence reason and persisted rows, including
   two contenders and a prepared neighbor. Only the winning T2 grants dispatch.
-  Ten mutants perturb version, tenant, phase, charge timing, lease expiry,
-  conflict handling, live uniqueness, provenance, drop or release. The phase and
+  Eleven mutants perturb version, tenant, phase, charge timing, lease expiry,
+  conflict handling, live uniqueness, provenance, drop, release or the legacy
+  binding guard. The phase and
   charge mutants also hit the migration shape constraint. Real Postgres
   checks lock waits and RLS separately. Admission provides the lease,
   reservation and trusted preparer evidence; no allocator RPC, legacy
@@ -1015,15 +1016,30 @@ intent producers under T2.
   attempt first and then inserts or locks another tenant child can deadlock
   with deletion and must retry the aborted transaction. This is fail-safe:
   a rolled-back `prepare` never handed off bytes.
-  Legacy confirm, drop and upsert on bound rows throw 23503
-  `spend_attempt_inflight` (upsert rolls back the counter too). Wiring must
-  skip bound rows or expose a typed refusal: `reconcileHostedWalletNonce`
-  in `hosted-wallet-ops.ts` would throw every pass at uncaught
-  `confirmEvmNonce` (63, 101, 125) or `markEvmNonceDropped` (164).
-  Legacy inflight-first writes can deadlock with T3's attempt-first release
-  when the FK probes the attempt (40P01 reproduced). Aborting the legacy
-  write preserves the fence; aborting T3 leaves a prepared, never-sent row
-  for a fresh fenced retry and the legacy mutation fails its FK.
+  Legacy helper wiring prerequisite closed: confirm and drop lock the
+  inflight row before deciding, without acquiring an attempt lock. They
+  throw `EvmNonceAttemptBoundError` for `bound`, not FK violation 23503.
+  The stale-counter upsert checks the locked conflict row and throws the
+  same error, rolling back the counter. Absent a reclaimable gap, a stale
+  counter on a bound nonce blocks legacy allocation for that wallet and
+  chain until the binding resolves or the pending nonce passes it. This is
+  intentional fail-closed behavior: do not skip the nonce. B1 can retain
+  a `dispatch_committed` binding forever if the transaction never mines.
+  Escalate to manual operator reconciliation (T5 once implemented).
+  Gap recovery locks dropped candidates as defense in depth; cooperating
+  reclaimers already serialize under the advisory lock.
+  `reconcileHostedWalletNonce` reports `attempt_bound` for any non-null
+  `attempt_id`, even before T1. It never confirms, drops or offers to
+  replace such a mint. Pending inspection is a plain advisory read, not
+  permission to sign; future RBF wiring must recheck ownership under lock.
+  Explicit confirm/drop can still abandon an unbound allocation. ITF drives
+  both bound refusals and pre-T1 confirmation separately from raw FK probes.
+  If confirmation deletes the allocation first, T1 returns `nonce_unavailable`;
+  if T1 binds first, confirmation refuses. Restricted-role Postgres tests
+  observe both waits, reallocation and binding after abandonment, and a
+  stale counter upsert waiting on T1. The helpers avoid an inflight-first
+  FK probe against T3 on bound rows. Old or direct SQL writers still can
+  deadlock (40P01); retry aborted T3 from fresh state, never hand off.
   Migration ordering: the parked #765 recovery sweeper carries
   `0133_trade_order_recovery_audit_sweep_idx` (collides with the merged
   `0133_spend_attempts`), `0134_trade_order_recovery_audit_identity` and

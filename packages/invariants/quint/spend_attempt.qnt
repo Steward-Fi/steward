@@ -1,5 +1,6 @@
 // covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql, packages/db/drizzle/0137_spend_attempt_nonce.sql, packages/vault/src/evm-nonce-manager.ts
-// last_checked_sha: 95eda6c5
+// last_checked_sha: 1e7cfe92
+// drift_reviewed: Legacy confirm can delete pre-T1 provenance; both helpers refuse bound slots; no change to T1-T3 or planned T4-T6.
 // drift_reviewed: 0137 pins allocator identity, provenance and state; admission is rechecked after RPC; replay fixes the pending nonce.
 // B1 durable writer, not the /sign path. Two admitted contenders in A; B has
 // no such id. Resource 2 belongs to a different prepared attempt in A.
@@ -53,9 +54,11 @@ module spend_attempt {
   action applyCas(op: str, ev: int, other: bool, proof: str): bool = {
     val source = if (op == "T1") "admitted" else "prepared"
     val racing = op == "race"
-    val probe = op == "drop" or op == "reclaim"
+    val remove = op == "legacyConfirm" and allocator.get(slot) == "allocated"
+    val refusal = (op == "legacyConfirm" or op == "legacyDrop") and not(remove)
+    val probe = remove or refusal or op == "drop" or op == "reclaim"
     val available = if (op == "drop") "allocated" else "dropped"
-    val move = probe and allocator.get(slot) == available
+    val move = remove or (probe and not(refusal) and allocator.get(slot) == available)
     val current = if (racing) rival else row
     val matches = current.phase == (if (racing) "admitted" else source) and ev == current.version
     val bind = op == "T1" or racing
@@ -76,14 +79,14 @@ module spend_attempt {
     val holder = if (racing) row else rival
     all {
       priorMint' = mintedFor,
-      mintedFor' = if (cancel or (move and op == "drop")) 0 else if (move) 3 else mintedFor,
+      mintedFor' = if (remove or cancel or (move and op == "drop")) 0 else if (move) 3 else mintedFor,
       rival' = contender, priorAllocator' = allocator, priorClaims' = claims,
       command' = op, expected' = ev, foreign' = other, evidence' = proof,
       expired' = pastDeadline,
-      reason' = if (win or other or move) "none" else if (denied and key == slot and allocator.get(slot) == "bound") "nonce_taken"
+      reason' = if (win or other or move or refusal) "none" else if (denied and key == slot and allocator.get(slot) == "bound") "nonce_taken"
         else if (denied or probe) "nonce_unavailable" else if (matches) "evidence" else "stale",
       prior' = row, row' = nextRow, permit' = dispatch,
-      result' = if (move) "moved" else if (win) "won" else if (other) "missing" else "conflict",
+      result' = if (refusal) "attempt_bound" else if (move) "moved" else if (win) "won" else if (other) "missing" else "conflict",
       seen' = if (other) missing else if (denied and key == slot and allocator.get(slot) == "bound") holder
         else if (racing) contender else nextRow,
       dispatchWins' = if (dispatch) dispatchWins.union(Set(ev)) else dispatchWins,
@@ -91,7 +94,7 @@ module spend_attempt {
       reservations' = if (cancel) reservations.exclude(Set(1)) else reservations,
       claims' = if (cancel) claims.keys().exclude(Set(1)).mapBy(i => claims.get(i)) else if (win and bind)
         claims.put(if (racing) 3 else 1, key) else claims,
-      allocator' = if (move) allocator.set(slot, if (op == "drop") "dropped" else "allocated") else
+      allocator' = if (remove) allocator.set(slot, "absent") else if (move) allocator.set(slot, if (op == "drop") "dropped" else "allocated") else
         if (cancel) allocator.set(claims.get(1), "dropped") else
         if (win and bind) allocator.set(key, "bound") else allocator,
     }
@@ -102,10 +105,13 @@ module spend_attempt {
   action race = applyCas("race", 0, false, "ok")
   action drop = applyCas("drop", 0, false, "ok")
   action reclaim = applyCas("reclaim", 0, false, "ok")
+  // Separate from raw SQL drop above: exercise the typed helper boundary.
+  action legacyConfirm = all { Set("allocated", "bound").contains(allocator.get(slot)), applyCas("legacyConfirm", 0, false, "ok") }
+  action legacyDrop = all { allocator.get(slot) == "bound", applyCas("legacyDrop", 0, false, "ok") }
   action step = {
     nondet op = Set("T1", "T2", "T3").oneOf()
     nondet ev = Set(0, 1, 2).oneOf()
-    any { applyCas("T1", 0, false, "legacy"), prepare, commit, cancel, race, drop, reclaim, applyCas("T1", 0, false, "cross"), applyCas(op, ev, false, "ok"),
+    any { applyCas("T1", 0, false, "legacy"), prepare, commit, cancel, race, drop, reclaim, legacyConfirm, legacyDrop, applyCas("T1", 0, false, "cross"), applyCas(op, ev, false, "ok"),
       applyCas("T1", 0, false, "nonce"), applyCas("T1", 0, false, "handoff"),
       applyCas("T2", 1, false, "lease"), applyCas("T2", 1, false, "expired"),
       applyCas(op, row.version, true, "ok"), applyCas(op, row.version, false, "invalid") }
@@ -113,12 +119,17 @@ module spend_attempt {
 
   val committed = row.phase == "dispatch_committed"
   val cancelled = row.phase == "cancelled"
-  val primary = command != "race" and command != "drop" and command != "reclaim"
+  val legacyProbe = command == "legacyConfirm" or command == "legacyDrop"
+  val primary = not(legacyProbe) and command != "race" and command != "drop" and command != "reclaim"
   val live = row.phase == "prepared" or committed
   val inv = and {
+    (legacyProbe and priorAllocator.get(slot) == "bound") == (result == "attempt_bound"),
+    (result == "attempt_bound") implies (mintedFor == priorMint and allocator == priorAllocator and claims == priorClaims),
+    (command == "legacyConfirm" and priorAllocator.get(slot) == "allocated") implies
+      (result == "moved" and allocator == priorAllocator.set(slot, "absent") and claims == priorClaims),
     allocator.get(legacy) == "allocated",
     live implies mintedFor == 1, rival.phase == "prepared" implies mintedFor == 3,
-    (allocator.get(slot) == "dropped") == (mintedFor == 0),
+    Set("dropped", "absent").contains(allocator.get(slot)) == (mintedFor == 0),
     (result == "won" and (command == "T1" or command == "race")) implies
       priorMint == (if (command == "race") 3 else 1),
     claims.keys().forall(i => claims.keys().forall(j => i == j or claims.get(i) != claims.get(j))),
@@ -165,6 +176,10 @@ module spend_attempt {
   run foreignAllocationRejectTest = init.then(race).expect(reason == "nonce_unavailable" and rival == admitted and inv)
     .then(prepare).expect(live and inv)
   run crossTenantRejectTest = init.then(applyCas("T1", 0, false, "cross")).expect(reason == "nonce_unavailable" and inv)
+  run legacyBoundRejectTest = init.then(prepare).then(legacyConfirm).expect(result == "attempt_bound" and inv)
+    .then(commit).then(legacyDrop).expect(result == "attempt_bound" and committed and inv)
+  run legacyAbandonRejectTest = init.then(legacyConfirm).expect(result == "moved" and allocator.get(slot) == "absent" and inv)
+    .then(prepare).expect(reason == "nonce_unavailable" and row == admitted and inv)
   run reclaimRejectTest = init.then(prepare).then(drop).expect(reason == "nonce_unavailable" and inv)
     .then(commit).then(drop).expect(reason == "nonce_unavailable" and committed and inv)
     .then(reclaim).expect(reason == "nonce_unavailable" and committed and inv)

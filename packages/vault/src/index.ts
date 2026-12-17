@@ -49,7 +49,7 @@ export {
   serializeEip7702Transaction,
   toEip7702SignedAuthorization,
 } from "./eip7702-auth";
-export { allocateEvmNonce } from "./evm-nonce-manager";
+export { allocateEvmNonce, EvmNonceAttemptBoundError } from "./evm-nonce-manager";
 export type {
   ExternalKeyCustodyCapabilities,
   ExternalKeyCustodyContractVersion,

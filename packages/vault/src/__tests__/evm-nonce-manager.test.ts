@@ -16,8 +16,10 @@ import {
   allocateEvmNonce,
   allocateSpendAttemptNonce,
   confirmEvmNonce,
+  EvmNonceAttemptBoundError,
   markEvmNonceDropped,
 } from "../evm-nonce-manager";
+import { reconcileHostedWalletNonce } from "../hosted-wallet-ops";
 
 setDefaultTimeout(30000);
 
@@ -84,6 +86,24 @@ describe("EVM nonce manager", () => {
     const fresh = await allocateSpendAttemptNonce(request);
     expect(fresh).toBe(7);
     expect((await db.select().from(evmWalletNonceInflight))[0]?.attemptId).toBe(attemptId);
+    const before = await db.select().from(evmWalletNonceInflight);
+    for (const [latest, pending] of [
+      [7, 8],
+      [7, 7],
+      [8, 8],
+    ] as const) {
+      expect(
+        await reconcileHostedWalletNonce({
+          ...request,
+          nonce: fresh,
+          client: {
+            getTransactionCount: async ({ blockTag }) => (blockTag === "latest" ? latest : pending),
+          },
+        }),
+      ).toMatchObject({ state: "attempt_bound", canReclaimOrReplace: false });
+      expect(await db.select().from(evmWalletNonceInflight)).toEqual(before);
+    }
+    // Explicit abandonment is still allowed before T1, unlike reconciliation.
     await markEvmNonceDropped({ ...request, nonce: fresh });
     const nonce = await allocateEvmNonce(request);
     expect(nonce).toBe(fresh);
@@ -111,6 +131,81 @@ describe("EVM nonce manager", () => {
       state: "allocated",
       attemptId: null,
     });
+  });
+  test("bound nonces refuse legacy writes, stale counter upserts and reconciliation", async () => {
+    const db = getDb();
+    const attemptId = crypto.randomUUID();
+    const slot = {
+      tenantId: TENANT_A,
+      walletAddress: "0x1111111111111111111111111111111111111111" as const,
+      chainId: 1,
+      nonce: 7,
+    };
+    await db.insert(spendAttempts).values({
+      tenantId: TENANT_A,
+      id: attemptId,
+      reservationRef: attemptId,
+      lastActor: "holder",
+      leaseOwner: "holder",
+      leaseUntil: new Date(Date.now() + 60000),
+    });
+    const request = { ...slot, getPendingNonce: async () => slot.nonce };
+    expect(await allocateSpendAttemptNonce({ ...request, attemptId })).toBe(slot.nonce);
+    expect(
+      (
+        await prepare(db, {
+          ...slot,
+          attemptId,
+          actor: "holder",
+          reservationRef: attemptId,
+          signedHash: "hash",
+          noHandoff: true,
+          expectedPhase: "admitted",
+          expectedVersion: 0,
+        })
+      ).status,
+    ).toBe("won");
+    const before = await db.select().from(evmWalletNonceInflight);
+    await db.update(evmWalletNonces).set({ nextNonce: slot.nonce });
+    const counter = await db.select().from(evmWalletNonces);
+    for (const operation of [confirmEvmNonce, markEvmNonceDropped, allocateEvmNonce]) {
+      const error = await operation(request).catch((error: unknown) => error);
+      expect(error).toBeInstanceOf(EvmNonceAttemptBoundError);
+      expect(error).toMatchObject({ attemptId });
+    }
+    expect(await db.select().from(evmWalletNonces)).toEqual(counter);
+    const txHash = "0x1234" as const;
+    for (const client of [
+      { getTransactionCount: async () => 7 },
+      { getTransactionCount: async () => 8 },
+      {
+        getTransactionCount: async ({ blockTag }: { blockTag: string }) =>
+          blockTag === "latest" ? 7 : 8,
+      },
+      {
+        getTransactionCount: async () => 7,
+        getTransactionReceipt: async () => ({
+          transactionHash: txHash,
+          blockNumber: 1n,
+          status: "success" as const,
+        }),
+      },
+      ...[null, 1n].map((blockNumber) => ({
+        getTransactionCount: async () => 7,
+        getTransaction: async () => ({
+          hash: txHash,
+          from: slot.walletAddress,
+          nonce: 7,
+          blockNumber,
+        }),
+      })),
+    ]) {
+      expect(await reconcileHostedWalletNonce({ ...slot, txHash, client })).toMatchObject({
+        state: "attempt_bound",
+        canReclaimOrReplace: false,
+      });
+    }
+    expect(await db.select().from(evmWalletNonceInflight)).toEqual(before);
   });
   test("allocates distinct monotonic nonces for concurrent requests from one wallet", async () => {
     const walletAddress = "0x1111111111111111111111111111111111111111";
