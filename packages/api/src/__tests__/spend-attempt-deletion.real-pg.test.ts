@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   type AttemptResult,
+  acknowledgeDispatch,
   cancelPrepared,
   commitDispatch,
   createDb,
@@ -117,7 +118,7 @@ suite("platform tenant deletion and spend attempts on Postgres", () => {
     } while (Date.now() < until);
     throw new Error("expected Postgres lock wait not observed");
   }
-  for (const phase of ["prepared", "dispatch_committed", "cancelled"] as const) {
+  for (const phase of ["prepared", "dispatch_committed", "acknowledged", "cancelled"] as const) {
     const expectedStatus = phase === "cancelled" ? 200 : 409;
     test(`${phase} wins: DELETE waits and returns ${expectedStatus}`, async () => {
       const f = await fixture();
@@ -130,6 +131,18 @@ suite("platform tenant deletion and spend attempts on Postgres", () => {
               ? await prepare(tx, f.admission)
               : await (phase === "cancelled" ? cancelPrepared : commitDispatch)(tx, f.prepared);
           expect(result.status).toBe("won");
+          if (phase === "acknowledged")
+            expect(
+              (
+                await acknowledgeDispatch(tx, {
+                  ...f.prepared,
+                  expectedVersion: 2,
+                  lineageHash: "bound",
+                  ackKey: crypto.randomUUID(),
+                  provider: "rpc",
+                })
+              ).status,
+            ).toBe("won");
           const [row] = await tx.execute(sql`select pg_backend_pid() as pid`);
           pending = f.remove();
           pending.catch(() => {});

@@ -1,6 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { type AgentProtectedConfig, createDb, createPostgresClient, prepare } from "@stwd/db";
+import {
+  type AgentProtectedConfig,
+  acknowledgeDispatch,
+  commitDispatch,
+  createDb,
+  createPostgresClient,
+  prepare,
+} from "@stwd/db";
 import { sql } from "drizzle-orm";
 import { applyProtectedAgentPosture } from "../services/protected-agent-creation";
 import { isolatedRlsDatabase } from "./isolated-rls-database";
@@ -166,6 +173,44 @@ describe("protected agent deletion under the personal tenant parent lock", () =>
     expect([
       ...(await inspector`select phase from spend_attempts where tenant_id=${tenant}`),
     ]).toEqual([{ phase: "prepared" }]);
+  });
+
+  test("personal preflight and execution retain acknowledged evidence", async () => {
+    const tenantId = await fixture();
+    const prepared = await (await admit(tenantId))();
+    if (prepared.status !== "won") throw new Error("prepare lost");
+    const input = { tenantId, attemptId: prepared.row.id, actor: "holder" };
+    await appDb.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('steward.tenant_id',${tenantId},true)`);
+      expect(
+        (
+          await commitDispatch(tx, {
+            ...input,
+            expectedPhase: "prepared",
+            expectedVersion: 1,
+            signedHash: "bound",
+          })
+        ).status,
+      ).toBe("won");
+      expect(
+        (
+          await acknowledgeDispatch(tx, {
+            ...input,
+            expectedVersion: 2,
+            lineageHash: "bound",
+            provider: "rpc",
+            ackKey: crypto.randomUUID(),
+          })
+        ).status,
+      ).toBe("won");
+    });
+    await platform.begin(async (tx) => {
+      for (const execute of [false, true])
+        expect(await deletion(tx, tenantId, execute)).toBe("blocked_by_spend_attempt");
+    });
+    expect(
+      await inspector`select id from spend_attempts where tenant_id=${tenantId} and phase='acknowledged'`,
+    ).toHaveLength(1);
   });
 
   test("personal preflight fences prepare through the admitted cascade", async () => {

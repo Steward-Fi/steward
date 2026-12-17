@@ -1,6 +1,7 @@
 // drift_reviewed_s3b_poller: last covered poller or tenant-context change: slice 3b total: per-row units, outbox before audit, monotonic cursor, deferred tenant-context side effects; status/hash CAS, live JSONB merge, hash binding, depth and promote unchanged (DRIFT.md slice 3b poller section)
 // covered_files: docs/design/701-spend-recovery-state-machine.md, packages/api/src/services/vault-accounting-effects.ts, packages/api/src/routes/vault.ts, packages/vault/src/vault.ts, packages/vault/src/local-evm-broadcast.ts, packages/api/src/services/transaction-receipt-poller.ts
 // last_checked_sha: 1e7cfe92
+// drift_reviewed: T4 is live only for the original hash. Q8 still blocks successor ACKs and T6.
 // drift_reviewed: Legacy helpers refuse bound slots; no change to T1-T3 or planned T4-T6.
 // drift_reviewed: 0137 implements the allocator assumption of the abstract prefix; T4-T6 unchanged.
 // drift_reviewed: B1 status note only; T4-T6 table and open questions unchanged.

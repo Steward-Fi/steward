@@ -783,7 +783,7 @@ jobs:
         run: |
           set -eo pipefail
           NO_COLOR=1 bun test ./packages/api/src/__tests__/protected-agent-deletion-guard.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/deletion-guard.log"
-          grep -Eq '^[[:space:]]*8 pass$' "$RUNNER_TEMP/deletion-guard.log"
+          grep -Eq '^[[:space:]]*9 pass$' "$RUNNER_TEMP/deletion-guard.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/deletion-guard.log"
 
       - name: Platform tenant deletion and spend attempt races (real Postgres)
@@ -791,7 +791,7 @@ jobs:
         run: |
           set -eo pipefail
           NO_COLOR=1 bun test ./packages/api/src/__tests__/spend-attempt-deletion.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/spend-attempt-deletion.log"
-          grep -Eq '^[[:space:]]*6 pass$' "$RUNNER_TEMP/spend-attempt-deletion.log"
+          grep -Eq '^[[:space:]]*7 pass$' "$RUNNER_TEMP/spend-attempt-deletion.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/spend-attempt-deletion.log"
 
       - name: Protected agent canonical lock order (restricted Postgres roles)
@@ -807,7 +807,7 @@ jobs:
         run: |
           set -eo pipefail
           NO_COLOR=1 bun test ./packages/db/src/__tests__/spend-attempt.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/spend-attempt.log"
-          grep -Eq '^[[:space:]]*9 pass$' "$RUNNER_TEMP/spend-attempt.log"
+          grep -Eq '^[[:space:]]*17 pass$' "$RUNNER_TEMP/spend-attempt.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/spend-attempt.log"
 
       - name: Legacy nonce and spend attempt races (real Postgres)
@@ -815,7 +815,7 @@ jobs:
         run: |
           set -eo pipefail
           NO_COLOR=1 bun test ./packages/vault/src/__tests__/legacy-nonce.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/legacy-nonce.log"
-          grep -Eq '^[[:space:]]*4 pass$' "$RUNNER_TEMP/legacy-nonce.log"
+          grep -Eq '^[[:space:]]*5 pass$' "$RUNNER_TEMP/legacy-nonce.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/legacy-nonce.log"
 
       - name: Protected deciding vote and single dispatch (restricted Postgres roles)

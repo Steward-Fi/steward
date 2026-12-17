@@ -462,6 +462,7 @@ async function assertExactMigrationObjectInventory(db: MigrationQueryExecutor): 
         ('public', 'steward_guard_audit_archive_immutability()'),
         ('public', 'steward_guard_audit_checkpoint_immutability()'),
         ('public', 'steward_guard_generic_intent_execution_delete()'),
+        ('public', 'steward_guard_spend_ack()'),
         ('public', 'steward_guard_workspace_delete()'),
         ('public', 'steward_enforce_reserved_tenant_commit_state()'),
         ('public', 'steward_guard_personal_invitation_write()'),

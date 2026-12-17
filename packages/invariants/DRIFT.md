@@ -971,13 +971,13 @@ intent producers under T2.
   the subset the mounted handlers really exhibit (S2, S3, S7, no latent
   S1/S5 ordering) and `readmitStep` its S7 / lifecycle-ordering subset; both
   are checked against `invCurrentCode` and replayed live.
-- `spend_attempt.qnt`: live Option B T1-T3 writer, isolated from legacy
+- `spend_attempt.qnt`: live Option B T1-T4 writer, isolated from legacy
   route transactions. ITF drives the actual CAS and conflict read on PGlite
   and compares the outcome, stale/evidence reason and persisted rows, including
   two contenders and a prepared neighbor. Only the winning T2 grants dispatch.
-  Eleven mutants perturb version, tenant, phase, charge timing, lease expiry,
-  conflict handling, live uniqueness, provenance, drop, release or the legacy
-  binding guard. The phase and
+  Seventeen mutants perturb version, tenant, phase, charge timing, lease expiry,
+  conflict handling, live uniqueness, provenance, drop, release, the legacy
+  binding guard, global key scope, early/foreign/duplicate ACK, charge loss or post-ACK cancel. The phase and
   charge mutants also hit the migration shape constraint. Real Postgres
   checks lock waits and RLS separately. Admission provides the lease,
   reservation and trusted preparer evidence; no allocator RPC, legacy
@@ -995,22 +995,35 @@ intent producers under T2.
   live winner; `nonce_unavailable` returns the caller's row for a missing,
   dropped, legacy or foreign allocation or a vanished winner. T3 nulls the
   tuple to detach the FK before marking only its own slot `dropped` in the
-  same transaction. T2 never releases it. Replay calls the real allocator
+  same transaction. Neither T2 nor T4 releases it. Replay calls the real allocator
   for initial allocation and gap reuse with a stub pending nonce. It probes
   drop and gap eligibility via SQL, not the RPC provider. No existing signing path
   writes `bound`. The migration rejects unbacked live fixtures; no legacy
   inference. RLS relations, policies and table-level app grants are unchanged.
   Approval reuse, ACK versus mined, escalation and replacement lineage (Q8)
   remain deferred.
-  The version-to-phase and last_actor = dispatch_owner pins are B1-only.
-  T4-T6 must replace that CHECK with a relaxation accepting all existing rows.
+  0138 retains all four old shapes and adds version 3 with a distinct
+  provider actor allowed. The adapter attests positive acceptance of bytes
+  handed off for signed_hash (the sole lineage member). This is trusted
+  evidence, not proof from T2 or an RPC implementation. T4 locks tenant
+  then attempt. One UPDATE stores key, provider, actor and observation time
+  under existing RLS and grants. Only reuse within a tenant and provider
+  returns `ack_taken` (caller row only). B's key cannot block A. Provider
+  labels (64 bytes) and opaque event IDs (256 bytes) allow short names and
+  digest-based IDs while keeping the composite index below btree limits.
+  Oversize returns `evidence`. Wrong dispatch hash returns `hash_unknown`.
+  Exact key/provider/hash retries return `already_acknowledged` with the
+  winner; other stale requests remain `stale`. No charge change, permit or success event. A trigger
+  freezes acknowledged rows against updates. T5/T6 must relax both trigger
+  and CHECK while preserving evidence and accepting every existing shape.
+  T6 must allow increments past the T4-only acknowledged version pin of 3.
   The writer keeps its independent source-phase fence for that transition.
   The platform tenant-delete blocker is closed. The ordinary route and the
   personal lifecycle function (0136) fence FK admission with the tenant lock
   and lock non-cancelled attempts in ID order `FOR UPDATE`, including admitted
-  rows that could still be prepared. Prepared and dispatch_committed block
+  rows that could still be prepared. Prepared, dispatch_committed and acknowledged block
   deletion; only admitted and cancelled can cascade. Real Postgres route and
-  restricted-role tests cover deletion, outside the T1-T3 replay boundary.
+  restricted-role tests cover deletion, outside the T1-T4 replay boundary.
   Route wiring must preserve deletion's lock order: tenant parent (at least
   `FOR KEY SHARE`) before attempt rows (class 9). A writer that locks an
   attempt first and then inserts or locks another tenant child can deadlock
@@ -1024,7 +1037,7 @@ intent producers under T2.
   counter on a bound nonce blocks legacy allocation for that wallet and
   chain until the binding resolves or the pending nonce passes it. This is
   intentional fail-closed behavior: do not skip the nonce. B1 can retain
-  a `dispatch_committed` binding forever if the transaction never mines.
+  a `dispatch_committed` or `acknowledged` binding forever if the transaction never mines.
   Escalate to manual operator reconciliation (T5 once implemented).
   Gap recovery locks dropped candidates as defense in depth; cooperating
   reclaimers already serialize under the advisory lock.
@@ -1045,11 +1058,11 @@ intent producers under T2.
   `0133_spend_attempts`), `0134_trade_order_recovery_audit_identity` and
   `0135_trade_order_recovery_audit_insert_fence`. On resumption, renumber
   and append all three after the deployed journal tip with strictly increasing
-  `when` values above `1787601300000`. Drizzle uses only the greatest recorded
+  `when` values above `1787601400000`. Drizzle uses only the greatest recorded
   `created_at`, so it would silently skip earlier timestamps on databases at
-  `0137`; `migrate.ts` rejects missing entries below that cutoff.
-- `spend_recovery_planned.qnt`: TARGET Option B T4-T6, model-only. Retains
-  an abstract T1-T3 prefix for integrated schedules, not writer parity.
+  `0138`; `migrate.ts` rejects missing entries below that cutoff.
+- `spend_recovery_planned.qnt`: TARGET Option B T5/T6 and successor ACK (Q8), model-only. Retains
+  an abstract T1-T4 prefix for integrated schedules, not writer parity.
   Checked on `step`, `progressStep` and `--init=initAny` (samples the
   unsupported adapter).
 

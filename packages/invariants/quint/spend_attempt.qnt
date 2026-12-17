@@ -1,5 +1,7 @@
-// covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql, packages/db/drizzle/0137_spend_attempt_nonce.sql, packages/vault/src/evm-nonce-manager.ts
+// covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql, packages/db/drizzle/0137_spend_attempt_nonce.sql, packages/db/drizzle/0138_spend_attempt_ack.sql, packages/vault/src/evm-nonce-manager.ts
 // last_checked_sha: 1e7cfe92
+// drift_reviewed: Malformed ACK text is rejected before SQL, outside the modeled CAS inputs.
+// drift_reviewed: 0138 stores scoped T4 evidence on the attempt; version 3 remains bound and charged.
 // drift_reviewed: Legacy confirm can delete pre-T1 provenance; both helpers refuse bound slots; no change to T1-T3 or planned T4-T6.
 // drift_reviewed: 0137 pins allocator identity, provenance and state; admission is rechecked after RPC; replay fixes the pending nonce.
 // B1 durable writer, not the /sign path. Two admitted contenders in A; B has
