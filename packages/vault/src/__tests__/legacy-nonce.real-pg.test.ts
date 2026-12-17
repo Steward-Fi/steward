@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
+  acknowledgeDispatch,
+  commitDispatch,
   createDb,
   eq,
   evmWalletNonceInflight,
@@ -108,28 +110,48 @@ suite("legacy nonce fencing on Postgres", () => {
     }
     throw new Error("second writer did not wait on the first");
   }
-  test("restricted legacy writers and reconciliation refuse a prepared binding", async () => {
-    const input = await admit();
-    expect((await asTenant(a.db, (tx) => prepare(tx, input))).status).toBe("won");
-    await asTenant(b.db, async (tx) => {
-      const request = { ...input, db: tx };
-      for (const helper of [confirmEvmNonce, markEvmNonceDropped]) {
-        await expect(helper(request)).rejects.toBeInstanceOf(EvmNonceAttemptBoundError);
-      }
-      expect(
-        await reconcileHostedWalletNonce({
-          ...request,
-          client: { getTransactionCount: async () => input.nonce + 1 },
-        }),
-      ).toMatchObject({ state: "attempt_bound", canReclaimOrReplace: false });
-      expect(
-        await tx
-          .select()
-          .from(evmWalletNonceInflight)
-          .where(eq(evmWalletNonceInflight.attemptId, input.attemptId)),
-      ).toMatchObject([{ state: "bound" }]);
+  for (const phase of ["prepared", "acknowledged"]) {
+    test(`restricted legacy writers and reconciliation refuse a ${phase} binding`, async () => {
+      const input = await admit();
+      expect((await asTenant(a.db, (tx) => prepare(tx, input))).status).toBe("won");
+      if (phase === "acknowledged")
+        await asTenant(a.db, async (tx) => {
+          expect(
+            (await commitDispatch(tx, { ...input, expectedPhase: "prepared", expectedVersion: 1 }))
+              .status,
+          ).toBe("won");
+          expect(
+            (
+              await acknowledgeDispatch(tx, {
+                ...input,
+                expectedVersion: 2,
+                lineageHash: "bound",
+                provider: "rpc",
+                ackKey: crypto.randomUUID(),
+              })
+            ).status,
+          ).toBe("won");
+        });
+      await asTenant(b.db, async (tx) => {
+        const request = { ...input, db: tx };
+        for (const helper of [confirmEvmNonce, markEvmNonceDropped]) {
+          await expect(helper(request)).rejects.toBeInstanceOf(EvmNonceAttemptBoundError);
+        }
+        expect(
+          await reconcileHostedWalletNonce({
+            ...request,
+            client: { getTransactionCount: async () => input.nonce + 1 },
+          }),
+        ).toMatchObject({ state: "attempt_bound", canReclaimOrReplace: false });
+        expect(
+          await tx
+            .select()
+            .from(evmWalletNonceInflight)
+            .where(eq(evmWalletNonceInflight.attemptId, input.attemptId)),
+        ).toMatchObject([{ state: "bound" }]);
+      });
     });
-  });
+  }
   test("stale counter upsert waits for T1 and rolls back without skipping the binding", async () => {
     const input = await admit();
     await a.db

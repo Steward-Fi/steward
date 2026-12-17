@@ -1,5 +1,7 @@
-// covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql, packages/db/drizzle/0137_spend_attempt_nonce.sql, packages/vault/src/evm-nonce-manager.ts
+// covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql, packages/db/drizzle/0137_spend_attempt_nonce.sql, packages/db/drizzle/0138_spend_attempt_ack.sql, packages/vault/src/evm-nonce-manager.ts
 // last_checked_sha: 1e7cfe92
+// drift_reviewed: Malformed ACK text is rejected before SQL, outside the modeled CAS inputs.
+// drift_reviewed: 0138 stores scoped T4 evidence on the attempt; version 3 remains bound and charged.
 // drift_reviewed: Legacy confirm can delete pre-T1 provenance; both helpers refuse bound slots; no change to T1-T3 or planned T4-T6.
 // drift_reviewed: 0137 pins allocator identity, provenance and state; admission is rechecked after RPC; replay fixes the pending nonce.
 // B1 durable writer, not the /sign path. Two admitted contenders in A; B has
@@ -8,6 +10,14 @@
 // reservation/hash/lease matching and the trusted no-handoff assertion.
 module spend_attempt {
   type Row = { phase: str, version: int, owner: int, charged: bool }
+  // Positive provider evidence attests handoff of hash 1 (the only signed
+  // hash); 2 is a neighbor hash. Scope consumed keys by tenant and provider.
+  // Each adapter uses its own number for both provider and key.
+  pure val consumed = Set(("A", 3, 3), ("B", 1, 1))
+  pure def eventKey(proof: str): int = if (proof == "taken") 3 else if (proof == "second") 2 else 1
+  var ackKey: int
+  var priorAck: int
+  var ackHash: int
   var row: Row
   var prior: Row
   var seen: Row
@@ -40,6 +50,7 @@ module spend_attempt {
   pure val admitted = { phase: "admitted", version: 0, owner: 0, charged: false }
   pure val missing = { phase: "missing", version: -1, owner: 0, charged: false }
   action init = all {
+    ackKey' = 0, priorAck' = 0, ackHash' = 0,
     row' = admitted, prior' = admitted, seen' = admitted,
     reservations' = Set(1, 2), rival' = admitted,
     mintedFor' = 1, priorMint' = 1,
@@ -52,7 +63,13 @@ module spend_attempt {
   }
 
   action applyCas(op: str, ev: int, other: bool, proof: str): bool = {
-    val source = if (op == "T1") "admitted" else "prepared"
+    val t4 = op == "T4"
+    val hash = if (proof == "unknown") 2 else 1
+    val event = eventKey(proof)
+    val provider = if (proof == "invalid") 0 else event
+    val taken = consumed.contains(("A", provider, event))
+    val retry = t4 and ackKey == event and provider == ackKey and hash == ackHash
+    val source = if (t4) "dispatch_committed" else if (op == "T1") "admitted" else "prepared"
     val racing = op == "race"
     val remove = op == "legacyConfirm" and allocator.get(slot) == "allocated"
     val refusal = (op == "legacyConfirm" or op == "legacyDrop") and not(remove)
@@ -68,23 +85,28 @@ module spend_attempt {
         or mintedFor != (if (racing) 3 else 1))
     // Expiry models time crossing the deadline before T2 acquires its lock.
     val pastDeadline = expired or proof == "expired"
-    val win = not(other) and not(denied) and not(probe) and matches and Set("ok", "expired", "cross", "legacy").contains(proof)
+    val win = not(other) and not(denied) and not(probe) and matches
+      and (if (t4) hash == 1 and not(taken) and provider != 0 else Set("ok", "expired", "cross", "legacy").contains(proof))
       and (op != "T2" or not(pastDeadline))
     val dispatch = win and op == "T2"
     val cancel = win and op == "T3"
-    val target = if (dispatch) "dispatch_committed" else if (cancel) "cancelled" else "prepared"
+    val ack = t4 and win
+    val target = if (ack) "acknowledged" else if (dispatch) "dispatch_committed" else if (cancel) "cancelled" else "prepared"
     val nextRow = if (win and not(racing)) { phase: target, version: row.version + 1,
-      owner: if (dispatch) 1 else 0, charged: dispatch } else row
+      owner: if (dispatch) 1 else row.owner, charged: dispatch or row.charged } else row
     val contender = if (racing and win) { ...admitted, phase: "prepared", version: 1 } else rival
     val holder = if (racing) row else rival
     all {
+      priorAck' = ackKey, ackKey' = if (ack) event else ackKey, ackHash' = if (ack) hash else ackHash,
       priorMint' = mintedFor,
       mintedFor' = if (remove or cancel or (move and op == "drop")) 0 else if (move) 3 else mintedFor,
       rival' = contender, priorAllocator' = allocator, priorClaims' = claims,
       command' = op, expected' = ev, foreign' = other, evidence' = proof,
       expired' = pastDeadline,
       reason' = if (win or other or move or refusal) "none" else if (denied and key == slot and allocator.get(slot) == "bound") "nonce_taken"
-        else if (denied or probe) "nonce_unavailable" else if (matches) "evidence" else "stale",
+        else if (denied or probe) "nonce_unavailable" else if (matches and t4 and hash != 1) "hash_unknown"
+        else if (matches and t4 and taken) "ack_taken" else if (matches) "evidence"
+        else if (retry) "already_acknowledged" else "stale",
       prior' = row, row' = nextRow, permit' = dispatch,
       result' = if (refusal) "attempt_bound" else if (move) "moved" else if (win) "won" else if (other) "missing" else "conflict",
       seen' = if (other) missing else if (denied and key == slot and allocator.get(slot) == "bound") holder
@@ -102,6 +124,7 @@ module spend_attempt {
   action prepare = applyCas("T1", 0, false, "ok")
   action commit = applyCas("T2", 1, false, "ok")
   action cancel = applyCas("T3", 1, false, "ok")
+  action acknowledge = applyCas("T4", 2, false, "ok")
   action race = applyCas("race", 0, false, "ok")
   action drop = applyCas("drop", 0, false, "ok")
   action reclaim = applyCas("reclaim", 0, false, "ok")
@@ -109,20 +132,35 @@ module spend_attempt {
   action legacyConfirm = all { Set("allocated", "bound").contains(allocator.get(slot)), applyCas("legacyConfirm", 0, false, "ok") }
   action legacyDrop = all { allocator.get(slot) == "bound", applyCas("legacyDrop", 0, false, "ok") }
   action step = {
-    nondet op = Set("T1", "T2", "T3").oneOf()
+    nondet op = Set("T1", "T2", "T3", "T4").oneOf()
     nondet ev = Set(0, 1, 2).oneOf()
-    any { applyCas("T1", 0, false, "legacy"), prepare, commit, cancel, race, drop, reclaim, legacyConfirm, legacyDrop, applyCas("T1", 0, false, "cross"), applyCas(op, ev, false, "ok"),
+    any { acknowledge, applyCas("T4", 2, false, "second"), applyCas("T4", 2, false, "unknown"),
+      applyCas("T4", 2, false, "taken"), applyCas("T1", 0, false, "legacy"), prepare, commit, cancel, race, drop, reclaim, legacyConfirm, legacyDrop, applyCas("T1", 0, false, "cross"), applyCas(op, ev, false, "ok"),
       applyCas("T1", 0, false, "nonce"), applyCas("T1", 0, false, "handoff"),
       applyCas("T2", 1, false, "lease"), applyCas("T2", 1, false, "expired"),
       applyCas(op, row.version, true, "ok"), applyCas(op, row.version, false, "invalid") }
   }
 
-  val committed = row.phase == "dispatch_committed"
+  val acknowledged = row.phase == "acknowledged"
+  val committed = row.phase == "dispatch_committed" or acknowledged
+  val sourcePhase = if (command == "T4") "dispatch_committed" else if (command == "T1") "admitted" else "prepared"
   val cancelled = row.phase == "cancelled"
   val legacyProbe = command == "legacyConfirm" or command == "legacyDrop"
   val primary = not(legacyProbe) and command != "race" and command != "drop" and command != "reclaim"
   val live = row.phase == "prepared" or committed
   val inv = and {
+    if (acknowledged) Set(1, 2).contains(ackKey) else ackKey == 0,
+    (reason == "already_acknowledged") == (command == "T4" and not(foreign) and priorAck == eventKey(evidence)
+      and not(Set("invalid", "unknown").contains(evidence))),
+    acknowledged implies not(consumed.contains(("A", ackKey, ackKey))),
+    ackHash == (if (acknowledged) 1 else 0),
+    (priorAck != 0) implies (ackKey == priorAck and row == prior),
+    (ackKey != priorAck) == (command == "T4" and result == "won"),
+    (command == "T4" and result == "won") implies
+      (ackKey == (if (evidence == "second") 2 else 1) and acknowledged and prior.phase == "dispatch_committed"),
+    command == "T4" implies (not(permit) and row.charged == prior.charged and claims == priorClaims and allocator == priorAllocator),
+    (command == "T4" and Set("unknown", "taken", "invalid").contains(evidence)) implies result != "won",
+    (command == "T3" and Set("dispatch_committed", "acknowledged").contains(prior.phase)) implies result != "won",
     (legacyProbe and priorAllocator.get(slot) == "bound") == (result == "attempt_bound"),
     (result == "attempt_bound") implies (mintedFor == priorMint and allocator == priorAllocator and claims == priorClaims),
     (command == "legacyConfirm" and priorAllocator.get(slot) == "allocated") implies
@@ -149,15 +187,15 @@ module spend_attempt {
       (allocator == priorAllocator.set(priorClaims.get(1), "dropped") and claims == priorClaims.keys().exclude(Set(1)).mapBy(i => priorClaims.get(i))),
     (result != "won" and result != "moved") implies (allocator == priorAllocator and claims == priorClaims),
     row.version == prior.version + (if (primary and result == "won") 1 else 0),
-    (primary and result == "won") implies (prior.version == expected and not(foreign) and evidence == "ok"),
-    (primary and result == "won") implies (prior.phase == (if (command == "T1") "admitted" else "prepared")),
-    row.version == (if (row.phase == "admitted") 0 else if (row.phase == "prepared") 1 else 2),
+    (primary and result == "won") implies (prior.version == expected and not(foreign) and (evidence == "ok" or (command == "T4" and evidence == "second"))),
+    (primary and result == "won") implies (prior.phase == sourcePhase),
+    row.version == (if (row.phase == "admitted") 0 else if (row.phase == "prepared") 1 else if (acknowledged) 3 else 2),
     permit implies not(expired),
     (reason != "none") == (result == "conflict"),
     (primary and Set("nonce_taken", "nonce_unavailable").contains(reason)) implies (command == "T1" and prior.phase == "admitted" and expected == 0
       and (Set("cross", "legacy").contains(evidence) or (evidence == "ok" and (priorMint != 1 or priorAllocator.get(slot) != "allocated")))),
     (reason == "evidence") == (primary and result == "conflict" and not(Set("ok", "cross", "legacy").contains(evidence) and command == "T1") and seen.version == expected
-      and seen.phase == (if (command == "T1") "admitted" else "prepared")),
+      and seen.phase == sourcePhase and not(Set("unknown", "taken").contains(evidence))),
     dispatchWins.intersect(cancelWins) == Set(),
     dispatchWins == (if (committed) Set(1) else Set()),
     cancelWins == (if (cancelled) Set(1) else Set()),
@@ -169,6 +207,26 @@ module spend_attempt {
     (primary and reason != "nonce_taken") implies seen == (if (foreign) missing else row),
   }
 
+  run earlyAckRejectTest = init.then(prepare).then(applyCas("T4", 1, false, "ok"))
+    .expect(reason == "stale" and inv).then(cancel).then(acknowledge).expect(cancelled and reason == "stale" and inv)
+  run badAckRejectTest = init.then(prepare).then(commit)
+    .then(applyCas("T4", 2, true, "ok")).expect(result == "missing" and inv)
+    .then(applyCas("T4", 1, false, "ok")).expect(reason == "stale" and inv)
+    .then(applyCas("T4", 2, false, "invalid")).expect(reason == "evidence" and inv)
+    .then(applyCas("T4", 2, false, "unknown")).expect(reason == "hash_unknown" and inv)
+    .then(applyCas("T4", 2, false, "taken")).expect(reason == "ack_taken" and inv)
+  run tenantScopedAckReachableTest = init.then(prepare).then(commit).then(acknowledge)
+    .expect(consumed.contains(("B", 1, 1)) and ackKey == 1 and result == "won" and inv)
+  run ackReachableTest = init.then(prepare).then(commit).then(acknowledge).expect(ackKey == 1 and inv)
+    .then(acknowledge).expect(reason == "already_acknowledged" and inv)
+    .then(applyCas("T4", 3, false, "ok")).expect(reason == "already_acknowledged" and inv)
+    .then(applyCas("T4", 2, false, "unknown")).expect(reason == "stale" and inv)
+    .then(applyCas("T4", 2, false, "invalid")).expect(reason == "stale" and inv)
+    .then(applyCas("T3", 3, false, "ok")).expect(reason == "stale" and inv)
+    .then(legacyDrop).expect(result == "attempt_bound" and inv)
+    .then(legacyConfirm).expect(result == "attempt_bound" and inv)
+  run ackRaceRejectTest = init.then(prepare).then(commit).then(applyCas("T4", 2, false, "second"))
+    .expect(ackKey == 2 and inv).then(acknowledge).expect(reason == "stale" and ackKey == 2 and inv)
   run primaryFirstRejectTest = init.then(prepare).then(race).expect(reason == "nonce_taken" and claims.get(1) == slot and inv)
   run rivalFirstRejectTest = init.then(drop).then(reclaim).then(race).then(prepare).expect(reason == "nonce_taken" and claims.get(3) == slot and inv)
   run legacyAllocationRejectTest = init.then(applyCas("T1", 0, false, "legacy"))

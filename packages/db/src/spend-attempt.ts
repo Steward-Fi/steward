@@ -13,11 +13,19 @@ type Command<P extends Attempt["phase"]> = {
   expectedPhase: P;
   expectedVersion: number;
 };
-export type AttemptResult =
+type CasResult =
   | { status: "won"; row: Attempt }
   | {
       status: "conflict";
-      reason: "stale" | "evidence" | "nonce_taken" | "nonce_unavailable";
+      reason:
+        | "hash_unknown"
+        | "ack_taken"
+        | "already_acknowledged"
+        | "ack_immutable"
+        | "stale"
+        | "evidence"
+        | "nonce_taken"
+        | "nonce_unavailable";
       row: Attempt;
     }
   | { status: "missing"; row: null };
@@ -25,13 +33,13 @@ export type AttemptResult =
 // Use a tenant-scoped READ COMMITTED handle. A separate statement sees the
 // committed winner after a lock wait. Never hand off until the outer commit;
 // only commitDispatch's own 'won' result grants that right, never row.dispatchOwner.
-async function cas<P extends "admitted" | "prepared">(
+async function cas<P extends "admitted" | "prepared" | "dispatch_committed">(
   db: WriterDb,
   c: Command<P>,
   source: P,
   evidence: SQL,
-  patch: Partial<Attempt>,
-): Promise<AttemptResult> {
+  patch: Partial<Omit<Attempt, "ackObservedAt">> & { ackObservedAt?: SQL },
+): Promise<CasResult> {
   const identity = and(eq(attempts.tenantId, c.tenantId), eq(attempts.id, c.attemptId));
   const [won] = await db
     .update(attempts)
@@ -64,7 +72,7 @@ function slot(table: typeof attempts | typeof inflight, tenantId: string, key: A
     eq(table.nonce, key.nonce),
   );
 }
-async function lock(db: WriterDb, c: Command<"admitted" | "prepared">) {
+async function lock(db: WriterDb, c: Command<"admitted" | "prepared" | "dispatch_committed">) {
   await db
     .select({ id: tenants.id })
     .from(tenants)
@@ -90,11 +98,11 @@ export async function prepare(
       signedHash: string;
       noHandoff: boolean;
     },
-): Promise<AttemptResult> {
+): Promise<CasResult> {
   const lost = new Error("rollback provisional allocation");
-  let rejected: AttemptResult | undefined;
+  let rejected: CasResult | undefined;
   try {
-    return await db.transaction(async (tx): Promise<AttemptResult> => {
+    return await db.transaction(async (tx): Promise<CasResult> => {
       const row = await lock(tx, c);
       if (!row) return { status: "missing", row: null };
       if (
@@ -209,4 +217,87 @@ export function cancelPrepared(db: AtomicDb, c: Command<"prepared"> & { noHandof
     }
     return result;
   });
+}
+
+// Malformed ACK identifiers are rejected before SQL, so there is no row snapshot.
+export type AttemptResult = CasResult | { status: "conflict"; reason: "evidence"; row: null };
+
+/**
+ * Invocation attests a positive provider ACK for handed-off bytes. T2 alone
+ * does not prove handoff. No permit, receipt or accounting effect follows.
+ * `already_acknowledged` identifies (ack_key, ack_provider, stored signed_hash).
+ * It intentionally ignores actor and expectedVersion; the row is the winner's.
+ */
+export async function acknowledgeDispatch(
+  db: AtomicDb,
+  input: Omit<Command<"dispatch_committed">, "expectedPhase"> & {
+    lineageHash: string;
+    ackKey: string;
+    provider: string;
+  },
+): Promise<AttemptResult> {
+  // PostgreSQL rejects NUL; UTF-8 encoding replaces lone surrogates. In
+  // Unicode mode a valid surrogate pair is one code point outside this range.
+  const malformed = (id: string) => id.includes("\0") || /[\uD800-\uDFFF]/u.test(id);
+  if (malformed(input.ackKey) || malformed(input.provider))
+    return { status: "conflict", reason: "evidence", row: null };
+  const c = { ...input, expectedPhase: "dispatch_committed" as const };
+  // Byte bounds match 0138 and keep even multibyte IDs below btree limits.
+  const valid =
+    !!c.ackKey.trim() &&
+    !!c.provider.trim() &&
+    new TextEncoder().encode(c.ackKey).byteLength <= 256 &&
+    new TextEncoder().encode(c.provider).byteLength <= 64;
+  const retry = (row: Attempt) =>
+    row.phase === "acknowledged" &&
+    row.ackKey === c.ackKey &&
+    row.ackProvider === c.provider &&
+    row.signedHash === c.lineageHash;
+  try {
+    return await db.transaction(async (tx): Promise<AttemptResult> => {
+      if (!(await lock(tx, c))) return { status: "missing", row: null };
+      const result = await cas(
+        tx,
+        c,
+        "dispatch_committed",
+        sql`${attempts.signedHash} = ${c.lineageHash} AND ${valid}`,
+        {
+          phase: "acknowledged",
+          ackKey: c.ackKey,
+          ackProvider: c.provider,
+          ackObservedAt: sql`clock_timestamp()`,
+        },
+      );
+      if (result.status === "conflict" && retry(result.row))
+        return { ...result, reason: "already_acknowledged" };
+      if (
+        result.status === "conflict" &&
+        result.reason === "evidence" &&
+        result.row.signedHash !== c.lineageHash
+      )
+        return { ...result, reason: "hash_unknown" };
+      return result;
+    });
+  } catch (error) {
+    // Roll back the savepoint before reading. Return only the caller's attempt.
+    const cause = (
+      error as { cause?: { code?: string; constraint_name?: string; constraint?: string } }
+    ).cause;
+    const name = cause?.constraint_name ?? cause?.constraint;
+    const immutable = cause?.code === "23514" && name === "spend_attempt_ack_immutable";
+    if (!immutable && !(cause?.code === "23505" && name === "spend_attempt_ack_key")) throw error;
+    const [row] = await db
+      .select()
+      .from(attempts)
+      .where(and(eq(attempts.tenantId, c.tenantId), eq(attempts.id, c.attemptId)));
+    if (!row) return { status: "missing", row: null };
+    const reason = retry(row)
+      ? "already_acknowledged"
+      : immutable
+        ? "ack_immutable"
+        : row.phase === c.expectedPhase && row.version === c.expectedVersion
+          ? "ack_taken"
+          : "stale";
+    return { status: "conflict", reason, row };
+  }
 }

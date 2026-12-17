@@ -1,5 +1,6 @@
 import {
   type AttemptResult,
+  acknowledgeDispatch,
   cancelPrepared,
   commitDispatch,
   eq,
@@ -42,6 +43,12 @@ export const ATTEMPT_MUTANTS = [
   "attempt_reclaim_committed",
   "attempt_release_neighbor",
   "attempt_ignore_bound",
+  "attempt_global_ack",
+  "attempt_early_ack",
+  "attempt_foreign_ack",
+  "attempt_duplicate_ack",
+  "attempt_ack_charge",
+  "attempt_cancel_ack",
 ] as const;
 export type AttemptMutant = (typeof ATTEMPT_MUTANTS)[number] | "none";
 const attemptId = "00000000-0000-4000-8000-000000000001";
@@ -78,7 +85,25 @@ function mutate(query: string, mutant: AttemptMutant, value?: unknown) {
     !(mutant === "attempt_ignore_tenant" && query.endsWith("for update"))
   )
     return query;
+  const ack = query.includes(', "ack_key" =');
   switch (mutant) {
+    case "attempt_early_ack":
+    case "attempt_duplicate_ack":
+    case "attempt_cancel_ack": {
+      const cancel = mutant === "attempt_cancel_ack";
+      if (!(cancel ? query.includes(', "reservation_ref" =') : ack)) return query;
+      const extra = mutant === "attempt_early_ack" ? "prepared" : "acknowledged";
+      return query.replace(
+        /"spend_attempts"\."phase" = (\$\d+)/,
+        `("spend_attempts"."phase" IN ($1,'${extra}'))`,
+      );
+    }
+    case "attempt_foreign_ack":
+      return ack
+        ? query.replace(/"spend_attempts"\."signed_hash" = (\$\d+)/, "$1::text IS NOT NULL")
+        : query;
+    case "attempt_ack_charge":
+      return ack ? query.replace(" set ", ' set "charge_id" = NULL, ') : query;
     case "attempt_ignore_expiry":
       return query.replace("locked.lease_until > clock_timestamp()", "true");
     case "attempt_ignore_version":
@@ -118,6 +143,9 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
             original(mutate(text, mutant, params?.[0]), params, opts);
           return callback(tx);
         });
+    if (mutant === "attempt_global_ack")
+      await client.exec(`DROP INDEX spend_attempt_ack_key;
+        CREATE UNIQUE INDEX spend_attempt_ack_key ON spend_attempts(ack_key)`);
     if (mutant === "attempt_ignore_provenance")
       await client.exec(`
       CREATE UNIQUE INDEX mutant_slot ON evm_wallet_nonce_inflight(tenant_id,wallet_address,chain_id,nonce,state);
@@ -147,16 +175,49 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
         chainId: 1,
         getPendingNonce: async () => 7,
       });
+    // A consumed provider-3/key-3; B's provider-1/key-1 must not fence A.
+    const reserved = [
+      { id: "00000000-0000-4000-8000-000000000004", tenantId: "A", walletAddress, ackKey: "3" },
+      {
+        id: "00000000-0000-4000-8000-000000000005",
+        tenantId: "B",
+        walletAddress: foreignWallet,
+        ackKey: "1",
+      },
+    ];
     for (const trace of traces) {
       await db.delete(spendAttempts);
       await db.delete(inflight);
       await db.delete(evmWalletNonces);
       await db.insert(inflight).values([
+        ...reserved.map(({ tenantId, walletAddress, id }) => ({
+          ...slot,
+          tenantId,
+          walletAddress,
+          nonce: 10,
+          state: "bound",
+          attemptId: id,
+        })),
         { ...slot, nonce: 9 },
         { ...slot, nonce: 8, state: "bound", attemptId: neighbor },
         { ...slot, tenantId: "B", walletAddress: foreignWallet },
       ]);
       await db.insert(spendAttempts).values([
+        ...reserved.map((r) => ({
+          ...admission,
+          ...slot,
+          ...r,
+          nonce: 10,
+          reservationRef: r.id,
+          phase: "acknowledged" as const,
+          version: 3,
+          nonceOwner: r.id,
+          signedHash: "reserved",
+          dispatchOwner: "one",
+          chargeId: r.id,
+          ackProvider: `provider-${r.ackKey}`,
+          ackObservedAt: new Date(0),
+        })),
         { ...admission, id: rival, reservationRef: "third" },
         { ...admission, id: attemptId, reservationRef: "first" },
         {
@@ -173,6 +234,7 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
       ]);
       if ((await allocate(attemptId)) !== slot.nonce)
         throw new ReplayDivergence("[spend_attempt] wrong initial nonce");
+      let observed: number | undefined;
       let snapshot: AttemptResult | undefined;
       for (const state of trace.states.slice(1)) {
         noteReplayStep("spend_attempt", trace, state);
@@ -284,9 +346,18 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
               expectedPhase: "prepared",
               noHandoff: proof === "ok",
             });
-          else throw new Error("unexpected attempt command");
+          else if (op === "T4") {
+            const adapter = proof === "second" ? "2" : proof === "taken" ? "3" : "1";
+            result = await acknowledgeDispatch(db, {
+              ...input,
+              actor: `adapter-${adapter}`,
+              ackKey: adapter,
+              provider: proof === "invalid" ? " " : `provider-${adapter}`,
+              lineageHash: proof === "unknown" ? "other" : "bound",
+            });
+          } else throw new Error("unexpected attempt command");
         } catch (error) {
-          // These two illegal writes must never even be attempted. Only the
+          // These illegal writes must never even be attempted. Only the
           // precise shape constraint is a semantic rejection, not arbitrary SQL errors.
           if (
             error instanceof Error &&
@@ -316,7 +387,12 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
         const reason = result.status === "conflict" ? result.reason : "none";
         if (result.status !== v.result || permit !== v.permit || reason !== v.reason)
           throw divergence(`result ${result.status}, reason ${reason}, dispatch ${permit}`);
-        const rows = await db.select().from(spendAttempts);
+        const allRows = await db.select().from(spendAttempts);
+        for (const fixture of reserved) {
+          if (allRows.find((r) => r.id === fixture.id)?.ackKey !== fixture.ackKey)
+            throw divergence("reserved ACK");
+        }
+        const rows = allRows.filter((r) => !reserved.some((f) => f.id === r.id));
         const other = rows.find((r) => r.id === neighbor);
         if (
           rows.length !== 3 ||
@@ -330,7 +406,9 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
           other.signedHash !== "other"
         )
           throw divergence("neighbor");
-        const allocations = await db.select().from(inflight);
+        const allocations = (await db.select().from(inflight)).filter(
+          (r) => !reserved.some((f) => f.id === r.attemptId),
+        );
         const allocator = asMap(v.allocator, "allocator");
         if (
           allocations.length !==
@@ -365,6 +443,19 @@ export async function replaySpendAttempt(traces: readonly ItfTrace[], mutant: At
         ] as const) {
           const model = asRecord(v[key], key);
           if (model.phase === "missing" && row === null) continue;
+          const ack = id === attemptId ? asInt(v.ackKey, "ackKey") : 0;
+          if (ack && observed === undefined) observed = row?.ackObservedAt?.getTime();
+          if (
+            row &&
+            (row.ackKey !== (ack ? String(ack) : null) ||
+              row.ackProvider !== (ack ? `provider-${ack}` : null) ||
+              (ack
+                ? !observed ||
+                  row.ackObservedAt?.getTime() !== observed ||
+                  row.lastActor !== `adapter-${ack}`
+                : row.ackObservedAt !== null))
+          )
+            throw divergence("ACK evidence");
           const bound = claims.has(id === rival ? 3 : 1);
           if (
             !row ||
