@@ -42,6 +42,7 @@ import {
   runInRequestLockOrderScope,
   secretRoutes,
   secrets,
+  spendAttempts,
   type TenantEmailConfig,
   tenantConfigs,
   tenantInvitations,
@@ -2161,6 +2162,11 @@ platform.delete("/tenants/:tenantId/email-config", async (c) => {
   return c.json<ApiResponse>({ ok: true });
 });
 
+const spendAttemptTenantDeletionError = {
+  ok: false,
+  error: "Tenant has unresolved spend attempts",
+} as const satisfies ApiResponse;
+
 const protectedAgentTenantDeletionError = {
   ok: false,
   code: "PROTECTED_AGENT_IMMUTABLE",
@@ -2191,6 +2197,7 @@ platform.delete("/tenants/:id", async (c) => {
         | "blocked_by_lease"
         | "blocked_by_provider"
         | "blocked_by_capability_integrity"
+        | "blocked_by_spend_attempt"
         | "blocked_by_personal_membership"
         | "blocked_by_protected_agent";
       agent_ids: string[];
@@ -2299,6 +2306,9 @@ platform.delete("/tenants/:id", async (c) => {
         { ok: false, error: "Tenant has unresolved upstream credential leases" },
         409,
       );
+    }
+    if (personalResult.status === "blocked_by_spend_attempt") {
+      return c.json(spendAttemptTenantDeletionError, 409);
     }
     if (personalResult.status === "blocked_by_provider") {
       return c.json<ApiResponse>(
@@ -2466,6 +2476,22 @@ platform.delete("/tenants/:id", async (c) => {
       }
 
       noteRowLock(tx, LockClass.childRows);
+      // The parent FOR UPDATE fences new admissions via the FK. Lock existing
+      // attempts in id order, including admitted: a phase-only pre-check could
+      // miss a concurrent prepare before the cascade. After a wait READ COMMITTED
+      // returns the writer's new phase. A later writer waits and finds no row.
+      // Admitted has no signed hash or handoff; cancelled is terminal with all
+      // claims released. Only those two phases may safely cascade (see 0136).
+      const attempts = await tx
+        .select({ phase: spendAttempts.phase })
+        .from(spendAttempts)
+        .where(and(eq(spendAttempts.tenantId, tenantId), ne(spendAttempts.phase, "cancelled")))
+        .orderBy(spendAttempts.id)
+        .for("update");
+      if (attempts.some(({ phase }) => phase !== "admitted")) {
+        return { status: "blocked_by_spend_attempt" as const };
+      }
+
       const capabilityCleanup = await cleanupOptionalTenantCapabilities(tx, tenantId);
       if (!capabilityCleanup) return { status: "blocked_by_capability_integrity" as const };
 
@@ -2543,6 +2569,9 @@ platform.delete("/tenants/:id", async (c) => {
       { ok: false, error: "Tenant has unresolved transaction execution" },
       409,
     );
+  }
+  if (result.status === "blocked_by_spend_attempt") {
+    return c.json(spendAttemptTenantDeletionError, 409);
   }
   if (result.status === "blocked_by_provider") {
     return c.json<ApiResponse>(

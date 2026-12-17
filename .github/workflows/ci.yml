@@ -678,8 +678,16 @@ jobs:
         run: |
           set -eo pipefail
           NO_COLOR=1 bun test ./packages/api/src/__tests__/protected-agent-deletion-guard.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/deletion-guard.log"
-          grep -Eq '^[[:space:]]*[1-9][0-9]* pass$' "$RUNNER_TEMP/deletion-guard.log"
+          grep -Eq '^[[:space:]]*8 pass$' "$RUNNER_TEMP/deletion-guard.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/deletion-guard.log"
+
+      - name: Platform tenant deletion and spend attempt races (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/api/src/__tests__/spend-attempt-deletion.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/spend-attempt-deletion.log"
+          grep -Eq '^[[:space:]]*6 pass$' "$RUNNER_TEMP/spend-attempt-deletion.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/spend-attempt-deletion.log"
 
       - name: Protected agent canonical lock order (restricted Postgres roles)
         env: *race_postgres_env

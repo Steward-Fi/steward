@@ -81,6 +81,7 @@ export const REAL_PG_PROOFS: RealPgProofRegistry = {
     "packages/api/src/__tests__/protected-agent-quorum-claim.real-pg.test.ts",
     "packages/api/src/__tests__/rls-bootstrap-rerun.real-pg.test.ts",
     "packages/api/src/__tests__/safe-signature-promotion-race.real-pg.test.ts",
+    "packages/api/src/__tests__/spend-attempt-deletion.real-pg.test.ts",
     "packages/api/src/__tests__/webhook-audit-atomicity-postgres.integration.test.ts",
     "packages/auth/src/__tests__/email-publish.real-pg.test.ts",
     "packages/auth/src/__tests__/store-backends-compare-delete.real-pg.test.ts",

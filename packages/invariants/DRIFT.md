@@ -986,10 +986,25 @@ intent producers under T2.
   The version-to-phase and last_actor = dispatch_owner pins are B1-only.
   T4-T6 must replace that CHECK with a relaxation accepting all existing rows.
   The writer keeps its independent source-phase fence for that transition.
-  Before any route writes `spend_attempts`, the tenant-delete pre-check in
-  `packages/api/src/routes/platform.ts:2405-2481` must block deletion for
-  `prepared` or `dispatch_committed` attempts, or the tenant FK must switch
-  to `ON DELETE RESTRICT`. Otherwise the cascade erases reconciliation evidence.
+  The platform tenant-delete blocker is closed. The ordinary route and the
+  personal lifecycle function (0136) fence FK admission with the tenant lock
+  and lock non-cancelled attempts in ID order `FOR UPDATE`, including admitted
+  rows that could still be prepared. Prepared and dispatch_committed block
+  deletion; only admitted and cancelled can cascade. Real Postgres route and
+  restricted-role tests cover deletion, outside the T1-T3 replay boundary.
+  Route wiring must preserve deletion's lock order: tenant parent (at least
+  `FOR KEY SHARE`) before attempt rows (class 9). A writer that locks an
+  attempt first and then inserts or locks another tenant child can deadlock
+  with deletion and must retry the aborted transaction. This is fail-safe:
+  a rolled-back `prepare` never handed off bytes.
+  Migration ordering: the parked #765 recovery sweeper carries
+  `0133_trade_order_recovery_audit_sweep_idx` (collides with the merged
+  `0133_spend_attempts`), `0134_trade_order_recovery_audit_identity` and
+  `0135_trade_order_recovery_audit_insert_fence`. On resumption, renumber
+  and append all three after the deployed journal tip with strictly increasing
+  `when` values above `1787601200000`. Drizzle uses only the greatest recorded
+  `created_at`, so it would silently skip earlier timestamps on databases at
+  `0136`; `migrate.ts` rejects missing entries below that cutoff.
 - `spend_recovery_planned.qnt`: TARGET Option B T4-T6, model-only. Retains
   an abstract T1-T3 prefix for integrated schedules, not writer parity.
   Checked on `step`, `progressStep` and `--init=initAny` (samples the
