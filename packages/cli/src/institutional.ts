@@ -9,7 +9,7 @@
  * byte length, and which rule failed (see describeSecret).
  */
 
-import { AUDIT_HMAC_ENV_KEYS, configuredAuditHmacKeys } from "./audit-hmac";
+import { AUDIT_HMAC_ENV_KEYS, auditKeyReused } from "./audit-hmac";
 import { describeSecret } from "./format";
 
 export type InstitutionalCheck = {
@@ -283,11 +283,10 @@ function checkSecrets(env: Env): InstitutionalCheck[] {
     ),
     secretCheck("institutional:jwt-secret-strength", env.STEWARD_JWT_SECRET, MIN_JWT_SECRET_BYTES),
   ];
-  const auditKeys = configuredAuditHmacKeys(env);
   const distinct =
     Boolean(env.STEWARD_MASTER_PASSWORD) &&
     env.STEWARD_MASTER_PASSWORD !== env.STEWARD_JWT_SECRET &&
-    !auditKeys.includes(env.STEWARD_MASTER_PASSWORD as string) &&
+    !auditKeyReused(env, [env.STEWARD_MASTER_PASSWORD]) &&
     env.STEWARD_MASTER_PASSWORD !== env.STEWARD_EXECUTION_AUTH_SECRET;
   checks.push({
     name: "institutional:master-key-distinct",
@@ -296,15 +295,18 @@ function checkSecrets(env: Env): InstitutionalCheck[] {
       ? "master key is not reused as another secret"
       : "STEWARD_MASTER_PASSWORD must be set and must not equal the JWT, audit HMAC, or execution-auth secret",
   });
-  // Every configured audit HMAC key (legacy and keyring) must be its own root.
-  const others = [env.STEWARD_JWT_SECRET, env.STEWARD_EXECUTION_AUTH_SECRET].filter(Boolean);
-  const auditIsolated = auditKeys.every((key) => !others.includes(key));
+  // Every configured audit HMAC key (legacy and keyring) must be its own root,
+  // compared as configured strings and as effective key bytes.
+  const auditIsolated = !auditKeyReused(env, [
+    env.STEWARD_JWT_SECRET,
+    env.STEWARD_EXECUTION_AUTH_SECRET,
+  ]);
   checks.push({
     name: "institutional:audit-hmac-distinct",
     ok: auditIsolated,
     detail: auditIsolated
-      ? `${auditKeys.length} audit HMAC key(s) not reused as another secret`
-      : "no audit HMAC key may equal the JWT or execution-auth secret",
+      ? "audit HMAC keys are not reused as another secret"
+      : "no audit HMAC key may equal the JWT or execution-auth secret, as a string or as key bytes",
   });
   return checks;
 }

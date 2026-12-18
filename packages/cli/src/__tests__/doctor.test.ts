@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ApiError, type StewardApiClient } from "../api";
-import { validateAuditHmacEnv } from "../audit-hmac";
+import { auditKeyReused, validateAuditHmacEnv } from "../audit-hmac";
 import { runDoctor } from "../doctor";
 import { describeSecret } from "../format";
 import { INSTITUTIONAL_ENV_KEYS, revocationRequiresRedisFor } from "../institutional";
@@ -775,6 +775,76 @@ describe("steward doctor --institutional", () => {
     expect(await okOf(without(goodEnv(), "STEWARD_AUDIT_HMAC_KEY"), "audit:hmac-keyring")).toBe(
       false,
     );
+  });
+
+  test("audit key isolation compares effective key bytes, not only configured strings", async () => {
+    // Synthetic material generated per run: never printed, never a real secret.
+    const secret = `s${randomBytes(24).toString("base64url")}`;
+    const asHex = Buffer.from(secret, "utf8").toString("hex");
+    const long = `l${randomBytes(60).toString("base64url")}`;
+    const longHash = createHash("sha256").update(long, "utf8").digest("hex");
+    const base = goodEnv();
+    const verifyOnly = (key: string) => ({
+      STEWARD_AUDIT_HMAC_KEYS: JSON.stringify([
+        { kid: "k2", key: strongSecret(), state: "active" },
+        { kid: "k3", key, state: "verify" },
+      ]),
+      STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2",
+    });
+    const failing: [string, Record<string, string>][] = [
+      // A hex audit key decoding to the JWT secret's UTF-8 bytes.
+      [
+        "institutional:audit-hmac-distinct",
+        { ...base, STEWARD_AUDIT_HMAC_KEY: asHex, STEWARD_JWT_SECRET: secret },
+      ],
+      // A verify-only keyring key equal to the master password's bytes.
+      [
+        "institutional:master-key-distinct",
+        { ...base, ...verifyOnly(asHex), STEWARD_MASTER_PASSWORD: secret },
+      ],
+      // HMAC-block equivalents.
+      [
+        "institutional:audit-hmac-distinct",
+        { ...base, STEWARD_AUDIT_HMAC_KEY: `${asHex}00`, STEWARD_JWT_SECRET: secret },
+      ],
+      [
+        "institutional:audit-hmac-distinct",
+        { ...base, STEWARD_AUDIT_HMAC_KEY: longHash, STEWARD_JWT_SECRET: long },
+      ],
+      // An execution-auth `keyId:secret` entry.
+      [
+        "institutional:audit-hmac-distinct",
+        { ...base, STEWARD_AUDIT_HMAC_KEY: asHex, STEWARD_EXECUTION_AUTH_SECRET: `v1:${secret}` },
+      ],
+    ];
+    for (const [name, env] of failing) {
+      const result = await run(env);
+      expect({ name, ok: check(result, name).ok }).toEqual({ name, ok: false });
+      const serialized = JSON.stringify(result);
+      for (const v of [secret, asHex, long]) expect(serialized.includes(v)).toBe(false);
+    }
+    expect(
+      await okOf(
+        { ...base, STEWARD_AUDIT_HMAC_KEY: asHex, STEWARD_JWT_SECRET: `${secret}x` },
+        "institutional:audit-hmac-distinct",
+      ),
+    ).toBe(true);
+    // The CLI rule matches the SOC2 rule built on the real validator.
+    const soc2Module = "../../../../scripts/lib/audit-hmac-soc2";
+    const { checkAuditHmacKeyring } = (await import(soc2Module)) as {
+      checkAuditHmacKeyring: (env: Record<string, string | undefined>) => { id: string };
+    };
+    for (const [, env] of failing) {
+      const isolation: Record<string, string | undefined> = { ...env, NODE_ENV: "development" };
+      const others = [
+        isolation.STEWARD_JWT_SECRET,
+        isolation.STEWARD_MASTER_PASSWORD,
+        isolation.STEWARD_EXECUTION_AUTH_SECRET,
+      ];
+      expect(auditKeyReused(isolation, others)).toBe(
+        checkAuditHmacKeyring(isolation).id === "audit_hmac_key_isolation",
+      );
+    }
   });
 
   test("the CLI audit keyring rules match the API's keyring validation", async () => {

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash, randomBytes } from "node:crypto";
 import { checkAuditHmacKeyring } from "../lib/audit-hmac-soc2";
 
 const A = "4f".repeat(32);
@@ -30,6 +31,53 @@ describe("SOC2 CC7.2 audit HMAC keyring", () => {
     });
     expect(twin.reason).toContain("same key material");
     expect(twin.reason).not.toContain(A);
+  });
+
+  test("isolation compares effective key bytes, not only configured strings", () => {
+    // Synthetic material generated per run: never printed, never a real secret.
+    const secret = `s${randomBytes(24).toString("base64url")}`;
+    const asHex = Buffer.from(secret, "utf8").toString("hex");
+    const padded = `${asHex}00`;
+    const long = `l${randomBytes(60).toString("base64url")}`;
+    const longHash = createHash("sha256").update(long, "utf8").digest("hex");
+    const cases: [string, Record<string, string>][] = [
+      // A hex audit key decoding to the JWT secret's UTF-8 bytes.
+      ["STEWARD_JWT_SECRET", { STEWARD_AUDIT_HMAC_KEY: asHex }],
+      // A verify-only keyring key equal to the master password's bytes.
+      [
+        "STEWARD_MASTER_PASSWORD",
+        {
+          STEWARD_AUDIT_HMAC_KEY: A,
+          STEWARD_AUDIT_HMAC_KEYS: JSON.stringify([
+            { kid: "k2", key: B, state: "active" },
+            { kid: "k3", key: asHex, state: "verify" },
+          ]),
+          STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2",
+        },
+      ],
+      // HMAC-block equivalents: trailing zero byte, and a long secret vs its SHA-256.
+      ["STEWARD_JWT_SECRET", { STEWARD_AUDIT_HMAC_KEY: padded }],
+      ["STEWARD_EXECUTION_AUTH_SECRET", { STEWARD_AUDIT_HMAC_KEY: asHex }],
+    ];
+    for (const [other, audit] of cases) {
+      const r = checkAuditHmacKeyring({
+        ...audit,
+        [other]: other.startsWith("STEWARD_EXEC") ? `v1:${secret}` : secret,
+      });
+      expect({ other, status: r.status, id: r.id }).toEqual({
+        other,
+        status: "fail",
+        id: "audit_hmac_key_isolation",
+      });
+      for (const v of [secret, asHex]) expect(r.reason.includes(v)).toBe(false);
+    }
+    const r = checkAuditHmacKeyring({ STEWARD_AUDIT_HMAC_KEY: longHash, STEWARD_JWT_SECRET: long });
+    expect(r.id).toBe("audit_hmac_key_isolation");
+    // Unrelated secrets still pass.
+    expect(
+      checkAuditHmacKeyring({ STEWARD_AUDIT_HMAC_KEY: asHex, STEWARD_JWT_SECRET: `${secret}x` })
+        .status,
+    ).toBe("pass");
   });
 
   test("every configured audit key, including the active keyring key, is isolated", () => {
