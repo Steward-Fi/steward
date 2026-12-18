@@ -146,7 +146,7 @@ export async function runDoctor(
   }
 
   if (options.institutional) {
-    checks.push(...institutionalChecks(env));
+    checks.push(...(await institutionalChecks(env)));
     if (!options.strict) {
       return { ok: checks.every((check) => check.ok), checks };
     }
