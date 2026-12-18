@@ -128,6 +128,36 @@
     }
   ],
   "components": {
+    "responses": {
+      "RevocationUnavailable": {
+        "description": "Token revocation is temporarily unavailable",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "ok",
+                "error",
+                "code"
+              ],
+              "properties": {
+                "ok": {
+                  "type": "boolean",
+                  "const": false
+                },
+                "error": {
+                  "type": "string"
+                },
+                "code": {
+                  "type": "string",
+                  "const": "REVOCATION_UNAVAILABLE"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "securitySchemes": {
       "tenantApiKey": {
         "type": "apiKey",
@@ -1179,6 +1209,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -1446,6 +1479,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -1752,6 +1788,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -2410,6 +2449,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -2720,6 +2762,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -3352,6 +3397,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -4289,6 +4337,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -4594,6 +4645,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -4863,6 +4917,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -5179,6 +5236,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -5495,6 +5555,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -5824,6 +5887,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -6126,6 +6192,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -6766,6 +6835,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -7070,6 +7142,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -7729,6 +7804,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -7960,6 +8038,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -8231,6 +8312,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "x-steward-hardening": {
@@ -8540,6 +8624,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "x-steward-hardening": {
@@ -8733,6 +8820,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -9004,6 +9094,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "x-steward-hardening": {
@@ -9313,6 +9406,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "x-steward-hardening": {
@@ -9516,6 +9612,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -9787,6 +9886,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "x-steward-hardening": {
@@ -9980,6 +10082,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -10251,6 +10356,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "x-steward-hardening": {
@@ -10560,6 +10668,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "x-steward-hardening": {
@@ -10753,6 +10864,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -11024,6 +11138,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "x-steward-hardening": {
@@ -11333,6 +11450,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "x-steward-hardening": {
@@ -11524,6 +11644,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -11730,6 +11853,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -11962,6 +12088,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -12226,6 +12355,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -12519,6 +12651,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -13045,6 +13180,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -13538,6 +13676,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -13912,6 +14053,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -14364,6 +14508,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -14889,6 +15036,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -15113,6 +15263,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -15542,6 +15695,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -15859,6 +16015,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -16176,6 +16335,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -25040,6 +25202,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -25291,6 +25456,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -25690,6 +25858,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -25971,6 +26142,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -26218,6 +26392,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -26470,6 +26647,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -26771,6 +26951,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -27067,6 +27250,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -27318,6 +27504,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -27717,6 +27906,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -27998,6 +28190,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -28245,6 +28440,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -28497,6 +28695,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -28798,6 +28999,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -29109,6 +29313,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -29360,6 +29567,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -29641,6 +29851,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -29888,6 +30101,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -30136,6 +30352,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -30454,6 +30673,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -30698,6 +30920,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -31029,6 +31254,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -31315,6 +31543,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -31556,6 +31787,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -31804,6 +32038,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -32115,6 +32352,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -32366,6 +32606,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -32647,6 +32890,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -32894,6 +33140,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -33142,6 +33391,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -33460,6 +33712,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -33704,6 +33959,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -34035,6 +34293,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -34321,6 +34582,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -34562,6 +34826,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -34810,6 +35077,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -35194,6 +35464,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -35732,6 +36005,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -36220,6 +36496,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -36591,6 +36870,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -36926,6 +37208,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -37226,6 +37511,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -37618,6 +37906,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -37941,6 +38232,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -38325,6 +38619,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -38863,6 +39160,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -39351,6 +39651,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -39722,6 +40025,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -40057,6 +40363,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -40357,6 +40666,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -40749,6 +41061,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -41072,6 +41387,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -41638,6 +41956,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -42162,6 +42483,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -42604,6 +42928,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -43020,6 +43347,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -43510,6 +43840,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -43999,6 +44332,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -44488,6 +44824,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -44977,6 +45316,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -45466,6 +45808,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -45955,6 +46300,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -46521,6 +46869,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -47022,6 +47373,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -47391,6 +47745,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -47784,6 +48141,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -48178,6 +48538,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -48571,6 +48934,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -48964,6 +49330,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -49357,6 +49726,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -49750,6 +50122,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -50143,6 +50518,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -50419,6 +50797,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -50748,6 +51129,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -51142,6 +51526,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -51515,6 +51902,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -51966,6 +52356,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "x-steward-hardening": {
@@ -52245,6 +52638,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -52478,6 +52874,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -52799,6 +53198,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -53149,6 +53551,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -53459,6 +53864,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -53765,6 +54173,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -54144,6 +54555,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -54384,6 +54798,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -54726,6 +55143,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -55141,6 +55561,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -55448,6 +55871,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -55651,6 +56077,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -55913,6 +56342,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -56248,6 +56680,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -56718,6 +57153,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -57290,6 +57728,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -57755,6 +58196,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -58057,6 +58501,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -58314,6 +58761,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -58604,6 +59054,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -58826,6 +59279,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -59081,6 +59537,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -59416,6 +59875,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -59748,6 +60210,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -60037,6 +60502,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -60302,6 +60770,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -60644,6 +61115,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -60990,6 +61464,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -61270,6 +61747,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -61607,6 +62087,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -61891,6 +62374,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -62091,6 +62577,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -62311,6 +62800,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -62551,6 +63043,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -62893,6 +63388,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -63308,6 +63806,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -63615,6 +64116,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -63818,6 +64322,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -64080,6 +64587,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -64415,6 +64925,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -64885,6 +65398,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -65457,6 +65973,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -65922,6 +66441,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -66224,6 +66746,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -66481,6 +67006,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -66771,6 +67299,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -66993,6 +67524,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -67248,6 +67782,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -67583,6 +68120,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -67915,6 +68455,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -68204,6 +68747,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -68469,6 +69015,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -68811,6 +69360,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -69157,6 +69709,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -69437,6 +69992,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -69774,6 +70332,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -70058,6 +70619,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -70258,6 +70822,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -70478,6 +71045,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -70729,6 +71299,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -70926,6 +71499,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -71115,6 +71691,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -71464,6 +72043,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -71770,6 +72352,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -72030,6 +72615,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -72364,6 +72952,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -72720,6 +73311,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -73021,6 +73615,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -73306,6 +73903,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -73610,6 +74210,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -73917,6 +74520,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -74162,6 +74768,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -74353,6 +74962,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -74729,6 +75341,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -75032,6 +75647,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "x-steward-hardening": {
@@ -75261,6 +75879,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -75462,6 +76083,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -75711,6 +76335,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -76047,6 +76674,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -76403,6 +77033,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -76834,6 +77467,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -77087,6 +77723,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -77368,6 +78007,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -77606,6 +78248,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -77859,6 +78504,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -78182,6 +78830,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -78490,6 +79141,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -78811,6 +79465,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -79209,6 +79866,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -79466,6 +80126,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -79740,6 +80403,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -80093,6 +80759,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -80390,6 +81059,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -80638,6 +81310,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -80959,6 +81634,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -81331,6 +82009,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -81514,6 +82195,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -81797,6 +82481,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -82157,6 +82844,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -82434,6 +83124,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -82751,6 +83444,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -83235,6 +83931,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -83623,6 +84322,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -83965,6 +84667,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -84264,6 +84969,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -84613,6 +85321,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -85032,6 +85743,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -85349,6 +86063,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -85589,6 +86306,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -85867,6 +86587,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -86208,6 +86931,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -86411,6 +87137,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -86843,6 +87572,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -87188,6 +87920,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -87517,6 +88252,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -88943,6 +89681,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -89183,6 +89924,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -89461,6 +90205,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -89802,6 +90549,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -90005,6 +90755,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -90437,6 +91190,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -90782,6 +91538,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -91111,6 +91870,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -92537,6 +93299,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -93103,6 +93868,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -93464,6 +94232,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -93708,6 +94479,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -93954,6 +94728,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -94200,6 +94977,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -94403,6 +95183,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -94711,6 +95494,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -94877,6 +95663,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -95028,6 +95817,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -95256,6 +96048,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -95512,6 +96307,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -95841,6 +96639,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -96704,6 +97505,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -96952,6 +97756,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -100774,6 +101581,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -101007,6 +101817,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -101544,6 +102357,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -101862,6 +102678,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -102364,6 +103183,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -104901,6 +105723,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -105175,6 +106000,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -105465,6 +106293,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -105747,6 +106578,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -106062,6 +106896,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -106340,6 +107177,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -106654,6 +107494,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -106987,6 +107830,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -107326,6 +108172,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -107989,6 +108838,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -108262,6 +109114,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         },
         "parameters": [
@@ -108492,6 +109347,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -108892,6 +109750,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -109256,6 +110117,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       },
@@ -109668,6 +110532,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -110071,6 +110938,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -110405,6 +111275,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }
@@ -110756,6 +111629,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "$ref": "#/components/responses/RevocationUnavailable"
           }
         }
       }

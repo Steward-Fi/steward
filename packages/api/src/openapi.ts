@@ -6927,6 +6927,18 @@ function addHardeningInventory(spec: OpenApiSpec): OpenApiSpec {
   for (const [path, pathItem] of Object.entries(spec.paths)) {
     for (const [method, operation] of Object.entries(pathItem)) {
       const lowerMethod = method.toLowerCase();
+      const { security, responses: replies } = (operation ?? {}) as OpenApiOperation;
+      if (
+        (path === "/auth/refresh" ||
+          path === "/platform/tenants/{tenantId}/members/{userId}" ||
+          (Array.isArray(security) && security.some((s) => s && "bearerAuth" in s))) &&
+        replies &&
+        typeof replies === "object"
+      ) {
+        (replies as Record<string, unknown>)["503"] ??= {
+          $ref: "#/components/responses/RevocationUnavailable",
+        };
+      }
       if (!MUTATING_METHODS.has(lowerMethod)) continue;
       if (!operation || typeof operation !== "object" || Array.isArray(operation)) continue;
       if (!isSensitiveOpenApiOperation(path, lowerMethod)) continue;
@@ -7024,6 +7036,15 @@ export function getOpenApiSpec() {
       { name: "Safe" },
     ],
     components: {
+      responses: {
+        RevocationUnavailable: {
+          ...jsonResponse({
+            ...errorResponse({ type: "string", const: "REVOCATION_UNAVAILABLE" }),
+            required: ["ok", "error", "code"],
+          }),
+          description: "Token revocation is temporarily unavailable",
+        },
+      },
       securitySchemes: {
         tenantApiKey: { type: "apiKey", in: "header", name: "X-Steward-API-Key" },
         platformKey: { type: "apiKey", in: "header", name: "X-Steward-Platform-Key" },

@@ -505,6 +505,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -642,6 +643,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -797,6 +799,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -1126,6 +1129,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -1284,6 +1288,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -1612,6 +1617,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -2101,6 +2107,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -2260,6 +2267,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -2406,6 +2414,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -2567,6 +2576,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -2728,6 +2738,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -2855,6 +2866,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -3015,6 +3027,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -3333,6 +3346,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -3491,6 +3505,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -3807,6 +3822,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -3912,6 +3928,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -4054,6 +4071,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -4214,6 +4232,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -4321,6 +4340,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -4463,6 +4483,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -4623,6 +4644,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -4734,6 +4756,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -4878,6 +4901,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -4985,6 +5009,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -5127,6 +5152,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -5287,6 +5313,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -5394,6 +5421,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -5536,6 +5564,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -5696,6 +5725,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -5809,6 +5839,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -5913,6 +5944,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -6040,6 +6072,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -6179,6 +6212,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -6320,6 +6354,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -6500,6 +6535,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -6695,6 +6731,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -6845,6 +6882,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -7021,6 +7059,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -7188,6 +7227,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -7335,6 +7375,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -7523,6 +7564,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -7671,6 +7713,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -7819,6 +7862,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -11212,6 +11256,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -11351,6 +11396,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -11527,6 +11573,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -11647,6 +11694,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         /** Update a policy template */
@@ -11787,6 +11835,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         post?: never;
@@ -11906,6 +11955,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -12048,6 +12098,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -12167,6 +12218,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -12306,6 +12358,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -12482,6 +12535,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -12602,6 +12656,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         /** Update a policy template */
@@ -12742,6 +12797,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         post?: never;
@@ -12861,6 +12917,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -13003,6 +13060,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -13126,6 +13184,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -13265,6 +13324,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -13385,6 +13445,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -13503,6 +13564,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -13645,6 +13707,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         trace?: never;
@@ -13768,6 +13831,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         /** Replace condition set items */
@@ -13909,6 +13973,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         /** Create or upsert a condition set item */
@@ -14048,6 +14113,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -14170,6 +14236,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -14289,6 +14356,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -14431,6 +14499,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         trace?: never;
@@ -14550,6 +14619,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -14689,6 +14759,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -14809,6 +14880,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -14927,6 +14999,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -15069,6 +15142,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         trace?: never;
@@ -15192,6 +15266,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         /** Replace condition set items */
@@ -15333,6 +15408,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         /** Create or upsert a condition set item */
@@ -15472,6 +15548,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -15594,6 +15671,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -15713,6 +15791,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -15855,6 +15934,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         trace?: never;
@@ -15994,6 +16074,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -16199,6 +16280,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -16364,6 +16446,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -16540,6 +16623,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         trace?: never;
@@ -16666,6 +16750,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -16820,6 +16905,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -16975,6 +17061,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -17128,6 +17215,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         trace?: never;
@@ -17267,6 +17355,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -17472,6 +17561,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -17637,6 +17727,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -17813,6 +17904,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         trace?: never;
@@ -17939,6 +18031,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -18093,6 +18186,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -18248,6 +18342,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -18401,6 +18496,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         trace?: never;
@@ -18562,6 +18658,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -18763,6 +18860,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -18919,6 +19017,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -19117,6 +19216,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -19316,6 +19416,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -19512,6 +19613,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -19708,6 +19810,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -19904,6 +20007,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -20100,6 +20204,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -20296,6 +20401,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -20461,6 +20567,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -20638,6 +20745,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -20794,6 +20902,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -20968,6 +21077,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -21143,6 +21253,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -21315,6 +21426,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -21487,6 +21599,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -21659,6 +21772,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -21831,6 +21945,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -22003,6 +22118,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -22162,6 +22278,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -22318,6 +22435,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -22459,6 +22577,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -22627,6 +22746,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -22796,6 +22916,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -22930,6 +23051,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -23062,6 +23184,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -23203,6 +23326,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -23347,6 +23471,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -23492,6 +23617,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -23656,6 +23782,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -23821,6 +23948,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -23932,6 +24060,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -24108,6 +24237,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -24288,6 +24418,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -24413,6 +24544,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -24536,6 +24668,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -24693,6 +24826,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -24848,6 +24982,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -25037,6 +25172,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -25253,6 +25389,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -25444,6 +25581,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -25570,6 +25708,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -25726,6 +25865,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -25846,6 +25986,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -25969,6 +26110,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -26121,6 +26263,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -26276,6 +26419,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -26427,6 +26571,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -26547,6 +26692,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -26705,6 +26851,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -26862,6 +27009,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -27020,6 +27168,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -27161,6 +27310,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -27313,6 +27463,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -27432,6 +27583,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -27548,6 +27700,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -27693,6 +27846,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -27803,6 +27957,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -27979,6 +28134,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -28159,6 +28315,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -28284,6 +28441,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -28407,6 +28565,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -28564,6 +28723,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -28719,6 +28879,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -28908,6 +29069,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -29124,6 +29286,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -29315,6 +29478,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -29441,6 +29605,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -29597,6 +29762,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -29717,6 +29883,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -29840,6 +30007,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -29992,6 +30160,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -30147,6 +30316,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -30298,6 +30468,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -30418,6 +30589,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -30576,6 +30748,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -30733,6 +30906,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -30891,6 +31065,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -31032,6 +31207,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -31184,6 +31360,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -31303,6 +31480,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -31419,6 +31597,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -31564,6 +31743,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -31681,6 +31861,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -31796,6 +31977,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -31922,6 +32104,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -32081,6 +32264,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -32206,6 +32390,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -32348,6 +32533,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -32495,6 +32681,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         trace?: never;
@@ -32653,6 +32840,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -32778,6 +32966,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -32943,6 +33132,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -33069,6 +33259,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -33207,6 +33398,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -33333,6 +33525,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -33443,6 +33636,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -33588,6 +33782,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -33735,6 +33930,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -33851,6 +34047,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -33973,6 +34170,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -34116,6 +34314,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -34250,6 +34449,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -34418,6 +34618,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -34602,6 +34803,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         post?: never;
@@ -34724,6 +34926,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -34847,6 +35050,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         /**
@@ -34987,6 +35191,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         post?: never;
@@ -35109,6 +35314,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -35265,6 +35471,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -35387,6 +35594,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -35535,6 +35743,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -35698,6 +35907,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         post?: never;
@@ -35821,6 +36031,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -35961,6 +36172,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -36092,6 +36304,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -36230,6 +36443,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -36383,6 +36597,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -36534,6 +36749,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -36667,6 +36883,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -36781,6 +36998,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -36946,6 +37164,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -37109,6 +37328,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -37228,6 +37448,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         /**
@@ -37393,6 +37614,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         post?: never;
@@ -37553,6 +37775,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -37735,6 +37958,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -37870,6 +38094,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -38037,6 +38262,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -38197,6 +38423,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -38374,6 +38601,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -38527,6 +38755,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -38635,6 +38864,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -38798,6 +39028,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -38926,6 +39157,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -39068,6 +39300,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -39238,6 +39471,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -39403,6 +39637,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -39566,6 +39801,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -40240,6 +40476,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -40348,6 +40585,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -40511,6 +40749,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -40639,6 +40878,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -40781,6 +41021,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -40951,6 +41192,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -41116,6 +41358,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -41279,6 +41522,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -41953,6 +42197,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -42259,6 +42504,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         /**
@@ -42470,6 +42716,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         post?: never;
@@ -42583,6 +42830,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -42740,6 +42988,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -42854,6 +43103,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         /**
@@ -42985,6 +43235,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         post?: never;
@@ -43113,6 +43364,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -43228,6 +43480,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -43336,6 +43589,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -43465,6 +43719,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -43610,6 +43865,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -43766,6 +44022,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -44162,6 +44419,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -44296,6 +44554,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         trace?: never;
@@ -45972,6 +46231,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -46123,6 +46383,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         options?: never;
@@ -46394,6 +46655,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -46549,6 +46811,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -46776,6 +47039,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -47908,6 +48172,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -48071,6 +48336,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -48194,6 +48460,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -48359,6 +48626,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -48480,6 +48748,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -48651,6 +48920,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -48806,6 +49076,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -48969,6 +49240,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -49135,6 +49407,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -49460,6 +49733,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -49600,6 +49874,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -49705,6 +49980,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -49950,6 +50226,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -50187,6 +50464,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -50433,6 +50711,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         put?: never;
@@ -50615,6 +50894,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -50769,6 +51049,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -51004,6 +51285,7 @@ export interface paths {
                         };
                     };
                 };
+                503: components["responses"]["RevocationUnavailable"];
             };
         };
         delete?: never;
@@ -51039,7 +51321,23 @@ export interface components {
             expiresInSeconds: number | null;
         };
     };
-    responses: never;
+    responses: {
+        /** @description Token revocation is temporarily unavailable */
+        RevocationUnavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": {
+                    /** @constant */
+                    ok: false;
+                    error: string;
+                    /** @constant */
+                    code: "REVOCATION_UNAVAILABLE";
+                };
+            };
+        };
+    };
     parameters: never;
     requestBodies: never;
     headers: never;
