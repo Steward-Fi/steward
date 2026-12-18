@@ -163,7 +163,8 @@ STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL=15m
 These are the defaults. The gate must cover the slowest verifier cache
 (the SDK allows 24h), never less than the published 300s max-age. Include
 additional margins for delays or clock uncertainty. The token cap must cover
-all outstanding lifetimes and the tokens being issued. Do not lower either
+all outstanding lifetimes and the tokens being issued. Startup rejects caps
+below the 15-minute identity and OIDC lifetime. Do not lower either
 value to accelerate removal.
 
 1. **Prepare.** Replace the legacy `STEWARD_IDENTITY_JWT_PRIVATE_KEY`,

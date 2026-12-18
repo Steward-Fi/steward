@@ -26,6 +26,8 @@ async function discoveryMetadata(requestUrl: string, tenantId?: string) {
   const baseUrl = getIdentityDiscoveryBaseUrl(requestUrl);
   // Keep the signer-readiness check (503 during cold start), but advertise
   // staged and retiring algorithms too, only while their keys are published.
+  // Deliberately prefer the actual JWKS over OIDC's RS256 MUST: HS256-only
+  // deployments advertise [], and ES256-only rings do not advertise RS256.
   await getIdentityJwtConfig(baseUrl);
   const { keys } = await getIdentityJwks();
   const issuer = tenantId ? tenantIdentityIssuer(baseUrl, tenantId) : getIdentityJwtIssuer(baseUrl);

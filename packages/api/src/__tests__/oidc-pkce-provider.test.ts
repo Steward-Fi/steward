@@ -217,7 +217,9 @@ describe("downstream OIDC provider: authorization code + S256 PKCE", () => {
       id_token: string;
       access_token: string;
       token_type: string;
+      expires_in: number;
     };
+    expect(tokens.expires_in).toBe(900);
     expect(tokens.token_type).toBe("Bearer");
     expect(decodeProtectedHeader(tokens.id_token)).toMatchObject({
       alg: "RS256",
@@ -246,6 +248,9 @@ describe("downstream OIDC provider: authorization code + S256 PKCE", () => {
       audience: CLIENT_ID,
     });
     expect(access.payload).toMatchObject({ sub: userId, client_id: CLIENT_ID });
+    for (const claims of [payload, access.payload]) {
+      expect(Number(claims.exp) - Number(claims.iat)).toBe(tokens.expires_in);
+    }
   });
 
   it("accepts JSON token requests and GET authorize with redirect response_mode", async () => {
