@@ -2520,8 +2520,10 @@ maxTokenTtl + jwksCacheTtl`, so the code itself must drop them at the model's
   that key is one ms short of its own floor, also while every other retiring
   key retires later, and accepts it at the floor;
 - on keyring traces with both a handoff predecessor and an older retiring
-  key, omitting the predecessor is refused at its floor - 1 ms and accepted
-  at its floor (explicit clock samples to the real validator).
+  key, omitting every key superseded at the handoff is refused at their
+  floor - 1 ms and accepted at the floor (explicit clock samples to the real
+  validator). Two activations in one tick leave several claimants; keeping
+  any one of them is admitted before the floor.
 
 The model is unchanged for cleanup: model keys are never deleted from the
 ring, only dropped from JWKS at their window, so env-entry deletion is

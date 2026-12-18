@@ -183,12 +183,12 @@ function keyringFor(
     handoff?: { k: number; at: number };
     backdate?: number;
     retireMs?: Map<number, number>;
-    omit?: number;
+    omit?: ReadonlySet<number>;
   } = {},
 ) {
   const entries = [];
   for (const [k, key] of ring) {
-    if (key.phase === "unused" || k === opts.omit) continue;
+    if (key.phase === "unused" || opts.omit?.has(k)) continue;
     const published = iso(key.publishedAt - (opts.backdate ?? 0));
     const base = { kid: kidOf(k), alg: "RS256", publishedAt: published };
     const privateKey = privateInput.has(k) ? { ...keyOf(k).jwk, kid: kidOf(k) } : keyOf(k).pkcs8;
@@ -290,7 +290,7 @@ export async function replayIdentityKeyRotation(
         privateInput: Set<number>,
         handoff?: { k: number; at: number },
         retireMs?: Map<number, number>,
-        omit?: number,
+        omit?: ReadonlySet<number>,
       ) => {
         for (const k of ["PRIVATE_KEY", "KID", "PREVIOUS_PUBLIC_KEYS"])
           delete process.env[`STEWARD_IDENTITY_JWT_${k}`];
@@ -415,16 +415,20 @@ export async function replayIdentityKeyRotation(
             diverge(where, `${kidOf(k)} refused at its floor: ${String(e)}`),
           );
         }
-        // Cleanup of the handoff predecessor: omitting it is refused one ms before
-        // its own floor and accepted from the floor on, while an older key with a
-        // later deadline stays listed (the omission is judged per clock sample).
-        const signerKey = ring.get(signer);
-        const predecessor = demoted.find(([, key]) => key.retiredAt === signerKey?.activatedAt);
-        const older = demoted.filter(([o]) => o !== predecessor?.[0]);
-        if (predecessor && older.length > 0) {
-          const floor = retireFloorMs(predecessor[1]);
+        // Cleanup of the handoff predecessor: omitting every key superseded at the
+        // handoff is refused one ms before their floor and accepted from it, while
+        // an older key with a later deadline stays listed (judged per clock sample).
+        // Two activations in one tick give several claimants; all are omitted, and
+        // omitting only some is admitted because one claimant suffices.
+        const handoffAt = ring.get(signer)?.activatedAt;
+        const claimants = demoted.filter(([, key]) => key.retiredAt === handoffAt);
+        const older = demoted.filter(([, key]) => key.retiredAt !== handoffAt);
+        const first = claimants[0];
+        if (first && older.length > 0) {
+          const floor = retireFloorMs(first[1]);
           const late = new Map(older.map(([o]) => [o, floor + TICK_MS]));
-          setKeyring(ring, privateInput, undefined, late, predecessor[0]);
+          const omitted = new Set(claimants.map(([k]) => k));
+          setKeyring(ring, privateInput, undefined, late, omitted);
           for (const [at, ok] of [
             [floor - 1, false],
             [floor, true],
@@ -436,8 +440,16 @@ export async function replayIdentityKeyRotation(
             if (admitted !== ok)
               diverge(
                 where,
-                `omitting ${kidOf(predecessor[0])} at floor${ok ? "" : " - 1 ms"}: admitted=${String(admitted)}`,
+                `omitting ${[...omitted].map(kidOf).join(",")} at floor${ok ? "" : " - 1 ms"}: admitted=${String(admitted)}`,
               );
+          }
+          if (claimants.length > 1) {
+            // Keeping any one claimant satisfies the handoff before the floor.
+            setKeyring(ring, privateInput, undefined, late, new Set([first[0]]));
+            await validateIdentityJwtEnv(floor - 1).catch((e: unknown) =>
+              diverge(where, `one remaining handoff claimant refused: ${String(e)}`),
+            );
+            count("probe:predecessor_multi_claimant");
           }
           count("probe:predecessor_cleanup");
         }
