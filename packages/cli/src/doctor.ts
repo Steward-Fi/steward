@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ApiError, StewardApiClient } from "./api";
+import { validateAuditHmacEnv } from "./audit-hmac";
 import { describeSecret } from "./format";
 import { institutionalChecks } from "./institutional";
 
@@ -96,7 +97,6 @@ export async function runDoctor(
     "STEWARD_EMAIL_CODE_SECRET",
     "STEWARD_EXECUTION_AUTH_SECRET",
     "STEWARD_KDF_SALT",
-    "STEWARD_AUDIT_HMAC_KEY",
     "STEWARD_AUDIT_SIGNING_KEY",
   ];
   for (const key of required) {
@@ -104,6 +104,8 @@ export async function runDoctor(
     // secret value (see describeSecret).
     checks.push({ name: `env:${key}`, ok: Boolean(env[key]), detail: describeSecret(env[key]) });
   }
+  // The legacy key alone, a keyring alone, or both: one shared validation.
+  checks.push({ name: "audit:hmac-keyring", ...validateAuditHmacEnv(env) });
   checks.push({
     name: "audit:ed25519-key-format",
     ok:

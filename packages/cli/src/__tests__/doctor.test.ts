@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ApiError, type StewardApiClient } from "../api";
+import { validateAuditHmacEnv } from "../audit-hmac";
 import { runDoctor } from "../doctor";
 import { describeSecret } from "../format";
 import { INSTITUTIONAL_ENV_KEYS, revocationRequiresRedisFor } from "../institutional";
@@ -24,6 +25,8 @@ const DOCTOR_ENV_KEYS = [
   "STEWARD_EXECUTION_AUTH_SECRET",
   "STEWARD_KDF_SALT",
   "STEWARD_AUDIT_HMAC_KEY",
+  "STEWARD_AUDIT_HMAC_KEYS",
+  "STEWARD_AUDIT_HMAC_ACTIVE_KID",
   "STEWARD_AUDIT_SIGNING_KEY",
   "STEWARD_PLATFORM_KEY_SCOPES",
   "STEWARD_PROXY_REQUEST_SIGNING_SECRETS",
@@ -748,6 +751,118 @@ describe("steward doctor --institutional", () => {
     // Both outcomes are exercised, so the comparison cannot pass vacuously.
     expect(requiring).toBeGreaterThan(0);
     expect(requiring).toBeLessThan(postures.length);
+  });
+
+  test("accepts a keyring-only audit HMAC config and isolates every audit key", async () => {
+    const k2 = strongSecret();
+    const ringOnly = {
+      ...without(goodEnv(), "STEWARD_AUDIT_HMAC_KEY"),
+      STEWARD_AUDIT_HMAC_KEYS: JSON.stringify([{ kid: "k2", key: k2, state: "active" }]),
+      STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2",
+    };
+    const result = await run(ringOnly);
+    expect(check(result, "audit:hmac-keyring").ok).toBe(true);
+    expect(result.checks.some((c) => c.name === "env:STEWARD_AUDIT_HMAC_KEY")).toBe(false);
+    expect(check(result, "institutional:audit-hmac-distinct").ok).toBe(true);
+    expect(JSON.stringify(result).includes(k2)).toBe(false);
+    // The active keyring key reused as another root fails isolation.
+    expect(
+      await okOf({ ...ringOnly, STEWARD_JWT_SECRET: k2 }, "institutional:audit-hmac-distinct"),
+    ).toBe(false);
+    expect(
+      await okOf({ ...ringOnly, STEWARD_MASTER_PASSWORD: k2 }, "institutional:master-key-distinct"),
+    ).toBe(false);
+    expect(await okOf(without(goodEnv(), "STEWARD_AUDIT_HMAC_KEY"), "audit:hmac-keyring")).toBe(
+      false,
+    );
+  });
+
+  test("the CLI audit keyring rules match the API's keyring validation", async () => {
+    // A dynamic non-literal specifier keeps tsc's rootDir on packages/cli while
+    // bun loads the real @stwd/db validator for the comparison.
+    const keyringModule = "../../../db/src/audit-hmac-keyring";
+    const { parseAuditHmacKeyring } = (await import(keyringModule)) as {
+      parseAuditHmacKeyring: (env: Record<string, string | undefined>) => unknown;
+    };
+    const dev = "dev-audit-hmac-key-do-not-use-in-production-aaaaaaaaaaaaaaaaaaaaaaaa";
+    const a = "4f".repeat(32);
+    const b = "5e".repeat(32);
+    const long = "5a".repeat(80);
+    const longHash = createHash("sha256").update(Buffer.from(long, "hex")).digest("hex");
+    const ring = (...e: [string, string, string][]) =>
+      JSON.stringify(e.map(([kid, key, state]) => ({ kid, key, state })));
+    const cases: Record<string, string | undefined>[] = [
+      {},
+      { STEWARD_AUDIT_HMAC_KEY: a },
+      { STEWARD_AUDIT_HMAC_KEY: "short" },
+      { STEWARD_AUDIT_HMAC_KEY: "" },
+      { STEWARD_AUDIT_HMAC_KEYS: "" },
+      { STEWARD_AUDIT_HMAC_KEY: a, STEWARD_AUDIT_HMAC_ACTIVE_KID: "" },
+      { STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2" },
+      { STEWARD_AUDIT_HMAC_KEY: a, STEWARD_AUDIT_HMAC_ACTIVE_KID: "legacy" },
+      { STEWARD_AUDIT_HMAC_KEYS: ring(["k2", b, "active"]), STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2" },
+      { STEWARD_AUDIT_HMAC_KEYS: ring(["k2", b, "active"]) },
+      { STEWARD_AUDIT_HMAC_KEYS: ring(["k2", b, "active"]), STEWARD_AUDIT_HMAC_ACTIVE_KID: "k9" },
+      { STEWARD_AUDIT_HMAC_KEYS: ring(["k2", b, "verify"]), STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2" },
+      {
+        STEWARD_AUDIT_HMAC_KEY: a,
+        STEWARD_AUDIT_HMAC_KEYS: ring(["k2", b, "verify"]),
+        STEWARD_AUDIT_HMAC_ACTIVE_KID: "legacy",
+      },
+      {
+        STEWARD_AUDIT_HMAC_KEY: a,
+        STEWARD_AUDIT_HMAC_KEYS: ring(["k2", b, "active"]),
+        STEWARD_AUDIT_HMAC_ACTIVE_KID: "legacy",
+      },
+      {
+        STEWARD_AUDIT_HMAC_KEY: a,
+        STEWARD_AUDIT_HMAC_KEYS: ring(["legacy", b, "active"]),
+        STEWARD_AUDIT_HMAC_ACTIVE_KID: "legacy",
+      },
+      {
+        STEWARD_AUDIT_HMAC_KEYS: ring(["k2", b, "active"], ["k2", a, "verify"]),
+        STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2",
+      },
+      {
+        STEWARD_AUDIT_HMAC_KEY: a,
+        STEWARD_AUDIT_HMAC_KEYS: ring(["k2", `${a}00`, "active"]),
+        STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2",
+      },
+      {
+        STEWARD_AUDIT_HMAC_KEY: long,
+        STEWARD_AUDIT_HMAC_KEYS: ring(["k2", longHash, "active"]),
+        STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2",
+      },
+      { STEWARD_AUDIT_HMAC_KEYS: "[not json", STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2" },
+      {
+        STEWARD_AUDIT_HMAC_KEYS: ring(["bad kid", b, "active"]),
+        STEWARD_AUDIT_HMAC_ACTIVE_KID: "bad kid",
+      },
+      { STEWARD_AUDIT_HMAC_KEY: dev },
+      { STEWARD_AUDIT_HMAC_KEY: Buffer.from(dev).toString("hex") },
+      {
+        STEWARD_AUDIT_HMAC_KEY: a,
+        STEWARD_AUDIT_HMAC_KEYS: ring(["k2", dev, "active"]),
+        STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2",
+      },
+    ];
+    let accepted = 0;
+    for (const NODE_ENV of ["production", "development", undefined]) {
+      for (const c of cases) {
+        const env = { ...c, NODE_ENV };
+        let expected = true;
+        try {
+          // The doctor never relies on the development fallback.
+          parseAuditHmacKeyring({ ...env, STEWARD_ALLOW_DEV_SECRETS: undefined });
+        } catch {
+          expected = false;
+        }
+        if (expected) accepted += 1;
+        expect({ env, ok: validateAuditHmacEnv(env).ok }).toEqual({ env, ok: expected });
+      }
+    }
+    expect(accepted).toBeGreaterThan(0);
+    expect(accepted).toBeLessThan(cases.length * 3);
   });
 
   test("requires explicit https RPC URLs and flags public shared RPCs", async () => {
