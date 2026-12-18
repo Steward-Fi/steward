@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { ApiError, type StewardApiClient } from "../api";
 import { runDoctor } from "../doctor";
 import { describeSecret } from "../format";
-import { INSTITUTIONAL_ENV_KEYS } from "../institutional";
+import { INSTITUTIONAL_ENV_KEYS, revocationRequiresRedisFor } from "../institutional";
 
 // runDoctor deliberately lets the real process env override the .env file
 // ({ ...parseEnv(envPath), ...process.env }). These tests assert on exact
@@ -482,15 +482,9 @@ describe("steward doctor --institutional", () => {
   });
 
   test("a hardened HS256 single-replica env passes", async () => {
-    const env = without(
-      goodEnv(),
-      "STEWARD_IDENTITY_JWT_ALG",
-      "STEWARD_IDENTITY_JWT_PRIVATE_KEY",
-      "REDIS_URL",
-    );
+    const env = without(goodEnv(), "STEWARD_IDENTITY_JWT_ALG", "STEWARD_IDENTITY_JWT_PRIVATE_KEY");
     env.STEWARD_INSTITUTIONAL_JWT_ALG = "HS256";
     env.STEWARD_REPLICA_COUNT = "1";
-    env.STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT = "true";
     const result = await run(env);
     expect(result.checks.filter((entry) => !entry.ok).map((entry) => entry.name)).toEqual([]);
   });
@@ -671,6 +665,89 @@ describe("steward doctor --institutional", () => {
     const env = without(goodEnv(), "REDIS_URL");
     env.STEWARD_REPLICA_COUNT = "1";
     expect(await okOf(env, "institutional:distributed-rate-limit")).toBe(false);
+  });
+
+  test("production needs a shared revocation store even for one acknowledged replica", async () => {
+    const name = "institutional:token-revocation-store";
+    const single = { ...goodEnv(), STEWARD_REPLICA_COUNT: "1" };
+    const acked = without(single, "REDIS_URL");
+    acked.STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT = "true";
+    const result = await run(acked);
+    // The acknowledgement still satisfies the rate-limit check, but the API
+    // would refuse to boot, so the doctor must fail the deploy.
+    expect(check(result, "institutional:distributed-rate-limit").ok).toBe(true);
+    const revocation = check(result, name);
+    expect(revocation.ok).toBe(false);
+    expect(revocation.detail).toContain("covers rate limiting only, not token revocation");
+    expect(result.ok).toBe(false);
+
+    expect(await okOf(single, name)).toBe(true);
+    expect(await okOf(goodEnv(), name)).toBe(true);
+    expect(await okOf(without(goodEnv(), "REDIS_URL"), name)).toBe(false);
+    const upstash = {
+      ...without(single, "REDIS_URL"),
+      REDIS_DRIVER: "upstash",
+      KV_REST_API_URL: "https://kv.institution.test",
+    };
+    expect(await okOf(upstash, name)).toBe(false);
+    expect(await okOf({ ...upstash, KV_REST_API_TOKEN: "token" }, name)).toBe(true);
+    // REDIS_DRIVER=upstash ignores REDIS_URL, as the API does.
+    expect(await okOf({ ...single, REDIS_DRIVER: "upstash" }, name)).toBe(false);
+  });
+
+  test("local development and test postures do not require Redis for revocation", async () => {
+    const name = "institutional:token-revocation-store";
+    for (const NODE_ENV of ["development", "test"]) {
+      const env = { ...without(goodEnv(), "REDIS_URL"), NODE_ENV };
+      expect(await okOf(env, name)).toBe(true);
+      expect(await okOf({ ...env, STEWARD_RUNTIME: "workers" }, name)).toBe(false);
+    }
+  });
+
+  test("the revocation posture matches the rule the API boots with", async () => {
+    // A dynamic non-literal specifier keeps tsc's rootDir on packages/cli while
+    // bun loads the real @stwd/auth rule for the comparison.
+    const authRevocation = "../../../auth/src/revocation";
+    const { revocationRequiresRedis } = (await import(authRevocation)) as {
+      revocationRequiresRedis: () => boolean;
+    };
+    const keys = ["NODE_ENV", "STEWARD_RUNTIME", "STEWARD_EMBEDDED", "STEWARD_DB_MODE"] as const;
+    const values: Record<(typeof keys)[number], (string | undefined)[]> = {
+      NODE_ENV: [undefined, "", "production", "staging", "development", "test", "Production"],
+      STEWARD_RUNTIME: [undefined, "workers", "node"],
+      STEWARD_EMBEDDED: [undefined, "true", "1"],
+      STEWARD_DB_MODE: [undefined, "pglite", "postgres"],
+    };
+    let postures: Record<string, string | undefined>[] = [{}];
+    for (const key of keys) {
+      postures = postures.flatMap((posture) =>
+        values[key].map((value) => ({ ...posture, [key]: value })),
+      );
+    }
+    const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    let requiring = 0;
+    try {
+      for (const posture of postures) {
+        for (const key of keys) {
+          if (posture[key] === undefined) delete process.env[key];
+          else process.env[key] = posture[key];
+        }
+        const expected = revocationRequiresRedis();
+        if (expected) requiring += 1;
+        expect({ posture, requires: revocationRequiresRedisFor(posture) }).toEqual({
+          posture,
+          requires: expected,
+        });
+      }
+    } finally {
+      for (const key of keys) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+    }
+    // Both outcomes are exercised, so the comparison cannot pass vacuously.
+    expect(requiring).toBeGreaterThan(0);
+    expect(requiring).toBeLessThan(postures.length);
   });
 
   test("requires explicit https RPC URLs and flags public shared RPCs", async () => {

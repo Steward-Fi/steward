@@ -471,6 +471,62 @@ function checkRedis(env: Env): InstitutionalCheck[] {
   return checks;
 }
 
+/**
+ * Mirrors `revocationRequiresRedis` in packages/auth/src/revocation.ts, which
+ * the API and proxy use to refuse to boot without a shared revocation store.
+ * Kept local because the CLI has no workspace dependencies; doctor.test.ts
+ * pins the two together.
+ */
+export function revocationRequiresRedisFor(env: Env): boolean {
+  const mode = env.NODE_ENV;
+  return (
+    env.STEWARD_RUNTIME === "workers" ||
+    !(
+      mode === "development" ||
+      mode === "test" ||
+      (!mode && env.STEWARD_EMBEDDED === "true" && env.STEWARD_DB_MODE === "pglite")
+    )
+  );
+}
+
+function checkTokenRevocation(env: Env): InstitutionalCheck[] {
+  const name = "institutional:token-revocation-store";
+  if (!revocationRequiresRedisFor(env)) {
+    return [{ name, ok: true, detail: "process-local revocation allowed in this posture" }];
+  }
+  // Same binding selection as the API: REDIS_DRIVER=upstash ignores REDIS_URL.
+  const upstash = env.REDIS_DRIVER?.trim().toLowerCase() === "upstash";
+  let configured: boolean;
+  if (upstash) {
+    configured =
+      Boolean((env.KV_REST_API_URL || env.UPSTASH_REDIS_REST_URL)?.trim()) &&
+      Boolean((env.KV_REST_API_TOKEN || env.UPSTASH_REDIS_REST_TOKEN)?.trim());
+  } else {
+    let scheme = "";
+    try {
+      scheme = new URL(env.REDIS_URL?.trim() ?? "").protocol;
+    } catch {
+      // handled below
+    }
+    configured = scheme === "redis:" || scheme === "rediss:";
+  }
+  if (configured) {
+    return [
+      { name, ok: true, detail: `shared token revocation via ${upstash ? "Upstash" : "Redis"}` },
+    ];
+  }
+  const ack = truthy(env.STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT)
+    ? "; STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT covers rate limiting only, not token revocation"
+    : "";
+  return [
+    {
+      name,
+      ok: false,
+      detail: `token revocation requires shared Redis at every replica count: set REDIS_URL (redis:// or rediss://) or REDIS_DRIVER=upstash with KV_REST_API_URL and KV_REST_API_TOKEN; the API refuses to start without it${ack}`,
+    },
+  ];
+}
+
 function checkRpc(env: Env): InstitutionalCheck[] {
   const rpcKeys = Object.keys(env)
     .filter(
@@ -530,6 +586,7 @@ export function institutionalChecks(env: Env): InstitutionalCheck[] {
     ...checkCors(env),
     ...checkJwt(env),
     ...checkRedis(env),
+    ...checkTokenRevocation(env),
     ...checkRpc(env),
   ];
 }
@@ -566,6 +623,12 @@ export const INSTITUTIONAL_ENV_KEYS = [
   "STEWARD_IDENTITY_JWT_KID",
   "STEWARD_REPLICA_COUNT",
   "REDIS_URL",
+  "REDIS_DRIVER",
+  "KV_REST_API_URL",
+  "KV_REST_API_TOKEN",
+  "UPSTASH_REDIS_REST_URL",
+  "UPSTASH_REDIS_REST_TOKEN",
+  "STEWARD_RUNTIME",
   "STEWARD_ALLOW_INSECURE_REDIS",
   "STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT",
   "STEWARD_AGENT_TRADER_ACKNOWLEDGE_SINGLE_INSTANCE_REPLAY",

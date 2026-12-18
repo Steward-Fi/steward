@@ -223,7 +223,10 @@ describe("generated OpenAPI contract", () => {
       expect(verify.description).toContain("separate from phone login");
       const unavailable = verify.responses["503"];
       if (channel === "whatsapp")
-        expect(unavailable.content["application/json"].schema.required).toEqual(["ok", "error"]);
+        expect(unavailable.content["application/json"].schema.anyOf).toEqual([
+          expect.objectContaining({ required: ["ok", "error"] }),
+          { $ref: "#/components/schemas/RevocationUnavailable" },
+        ]);
       else
         expect(unavailable).toEqual({
           $ref: "#/components/responses/RevocationUnavailable",
@@ -1106,6 +1109,60 @@ describe("generated OpenAPI contract", () => {
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual(getOpenApiSpec());
+  });
+
+  it("admits REVOCATION_UNAVAILABLE on every bearer-authenticated operation's 503", () => {
+    const spec = getOpenApiSpec() as unknown as {
+      paths: Record<string, Record<string, Record<string, unknown>>>;
+      components: {
+        responses: Record<string, Record<string, unknown>>;
+        schemas: Record<string, Record<string, unknown>>;
+      };
+    };
+    type Schema = Record<string, unknown>;
+    const resolveRef = (ref: string): Schema => {
+      const [, , section, name] = ref.split("/");
+      const target = (spec.components as Record<string, Record<string, Schema>>)[section]?.[name];
+      if (!target) throw new Error(`unresolved ${ref}`);
+      return target;
+    };
+    // A schema admits the code when some variant requires `code` and pins it
+    // to REVOCATION_UNAVAILABLE (by const or enum).
+    const admits = (schema: Schema): boolean => {
+      if (typeof schema.$ref === "string") return admits(resolveRef(schema.$ref));
+      for (const key of ["anyOf", "oneOf"]) {
+        const variants = schema[key];
+        if (Array.isArray(variants)) return variants.some((variant) => admits(variant as Schema));
+      }
+      const code = (schema.properties as Record<string, Schema> | undefined)?.code;
+      const required = Array.isArray(schema.required) ? schema.required : [];
+      return (
+        required.includes("code") &&
+        (code?.const === "REVOCATION_UNAVAILABLE" ||
+          (Array.isArray(code?.enum) && code.enum.includes("REVOCATION_UNAVAILABLE")))
+      );
+    };
+    const missing: string[] = [];
+    let bearer = 0;
+    let handlerOwned = 0;
+    for (const [path, item] of Object.entries(spec.paths)) {
+      for (const [method, operation] of Object.entries(item)) {
+        const security = operation.security as Array<Record<string, unknown>> | undefined;
+        if (!security?.some((entry) => "bearerAuth" in entry)) continue;
+        bearer += 1;
+        let response = (operation.responses as Record<string, Schema>)["503"];
+        if (typeof response?.$ref === "string") response = resolveRef(response.$ref);
+        else if (response) handlerOwned += 1;
+        const content = response?.content as Record<string, { schema: Schema }> | undefined;
+        const schema = content?.["application/json"]?.schema;
+        if (!schema || !admits(schema)) missing.push(`${method.toUpperCase()} ${path}`);
+      }
+    }
+    expect(missing).toEqual([]);
+    expect(bearer).toBeGreaterThan(100);
+    // Operations that document their own handler 503 keep it alongside the
+    // revocation body (11 when this was introduced).
+    expect(handlerOwned).toBeGreaterThanOrEqual(11);
   });
 
   it("keeps docs/openapi.json in sync with the generator", async () => {

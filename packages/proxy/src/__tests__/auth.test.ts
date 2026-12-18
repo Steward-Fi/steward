@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash, createHmac } from "node:crypto";
+import { createServer } from "node:net";
 import { revocationStore, verifyToken } from "@stwd/auth";
 import { agents, closeDb, getDb, tenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
@@ -170,6 +171,56 @@ describe("proxy auth middleware", () => {
     expect(res.status).toBe(401);
     const body = await res.json();
     expect(body.error).toBe("Authentication failed");
+  });
+
+  async function withEnv(overrides: Record<string, string | undefined>, run: () => Promise<void>) {
+    const saved = Object.fromEntries(Object.keys(overrides).map((key) => [key, process.env[key]]));
+    try {
+      for (const [key, value] of Object.entries(overrides)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await run();
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  async function expectRevocationUnavailable() {
+    const token = await signAgentToken({ scopes: ["agent", PROXY_SCOPE] });
+    const res = await app().request("/", { headers: { authorization: `Bearer ${token}` } });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({
+      ok: false,
+      code: "REVOCATION_UNAVAILABLE",
+      error: "Token revocation is temporarily unavailable",
+    });
+  }
+
+  test("answers 503 when the revocation backend is unreachable", async () => {
+    // Accepts TCP and drops it: every Redis command fails like a dead backend.
+    const listener = createServer((socket) => socket.destroy());
+    await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = listener.address();
+      if (!address || typeof address === "string") throw new Error("Expected local TCP listener");
+      await withEnv(
+        { REDIS_DRIVER: undefined, REDIS_URL: `redis://127.0.0.1:${address.port}` },
+        expectRevocationUnavailable,
+      );
+    } finally {
+      listener.close();
+    }
+  });
+
+  test("answers 503 in staging when no shared revocation store is configured", async () => {
+    await withEnv(
+      { NODE_ENV: "staging", REDIS_DRIVER: undefined, REDIS_URL: undefined },
+      expectRevocationUnavailable,
+    );
   });
 
   test("does not expose JWT verifier diagnostics for malformed tokens", async () => {

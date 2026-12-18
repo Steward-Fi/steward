@@ -290,9 +290,12 @@ jobs:
             bunx turbo run build --filter="${PKG_NAME}..."
           fi
           # plugin-trading tests reach API source that imports newly added
-          # @stwd/redis exports. Rebuild the emitted package entry explicitly
-          # so a stale dist artifact cannot survive workspace orchestration.
-          if [ "${{ matrix.package }}" = "packages/plugin-trading" ]; then
+          # @stwd/redis exports, and the cli doctor test loads the real
+          # @stwd/auth revocation rule, which imports @stwd/redis. Neither
+          # package declares @stwd/redis, so turbo does not build it. Rebuild
+          # the emitted package entry explicitly so a missing or stale dist
+          # artifact cannot survive workspace orchestration.
+          if [ "${{ matrix.package }}" = "packages/plugin-trading" ] || [ "${{ matrix.package }}" = "packages/cli" ]; then
             bun run --cwd packages/redis build
           fi
 

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createServer } from "node:net";
 import { signAccessToken } from "@stwd/auth";
 import { withRuntimeEnvironment } from "@stwd/shared/runtime-env";
-import { createApp } from "../app";
+import { createApp, app as mountedApp } from "../app";
 
 test("a signed session cannot reach tenant or user handlers without its Redis authority", async () => {
   const app = createApp();
@@ -49,4 +49,43 @@ test("a signed session cannot reach tenant or user handlers without its Redis au
     listener.close();
   }
   expect(reached).toBe(false);
+});
+
+// Both routes below catch verifier errors locally (logout stays idempotent,
+// /auth/session answers `authenticated: false`), so each relies on its own
+// RevocationUnavailableError rethrow to reach the shared 503 mapping. They use
+// the fully mounted app: createApp() alone installs no routes.
+const outage = { NODE_ENV: "test", REDIS_DRIVER: "upstash" };
+// An empty tenantId makes logout skip its pre-revocation audit write and go
+// straight to revokeToken, so the outage is the only thing that can fail it.
+const tenantlessToken = () => signAccessToken({ address: "0x1234", tenantId: "" });
+
+test("logout reports a revocation outage instead of a successful logout", async () => {
+  const token = await tenantlessToken();
+  await withRuntimeEnvironment(outage, async () => {
+    const response = await mountedApp.request("/auth/logout", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(response.status).toBe(503);
+    expect((await response.json()) as unknown).toEqual({
+      ok: false,
+      code: "REVOCATION_UNAVAILABLE",
+      error: "Token revocation is temporarily unavailable",
+    });
+  });
+});
+
+test("session probe reports a revocation outage instead of signed out", async () => {
+  const token = await tenantlessToken();
+  await withRuntimeEnvironment(outage, async () => {
+    const response = await mountedApp.request("/auth/session", {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({ ok: false, code: "REVOCATION_UNAVAILABLE" });
+    expect(body).not.toHaveProperty("authenticated");
+  });
 });
