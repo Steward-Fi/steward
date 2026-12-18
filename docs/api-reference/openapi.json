@@ -134,25 +134,7 @@
         "content": {
           "application/json": {
             "schema": {
-              "type": "object",
-              "required": [
-                "ok",
-                "error",
-                "code"
-              ],
-              "properties": {
-                "ok": {
-                  "type": "boolean",
-                  "const": false
-                },
-                "error": {
-                  "type": "string"
-                },
-                "code": {
-                  "type": "string",
-                  "const": "REVOCATION_UNAVAILABLE"
-                }
-              }
+              "$ref": "#/components/schemas/RevocationUnavailable"
             }
           }
         }
@@ -175,6 +157,27 @@
       }
     },
     "schemas": {
+      "RevocationUnavailable": {
+        "type": "object",
+        "required": [
+          "ok",
+          "error",
+          "code"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": false
+          },
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "REVOCATION_UNAVAILABLE"
+          }
+        }
+      },
       "SafeReadinessViolation": {
         "type": "object",
         "additionalProperties": false,
@@ -3068,24 +3071,31 @@
             }
           },
           "503": {
-            "description": "JSON response",
+            "description": "Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "ok",
-                    "error"
-                  ],
-                  "properties": {
-                    "ok": {
-                      "type": "boolean",
-                      "const": false
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "ok",
+                        "error"
+                      ],
+                      "properties": {
+                        "ok": {
+                          "type": "boolean",
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      }
                     },
-                    "error": {
-                      "type": "string"
+                    {
+                      "$ref": "#/components/schemas/RevocationUnavailable"
                     }
-                  }
+                  ]
                 }
               }
             }
@@ -3684,24 +3694,31 @@
             }
           },
           "503": {
-            "description": "JSON response",
+            "description": "Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "ok",
-                    "error"
-                  ],
-                  "properties": {
-                    "ok": {
-                      "type": "boolean",
-                      "const": false
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "ok",
+                        "error"
+                      ],
+                      "properties": {
+                        "ok": {
+                          "type": "boolean",
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      }
                     },
-                    "error": {
-                      "type": "string"
+                    {
+                      "$ref": "#/components/schemas/RevocationUnavailable"
                     }
-                  }
+                  ]
                 }
               }
             }
@@ -103709,27 +103726,34 @@
             }
           },
           "503": {
-            "description": "Execution capacity or an independent commit boundary is unavailable, or durable accounting remains pending. PGlite refuses a deciding protected vote.",
+            "description": "Execution capacity or an independent commit boundary is unavailable, or durable accounting remains pending. PGlite refuses a deciding protected vote. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "ok",
-                    "error"
-                  ],
-                  "properties": {
-                    "ok": {
-                      "type": "boolean",
-                      "const": false
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "ok",
+                        "error"
+                      ],
+                      "properties": {
+                        "ok": {
+                          "type": "boolean",
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        },
+                        "code": {
+                          "type": "string"
+                        }
+                      }
                     },
-                    "error": {
-                      "type": "string"
-                    },
-                    "code": {
-                      "type": "string"
+                    {
+                      "$ref": "#/components/schemas/RevocationUnavailable"
                     }
-                  }
+                  ]
                 }
               }
             }
@@ -104224,24 +104248,31 @@
             }
           },
           "503": {
-            "description": "JSON response",
+            "description": "Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "ok",
-                    "error"
-                  ],
-                  "properties": {
-                    "ok": {
-                      "type": "boolean",
-                      "const": false
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "ok",
+                        "error"
+                      ],
+                      "properties": {
+                        "ok": {
+                          "type": "boolean",
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      }
                     },
-                    "error": {
-                      "type": "string"
+                    {
+                      "$ref": "#/components/schemas/RevocationUnavailable"
                     }
-                  }
+                  ]
                 }
               }
             }
@@ -104858,24 +104889,31 @@
             }
           },
           "503": {
-            "description": "JSON response",
+            "description": "Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "ok",
-                    "error"
-                  ],
-                  "properties": {
-                    "ok": {
-                      "type": "boolean",
-                      "const": false
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "ok",
+                        "error"
+                      ],
+                      "properties": {
+                        "ok": {
+                          "type": "boolean",
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      }
                     },
-                    "error": {
-                      "type": "string"
+                    {
+                      "$ref": "#/components/schemas/RevocationUnavailable"
                     }
-                  }
+                  ]
                 }
               }
             }
@@ -105365,24 +105403,31 @@
             }
           },
           "503": {
-            "description": "JSON response",
+            "description": "Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "ok",
-                    "error"
-                  ],
-                  "properties": {
-                    "ok": {
-                      "type": "boolean",
-                      "const": false
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "ok",
+                        "error"
+                      ],
+                      "properties": {
+                        "ok": {
+                          "type": "boolean",
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      }
                     },
-                    "error": {
-                      "type": "string"
+                    {
+                      "$ref": "#/components/schemas/RevocationUnavailable"
                     }
-                  }
+                  ]
                 }
               }
             }
@@ -108516,24 +108561,31 @@
             }
           },
           "503": {
-            "description": "JSON response",
+            "description": "Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "ok",
-                    "error"
-                  ],
-                  "properties": {
-                    "ok": {
-                      "type": "boolean",
-                      "const": false
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "ok",
+                        "error"
+                      ],
+                      "properties": {
+                        "ok": {
+                          "type": "boolean",
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      }
                     },
-                    "error": {
-                      "type": "string"
+                    {
+                      "$ref": "#/components/schemas/RevocationUnavailable"
                     }
-                  }
+                  ]
                 }
               }
             }
@@ -109565,24 +109617,31 @@
             }
           },
           "503": {
-            "description": "JSON response",
+            "description": "Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "ok",
-                    "error"
-                  ],
-                  "properties": {
-                    "ok": {
-                      "type": "boolean",
-                      "const": false
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "ok",
+                        "error"
+                      ],
+                      "properties": {
+                        "ok": {
+                          "type": "boolean",
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      }
                     },
-                    "error": {
-                      "type": "string"
+                    {
+                      "$ref": "#/components/schemas/RevocationUnavailable"
                     }
-                  }
+                  ]
                 }
               }
             }
@@ -109919,24 +109978,31 @@
             }
           },
           "503": {
-            "description": "JSON response",
+            "description": "Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "ok",
-                    "error"
-                  ],
-                  "properties": {
-                    "ok": {
-                      "type": "boolean",
-                      "const": false
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "ok",
+                        "error"
+                      ],
+                      "properties": {
+                        "ok": {
+                          "type": "boolean",
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      }
                     },
-                    "error": {
-                      "type": "string"
+                    {
+                      "$ref": "#/components/schemas/RevocationUnavailable"
                     }
-                  }
+                  ]
                 }
               }
             }
@@ -110347,24 +110413,31 @@
             }
           },
           "503": {
-            "description": "JSON response",
+            "description": "Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "ok",
-                    "error"
-                  ],
-                  "properties": {
-                    "ok": {
-                      "type": "boolean",
-                      "const": false
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "ok",
+                        "error"
+                      ],
+                      "properties": {
+                        "ok": {
+                          "type": "boolean",
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      }
                     },
-                    "error": {
-                      "type": "string"
+                    {
+                      "$ref": "#/components/schemas/RevocationUnavailable"
                     }
-                  }
+                  ]
                 }
               }
             }
@@ -111444,24 +111517,31 @@
             }
           },
           "503": {
-            "description": "JSON response",
+            "description": "Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "ok",
-                    "error"
-                  ],
-                  "properties": {
-                    "ok": {
-                      "type": "boolean",
-                      "const": false
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "ok",
+                        "error"
+                      ],
+                      "properties": {
+                        "ok": {
+                          "type": "boolean",
+                          "const": false
+                        },
+                        "error": {
+                          "type": "string"
+                        }
+                      }
                     },
-                    "error": {
-                      "type": "string"
+                    {
+                      "$ref": "#/components/schemas/RevocationUnavailable"
                     }
-                  }
+                  ]
                 }
               }
             }

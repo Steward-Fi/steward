@@ -1444,7 +1444,7 @@ export interface paths {
                         };
                     };
                 };
-                /** @description JSON response */
+                /** @description Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable. */
                 503: {
                     headers: {
                         [name: string]: unknown;
@@ -1454,7 +1454,7 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
-                        };
+                        } | components["schemas"]["RevocationUnavailable"];
                     };
                 };
             };
@@ -1767,7 +1767,7 @@ export interface paths {
                         };
                     };
                 };
-                /** @description JSON response */
+                /** @description Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable. */
                 503: {
                     headers: {
                         [name: string]: unknown;
@@ -1777,7 +1777,7 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
-                        };
+                        } | components["schemas"]["RevocationUnavailable"];
                     };
                 };
             };
@@ -47262,7 +47262,7 @@ export interface paths {
                         };
                     };
                 };
-                /** @description Execution capacity or an independent commit boundary is unavailable, or durable accounting remains pending. PGlite refuses a deciding protected vote. */
+                /** @description Execution capacity or an independent commit boundary is unavailable, or durable accounting remains pending. PGlite refuses a deciding protected vote. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable. */
                 503: {
                     headers: {
                         [name: string]: unknown;
@@ -47273,7 +47273,7 @@ export interface paths {
                             ok: false;
                             error: string;
                             code?: string;
-                        };
+                        } | components["schemas"]["RevocationUnavailable"];
                     };
                 };
             };
@@ -47498,7 +47498,7 @@ export interface paths {
                         };
                     };
                 };
-                /** @description JSON response */
+                /** @description Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable. */
                 503: {
                     headers: {
                         [name: string]: unknown;
@@ -47508,7 +47508,7 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
-                        };
+                        } | components["schemas"]["RevocationUnavailable"];
                     };
                 };
             };
@@ -47781,7 +47781,7 @@ export interface paths {
                         };
                     };
                 };
-                /** @description JSON response */
+                /** @description Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable. */
                 503: {
                     headers: {
                         [name: string]: unknown;
@@ -47791,7 +47791,7 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
-                        };
+                        } | components["schemas"]["RevocationUnavailable"];
                     };
                 };
             };
@@ -48019,7 +48019,7 @@ export interface paths {
                         };
                     };
                 };
-                /** @description JSON response */
+                /** @description Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable. */
                 503: {
                     headers: {
                         [name: string]: unknown;
@@ -48029,7 +48029,7 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
-                        };
+                        } | components["schemas"]["RevocationUnavailable"];
                     };
                 };
             };
@@ -49574,7 +49574,7 @@ export interface paths {
                         };
                     };
                 };
-                /** @description JSON response */
+                /** @description Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable. */
                 503: {
                     headers: {
                         [name: string]: unknown;
@@ -49584,7 +49584,7 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
-                        };
+                        } | components["schemas"]["RevocationUnavailable"];
                     };
                 };
             };
@@ -50104,7 +50104,7 @@ export interface paths {
                         };
                     };
                 };
-                /** @description JSON response */
+                /** @description Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable. */
                 503: {
                     headers: {
                         [name: string]: unknown;
@@ -50114,7 +50114,7 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
-                        };
+                        } | components["schemas"]["RevocationUnavailable"];
                     };
                 };
             };
@@ -50340,7 +50340,7 @@ export interface paths {
                         };
                     };
                 };
-                /** @description JSON response */
+                /** @description Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable. */
                 503: {
                     headers: {
                         [name: string]: unknown;
@@ -50350,7 +50350,7 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
-                        };
+                        } | components["schemas"]["RevocationUnavailable"];
                     };
                 };
             };
@@ -50589,7 +50589,7 @@ export interface paths {
                         };
                     };
                 };
-                /** @description JSON response */
+                /** @description Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable. */
                 503: {
                     headers: {
                         [name: string]: unknown;
@@ -50599,7 +50599,7 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
-                        };
+                        } | components["schemas"]["RevocationUnavailable"];
                     };
                 };
             };
@@ -51161,7 +51161,7 @@ export interface paths {
                         };
                     };
                 };
-                /** @description JSON response */
+                /** @description Service unavailable. Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable. */
                 503: {
                     headers: {
                         [name: string]: unknown;
@@ -51171,7 +51171,7 @@ export interface paths {
                             /** @constant */
                             ok: false;
                             error: string;
-                        };
+                        } | components["schemas"]["RevocationUnavailable"];
                     };
                 };
             };
@@ -51298,6 +51298,13 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        RevocationUnavailable: {
+            /** @constant */
+            ok: false;
+            error: string;
+            /** @constant */
+            code: "REVOCATION_UNAVAILABLE";
+        };
         SafeReadinessViolation: {
             /** @description Signer independence rule that failed. Current codes: `invalid_config`, `role_conflict`, `duplicate_physical_signer`, `steward_can_satisfy_threshold`, `insufficient_external_owners`, `insufficient_external_signatures`, `unknown_approver`, `proposer_self_approval`. Treat unknown codes as a failed check. */
             code: string;
@@ -51328,13 +51335,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": {
-                    /** @constant */
-                    ok: false;
-                    error: string;
-                    /** @constant */
-                    code: "REVOCATION_UNAVAILABLE";
-                };
+                "application/json": components["schemas"]["RevocationUnavailable"];
             };
         };
     };

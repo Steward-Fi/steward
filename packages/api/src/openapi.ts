@@ -6923,6 +6923,55 @@ function addParameter(parameters: unknown[], parameterValue: ReturnType<typeof h
   return [...parameters, parameterValue];
 }
 
+const REVOCATION_UNAVAILABLE_RESPONSE_REF = "#/components/responses/RevocationUnavailable";
+const REVOCATION_UNAVAILABLE_SCHEMA_REF = "#/components/schemas/RevocationUnavailable";
+
+/**
+ * Bearer verification can answer 503 REVOCATION_UNAVAILABLE before any
+ * handler runs, so every bearer operation's 503 must admit that body. An
+ * operation without its own 503 takes the shared response; one that already
+ * documents a handler 503 keeps it and gains the revocation body as an
+ * alternative. anyOf, not oneOf: the revocation body also satisfies the
+ * generic `{ ok, error }` shape most handler 503s use.
+ */
+function admitRevocationUnavailable(replies: Record<string, unknown>, operation: string): void {
+  const existing = replies["503"] as Record<string, unknown> | undefined;
+  if (!existing) {
+    replies["503"] = { $ref: REVOCATION_UNAVAILABLE_RESPONSE_REF };
+    return;
+  }
+  if (existing.$ref === REVOCATION_UNAVAILABLE_RESPONSE_REF) return;
+  const content = existing.content as Record<string, { schema?: JsonSchema }> | undefined;
+  const schema = content?.["application/json"]?.schema;
+  if (!schema || "$ref" in existing || Object.keys(content ?? {}).length !== 1) {
+    throw new Error(`${operation}: 503 must be a single inline JSON response to admit revocation`);
+  }
+  const variants: unknown[] = Array.isArray(schema.anyOf) ? schema.anyOf : [schema];
+  const admitted = variants.some(
+    (variant) =>
+      typeof variant === "object" &&
+      variant !== null &&
+      (variant as JsonSchema).$ref === REVOCATION_UNAVAILABLE_SCHEMA_REF,
+  );
+  if (admitted) return;
+  // Copy rather than mutate: response objects may be shared with operations
+  // that do not accept bearer tokens.
+  replies["503"] = {
+    ...existing,
+    description: `${
+      typeof existing.description === "string" && existing.description !== "JSON response"
+        ? `${existing.description.replace(/\.?$/, ".")} `
+        : "Service unavailable. "
+    }Also returned with code REVOCATION_UNAVAILABLE when token revocation is temporarily unavailable.`,
+    content: {
+      "application/json": {
+        ...content?.["application/json"],
+        schema: { anyOf: [...variants, { $ref: REVOCATION_UNAVAILABLE_SCHEMA_REF }] },
+      },
+    },
+  };
+}
+
 function addHardeningInventory(spec: OpenApiSpec): OpenApiSpec {
   for (const [path, pathItem] of Object.entries(spec.paths)) {
     for (const [method, operation] of Object.entries(pathItem)) {
@@ -6935,9 +6984,7 @@ function addHardeningInventory(spec: OpenApiSpec): OpenApiSpec {
         replies &&
         typeof replies === "object"
       ) {
-        (replies as Record<string, unknown>)["503"] ??= {
-          $ref: "#/components/responses/RevocationUnavailable",
-        };
+        admitRevocationUnavailable(replies as Record<string, unknown>, `${method} ${path}`);
       }
       if (!MUTATING_METHODS.has(lowerMethod)) continue;
       if (!operation || typeof operation !== "object" || Array.isArray(operation)) continue;
@@ -7038,10 +7085,7 @@ export function getOpenApiSpec() {
     components: {
       responses: {
         RevocationUnavailable: {
-          ...jsonResponse({
-            ...errorResponse({ type: "string", const: "REVOCATION_UNAVAILABLE" }),
-            required: ["ok", "error", "code"],
-          }),
+          ...jsonResponse({ $ref: REVOCATION_UNAVAILABLE_SCHEMA_REF }),
           description: "Token revocation is temporarily unavailable",
         },
       },
@@ -7051,6 +7095,10 @@ export function getOpenApiSpec() {
         bearerAuth: { type: "http", scheme: "bearer" },
       },
       schemas: {
+        RevocationUnavailable: {
+          ...errorResponse({ type: "string", const: "REVOCATION_UNAVAILABLE" }),
+          required: ["ok", "error", "code"],
+        },
         SafeReadinessViolation: {
           type: "object",
           additionalProperties: false,
