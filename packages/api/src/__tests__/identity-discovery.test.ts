@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   getIdentityJwks,
@@ -24,6 +24,7 @@ const ORIGINAL_ENV = {
   STEWARD_IDENTITY_JWT_KID: process.env.STEWARD_IDENTITY_JWT_KID,
   STEWARD_IDENTITY_JWT_ISSUER: process.env.STEWARD_IDENTITY_JWT_ISSUER,
   STEWARD_IDENTITY_JWT_AUDIENCE: process.env.STEWARD_IDENTITY_JWT_AUDIENCE,
+  STEWARD_IDENTITY_JWT_KEYRING: process.env.STEWARD_IDENTITY_JWT_KEYRING,
   STEWARD_JWT_SECRET: process.env.STEWARD_JWT_SECRET,
   STEWARD_MASTER_PASSWORD: process.env.STEWARD_MASTER_PASSWORD,
   STEWARD_PGLITE_MEMORY: process.env.STEWARD_PGLITE_MEMORY,
@@ -405,6 +406,56 @@ describe("identity JWKS discovery", () => {
       "https://api.example.test/tenants/bad%20tenant/.well-known/openid-configuration",
     );
     expect(invalidTenantConfigResponse.status).toBe(400);
+  });
+
+  it("carries the Worker keyring binding: published before signing, then signing", async () => {
+    const { privateKey, publicKey } = await generateKeyPair("RS256", { extractable: true });
+    const publishedAt = Date.UTC(2027, 0, 1);
+    const workerEnv = {
+      DATABASE_URL: "unused",
+      NODE_ENV: "production",
+      STEWARD_JWT_SECRET: "keyring-worker-session-secret-at-least-32-characters",
+      STEWARD_IDENTITY_JWT_ISSUER: "https://keyring.worker.test",
+      STEWARD_IDENTITY_JWT_GATE_TTL: "5m",
+      STEWARD_IDENTITY_JWT_KEYRING: JSON.stringify([
+        {
+          kid: "worker-ring",
+          alg: "RS256",
+          state: "active",
+          privateKey: await exportPKCS8(privateKey),
+          publishedAt: new Date(publishedAt).toISOString(),
+        },
+      ]),
+    };
+    const run = (ms: number) => {
+      setSystemTime(new Date(ms));
+      return withWorkerJwtAuthority(workerEnv, async () => ({
+        jwks: await identityDiscoveryRoutes.request("https://x.invalid/.well-known/jwks.json"),
+        config: await identityDiscoveryRoutes.request(
+          "https://x.invalid/.well-known/openid-configuration",
+        ),
+        token: await signIdentityJwtPayload({ sub: "ring" }).catch((e: unknown) => e),
+      }));
+    };
+    try {
+      const early = await run(publishedAt + 300_000 - 1);
+      expect(early.jwks.status).toBe(200);
+      expect(early.jwks.headers.get("Cache-Control")).toBe("public, max-age=300");
+      expect(((await early.jwks.json()) as { keys: { kid: string }[] }).keys[0]?.kid).toBe(
+        "worker-ring",
+      );
+      expect(early.config.status).toBe(503);
+      expect(early.token).toBeInstanceOf(IdentityJwtConfigurationError);
+      const live = await run(publishedAt + 300_000);
+      expect(live.config.status).toBe(200);
+      expect(typeof live.token).toBe("string");
+      expect(decodeProtectedHeader(live.token as string).kid).toBe("worker-ring");
+      await expect(
+        jwtVerify(live.token as string, publicKey, { issuer: "https://keyring.worker.test" }),
+      ).resolves.toBeDefined();
+    } finally {
+      setSystemTime();
+    }
   });
 
   it("signs identity tokens with the asymmetric key when configured", async () => {

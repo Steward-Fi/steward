@@ -12,7 +12,12 @@
  *   - `Bun.serve` plus SIGINT/SIGTERM graceful shutdown
  */
 
-import { assertRevocationReady, revocationRequiresRedis, validateJwtSecretEnv } from "@stwd/auth";
+import {
+  assertRevocationReady,
+  revocationRequiresRedis,
+  validateIdentityJwtEnv,
+  validateJwtSecretEnv,
+} from "@stwd/auth";
 import { assertRlsDeploymentSafety, closeDb, getDb, getMigrationExpectation } from "@stwd/db";
 import { shouldUsePGLite } from "@stwd/db/pglite";
 import { redactedThrownDiagnostics } from "@stwd/shared";
@@ -72,6 +77,8 @@ if (!Number.isInteger(PORT) || PORT <= 0) {
   throw new Error("PORT must be a positive integer");
 }
 validateJwtSecretEnv();
+// The identity signer refuses a keyring or previous-key list JWKS cannot publish.
+await validateIdentityJwtEnv();
 if (!isRedisConfigured()) assertRevocationReady(false);
 
 const skipMigrations =

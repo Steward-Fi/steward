@@ -1,19 +1,24 @@
 // covered_files: packages/auth/src/jwt.ts, packages/sdk/src/token-verify.ts, packages/api/src/routes/discovery.ts
-// last_checked_sha: c3eee4c69b
+// last_checked_sha: 47fab00824
+// drift_reviewed: jwt.ts gains STEWARD_IDENTITY_JWT_KEYRING with wall-clock activation and retirement gates, a token lifetime cap and a signer that refuses an unpublishable keyset; discovery.ts takes max-age from IDENTITY_JWKS_MAX_AGE_SECONDS. See DRIFT.md.
+// drift_reviewed: r1 review: per-key supersededAt retirement windows, one clock sample for signer and iat/exp, strict timestamps, JWK metadata and RSA bit length, whole-second lifetimes. Transitions unchanged; see DRIFT.md.
+// drift_reviewed: r2 review: the handoff-predecessor check is judged per clock sample and lifts at its own floor, so cleanup after the floor is valid; the admission test seam requires NODE_ENV=test. Transitions unchanged; see DRIFT.md.
 // Identity/OIDC signing key lifecycle next -> active -> retiring -> removed,
 // the published JWKS, issued tokens and verifier caches with rate-limited
-// refresh on an unknown kid. One tick is 60 s in the replay.
-// `step` is the planned gated rotation (B1b). Every action is also possible
-// today by editing STEWARD_IDENTITY_JWT_* env vars, only without the timing
-// gates: `envSwapStep` is today's code and keeps only `invCurrentCode`.
-// Scope: one ring, one clock and one served JWKS. In a rolling env deployment
-// B1b must make publishedAt mean "served by every replica" and retiredAt bound
-// the last signature on any replica (phased rollout with completion barriers),
-// and the guarantee holds only for verifiers caching at most jwksCacheTtl.
+// refresh on an unknown kid. One tick is 150 s in the replay.
+// `step` is the gated rotation of STEWARD_IDENTITY_JWT_KEYRING: a retiring key
+// is removed automatically by `autoTick` once its window closes. The legacy
+// STEWARD_IDENTITY_JWT_* variables allow every action without the timing
+// gates: `envSwapStep` is that path and keeps only `invCurrentCode`.
+// Scope: one ring, one clock and one served JWKS. In a rolling deployment
+// publishedAt must mean "served by every replica" and the activation instant
+// bounds the last superseded signature on any replica (phased rollout with
+// completion barriers); the guarantee holds only for verifiers caching at
+// most jwksCacheTtl.
 // Publication is a transform of the supplied material: the active key is
 // always private (PKCS8) and a staged key may be a pasted private JWK.
-// `brokenConfigStep` adds a previous-keys list discovery cannot publish (503)
-// while the signer keeps signing: I1 fails. Replay is RS256 only.
+// `brokenConfigStep` adds a previous-keys list discovery cannot publish (503):
+// I1 fails, and the signer refuses to issue (I6). Replay is RS256 only.
 module identity_key_rotation {
   pure val maxTokenTtl = 2
   pure val jwksCacheTtl = 2
@@ -72,10 +77,21 @@ module identity_key_rotation {
     ring' = ring, jwks' = jwks, doc' = doc, signing' = signing, tokens' = tokens, caches' = caches, clock' = clock,
   }
 
-  action tick = all {
-    clock' = clock + 1, event' = { ...idle, op: "tick", result: "ok" },
-    ring' = ring, jwks' = jwks, signing' = signing, doc' = doc, available' = available, tokens' = tokens, caches' = caches,
+  pure def windowEnd(key: Key): int = key.retiredAt + maxTokenTtl + jwksCacheTtl
+
+  // The keyring drops a retiring key from JWKS once its window has closed (auto).
+  action advance(auto: bool): bool = {
+    val due = if (auto) keyIds.filter(k => ring.get(k).phase == "retiring" and clock + 1 >= windowEnd(ring.get(k)))
+      else Set()
+    all {
+      clock' = clock + 1, event' = { ...idle, op: "tick", result: "ok" },
+      ring' = keyIds.mapBy(k => if (due.contains(k)) { ...ring.get(k), phase: "removed" } else ring.get(k)),
+      jwks' = jwks.exclude(due), doc' = keyIds.mapBy(k => if (due.contains(k)) Set() else doc.get(k)),
+      signing' = signing, available' = available, tokens' = tokens, caches' = caches,
+    }
   }
+  action tick = advance(false)
+  action autoTick = advance(true)
 
   // Pre-publish an unused key as next (today: add its public key to the
   // previous-keys list). privateInput: the operator pasted a private JWK.
@@ -104,12 +120,14 @@ module identity_key_rotation {
   // I2 gate: a retiring key stays published until its last token's exp plus a cache TTL.
   action retire(k: int, gated: bool): bool = all {
     ring.get(k).phase == "retiring",
-    not(gated) or clock >= ring.get(k).retiredAt + maxTokenTtl + jwksCacheTtl,
+    not(gated) or clock >= windowEnd(ring.get(k)),
     keyChange(ring.set(k, { ...ring.get(k), phase: "removed" }), jwks.exclude(Set(k)), signing, "retire", k, true),
   }
 
-  action issue(ttl: int): bool = all {
-    1 <= ttl, ttl <= maxTokenTtl,
+  // The signer resolves the published keyset first and refuses while it cannot
+  // be published; `guarded = false` is a faulty signer that skips that check.
+  action issueWith(ttl: int, guarded: bool): bool = all {
+    1 <= ttl, ttl <= maxTokenTtl, not(guarded) or available,
     tokens' = tokens.union(Set({ kid: signing, exp: clock + ttl })),
     event' = { ...idle, op: "issue", kid: signing, exp: clock + ttl, result: "ok" },
     ring' = ring, jwks' = jwks, signing' = signing, doc' = doc, available' = available, caches' = caches, clock' = clock,
@@ -138,6 +156,8 @@ module identity_key_rotation {
     }
   }
 
+  action issue(ttl: int): bool = issueWith(ttl, true)
+
   action verifyAny = all {
     tokens != Set(),
     nondet v = verifierIds.oneOf()
@@ -145,18 +165,23 @@ module identity_key_rotation {
     verify(v, t),
   }
 
-  action traffic = {
+  action traffic(auto: bool): bool = {
     nondet ttl = 1.to(maxTokenTtl).oneOf()
-    any { tick, issue(ttl), verifyAny }
+    any { advance(auto), issue(ttl), verifyAny }
   }
 
   action rotation(activateGated: bool, retireGated: bool, sanitize: bool): bool = {
     nondet k = keyIds.oneOf()
     nondet p = Set(true, false).oneOf()
-    any { traffic, stage(k, p, sanitize), activate(k, activateGated), retire(k, retireGated) }
+    any { traffic(false), stage(k, p, sanitize), activate(k, activateGated), retire(k, retireGated) }
   }
 
-  action step = rotation(true, true, true)
+  // The keyring: gated activation, automatic removal after the retirement window.
+  action step = {
+    nondet k = keyIds.oneOf()
+    nondet p = Set(true, false).oneOf()
+    any { traffic(true), stage(k, p, true), activate(k, true) }
+  }
   // Witness steps: one gate removed each.
   action legacyRetireStep = rotation(true, false, true)
   action earlyActivateStep = rotation(false, true, true)
@@ -170,6 +195,11 @@ module identity_key_rotation {
   action brokenConfigStep = {
     nondet up = Set(true, false).oneOf()
     any { envSwapStep, setAvailable(up) }
+  }
+  // Faulty signer that keeps issuing while JWKS cannot be published: violates I6.
+  action unpublishedIssueStep = {
+    nondet ttl = 1.to(maxTokenTtl).oneOf()
+    any { brokenConfigStep, issueWith(ttl, false) }
   }
 
   // ---- Invariants ----
@@ -185,34 +215,41 @@ module identity_key_rotation {
   // Consequence of I2 and I3: no verifier rejects an unexpired token as unknown.
   val validTokenAccepted = (event.op == "verify" and clock < event.exp)
     implies not(Set("unknown_kid", "jwks_unavailable").contains(event.result))
-  val inv = I1 and I2 and I3 and I4 and I5 and validTokenAccepted
-  // Today's code keeps I1 only while the configured keyset publishes.
-  val invCurrentCode = (available implies I1) and I4 and I5
+  // I6: a token is only issued while its key set is published.
+  val I6 = event.op == "issue" implies available
+  val inv = I1 and I2 and I3 and I4 and I5 and I6 and validTokenAccepted
+  // The legacy path keeps I1 only while the configured keyset publishes.
+  val invCurrentCode = (available implies I1) and I4 and I5 and I6
 
   // ---- Witnesses (replayed against jwt.ts and the SDK verifier) ----
   run rotationReachableTest = init
     .then(issue(2)).then(verify(0, { kid: 1, exp: 2 }))
     .expect(inv and event.result == "ok" and event.fetched)
-    .then(stage(2, false, true)).then(tick).then(verify(0, { kid: 1, exp: 2 }))
+    .then(stage(2, false, true)).then(autoTick).then(verify(0, { kid: 1, exp: 2 }))
     .expect(inv and event.result == "ok" and not(event.fetched))
-    .then(tick).then(activate(2, true)).then(issue(1)).then(verify(1, { kid: 2, exp: 3 }))
+    .then(autoTick).then(activate(2, true)).then(issue(1)).then(verify(1, { kid: 2, exp: 3 }))
     .expect(inv and event.result == "ok" and signing == 2)
     .then(verify(0, { kid: 2, exp: 3 })).expect(inv and event.result == "ok" and event.fetched)
-    .then(tick).then(verify(1, { kid: 2, exp: 3 })).expect(inv and event.result == "expired")
-    .then(tick).then(tick).then(tick).then(retire(1, true))
-    .expect(inv and jwks == Set(2) and ring.get(1).phase == "removed")
+    .then(autoTick).then(verify(1, { kid: 2, exp: 3 })).expect(inv and event.result == "expired")
+    .then(autoTick).then(autoTick).expect(inv and jwks == Set(1, 2))
+    .then(autoTick).expect(inv and jwks == Set(2) and ring.get(1).phase == "removed")
   run secondRotationReachableTest = rotationReachableTest
-    .then(stage(3, true, true)).then(tick).then(tick).then(activate(3, true))
+    .then(stage(3, true, true)).then(autoTick).then(autoTick).then(activate(3, true))
     .then(issue(2)).then(verify(0, { kid: 3, exp: 10 }))
     .expect(inv and event.result == "ok" and jwks == Set(2, 3) and signing == 3)
   run activateGateRejectTest = init
-    .then(stage(2, false, true)).then(tick).expect(inv).then(activate(2, true).fail())
+    .then(stage(2, false, true)).then(autoTick).expect(inv).then(activate(2, true).fail())
   run retireGateRejectTest = init
-    .then(stage(2, false, true)).then(tick).then(tick).then(activate(2, true))
-    .then(tick).then(tick).then(tick).expect(inv).then(retire(1, true).fail())
+    .then(stage(2, false, true)).then(autoTick).then(autoTick).then(activate(2, true))
+    .then(autoTick).then(autoTick).then(autoTick).expect(inv and jwks == Set(1, 2))
+    .then(retire(1, true).fail())
   run retireAfterWindowReachableTest = init
-    .then(stage(2, false, true)).then(tick).then(tick).then(activate(2, true))
-    .then(tick).then(tick).then(tick).then(tick).then(retire(1, true)).expect(inv and jwks == Set(2))
+    .then(stage(2, false, true)).then(autoTick).then(autoTick).then(activate(2, true))
+    .then(autoTick).then(autoTick).then(autoTick).then(autoTick)
+    .expect(inv and jwks == Set(2) and ring.get(1).phase == "removed")
+  run unpublishedIssueRejectTest = init
+    .then(issue(2)).expect(inv)
+    .then(setAvailable(false)).expect(invCurrentCode and not(I1)).then(issue(2).fail())
   run privateInputRejectTest = init
     .then(stage(2, true, true))
     .expect(inv and ring.get(2).privateInput and doc.get(2) == Set("n") and doc.get(1) == Set("n"))
@@ -220,9 +257,12 @@ module identity_key_rotation {
     .then(stage(2, true, false))
     .expect(not(I5) and I1 and I4 and exposed == Set(1, 2) and doc.get(2) == Set("n", "d"))
   run brokenConfigCounterexampleTest = init
-    .then(setAvailable(false)).then(issue(2)).expect(invCurrentCode and not(I1) and not(inv))
+    .then(issue(2)).then(setAvailable(false)).expect(invCurrentCode and not(I1) and not(inv))
     .then(verify(0, { kid: 1, exp: 2 })).expect(event.result == "jwks_unavailable")
     .then(setAvailable(true)).then(verify(1, { kid: 1, exp: 2 })).expect(inv and event.result == "ok")
+  // Faulty signer (the pre-keyring code): signs while JWKS answers 503.
+  run unpublishedIssueCounterexampleTest = init
+    .then(setAvailable(false)).then(issueWith(2, false)).expect(not(I6) and I4 and I5)
   // Counterexamples (no gate): today's env edits allow each of these.
   run legacyRetireCounterexampleTest = init
     .then(stage(2, false, true)).then(tick).then(tick).then(issue(2)).then(activate(2, true))
