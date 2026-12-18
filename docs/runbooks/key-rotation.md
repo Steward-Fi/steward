@@ -157,12 +157,35 @@ STEWARD_AUDIT_HMAC_ACTIVE_KID=<new-kid>
 
 `state` is `active` or `verify`. Exactly one kid is active and `STEWARD_AUDIT_HMAC_ACTIVE_KID` must name it; the legacy key is active only when the selector is `legacy`. Duplicate kids, the same key under two kids, a keyring entry named `legacy` while the legacy key is set, no or two active kids, a weak key, or the development key in production are configuration errors on first use. There is no development fallback once any audit key variable is set.
 
+`STEWARD_AUDIT_HMAC_KEY`, `STEWARD_AUDIT_HMAC_KEYS` and `STEWARD_AUDIT_HMAC_ACTIVE_KID` are either unset or non-empty. A variable that is set but empty is a configuration error, not "absent", and never enables the development fallback.
+
+Deployment order and mixed versions:
+
+1. Apply migration `0141_audit_hmac_kid` before deploying this release. Writers record `hmac_kid` on every row from then on, including rows signed by the legacy key (`hmac_kid = 'legacy'`).
+2. Roll every process that verifies the chain (API, Worker, proxy, offline `trace-checker` jobs) to this release before activating a new kid. Older verifiers cannot validate kid-bound rows, even rows whose kid is `legacy`, so a mixed fleet reports breaks that are not tampering.
+
 Rotation:
 
 1. Stage: add the new kid as `verify` while the current kid stays active, and roll it out to every API, Worker and proxy process. Nothing signs with it yet.
 2. Activate: flip `state` so the new kid is `active` and the old one is `verify`, and set `STEWARD_AUDIT_HMAC_ACTIVE_KID`. During a rolling restart both kids sign; that is valid because verification picks each row's key by its own kid.
-3. Verify: run `GET /audit/verify?fromSeq=1` (or `steward doctor`) for affected tenants and confirm the newest rows carry the new kid.
-4. Keep the old kid configured as `verify` for as long as history it signed must verify, which is normally forever. Removing a kid is an explicit, unsafe operator action: every row it signed then fails verification at that row (an unknown kid is never skipped). Before removal, archive the old key with the evidence it protects.
+3. Verify the chain with a bounded request. Use the current head sequence as `toSeq`; ranges are capped at 10000 rows, and omitting `toSeq` asks for 10000 rows from `fromSeq`, so a shorter chain reports a break at the first missing row. For a large chain, verify consecutive windows.
+
+   ```
+   curl -X POST -H "Authorization: Bearer <owner-session-token>" \
+     "https://<steward-host>/audit/verify?fromSeq=1&toSeq=<head-seq>&requireHead=true"
+   ```
+
+   `GET /audit/integrity` (used by `steward doctor` with API access) verifies the full live chain up to a bound together with the newest checkpoint. Neither response reports which kid signed a row.
+4. Confirm the signing kid with a read-only query against the database:
+
+   ```
+   SELECT seq, hmac_kid FROM audit_events WHERE tenant_id = '<tenant-id>' ORDER BY seq DESC LIMIT 1;
+   ```
+
+   `steward doctor` validates the keyring configuration but does not confirm which kid signed stored rows.
+5. Keep the old kid configured as `verify` for as long as history it signed must verify, which is normally forever. Removing a kid is an explicit, unsafe operator action: every row it signed then fails verification at that row (an unknown kid is never skipped). Before removal, archive the old key with the evidence it protects.
+
+Canonicalization: keyed rows use an encoding that keeps an own `__proto__` key in the MAC input. Rows with a NULL kid keep the original encoding so their stored MACs still verify; that encoding cannot authenticate an own `__proto__` key in metadata. The writer drops `__proto__`, `constructor` and `prototype` keys from audit metadata, so no new row carries one.
 
 Rollback: set the old kid active again (keep the new one as `verify`). Rows already signed by the new kid stay verifiable only while it remains configured.
 
