@@ -42,6 +42,7 @@ any violation.
 | Browser origins are explicit https origins, never `*` | `institutional:explicit-origins` |
 | Exact JWT issuer, single audience, pinned `HS256` or `RS256` | `institutional:jwt-issuer`, `institutional:jwt-audience`, `institutional:jwt-algorithm` |
 | Declared replica count; Redis-backed limits when more than one replica | `institutional:replica-count`, `institutional:distributed-rate-limit` |
+| Shared token revocation store (Redis or Upstash) at every replica count; the single-instance acknowledgement covers rate limiting only | `institutional:token-revocation-store` |
 | Explicit https chain RPC endpoints, no public shared fallback | `institutional:explicit-rpc`, `institutional:private-rpc` |
 | Postgres transport is verified TLS or isolated and acknowledged | `institutional:database-tls` (warning) |
 
