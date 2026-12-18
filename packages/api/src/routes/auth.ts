@@ -101,6 +101,7 @@ import {
   REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
   type RecoveryCodeStore,
   ResendProvider,
+  RevocationUnavailableError,
   readOwnStringClaim,
   renderCustomTemplate,
   revocationStore,
@@ -1471,7 +1472,8 @@ export async function verifySessionToken(token: string): Promise<{
       }
     }
     return payload;
-  } catch {
+  } catch (error) {
+    if (error instanceof RevocationUnavailableError) throw error;
     return null;
   }
 }
@@ -8818,7 +8820,8 @@ auth.post("/logout", async (c) => {
           jti: payload.jti,
         };
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof RevocationUnavailableError) throw error;
       // Logout remains idempotent: invalid/expired tokens are already unusable.
     }
   }

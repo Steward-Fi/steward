@@ -161,12 +161,24 @@ describe("session revocation", () => {
       // Fresh module instance so the lazily-built client starts clean — the
       // TLS assertion must fire before any connection is attempted.
       const { revocationStore: freshStore } = await import(`../revocation?sec032=${Date.now()}`);
-      await expect(freshStore.isRevoked("sec032-probe")).rejects.toThrow(
-        "rediss:// (TLS) outside explicit local development/test",
-      );
-      await expect(freshStore.revokeToken("sec032-probe", Date.now() + 60_000)).rejects.toThrow(
-        "rediss:// (TLS) outside explicit local development/test",
-      );
+      await expect(freshStore.isRevoked("sec032-probe")).rejects.toMatchObject({
+        name: "RevocationUnavailableError",
+        cause: expect.objectContaining({
+          message: expect.stringContaining(
+            "rediss:// (TLS) outside explicit local development/test",
+          ),
+        }),
+      });
+      await expect(
+        freshStore.revokeToken("sec032-probe", Date.now() + 60_000),
+      ).rejects.toMatchObject({
+        name: "RevocationUnavailableError",
+        cause: expect.objectContaining({
+          message: expect.stringContaining(
+            "rediss:// (TLS) outside explicit local development/test",
+          ),
+        }),
+      });
     } finally {
       if (previousNodeEnv === undefined) {
         delete process.env.NODE_ENV;
@@ -189,7 +201,7 @@ describe("session revocation", () => {
   it("warns loudly when revocation degrades to per-process memory (SEC-056)", async () => {
     const previousNodeEnv = process.env.NODE_ENV;
     const previousRedisUrl = process.env.REDIS_URL;
-    delete process.env.NODE_ENV;
+    process.env.NODE_ENV = "development";
     delete process.env.REDIS_URL;
 
     const originalWarn = console.warn;

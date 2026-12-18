@@ -10,6 +10,7 @@ import {
   ACCESS_TOKEN_EXPIRY,
   assertTokenNotRevoked,
   getAgentTokenExpiry,
+  RevocationUnavailableError,
   signAccessToken,
   signAgentToken,
   validateApiKey,
@@ -301,7 +302,8 @@ export async function verifySessionToken(token: string) {
       if (payload.tenantId && !user.membership_role) return null;
     }
     return payload;
-  } catch {
+  } catch (error) {
+    if (error instanceof RevocationUnavailableError) throw error;
     return null;
   }
 }

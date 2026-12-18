@@ -5,7 +5,7 @@
  * and sets them on the Hono context for downstream handlers.
  */
 
-import { assertTokenNotRevoked, verifyToken } from "@stwd/auth";
+import { assertTokenNotRevoked, RevocationUnavailableError, verifyToken } from "@stwd/auth";
 import {
   getDatabaseDriver,
   getDb,
@@ -322,7 +322,16 @@ export async function authMiddleware(c: Context, next: Next) {
     await withTenantRlsTransaction(getDb() as never, driver, context, async (tx) =>
       withTenantTransactionDatabase(tx as never, { tenantId }, next),
     );
-  } catch {
+  } catch (err) {
+    if (err instanceof RevocationUnavailableError)
+      return c.json(
+        {
+          ok: false,
+          code: "REVOCATION_UNAVAILABLE",
+          error: "Token revocation is temporarily unavailable",
+        },
+        503,
+      );
     // Keep jose and revocation-store diagnostics behind the authentication
     // boundary; exposing them creates a token/configuration oracle.
     return c.json({ ok: false, error: "Authentication failed" }, 401);

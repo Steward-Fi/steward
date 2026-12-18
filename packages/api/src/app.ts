@@ -37,6 +37,7 @@
 
 import {
   platformAuthMiddleware,
+  RevocationUnavailableError,
   SmsChallengeInProgressError,
   SmsDeliveryError,
   SmsVerificationError,
@@ -117,6 +118,16 @@ export function createApp(): Hono<{ Variables: AppVariables }> {
 
   app.onError((err, c) => {
     const requestId = c.get("requestId") || "unknown";
+
+    if (err instanceof RevocationUnavailableError)
+      return c.json<ApiResponse & { code: "REVOCATION_UNAVAILABLE" }>(
+        {
+          ok: false,
+          code: "REVOCATION_UNAVAILABLE",
+          error: "Token revocation is temporarily unavailable",
+        },
+        503,
+      );
 
     if (err instanceof SyntaxError || err.message?.includes("JSON")) {
       return c.json<ApiResponse>({ ok: false, error: "Invalid JSON in request body" }, 400);

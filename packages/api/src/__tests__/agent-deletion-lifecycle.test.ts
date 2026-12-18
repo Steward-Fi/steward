@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bu
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { revocationStore } from "@stwd/auth";
+import { RevocationUnavailableError, revocationStore } from "@stwd/auth";
 import {
   __resetAuditHmacKeyCacheForTests,
   agents,
@@ -560,6 +560,13 @@ describe("agent deletion upstream credential boundary", () => {
       expect(invoked).toEqual([agentId]);
       const jobId = events.find((e) => e.action === "tenant.delete")?.metadata.revocationJobId;
       expect(typeof jobId === "string" && jobId.trim().length > 0).toBe(true);
+      revocationStore.revokeAgentTokens = async () => {
+        throw new RevocationUnavailableError();
+      };
+      expect(await runTenantDeletionRevocationSweepForTenant(tenantId)).toEqual({
+        completed: 0,
+        pending: 1,
+      });
       revocationStore.revokeAgentTokens = originalRevokeAgentTokens;
       expect((await runTenantDeletionRevocationSweepForTenant(tenantId)).completed).toBe(1);
       expect((await runTenantDeletionRevocationSweepForTenant(tenantId)).completed).toBe(0);

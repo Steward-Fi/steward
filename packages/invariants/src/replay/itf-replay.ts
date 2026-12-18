@@ -65,12 +65,18 @@ import {
   type SpendRecoveryMutant,
 } from "./spend-recovery-adapter";
 import {
+  REVOCATION_MUTANTS,
+  type RevocationMutant,
+  replayRevocation,
+} from "./token-revocation-adapter";
+import {
   replayTradingSession,
   TRADING_MUTANTS,
   type TradingMutant,
 } from "./trading-session-adapter";
 
 export type ReplayMutant =
+  | RevocationMutant
   | PolicyMutant
   | TradingMutant
   | CredentialProxyMutant
@@ -93,6 +99,7 @@ export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...DELEGATION_MUTANTS,
   ...OIDC_MUTANTS,
   ...SAFE_MUTANTS,
+  ...REVOCATION_MUTANTS,
 ];
 
 export interface ReplaySummary {
@@ -105,6 +112,7 @@ export interface ReplaySummary {
     | "spend_attempt"
     | "spend_recovery"
     | "delegation_chains_attenuation"
+    | "token_revocation"
     | "oidc_pkce_auth_code"
     | "safe_multisig_orchestrator";
   readonly seed: string;
@@ -390,6 +398,7 @@ interface TraceCorpus {
   readonly spendAttempt: readonly ItfTrace[];
   readonly spendRecovery: readonly ItfTrace[];
   readonly delegation: readonly ItfTrace[];
+  readonly revocation: readonly ItfTrace[];
   readonly oidc: readonly ItfTrace[];
   readonly safe: readonly ItfTrace[];
 }
@@ -592,6 +601,10 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         traces: 32,
         maxSteps: 16,
       }),
+    ],
+    revocation: [
+      ...generateTestWitnessTraces("token_revocation.qnt"),
+      ...generateMbtTraces({ spec: "token_revocation.qnt", seed, traces: 30, maxSteps: 16 }),
     ],
     oidc: [
       // Every reachability and rejection witness, then random schedules.
@@ -855,6 +868,26 @@ export async function replayCorpus(
       outcomes: res.outcomes,
     });
   }
+  if (mutant === "none" || (REVOCATION_MUTANTS as readonly string[]).includes(mutant)) {
+    const res = await replayRevocation(corpus.revocation, mutant as RevocationMutant | "none");
+    if (mutant === "none")
+      assertCoverage("token_revocation", res.outcomes, [
+        "check:allowed",
+        "check:denied",
+        "check:503",
+        "revoke:503",
+        "revoke:ok",
+        "restart:idle",
+      ]);
+    summaries.push({
+      protocol: "token_revocation",
+      seed,
+      traces: corpus.revocation.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
   return summaries;
 }
 
@@ -891,6 +924,7 @@ function selectedMutants(raw: string | undefined): readonly ReplayMutant[] | nul
 }
 
 async function main(): Promise<number> {
+  process.env.NODE_ENV ??= "test";
   const seed = process.env.REPLAY_SEED ?? DEFAULT_SEED;
   const corpus = generateCorpus({ seed });
   const mutants = selectedMutants(process.env.REPLAY_MUTANT);

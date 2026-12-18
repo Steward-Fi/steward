@@ -3,13 +3,12 @@
  *
  * Design: user access tokens are short-lived (15m) so logout revocation is
  * mostly defense-in-depth; high-value agent tokens keep their existing longer
- * TTL and use a server-side revocation line. Multi-instance deployments should
- * set REDIS_URL so revocation state is shared. Outside production, this falls
- * back to in-memory state suitable only for single-instance/embedded mode.
+ * TTL and use a server-side revocation line. Workers and production require
+ * shared Redis. Memory is only for explicitly local, unconfigured runtimes.
  */
 
-import { assertRedisUrlTls } from "@stwd/redis";
-import { redactedThrownDiagnostics } from "@stwd/shared";
+import { assertRedisUrlTls, getRedis, type IoredisLike } from "@stwd/redis";
+import { runtimeEnvironmentValue as env } from "@stwd/shared/runtime-env";
 import { Redis } from "ioredis";
 import { MONOTONIC_REVOCATION_SCRIPT } from "./revocation-script";
 
@@ -121,51 +120,86 @@ class InMemoryRevocationStore implements RevocationStore {
   }
 }
 
-class RedisRevocationStore implements RevocationStore {
-  private redis: Redis | null = null;
+export class RevocationUnavailableError extends Error {
+  constructor(cause?: unknown) {
+    super("Shared token revocation store unavailable", { cause });
+    this.name = "RevocationUnavailableError";
+  }
+}
+
+export function revocationRequiresRedis(): boolean {
+  const mode = env("NODE_ENV");
+  return (
+    env("STEWARD_RUNTIME") === "workers" ||
+    !(
+      mode === "development" ||
+      mode === "test" ||
+      (!mode && env("STEWARD_EMBEDDED") === "true" && env("STEWARD_DB_MODE") === "pglite")
+    )
+  );
+}
+
+export function assertRevocationReady(connected: boolean): void {
+  if (!connected && revocationRequiresRedis()) {
+    throw new Error("Token revocation requires reachable Redis (REDIS_URL or configured Upstash)");
+  }
+}
+
+function parseLine(value: unknown): number {
+  if (
+    (typeof value !== "number" && typeof value !== "string") ||
+    !/^\d+$/.test(String(value)) ||
+    !Number.isSafeInteger(Number(value))
+  )
+    throw new Error("Invalid Redis revocation line");
+  return Number(value);
+}
+
+type Backend = Pick<IoredisLike, "set" | "get" | "eval">;
+
+let native: { url: string; client: Redis } | undefined;
+function configuredRedis(): Backend | null {
+  // Workers use the request-bound resolver installed by the API, never the
+  // isolate's process environment or an earlier binding generation.
+  if (env("REDIS_DRIVER")?.trim().toLowerCase() === "upstash") return getRedis();
+  const url = env("REDIS_URL");
+  if (!url) return null;
+  if (env("STEWARD_RUNTIME") === "workers") return getRedis();
+  // Standalone Bun auth consumers do not necessarily bootstrap API middleware.
+  assertRedisUrlTls(url, {
+    NODE_ENV: env("NODE_ENV"),
+    STEWARD_ALLOW_INSECURE_REDIS: env("STEWARD_ALLOW_INSECURE_REDIS"),
+  });
+  if (native?.url !== url) {
+    const client = new Redis(url, { maxRetriesPerRequest: 1, commandTimeout: 3000 });
+    client.on("error", () => console.warn("[steward:auth] Redis revocation unavailable"));
+    native?.client.disconnect();
+    native = { url, client };
+  }
+  return native.client;
+}
+
+export class RedisRevocationStore implements RevocationStore {
   private readonly fallback = new InMemoryRevocationStore();
   private warnedMemoryFallback = false;
+  constructor(private readonly resolve: () => Backend | null = configuredRedis) {}
 
-  private getRedis(): Redis | null {
-    if (!process.env.REDIS_URL) {
-      if (process.env.NODE_ENV === "production") {
-        throw new Error("Shared token revocation store unavailable");
-      }
-      // SEC-056: revocation state silently degrading to per-process memory
-      // breaks logout/user-wide revocation across instances — say so loudly.
-      if (!this.warnedMemoryFallback) {
-        this.warnedMemoryFallback = true;
-        console.warn(
-          "[steward:auth] REDIS_URL unset — token revocation uses per-process memory; " +
-            "logout and user/agent-wide revocation do NOT propagate across instances " +
-            "(production would fail closed).",
-        );
-      }
-      return null;
+  private getRedis(): Backend | null {
+    let redis: Backend | null;
+    try {
+      redis = this.resolve();
+    } catch (error) {
+      throw new RevocationUnavailableError(error);
     }
-    if (!this.redis) {
-      // SEC-032: enforce the same rediss:// production TLS assertion as the
-      // shared client in @stwd/redis — revocation state is auth data and must
-      // not cross a cleartext link.
-      assertRedisUrlTls(process.env.REDIS_URL);
-      this.redis = new Redis(process.env.REDIS_URL, {
-        maxRetriesPerRequest: 1,
-        lazyConnect: false,
-        enableReadyCheck: true,
-      });
-      this.redis.on("error", (err) => {
-        console.warn("[steward:auth] Redis revocation unavailable", redactedThrownDiagnostics(err));
-      });
+    if (redis) return redis;
+    if (revocationRequiresRedis()) throw new RevocationUnavailableError();
+    if (!this.warnedMemoryFallback) {
+      this.warnedMemoryFallback = true;
+      console.warn(
+        "[steward:auth] Token revocation uses per-process memory; revocations are not shared or persistent.",
+      );
     }
-    return this.redis;
-  }
-
-  private fallbackAgentRevokedBefore(agentId: string): Promise<number | null> {
-    return this.fallback.getAgentRevokedBefore(agentId);
-  }
-
-  private fallbackUserRevokedBefore(userId: string): Promise<number | null> {
-    return this.fallback.getUserRevokedBefore(userId);
+    return null;
   }
 
   async revokeToken(jti: string, expiresAt: ExpiresAt): Promise<void> {
@@ -174,9 +208,10 @@ class RedisRevocationStore implements RevocationStore {
     const redis = this.getRedis();
     if (!redis) return this.fallback.revokeToken(jti, expiresAt);
     try {
-      await redis.set(`revoked:${jti}`, "1", "PX", ms);
+      if ((await redis.set(`revoked:${jti}`, "1", "PX", ms)) !== "OK")
+        throw new Error("Redis write not acknowledged");
     } catch (error) {
-      throw new Error("Shared token revocation store unavailable", { cause: error });
+      throw new RevocationUnavailableError(error);
     }
   }
 
@@ -184,9 +219,9 @@ class RedisRevocationStore implements RevocationStore {
     const redis = this.getRedis();
     if (!redis) return this.fallback.isRevoked(jti);
     try {
-      return (await redis.exists(`revoked:${jti}`)) === 1;
+      return (await redis.get(`revoked:${jti}`)) !== null;
     } catch (error) {
-      throw new Error("Shared token revocation store unavailable", { cause: error });
+      throw new RevocationUnavailableError(error);
     }
   }
 
@@ -203,26 +238,24 @@ class RedisRevocationStore implements RevocationStore {
     try {
       const markerKey = `revoked-agent:${agentId}:${issuedBefore}`;
       const latestKey = `revoked-agent:${agentId}:issued-before`;
-      const effective = Number(
+      const effective = parseLine(
         await redis.eval(MONOTONIC_REVOCATION_SCRIPT, 2, markerKey, latestKey, issuedBefore, ms),
       );
-      if (!Number.isFinite(effective)) throw new Error("invalid Redis revocation line result");
       return effective;
     } catch (error) {
-      throw new Error("Shared agent revocation store unavailable", { cause: error });
+      throw new RevocationUnavailableError(error);
     }
   }
 
   async getAgentRevokedBefore(agentId: string): Promise<number | null> {
     const redis = this.getRedis();
-    if (!redis) return this.fallbackAgentRevokedBefore(agentId);
+    if (!redis) return this.fallback.getAgentRevokedBefore(agentId);
     try {
       const value = await redis.get(`revoked-agent:${agentId}:issued-before`);
-      if (!value) return null;
-      const issuedBefore = Number(value);
-      return Number.isFinite(issuedBefore) ? issuedBefore : null;
+      if (value === null) return null;
+      return parseLine(value);
     } catch (error) {
-      throw new Error("Shared agent revocation store unavailable", { cause: error });
+      throw new RevocationUnavailableError(error);
     }
   }
 
@@ -239,26 +272,24 @@ class RedisRevocationStore implements RevocationStore {
     try {
       const markerKey = `revoked-user:${userId}:${issuedBefore}`;
       const latestKey = `revoked-user:${userId}:issued-before`;
-      const effective = Number(
+      const effective = parseLine(
         await redis.eval(MONOTONIC_REVOCATION_SCRIPT, 2, markerKey, latestKey, issuedBefore, ms),
       );
-      if (!Number.isFinite(effective)) throw new Error("invalid Redis revocation line result");
       return effective;
     } catch (error) {
-      throw new Error("Shared user revocation store unavailable", { cause: error });
+      throw new RevocationUnavailableError(error);
     }
   }
 
   async getUserRevokedBefore(userId: string): Promise<number | null> {
     const redis = this.getRedis();
-    if (!redis) return this.fallbackUserRevokedBefore(userId);
+    if (!redis) return this.fallback.getUserRevokedBefore(userId);
     try {
       const value = await redis.get(`revoked-user:${userId}:issued-before`);
-      if (!value) return null;
-      const issuedBefore = Number(value);
-      return Number.isFinite(issuedBefore) ? issuedBefore : null;
+      if (value === null) return null;
+      return parseLine(value);
     } catch (error) {
-      throw new Error("Shared user revocation store unavailable", { cause: error });
+      throw new RevocationUnavailableError(error);
     }
   }
 }

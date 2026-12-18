@@ -12,7 +12,7 @@
  *   STEWARD_MASTER_PASSWORD=xxx STEWARD_PROXY_PORT=8080 bun run src/index.ts
  */
 
-import { validateJwtSecretEnv } from "@stwd/auth";
+import { assertRevocationReady, validateJwtSecretEnv } from "@stwd/auth";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { PROXY_PORT } from "./config";
 import { getAliasNames } from "./handlers/alias";
@@ -24,6 +24,9 @@ import { createDb, getDatabaseUrl, getDb } from "@stwd/db";
 import { assertProxyRlsReady } from "./startup-rls";
 
 validateJwtSecretEnv();
+if (!process.env.REDIS_URL && process.env.REDIS_DRIVER?.trim().toLowerCase() !== "upstash") {
+  assertRevocationReady(false);
+}
 
 const dbUrl = getDatabaseUrl();
 if (!dbUrl) {
@@ -45,14 +48,7 @@ const { default: app } = await import("./app");
 
 // ─── Start ───────────────────────────────────────────────────────────────────
 
-// ─── Redis initialization (non-blocking) ─────────────────────────────────────
-
-initProxyRedis().catch((err) => {
-  console.warn(
-    "[proxy] Redis initialization failed, continuing without Redis",
-    redactedThrownDiagnostics(err),
-  );
-});
+assertRevocationReady(await initProxyRedis());
 
 // ─── Graceful shutdown ────────────────────────────────────────────────────────
 

@@ -12,7 +12,7 @@
  *   - `Bun.serve` plus SIGINT/SIGTERM graceful shutdown
  */
 
-import { validateJwtSecretEnv } from "@stwd/auth";
+import { assertRevocationReady, revocationRequiresRedis, validateJwtSecretEnv } from "@stwd/auth";
 import { assertRlsDeploymentSafety, closeDb, getDb, getMigrationExpectation } from "@stwd/db";
 import { shouldUsePGLite } from "@stwd/db/pglite";
 import { redactedThrownDiagnostics } from "@stwd/shared";
@@ -72,6 +72,7 @@ if (!Number.isInteger(PORT) || PORT <= 0) {
   throw new Error("PORT must be a positive integer");
 }
 validateJwtSecretEnv();
+if (!isRedisConfigured()) assertRevocationReady(false);
 
 const skipMigrations =
   process.env.SKIP_MIGRATIONS === "true" || process.env.SKIP_MIGRATIONS === "1";
@@ -217,7 +218,10 @@ app.get(
       return checks;
     },
     checkRedis: async () => {
-      const redisRequired = globalRateLimitRequiresRedis() || redisEnforcementRequiresDurability();
+      const redisRequired =
+        revocationRequiresRedis() ||
+        globalRateLimitRequiresRedis() ||
+        redisEnforcementRequiresDurability();
       try {
         const redis = getRedisClient();
         return redis
@@ -403,6 +407,7 @@ const redisOk = await runStartupPhase("redis", async () => {
 // available. buildBackend probes every namespace; the assertion below turns
 // any production fallback to process-local memory into a startup failure.
 await runStartupPhase("auth-stores", async () => {
+  assertRevocationReady(redisOk);
   await initAuthStores(migrationsRan && !redisOk);
   assertAuthStoresAreSafe();
 });

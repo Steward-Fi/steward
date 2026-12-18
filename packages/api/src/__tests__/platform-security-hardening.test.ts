@@ -10,10 +10,6 @@ const platformAuthSource = readFileSync(
   join(apiRoot, "..", "..", "auth", "src", "platform.ts"),
   "utf8",
 );
-const revocationSource = readFileSync(
-  join(apiRoot, "..", "..", "auth", "src", "revocation.ts"),
-  "utf8",
-);
 const rlsMigrationSource = readFileSync(
   join(apiRoot, "..", "..", "db", "drizzle", "0111_tenant_rls_policy_install.sql"),
   "utf8",
@@ -461,16 +457,21 @@ describe("platform security hardening", () => {
     expect(getRoute).not.toContain("publicTestAccount(row?.testAccount)");
   });
 
-  it("does not downgrade shared revocation failures to process-local memory", () => {
-    expect(revocationSource).toContain("Shared agent revocation store unavailable");
-    expect(revocationSource).toContain("Shared user revocation store unavailable");
-    expect(revocationSource).not.toContain("catch {\n      await this.fallback.revokeAgentTokens");
-    expect(revocationSource).not.toContain("catch {\n      await this.fallback.revokeUserTokens");
-    expect(revocationSource).not.toContain(
-      "catch {\n      return this.fallback.getAgentRevokedBefore",
+  it("does not downgrade shared revocation failures to process-local memory", async () => {
+    const { RedisRevocationStore, RevocationUnavailableError } = await import("@stwd/auth");
+    const fail = async () => {
+      throw new Error("unreachable");
+    };
+    const store = new RedisRevocationStore(() => ({ get: fail, set: fail, eval: fail }));
+    await expect(store.revokeAgentTokens("agent")).rejects.toBeInstanceOf(
+      RevocationUnavailableError,
     );
-    expect(revocationSource).not.toContain(
-      "catch {\n      return this.fallback.getUserRevokedBefore",
+    await expect(store.revokeUserTokens("user")).rejects.toBeInstanceOf(RevocationUnavailableError);
+    await expect(store.getAgentRevokedBefore("agent")).rejects.toBeInstanceOf(
+      RevocationUnavailableError,
+    );
+    await expect(store.getUserRevokedBefore("user")).rejects.toBeInstanceOf(
+      RevocationUnavailableError,
     );
   });
 
