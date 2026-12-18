@@ -953,6 +953,8 @@ export async function replayCorpus(
         "probe:gate_open",
         "probe:gate_closed",
         "tick:auto_removed",
+        "probe:retire_short",
+        "probe:retire_short_older_later",
         "keyring:activate",
         "keyring:verify",
         "dedup:active_first",

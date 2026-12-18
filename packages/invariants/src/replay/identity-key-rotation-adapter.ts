@@ -21,7 +21,9 @@ import {
   getIdentityJwks,
   getIdentityJwtConfig,
   IdentityJwtConfigurationError,
+  setIdentityRetirementAdmissionForTests,
   signIdentityJwtPayload,
+  validateIdentityJwtEnv,
 } from "@stwd/auth";
 import {
   createStewardJwtVerifier,
@@ -40,6 +42,7 @@ export const ROTATION_MUTANTS = [
   "rotation_retire_before_window",
   "rotation_no_ttl_cap",
   "rotation_sign_unpublished",
+  "rotation_skip_retire_admission",
 ] as const;
 export type RotationMutant = (typeof ROTATION_MUTANTS)[number];
 
@@ -175,7 +178,11 @@ function keyringFor(
   signing: number,
   privateInput: Set<number>,
   keyOf: (k: number) => TestKey,
-  opts: { handoff?: { k: number; at: number }; backdate?: number } = {},
+  opts: {
+    handoff?: { k: number; at: number };
+    backdate?: number;
+    retireMs?: Map<number, number>;
+  } = {},
 ) {
   const entries = [];
   for (const [k, key] of ring) {
@@ -203,11 +210,16 @@ function keyringFor(
         ...base,
         state: "retiring",
         publicJwk: { ...publicOf(keyOf(k)), kid: kidOf(k) },
-        retireNotBefore: iso(key.retiredAt + 2 * GATE_TICKS),
+        // Demoted at its successor's activation: the last instant it could sign.
+        supersededAt: iso(key.retiredAt),
+        retireNotBefore: new Date(opts.retireMs?.get(k) ?? retireFloorMs(key)).toISOString(),
       });
   }
   return JSON.stringify(entries);
 }
+
+/** supersededAt + max token TTL + gate TTL, in ms (2 ticks each). */
+const retireFloorMs = (key: ModelKey) => BASE_MS + (key.retiredAt + 2 * GATE_TICKS) * TICK_MS;
 
 const isConfigError = (error: unknown, pattern = /./) =>
   error instanceof IdentityJwtConfigurationError && pattern.test(error.message);
@@ -229,6 +241,8 @@ export async function replayIdentityKeyRotation(
   };
   let steps = 0;
   try {
+    // Mutant: the production retirement-window admission check is disabled.
+    setIdentityRetirementAdmissionForTests(mutant !== "rotation_skip_retire_admission");
     process.env.STEWARD_IDENTITY_JWT_ALG = "RS256";
     process.env.STEWARD_IDENTITY_JWT_ISSUER = ISSUER;
     process.env.STEWARD_IDENTITY_JWT_AUDIENCE = AUDIENCE;
@@ -266,6 +280,7 @@ export async function replayIdentityKeyRotation(
         ring: Map<number, ModelKey>,
         privateInput: Set<number>,
         handoff?: { k: number; at: number },
+        retireMs?: Map<number, number>,
       ) => {
         for (const k of ["PRIVATE_KEY", "KID", "PREVIOUS_PUBLIC_KEYS"])
           delete process.env[`STEWARD_IDENTITY_JWT_${k}`];
@@ -274,6 +289,7 @@ export async function replayIdentityKeyRotation(
         process.env.STEWARD_IDENTITY_JWT_KEYRING = keyringFor(ring, signer, privateInput, keyOf, {
           handoff,
           backdate,
+          retireMs,
         });
       };
 
@@ -352,6 +368,43 @@ export async function replayIdentityKeyRotation(
             process.env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS = previous;
           process.env.STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL = `${String(MAX_TTL_SECONDS)}s`;
         });
+      };
+
+      /**
+       * Admission against the real keyring parser: each superseded key one ms
+       * short of its own floor is refused, including when an older key retires
+       * later (the predecessor is not the latest retirement); at the floor it
+       * is accepted.
+       */
+      const probeRetireAdmission = async (
+        where: string,
+        ring: Map<number, ModelKey>,
+        privateInput: Set<number>,
+      ) => {
+        const demoted = [...ring].filter(
+          ([, key]) => key.phase === "retiring" || key.phase === "removed",
+        );
+        for (const [k, key] of demoted) {
+          const late = Math.max(...demoted.map(([, other]) => retireFloorMs(other))) + TICK_MS;
+          const short = new Map(demoted.map(([o]) => [o, o === k ? retireFloorMs(key) - 1 : late]));
+          setKeyring(ring, privateInput, undefined, short);
+          const refused = await validateIdentityJwtEnv().then(
+            () => false,
+            (e: unknown) => isConfigError(e, /retireNotBefore/),
+          );
+          if (!refused) diverge(where, `${kidOf(k)} admitted one ms before its retirement floor`);
+          count(demoted.length > 1 ? "probe:retire_short_older_later" : "probe:retire_short");
+          setKeyring(
+            ring,
+            privateInput,
+            undefined,
+            new Map(demoted.map(([o]) => [o, o === k ? retireFloorMs(key) : late])),
+          );
+          await validateIdentityJwtEnv().catch((e: unknown) =>
+            diverge(where, `${kidOf(k)} refused at its floor: ${String(e)}`),
+          );
+        }
+        setKeyring(ring, privateInput);
       };
 
       for (const { index, vars } of trace.states.slice(1)) {
@@ -471,6 +524,7 @@ export async function replayIdentityKeyRotation(
             count(open ? "probe:gate_open" : "probe:gate_closed");
           }
           setKeyring(ring, privateInput);
+          await probeRetireAdmission(where, ring, privateInput);
         }
         ringNow = ring;
         count(`${op}:${actual}`);
@@ -484,6 +538,7 @@ export async function replayIdentityKeyRotation(
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
+    setIdentityRetirementAdmissionForTests(true);
     setSystemTime();
   }
   return { steps, outcomes };

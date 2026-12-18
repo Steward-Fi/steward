@@ -2388,34 +2388,48 @@ Keyring semantics as built:
 
 - Entries `{kid, alg, state: next|active|retiring, privateKey (next/active:
   PKCS8 PEM or private JWK) | publicJwk (retiring: public members only),
-  publishedAt, activateNotBefore? (next/active), retireNotBefore (retiring)}`,
-  RFC 3339 UTC timestamps, 1 to 10 entries. Rejected: unknown fields,
-  duplicate kids, one key under two kids, private members in `publicJwk`,
-  material of the wrong kind or algorithm, RSA under 2048 bits, zero or two
-  active keys, two next keys with `activateNotBefore`, and the keyring
-  together with any legacy key variable.
-- Gate TTL `STEWARD_IDENTITY_JWT_GATE_TTL` (300 s to 7 d), default
+  publishedAt, activateNotBefore? (next/active), supersededAt and
+  retireNotBefore (retiring)}`, RFC 3339 UTC timestamps that must round-trip
+  to the same calendar fields (`2025-02-31` is refused), 1 to 10 entries.
+  Rejected: unknown fields, duplicate kids, one key under two kids, private
+  members in `publicJwk`, material of the wrong kind or algorithm, JWK
+  `kty`/`crv`/`alg`/`use`/`kid` metadata that disagrees with the entry
+  (public and private), an RSA modulus under 2048 bits (measured in bits),
+  zero or two active keys, two next keys with `activateNotBefore`, and the
+  keyring together with any legacy key variable.
+- Gate TTL `STEWARD_IDENTITY_JWT_GATE_TTL` (whole seconds, 300 s to 7 d), default
   `max(IDENTITY_JWKS_MAX_AGE_SECONDS, SDK jwksCacheTtlMs maximum)` = 24 h.
   The published JWKS and discovery `Cache-Control` is `max-age=300`, taken
   from the same exported constant; the 24 h default covers SDK verifiers
   configured with their maximum cache. The model's `jwksCacheTtl` is this
   gate TTL.
-- Token lifetime cap `STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL` (default 15 m, at
-  most 24 h, also applied on the legacy path): `signIdentityJwtPayload`
-  rejects a lifetime that is not a positive duration at or under the cap.
+- Token lifetime cap `STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL` (whole seconds,
+  default 15 m, at most 24 h, also applied on the legacy path):
+  `signIdentityJwtPayload` accepts only a whole number of seconds `s` with
+  `1 <= s <= cap` and stamps `exp = iat + s`, so `exp - iat` is exactly the
+  checked lifetime (`0.1s` would otherwise give `exp == iat`).
   The model's `maxTokenTtl` is this cap.
 - Activation (I3): a key signs only once `now >= max(publishedAt + gateTtl,
   activateNotBefore)`. The one `next` key with `activateNotBefore` takes
   over from the `active` key at that instant; a `next` key without it is
   staged and never signs. Only one key can be eligible as the handoff, and it
-  beats the active key, so at most one key signs at any instant (I4). If no
+  beats the active key, so for one configuration and one clock sample exactly
+  one key can sign (I4). Signing loads the keys, then takes a single clock
+  sample after the last await, and selects the signer and stamps `iat`/`exp`
+  from that same sample, so a call that crosses a handoff while loading signs
+  with the key due at its `iat`. If no
   key is eligible (a fresh active key still inside its gate), signing and the
   discovery config fail closed while JWKS still publishes the key.
-- Retirement (I2): every superseded key must be listed as `retiring` with
-  `retireNotBefore`, and the active key must carry `activateNotBefore` (its
-  handoff instant, the last moment a superseded key may sign on any replica).
-  The latest `retireNotBefore` must be at least that activation instant +
-  max token TTL + gate TTL, otherwise the keyring is rejected. A retiring key
+- Retirement (I2): every superseded key must be listed as `retiring` with its
+  own `supersededAt` (the last instant it could sign on any replica: its
+  successor's activation) and `retireNotBefore`, and the active key must
+  carry `activateNotBefore` (its handoff). Each retiring key is checked on
+  its own: `retireNotBefore >= supersededAt + max token TTL + gate TTL`, and
+  `supersededAt` may not follow the active key's activation. At least one
+  retiring key must have `supersededAt` equal to that activation (the
+  predecessor), so a mislabelled predecessor is refused. A single bound
+  across all retiring keys would let an older key's later retirement cover a
+  predecessor that leaves at the handoff. A retiring key
   is published until `retireNotBefore` and dropped automatically from then
   on (the model's `autoTick`); removing the entry from env afterwards is
   cleanup.
@@ -2430,7 +2444,12 @@ Keyring semantics as built:
 Scope and assumptions:
 
 - One ring, one clock and one served JWKS. Replicas agree because the gates
-  are wall-clock timestamps in identical env, not local events. Operators
+  are wall-clock timestamps in identical env, not local events. The
+  single-signer property is per identical configuration and clock sample;
+  it is not distributed single-signer enforcement. Replicas with skewed
+  clocks disagree near an instant by the skew. A clock rollback, or
+  redeploying an older configuration, republishes removed keys or restores
+  an earlier signer: there is no persistent monotonic retirement record. Operators
   must set `publishedAt` only after every serving replica publishes the key
   (rollout complete), and set the active key's `activateNotBefore` so that
   the rollout that removes the old key's private material completes before it
@@ -2452,7 +2471,10 @@ in `step`; `issue` requires `available`; new invariant I6 (an issued token's
 keyset is published) is part of `inv` and `invCurrentCode`.
 `unpublishedIssueStep` (a signer that issues while unpublishable, the
 pre-keyring code) must violate I6, and `unpublishedIssueRejectTest` shows the
-refusal. `check:quint` runs every invariant separately, keeps every
+refusal. Retirement is per key in the model already: each key's window is
+`retiredAt + maxTokenTtl + jwksCacheTtl` from its own demotion, and the
+replay writes `supersededAt = retiredAt` for every retiring key, so the
+per-key admission rule needs no model change. `check:quint` runs every invariant separately, keeps every
 `--invariant` flag, and fails if any of the five expected violations
 disappears.
 
@@ -2476,7 +2498,11 @@ maxTokenTtl + jwksCacheTtl`, so the code itself must drop them at the model's
 - on keyring traces, for every staged key, a keyring that schedules its
   handoff at the current instant must sign with it exactly when the model's
   activation gate is open (`clock >= publishedAt + jwksCacheTtl`);
-- on each issue, a lifetime one second over the cap is refused.
+- on each issue, a lifetime one second over the cap is refused;
+- on keyring traces, for every retiring or removed key, the real parser
+  (`validateIdentityJwtEnv`) refuses a keyring whose `retireNotBefore` for
+  that key is one ms short of its own floor, also while every other retiring
+  key retires later, and accepts it at the floor.
 
 Before the traces, two deterministic duplicate-kid probes check
 first-key-wins on the legacy list. Issued tokens must carry the model kid and
@@ -2487,15 +2513,20 @@ when it throws) and must reproduce the model verdict (`ok`, `ok_refreshed`,
 replay verifier uses a 300 s cache TTL, a 150 s refetch cooldown and 0 skew.
 
 Mutants: publish the private JWK, sign with the previous key, drop the active
-key, drop the previous-keys list, publish without the kid dedup, and four
-keyring mutants: `rotation_activate_before_gate` (keys count as published a
+key, drop the previous-keys list, publish without the kid dedup, and five
+keyring mutants: `rotation_skip_retire_admission` (the production
+retirement-window check is disabled through
+`setIdentityRetirementAdmissionForTests`, which refuses
+`NODE_ENV=production`), `rotation_activate_before_gate` (keys count as published a
 gate TTL early), `rotation_retire_before_window` (retiring keys leave one
 max token TTL early), `rotation_no_ttl_cap` (the over-cap probe runs with a
 1 d cap) and `rotation_sign_unpublished` (the signer ignores the broken
 previous-keys list). All are killed with seed 0x5157.
 
 Pins: `identity_key_rotation.qnt` and `auth_session_tenant_switch.qnt` cover
-`jwt.ts` and move to `f27ed535e0` (develop after the B1a merge). For
+`jwt.ts` and move to `f27ed535e0` (develop after the B1a merge),
+then to `c41c20afc6` with the review fixes (per-key retirement windows, one
+clock sample, strict parsing, whole-second lifetimes). For
 `auth_session_tenant_switch` the change adds identity-key resolution and a
 lifetime cap to `signIdentityJwtPayload` only; HS256 session, refresh and
 tenant-switch signing and verification are untouched, so no transition
