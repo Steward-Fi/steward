@@ -1,5 +1,6 @@
 // covered_files: packages/db/src/audit-hmac-keyring.ts, packages/db/src/audit-chain.ts, packages/api/src/services/audit.ts, packages/db/drizzle/0141_audit_hmac_kid.sql
 // last_checked_sha: 90d7bbbf0d
+// drift_reviewed: review fixes: one keyring validator (empty vars, dev key on every path, HMAC key-block duplicates), keyed-row canonicalization keeps own __proto__, writer drops reserved metadata keys; MAC model unchanged.
 // drift_reviewed: the keyring fault seam now refuses unless NODE_ENV is exactly "test"; sign and verify unchanged.
 // Audit HMAC key rotation for one tenant chain. Keys are 1 (`legacy`, the
 // STEWARD_AUDIT_HMAC_KEY kid), 2 and 3; kid 0 on a stored row means NULL (a

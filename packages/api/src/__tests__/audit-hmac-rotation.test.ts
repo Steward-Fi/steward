@@ -213,6 +213,31 @@ describe("audit HMAC key rotation", () => {
     expect(await verifyAuditChain(swap)).toEqual({ valid: false, brokenAt: 2 });
   });
 
+  it("binds an own nested __proto__ key into keyed rows and strips it at write time", async () => {
+    const id = await tenant("proto");
+    ring("k2", { kid: "k2", key: K2 });
+    await writeAuditEvent({
+      tenantId: id,
+      actorType: "system",
+      action: "proto.write",
+      metadata: JSON.parse('{"__proto__":{"x":1},"n":{"__proto__":2,"ok":true}}'),
+    });
+    const r = (await getDb().execute(
+      sql`SELECT metadata::text AS m FROM audit_events WHERE tenant_id = ${id}`,
+    )) as unknown;
+    const rows = (Array.isArray(r) ? r : (r as { rows: unknown[] }).rows) as { m: string }[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.m).not.toContain("__proto__");
+    expect(rows[0]?.m).toContain('"ok": true');
+    expect(await verifyAuditChain(id, { requireHead: true })).toEqual({ valid: true, count: 1 });
+    // A DB-only edit that adds an own __proto__ key must break the keyed row.
+    await getDb().execute(
+      sql`UPDATE audit_events SET metadata = jsonb_set(metadata, '{n,__proto__}', '{"x":1}'::jsonb)
+          WHERE tenant_id = ${id}`,
+    );
+    expect(await verifyAuditChain(id)).toEqual({ valid: false, brokenAt: 1 });
+  });
+
   it("detects a head row swapped for a validly linked row the head does not commit to", async () => {
     const id = await rotatedChain("head");
     await getDb().execute(

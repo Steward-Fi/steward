@@ -15,7 +15,7 @@
  * another kid, or to NULL, breaks its MAC. A kid that is not configured never
  * verifies. Errors never include key material.
  */
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 
 export const LEGACY_AUDIT_HMAC_KID = "legacy";
 const KID_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -23,6 +23,17 @@ const MAX_KEYRING_ENTRIES = 16;
 // Minimum entropy: 32 bytes. Hex keys need >= 64 hex chars, raw keys >= 32 chars.
 const MIN_HMAC_RAW_BYTES = 32;
 const DEV_KEY = "dev-audit-hmac-key-do-not-use-in-production-aaaaaaaaaaaaaaaaaaaaaaaa";
+// HMAC-SHA256 block size: keys are zero-padded to it, longer keys hashed first.
+const HMAC_BLOCK_BYTES = 64;
+
+/** The three audit HMAC variables, exactly as configured (undefined = unset). */
+export interface AuditHmacEnv {
+  readonly STEWARD_AUDIT_HMAC_KEY?: string;
+  readonly STEWARD_AUDIT_HMAC_KEYS?: string;
+  readonly STEWARD_AUDIT_HMAC_ACTIVE_KID?: string;
+  readonly NODE_ENV?: string;
+  readonly STEWARD_ALLOW_DEV_SECRETS?: string;
+}
 
 export class AuditHmacConfigError extends Error {
   constructor(message: string) {
@@ -66,12 +77,22 @@ function decodeKey(name: string, raw: string): Uint8Array {
   return isHex ? new Uint8Array(Buffer.from(raw, "hex")) : new TextEncoder().encode(raw);
 }
 
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-  return a.length === b.length && a.every((v, i) => v === b[i]);
+/**
+ * The key block HMAC-SHA256 actually uses: keys longer than the block are
+ * hashed, then zero-padded. Distinct byte strings with equal blocks (a key and
+ * the same key plus trailing zero bytes, or a long key and its SHA-256) are the
+ * same HMAC key.
+ */
+function hmacKeyBlock(key: Uint8Array): string {
+  const k =
+    key.length > HMAC_BLOCK_BYTES ? new Uint8Array(createHash("sha256").update(key).digest()) : key;
+  const block = new Uint8Array(HMAC_BLOCK_BYTES);
+  block.set(k);
+  return Array.from(block, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 let warnedDevFallback = false;
-let cached: { source: string; ring: AuditHmacKeyring } | null = null;
+let cached: { source: string; ring: AuditHmacKeyring & { devFallback: boolean } } | null = null;
 
 /**
  * Forget the memoized keyring so env changes take effect (tests only). Left
@@ -83,43 +104,57 @@ export function __resetAuditHmacKeyringCacheForTests(): void {
   warnedDevFallback = false;
 }
 
-function parseKeyring(
-  legacyEnv: string | undefined,
-  keysEnv: string | undefined,
-  activeEnv: string | undefined,
-): AuditHmacKeyring {
-  const production = process.env.NODE_ENV === "production";
+/**
+ * Validate an audit HMAC configuration without touching process state. Unset
+ * (undefined) and set-but-empty are distinct: an empty value is a config
+ * error, never "absent". Throws AuditHmacConfigError; messages never include
+ * key material.
+ */
+export function parseAuditHmacKeyring(
+  env: AuditHmacEnv,
+): AuditHmacKeyring & { devFallback: boolean } {
+  const legacyEnv = env.STEWARD_AUDIT_HMAC_KEY;
+  const keysEnv = env.STEWARD_AUDIT_HMAC_KEYS;
+  const activeEnv = env.STEWARD_AUDIT_HMAC_ACTIVE_KID;
+  for (const [name, value] of [
+    ["STEWARD_AUDIT_HMAC_KEY", legacyEnv],
+    ["STEWARD_AUDIT_HMAC_KEYS", keysEnv],
+    ["STEWARD_AUDIT_HMAC_ACTIVE_KID", activeEnv],
+  ] as const) {
+    if (value !== undefined && value.trim() === "") {
+      throw new AuditHmacConfigError(`${name} is set but empty; unset it or give it a value`);
+    }
+  }
+  const production = env.NODE_ENV === "production";
   const keys = new Map<string, Uint8Array>();
-  if (legacyEnv) keys.set(LEGACY_AUDIT_HMAC_KID, decodeKey("STEWARD_AUDIT_HMAC_KEY", legacyEnv));
+  if (legacyEnv !== undefined) {
+    keys.set(LEGACY_AUDIT_HMAC_KID, decodeKey("STEWARD_AUDIT_HMAC_KEY", legacyEnv));
+  }
 
-  if (!keysEnv) {
-    if (activeEnv) {
+  if (keysEnv === undefined) {
+    if (activeEnv !== undefined) {
       throw new AuditHmacConfigError(
         "STEWARD_AUDIT_HMAC_ACTIVE_KID requires STEWARD_AUDIT_HMAC_KEYS",
       );
     }
-    if (keys.size > 0) return { activeKid: LEGACY_AUDIT_HMAC_KID, keys };
+    if (keys.size > 0) {
+      validateKeys(keys, production);
+      return { activeKid: LEGACY_AUDIT_HMAC_KID, keys, devFallback: false };
+    }
     if (production) {
       throw new AuditHmacConfigError(
         "STEWARD_AUDIT_HMAC_KEY is required in production. Generate with `openssl rand -hex 32`.",
       );
     }
     // Default-deny: the dev fallback needs the explicit STEWARD_ALLOW_DEV_SECRETS opt-in.
-    if (process.env.STEWARD_ALLOW_DEV_SECRETS !== "true") {
+    if (env.STEWARD_ALLOW_DEV_SECRETS !== "true") {
       throw new AuditHmacConfigError(
         "STEWARD_AUDIT_HMAC_KEY is required. For local development only, set " +
           "STEWARD_ALLOW_DEV_SECRETS=true to use the insecure dev key.",
       );
     }
-    if (!warnedDevFallback) {
-      warnedDevFallback = true;
-      console.warn(
-        "[audit] STEWARD_AUDIT_HMAC_KEY not set: using INSECURE dev fallback " +
-          "(STEWARD_ALLOW_DEV_SECRETS=true). Audit chain is NOT tamper-evident. Never use in production.",
-      );
-    }
     keys.set(LEGACY_AUDIT_HMAC_KID, new TextEncoder().encode(DEV_KEY));
-    return { activeKid: LEGACY_AUDIT_HMAC_KID, keys };
+    return { activeKid: LEGACY_AUDIT_HMAC_KID, keys, devFallback: true };
   }
 
   let entries: unknown;
@@ -135,7 +170,7 @@ function parseKeyring(
     );
   }
   const states = new Map<string, string>();
-  if (legacyEnv) states.set(LEGACY_AUDIT_HMAC_KID, "verify");
+  if (legacyEnv !== undefined) states.set(LEGACY_AUDIT_HMAC_KID, "verify");
   entries.forEach((entry, i) => {
     const e = entry as { kid?: unknown; key?: unknown; state?: unknown };
     if (!e || typeof e !== "object" || Array.isArray(e) || Object.keys(e).length !== 3) {
@@ -165,12 +200,14 @@ function parseKeyring(
     states.set(e.kid, e.state);
   });
 
-  if (!activeEnv) {
+  if (activeEnv === undefined) {
     throw new AuditHmacConfigError(
       "STEWARD_AUDIT_HMAC_ACTIVE_KID is required with STEWARD_AUDIT_HMAC_KEYS",
     );
   }
-  if (activeEnv === LEGACY_AUDIT_HMAC_KID && legacyEnv) states.set(activeEnv, "active");
+  if (activeEnv === LEGACY_AUDIT_HMAC_KID && legacyEnv !== undefined) {
+    states.set(activeEnv, "active");
+  }
   const active = [...states].filter(([, s]) => s === "active").map(([k]) => k);
   if (active.length !== 1) {
     throw new AuditHmacConfigError(
@@ -182,38 +219,55 @@ function parseKeyring(
       "STEWARD_AUDIT_HMAC_ACTIVE_KID does not name the keyring's active entry",
     );
   }
+  validateKeys(keys, production);
+  return { activeKid: activeEnv, keys, devFallback: false };
+}
 
-  const devKey = new TextEncoder().encode(DEV_KEY);
-  const seen: [string, Uint8Array][] = [];
+/** Every configured key, on every path: no dev key in production, no two equal HMAC keys. */
+function validateKeys(keys: ReadonlyMap<string, Uint8Array>, production: boolean): void {
+  const devBlock = hmacKeyBlock(new TextEncoder().encode(DEV_KEY));
+  const seen = new Map<string, string>();
   for (const [kid, key] of keys) {
-    if (production && sameBytes(key, devKey)) {
+    const block = hmacKeyBlock(key);
+    if (production && block === devBlock) {
       throw new AuditHmacConfigError(`audit HMAC kid '${kid}' uses the dev key in production`);
     }
-    const twin = seen.find(([, other]) => sameBytes(other, key));
-    if (twin) {
+    const twin = seen.get(block);
+    if (twin !== undefined) {
       throw new AuditHmacConfigError(
-        `audit HMAC kids '${twin[0]}' and '${kid}' share the same key material`,
+        `audit HMAC kids '${twin}' and '${kid}' share the same key material`,
       );
     }
-    seen.push([kid, key]);
+    seen.set(block, kid);
   }
-  return { activeKid: activeEnv, keys };
 }
 
 /** Resolve the configured keyring. Throws AuditHmacConfigError on any config error. */
 export function getAuditHmacKeyring(): AuditHmacKeyring {
-  const legacyEnv = process.env.STEWARD_AUDIT_HMAC_KEY || undefined;
-  const keysEnv = process.env.STEWARD_AUDIT_HMAC_KEYS || undefined;
-  const activeEnv = process.env.STEWARD_AUDIT_HMAC_ACTIVE_KID || undefined;
+  const env: AuditHmacEnv = {
+    STEWARD_AUDIT_HMAC_KEY: process.env.STEWARD_AUDIT_HMAC_KEY,
+    STEWARD_AUDIT_HMAC_KEYS: process.env.STEWARD_AUDIT_HMAC_KEYS,
+    STEWARD_AUDIT_HMAC_ACTIVE_KID: process.env.STEWARD_AUDIT_HMAC_ACTIVE_KID,
+    NODE_ENV: process.env.NODE_ENV,
+    STEWARD_ALLOW_DEV_SECRETS: process.env.STEWARD_ALLOW_DEV_SECRETS,
+  };
+  // Unset and empty serialize differently (null vs ""), so they never share a cache entry.
   const source = JSON.stringify([
-    legacyEnv,
-    keysEnv,
-    activeEnv,
-    process.env.NODE_ENV,
-    process.env.STEWARD_ALLOW_DEV_SECRETS,
+    env.STEWARD_AUDIT_HMAC_KEY ?? null,
+    env.STEWARD_AUDIT_HMAC_KEYS ?? null,
+    env.STEWARD_AUDIT_HMAC_ACTIVE_KID ?? null,
+    env.NODE_ENV ?? null,
+    env.STEWARD_ALLOW_DEV_SECRETS ?? null,
   ]);
   if (cached?.source === source) return cached.ring;
-  const ring = parseKeyring(legacyEnv, keysEnv, activeEnv);
+  const ring = parseAuditHmacKeyring(env);
+  if (ring.devFallback && !warnedDevFallback) {
+    warnedDevFallback = true;
+    console.warn(
+      "[audit] STEWARD_AUDIT_HMAC_KEY not set: using INSECURE dev fallback " +
+        "(STEWARD_ALLOW_DEV_SECRETS=true). Audit chain is NOT tamper-evident. Never use in production.",
+    );
+  }
   cached = { source, ring };
   return ring;
 }
@@ -231,19 +285,52 @@ export function auditHmacKeyFor(kid: string | null): Uint8Array | null {
   return getAuditHmacKeyring().keys.get(kid ?? LEGACY_AUDIT_HMAC_KID) ?? null;
 }
 
-/** Canonical JSON: keys sorted, no whitespace, ISO timestamps, null for undefined. */
+/**
+ * Canonical JSON for keyed rows: keys sorted, no whitespace, ISO timestamps,
+ * null for undefined. Objects are built with `Object.fromEntries`, so an own
+ * `__proto__` key stays an own key (plain assignment would hit the inherited
+ * setter and silently drop it from the MAC input).
+ */
 export function canonicalAuditJsonValue(value: unknown): unknown {
   if (value === undefined || value === null) return null;
   if (value instanceof Date) return value.toISOString();
   if (Array.isArray(value)) return value.map((item) => canonicalAuditJsonValue(item));
   if (typeof value === "object") {
+    const source = value as Record<string, unknown>;
+    return Object.fromEntries(
+      Object.keys(source)
+        .sort()
+        .map((key) => [key, canonicalAuditJsonValue(source[key])]),
+    );
+  }
+  return value;
+}
+
+/**
+ * The original canonicalization, kept byte-for-byte for NULL-kid (legacy) rows
+ * so their stored MACs still verify. Assignment into `{}` drops an own
+ * `__proto__` key; that gap is closed for new rows (all keyed, and the writer
+ * strips reserved keys) but cannot be closed retroactively. See DRIFT.md.
+ */
+export function legacyCanonicalAuditJsonValue(value: unknown): unknown {
+  if (value === undefined || value === null) return null;
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) return value.map((item) => legacyCanonicalAuditJsonValue(item));
+  if (typeof value === "object") {
     const ordered: Record<string, unknown> = {};
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      ordered[key] = canonicalAuditJsonValue((value as Record<string, unknown>)[key]);
+      ordered[key] = legacyCanonicalAuditJsonValue((value as Record<string, unknown>)[key]);
     }
     return ordered;
   }
   return value;
+}
+
+/** Canonical MAC input body for a row: legacy rows keep the legacy encoding. */
+export function canonicalAuditRowJson(fields: Record<string, unknown>, kid: string | null): string {
+  return JSON.stringify(
+    kid === null ? legacyCanonicalAuditJsonValue(fields) : canonicalAuditJsonValue(fields),
+  );
 }
 
 /**
@@ -259,6 +346,6 @@ export function computeAuditRowHmac(
   const bound = kid !== null && fault !== "unbound_kid" ? { ...fields, hmac_kid: kid } : fields;
   const h = createHmac("sha256", key);
   h.update(prevHash);
-  h.update(JSON.stringify(canonicalAuditJsonValue(bound)));
+  h.update(canonicalAuditRowJson(bound, kid));
   return new Uint8Array(h.digest());
 }

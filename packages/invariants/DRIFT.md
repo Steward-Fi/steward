@@ -2607,3 +2607,24 @@ Scope and known gaps:
   linkage-only verification as before and do not carry a kid.
 - Interleaved kids are valid (rolling restarts sign with both kids), so there
   is no contiguity rule; continuity comes from prev_hash and the bound kid.
+
+Review fixes (keyring validation and canonicalization):
+- Canonicalization (option a). Objects in the keyed-row encoding are built
+  with `Object.fromEntries`, so an own `__proto__` key in metadata is part of
+  the MAC input; a DB-only edit that adds or changes one breaks verification.
+  NULL-kid (legacy) rows keep the original encoding, where assignment into
+  `{}` drops an own `__proto__` key, because changing it would make any stored
+  legacy row with such a key fail verification. The gap cannot reach new rows:
+  every new row is keyed (the writer always records a kid), and the writer
+  drops `__proto__`, `constructor` and `prototype` keys from metadata before
+  the MAC and INSERT. The offline trace checker shares the same two encodings.
+  The model abstracts the MAC input, so it is unchanged; the gap is covered by
+  a persisted-row test rather than a model action.
+- Keyring validation is one function, `parseAuditHmacKeyring`, used by the
+  writer, the verifier, the offline trace checker and the SOC2 check (the CLI
+  mirrors it and a test pins the two). Every configured key on every path is
+  checked against the dev key in production, and two kids whose keys
+  normalize to the same HMAC-SHA256 key block (trailing zero bytes, or a key
+  longer than 64 bytes and its SHA-256) are rejected. A variable that is set
+  but empty is a config error, not "unset". The trace checker runs
+  unauthenticated only when all three variables are unset and says so.

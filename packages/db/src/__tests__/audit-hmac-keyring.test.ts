@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash, createHmac } from "node:crypto";
+import { redactWebhookSecrets } from "../audit-chain";
 import {
   __resetAuditHmacKeyringCacheForTests,
   __setAuditHmacFaultForTests,
@@ -6,8 +8,11 @@ import {
   auditHmacFault,
   auditHmacKeyFor,
   auditHmacSigner,
+  canonicalAuditJsonValue,
+  canonicalAuditRowJson,
   computeAuditRowHmac,
   getAuditHmacKeyring,
+  parseAuditHmacKeyring,
 } from "../audit-hmac-keyring";
 
 const VARS = [
@@ -195,6 +200,88 @@ describe("audit HMAC keyring", () => {
     expect(configError({})).toContain("STEWARD_ALLOW_DEV_SECRETS");
     env({ STEWARD_ALLOW_DEV_SECRETS: "true" });
     expect(auditHmacSigner().kid).toBe("legacy");
+  });
+
+  test("production rejects the dev key on every path, raw or hex", () => {
+    const dev = "dev-audit-hmac-key-do-not-use-in-production-aaaaaaaaaaaaaaaaaaaaaaaa";
+    for (const form of [dev, Buffer.from(dev).toString("hex")]) {
+      expect(configError({ NODE_ENV: "production", STEWARD_AUDIT_HMAC_KEY: form })).toContain(
+        "dev key in production",
+      );
+      expect(
+        configError({
+          NODE_ENV: "production",
+          STEWARD_AUDIT_HMAC_KEY: K1,
+          STEWARD_AUDIT_HMAC_KEYS: JSON.stringify([{ kid: "k2", key: form, state: "active" }]),
+          STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2",
+        }),
+      ).toContain("dev key in production");
+    }
+  });
+
+  test("an empty variable is a config error, never unset", () => {
+    for (const name of [
+      "STEWARD_AUDIT_HMAC_KEY",
+      "STEWARD_AUDIT_HMAC_KEYS",
+      "STEWARD_AUDIT_HMAC_ACTIVE_KID",
+    ] as const) {
+      for (const nodeEnv of ["production", "development"]) {
+        expect(
+          configError({
+            NODE_ENV: nodeEnv,
+            STEWARD_ALLOW_DEV_SECRETS: "true",
+            STEWARD_AUDIT_HMAC_KEY: K1,
+            [name]: "",
+          }),
+        ).toContain(`${name} is set but empty`);
+      }
+    }
+  });
+
+  test("keys equal as HMAC-SHA256 keys are duplicates even with distinct bytes", () => {
+    const base = "4f".repeat(32);
+    const long = "5a".repeat(80);
+    const longHash = createHash("sha256").update(Buffer.from(long, "hex")).digest("hex");
+    for (const [a, b] of [
+      [base, `${base}00`],
+      [long, longHash],
+    ]) {
+      expect(
+        configError({
+          STEWARD_AUDIT_HMAC_KEY: a,
+          STEWARD_AUDIT_HMAC_KEYS: JSON.stringify([{ kid: "k2", key: b, state: "active" }]),
+          STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2",
+        }),
+      ).toContain("same key material");
+      // Same verdict as HMAC itself: both keys produce identical MACs.
+      const mac = (k: string) =>
+        createHmac("sha256", Buffer.from(k, "hex")).update("x").digest("hex");
+      expect(mac(a)).toBe(mac(b));
+    }
+  });
+
+  test("parseAuditHmacKeyring never reads process.env", () => {
+    env({ STEWARD_AUDIT_HMAC_KEY: K1 });
+    expect(() => parseAuditHmacKeyring({})).toThrow("STEWARD_AUDIT_HMAC_KEY is required");
+  });
+
+  test("an own __proto__ key is part of keyed rows' MAC input; legacy encoding is unchanged", () => {
+    const withProto = JSON.parse('{"meta":{"__proto__":{"x":1},"a":1}}') as Record<string, unknown>;
+    const without = { meta: { a: 1 } };
+    expect(canonicalAuditRowJson(withProto, "k2")).toBe('{"meta":{"__proto__":{"x":1},"a":1}}');
+    expect(canonicalAuditRowJson(without, "k2")).toBe('{"meta":{"a":1}}');
+    // NULL-kid rows keep the original bytes so stored legacy MACs still verify.
+    expect(canonicalAuditRowJson(withProto, null)).toBe('{"meta":{"a":1}}');
+    expect(JSON.stringify(canonicalAuditJsonValue(withProto))).toContain("__proto__");
+  });
+
+  test("the writer's redaction drops prototype-bearing metadata keys", () => {
+    const raw = JSON.parse(
+      '{"__proto__":{"a":1},"constructor":2,"prototype":3,"n":{"__proto__":4,"ok":5},"apiKey":"s"}',
+    ) as Record<string, unknown>;
+    expect(JSON.stringify(canonicalAuditJsonValue(redactWebhookSecrets(raw)))).toBe(
+      '{"apiKey":"[REDACTED]","n":{"ok":5}}',
+    );
   });
 
   test("the kid is bound into the MAC; NULL keeps the legacy preimage", () => {

@@ -111,9 +111,15 @@ function isSensitiveWebhookKey(key: string): boolean {
   );
 }
 
+// Prototype-bearing names never reach persisted audit metadata: assignment
+// into `{}` would treat `__proto__` as the prototype setter, and the legacy
+// (NULL-kid) MAC encoding cannot authenticate an own `__proto__` key.
+const RESERVED_METADATA_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 /**
- * Recursively replace values under sensitive keys with `[REDACTED]`. Used to
- * scrub audit-event metadata before it is canonicalized/persisted.
+ * Recursively replace values under sensitive keys with `[REDACTED]` and drop
+ * the reserved prototype names. Used to scrub audit-event metadata before it is
+ * canonicalized/persisted. Built with `Object.fromEntries`, never assignment.
  */
 export function redactWebhookSecrets<T>(value: T): T {
   if (Array.isArray(value)) {
@@ -122,11 +128,14 @@ export function redactWebhookSecrets<T>(value: T): T {
   if (value instanceof Date) return value;
   if (!value || typeof value !== "object") return value;
 
-  const redacted: Record<string, unknown> = {};
-  for (const [key, nestedValue] of Object.entries(value as Record<string, unknown>)) {
-    redacted[key] = isSensitiveWebhookKey(key) ? "[REDACTED]" : redactWebhookSecrets(nestedValue);
-  }
-  return redacted as T;
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>)
+      .filter(([key]) => !RESERVED_METADATA_KEYS.has(key))
+      .map(([key, nestedValue]) => [
+        key,
+        isSensitiveWebhookKey(key) ? "[REDACTED]" : redactWebhookSecrets(nestedValue),
+      ]),
+  ) as T;
 }
 
 // ─── HMAC key ─────────────────────────────────────────────────────────────────

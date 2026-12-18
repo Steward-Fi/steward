@@ -35,7 +35,13 @@
  */
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { getAuditHmacKeyring, LEGACY_AUDIT_HMAC_KID } from "@stwd/db/audit-hmac-keyring";
+import {
+  AuditHmacConfigError,
+  type AuditHmacEnv,
+  canonicalAuditRowJson,
+  LEGACY_AUDIT_HMAC_KID,
+  parseAuditHmacKeyring,
+} from "@stwd/db/audit-hmac-keyring";
 
 export interface TraceViolation {
   readonly line: number;
@@ -110,25 +116,11 @@ function normalizeHex(value: string): string {
   return v.toLowerCase();
 }
 
-function canonicalJsonValue(value: unknown): unknown {
-  if (value === undefined || value === null) return null;
-  if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) return value.map((item) => canonicalJsonValue(item));
-  if (typeof value === "object") {
-    const ordered: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      ordered[key] = canonicalJsonValue((value as Record<string, unknown>)[key]);
-    }
-    return ordered;
-  }
-  return value;
-}
-
 /** Canonical HMAC preimage body, byte-identical to the `@stwd/db` audit-chain writer. */
 export function canonicalAuditJson(row: AuditRow): string {
   const kid = row.hmac_kid ?? null;
-  return JSON.stringify(
-    canonicalJsonValue({
+  return canonicalAuditRowJson(
+    {
       ...(kid === null ? {} : { hmac_kid: kid }),
       tenant_id: row.tenant_id,
       seq: row.seq,
@@ -142,7 +134,8 @@ export function canonicalAuditJson(row: AuditRow): string {
       user_agent: row.user_agent ?? null,
       request_id: row.request_id ?? null,
       created_at: new Date(row.created_at).toISOString(),
-    }),
+    },
+    kid,
   );
 }
 
@@ -420,9 +413,27 @@ export function checkGateReceipts(text: string): TraceViolation[] {
   return violations;
 }
 
-function hmacKeysFromEnv(): ReadonlyMap<string, Uint8Array> | undefined {
-  if (!process.env.STEWARD_AUDIT_HMAC_KEY && !process.env.STEWARD_AUDIT_HMAC_KEYS) return undefined;
-  return getAuditHmacKeyring().keys;
+/**
+ * Keys for offline HMAC verification. Structural-only (unauthenticated) mode
+ * applies only when all three audit HMAC variables are unset; any of them set,
+ * including set-but-empty, runs the shared keyring validation and throws on a
+ * config error instead of silently skipping the HMAC check.
+ */
+export function auditHmacKeysForTrace(
+  env: AuditHmacEnv,
+): { mode: "authenticated"; keys: ReadonlyMap<string, Uint8Array> } | { mode: "unauthenticated" } {
+  if (
+    env.STEWARD_AUDIT_HMAC_KEY === undefined &&
+    env.STEWARD_AUDIT_HMAC_KEYS === undefined &&
+    env.STEWARD_AUDIT_HMAC_ACTIVE_KID === undefined
+  ) {
+    return { mode: "unauthenticated" };
+  }
+  // Offline verification never accepts the dev fallback key.
+  return {
+    mode: "authenticated",
+    keys: parseAuditHmacKeyring({ ...env, STEWARD_ALLOW_DEV_SECRETS: undefined }).keys,
+  };
 }
 
 /** Runs fixtures through the checker. Returns human-readable failures (empty = OK). */
@@ -468,10 +479,32 @@ if (import.meta.main) {
     process.exit(2);
   }
   const text = readFileSync(file, "utf8");
+  let hmacKeys: ReadonlyMap<string, Uint8Array> | undefined;
+  if (kind === "audit") {
+    let resolved: ReturnType<typeof auditHmacKeysForTrace> | null = null;
+    try {
+      resolved = auditHmacKeysForTrace(process.env);
+    } catch (error) {
+      if (!(error instanceof AuditHmacConfigError)) throw error;
+    }
+    if (resolved === null) {
+      // Fixed text only; validate the keyring with the API or doctor for the reason.
+      console.error(
+        "[trace-checker] audit HMAC configuration is invalid; refusing to check (run steward doctor)",
+      );
+      process.exit(2);
+    }
+    if (resolved.mode === "unauthenticated") {
+      console.log(
+        "[trace-checker] UNAUTHENTICATED: no audit HMAC key configured; HMACs are NOT checked " +
+          "(structure and linkage only).",
+      );
+    } else {
+      hmacKeys = resolved.keys;
+    }
+  }
   const violations =
-    kind === "audit"
-      ? checkAuditTrace(text, { hmacKeys: hmacKeysFromEnv() })
-      : checkGateReceipts(text);
+    kind === "audit" ? checkAuditTrace(text, { hmacKeys }) : checkGateReceipts(text);
   for (const v of violations) console.error(`${file}:${String(v.line)} ${v.rule}: ${v.detail}`);
   console.log(
     `[trace-checker] ${kind} ${file}: ${violations.length === 0 ? "OK" : `${String(violations.length)} violation(s)`}`,
