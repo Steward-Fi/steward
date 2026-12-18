@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ApiError, type StewardApiClient } from "../api";
-import { auditKeyReused, validateAuditHmacEnv } from "../audit-hmac";
+import { auditKeyReused, otherSecretForms, validateAuditHmacEnv } from "../audit-hmac";
 import { runDoctor } from "../doctor";
 import { describeSecret } from "../format";
 import { INSTITUTIONAL_ENV_KEYS, revocationRequiresRedisFor } from "../institutional";
@@ -783,6 +783,7 @@ describe("steward doctor --institutional", () => {
     const asHex = Buffer.from(secret, "utf8").toString("hex");
     const long = `l${randomBytes(60).toString("base64url")}`;
     const longHash = createHash("sha256").update(long, "utf8").digest("hex");
+    const hexEntry = randomBytes(32).toString("hex");
     const base = goodEnv();
     const verifyOnly = (key: string) => ({
       STEWARD_AUDIT_HMAC_KEYS: JSON.stringify([
@@ -816,12 +817,26 @@ describe("steward doctor --institutional", () => {
         "institutional:audit-hmac-distinct",
         { ...base, STEWARD_AUDIT_HMAC_KEY: asHex, STEWARD_EXECUTION_AUTH_SECRET: `v1:${secret}` },
       ],
+      // The vault trims the master password before scrypt.
+      [
+        "institutional:master-key-distinct",
+        { ...base, STEWARD_AUDIT_HMAC_KEY: asHex, STEWARD_MASTER_PASSWORD: ` ${secret} ` },
+      ],
+      // A hex audit key literally equal to an execution-auth entry's secret string.
+      [
+        "institutional:audit-hmac-distinct",
+        {
+          ...base,
+          STEWARD_AUDIT_HMAC_KEY: hexEntry,
+          STEWARD_EXECUTION_AUTH_SECRET: `v1:${hexEntry},v0:${strongSecret()}`,
+        },
+      ],
     ];
     for (const [name, env] of failing) {
       const result = await run(env);
       expect({ name, ok: check(result, name).ok }).toEqual({ name, ok: false });
       const serialized = JSON.stringify(result);
-      for (const v of [secret, asHex, long]) expect(serialized.includes(v)).toBe(false);
+      for (const v of [secret, asHex, long, hexEntry]) expect(serialized.includes(v)).toBe(false);
     }
     expect(
       await okOf(
@@ -834,17 +849,23 @@ describe("steward doctor --institutional", () => {
     const { checkAuditHmacKeyring } = (await import(soc2Module)) as {
       checkAuditHmacKeyring: (env: Record<string, string | undefined>) => { id: string };
     };
-    for (const [, env] of failing) {
+    // Plus the SOC2-only deprecated JWT fallback (institutional requires the canonical secret).
+    const fallback = {
+      ...without(base, "STEWARD_JWT_SECRET"),
+      STEWARD_AUDIT_HMAC_KEY: asHex,
+      STEWARD_SESSION_SECRET: secret,
+    };
+    let reused = 0;
+    for (const env of [...failing.map(([, e]) => e), fallback, base]) {
       const isolation: Record<string, string | undefined> = { ...env, NODE_ENV: "development" };
-      const others = [
-        isolation.STEWARD_JWT_SECRET,
-        isolation.STEWARD_MASTER_PASSWORD,
-        isolation.STEWARD_EXECUTION_AUTH_SECRET,
-      ];
-      expect(auditKeyReused(isolation, others)).toBe(
-        checkAuditHmacKeyring(isolation).id === "audit_hmac_key_isolation",
+      const cli = auditKeyReused(
+        isolation,
+        otherSecretForms(isolation, ["jwt", "master", "execution"]),
       );
+      if (cli) reused += 1;
+      expect(cli).toBe(checkAuditHmacKeyring(isolation).id === "audit_hmac_key_isolation");
     }
+    expect(reused).toBe(failing.length + 1);
   });
 
   test("the CLI audit keyring rules match the API's keyring validation", async () => {

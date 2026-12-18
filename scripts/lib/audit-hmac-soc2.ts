@@ -2,40 +2,16 @@
  * SOC2 CC7.2 audit HMAC keyring check, shared by scripts/soc2-check.ts and its
  * tests. Uses the real @stwd/db keyring validation; never returns key material.
  */
-import { createHash } from "node:crypto";
 import { AuditHmacConfigError, parseAuditHmacKeyring } from "@stwd/db/audit-hmac-keyring";
-
-/** HMAC-SHA256 key block: SHA-256 first when longer than 64 bytes, then zero-padded. */
-function keyBlock(key: Uint8Array): string {
-  const k = key.length > 64 ? createHash("sha256").update(key).digest() : Buffer.from(key);
-  return Buffer.concat([k, Buffer.alloc(64 - k.length)]).toString("hex");
-}
-
-/** Secret strings of STEWARD_EXECUTION_AUTH_SECRET entries (`keyId:secret` or a bare secret). */
-function executionAuthSecrets(raw: string | undefined): string[] {
-  return (raw ?? "")
-    .split(",")
-    .map((part) => part.trim())
-    .map((part) => (part.indexOf(":") === -1 ? part : part.slice(part.indexOf(":") + 1).trim()))
-    .filter(Boolean);
-}
+// One definition of the other secrets' effective forms and of the comparison,
+// shared with the operator CLI (dependency-free) so the two cannot drift.
+import { auditKeyReused, otherSecretForms } from "../../packages/cli/src/audit-hmac";
 
 type Status = "pass" | "fail" | "warn";
 export interface AuditHmacSoc2Result {
   id: string;
   status: Status;
   reason: string;
-}
-
-function rawKeys(env: Record<string, string | undefined>): string[] {
-  const keys = env.STEWARD_AUDIT_HMAC_KEY ? [env.STEWARD_AUDIT_HMAC_KEY] : [];
-  try {
-    const entries = JSON.parse(env.STEWARD_AUDIT_HMAC_KEYS ?? "[]") as { key?: unknown }[];
-    for (const e of entries) if (typeof e?.key === "string") keys.push(e.key);
-  } catch {
-    // parseAuditHmacKeyring reports malformed JSON
-  }
-  return keys;
 }
 
 export function checkAuditHmacKeyring(
@@ -62,24 +38,11 @@ export function checkAuditHmacKeyring(
     return { id: "audit_hmac_keyring_valid", status: "fail", reason: error.message };
   }
   // Trust boundary: no audit HMAC key (active or verify-only) may double as the
-  // JWT secret, master password or an execution-auth secret, compared as the
-  // configured strings and as effective key material. Those consumers use their
-  // secret's UTF-8 bytes (HS256 key, scrypt password, HKDF input), so each is
-  // compared with every decoded audit key as a normalized HMAC-SHA256 key block.
-  const others = [
-    env.STEWARD_JWT_SECRET,
-    env.STEWARD_MASTER_PASSWORD,
-    env.STEWARD_EXECUTION_AUTH_SECRET,
-  ].filter((o): o is string => Boolean(o));
-  const otherBlocks = new Set(
-    [...others, ...executionAuthSecrets(env.STEWARD_EXECUTION_AUTH_SECRET)].map((o) =>
-      keyBlock(new TextEncoder().encode(o)),
-    ),
-  );
-  if (
-    rawKeys(env).some((key) => others.includes(key)) ||
-    [...ring.keys.values()].some((key) => otherBlocks.has(keyBlock(key)))
-  ) {
+  // JWT secret (or its deprecated STEWARD_SESSION_SECRET fallback), the master
+  // password (as configured or trimmed) or an execution-auth secret, compared
+  // as strings and as effective key bytes. parseAuditHmacKeyring above already
+  // validated every key, so the shared comparison sees exactly those keys.
+  if (auditKeyReused(env, otherSecretForms(env, ["jwt", "master", "execution"]))) {
     return {
       id: "audit_hmac_key_isolation",
       status: "fail",

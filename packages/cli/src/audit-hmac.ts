@@ -28,32 +28,57 @@ function block(key: Buffer): string {
   return Buffer.concat([k, Buffer.alloc(64 - k.length)]).toString("hex");
 }
 
-/** Secret strings of STEWARD_EXECUTION_AUTH_SECRET entries (`keyId:secret` or a bare secret). */
+/** Secret strings of STEWARD_EXECUTION_AUTH_SECRET entries, parsed as the API does. */
 function executionAuthSecrets(raw: string | undefined): string[] {
-  return (raw ?? "")
+  return (raw?.trim() ?? "")
     .split(",")
     .map((part) => part.trim())
     .map((part) => (part.indexOf(":") === -1 ? part : part.slice(part.indexOf(":") + 1).trim()))
     .filter(Boolean);
 }
 
+/** Which other secrets an audit HMAC key must not reuse. */
+export type OtherSecret = "jwt" | "master" | "execution";
+
+/**
+ * Every effective form of another root secret, as the API consumes it. Each
+ * consumer uses its string's UTF-8 bytes, so a form is compared both as a
+ * string and as bytes:
+ * - jwt: STEWARD_JWT_SECRET, or the deprecated STEWARD_SESSION_SECRET when the
+ *   canonical secret is unset (getJwtSecret, packages/auth/src/jwt.ts). No trim.
+ * - master: STEWARD_MASTER_PASSWORD as configured and trimmed (the vault
+ *   factory trims before scrypt).
+ * - execution: the whole STEWARD_EXECUTION_AUTH_SECRET value and each entry's
+ *   secret (the HKDF input), after the parser's trims.
+ */
+export function otherSecretForms(env: Env, which: readonly OtherSecret[]): string[] {
+  const forms: string[] = [];
+  if (which.includes("jwt")) {
+    const jwt = env.STEWARD_JWT_SECRET || env.STEWARD_SESSION_SECRET;
+    if (jwt) forms.push(jwt);
+  }
+  if (which.includes("master") && env.STEWARD_MASTER_PASSWORD) {
+    forms.push(env.STEWARD_MASTER_PASSWORD, env.STEWARD_MASTER_PASSWORD.trim());
+  }
+  if (which.includes("execution") && env.STEWARD_EXECUTION_AUTH_SECRET) {
+    forms.push(
+      env.STEWARD_EXECUTION_AUTH_SECRET,
+      ...executionAuthSecrets(env.STEWARD_EXECUTION_AUTH_SECRET),
+    );
+  }
+  return [...new Set(forms.filter(Boolean))];
+}
+
 /**
  * True when any configured audit HMAC key (active or verify-only) is the same
- * secret as one of `others`, compared both as configured strings and as
- * effective key material: JWT HS256, the master password's scrypt and the
- * execution-auth HKDF all consume their secret's UTF-8 bytes, so each is
- * compared to the audit key's decoded bytes as a normalized HMAC-SHA256 key
+ * secret as any of `forms`: as the configured string, or as decoded key bytes
+ * versus the form's UTF-8 bytes, compared as a normalized HMAC-SHA256 key
  * block (equal bytes, trailing zero bytes, or a long key and its SHA-256).
- * STEWARD_EXECUTION_AUTH_SECRET is also checked entry by entry.
  */
-export function auditKeyReused(env: Env, others: (string | undefined)[]): boolean {
-  const strings = others.filter((o): o is string => Boolean(o));
+export function auditKeyReused(env: Env, forms: readonly string[]): boolean {
   const raws = configuredAuditHmacKeys(env);
-  if (raws.some((raw) => strings.includes(raw))) return true;
-  const expanded = strings.flatMap((o) =>
-    o === env.STEWARD_EXECUTION_AUTH_SECRET ? [o, ...executionAuthSecrets(o)] : [o],
-  );
-  const otherBlocks = new Set(expanded.map((o) => block(Buffer.from(o, "utf8"))));
+  if (raws.some((raw) => forms.includes(raw))) return true;
+  const otherBlocks = new Set(forms.map((o) => block(Buffer.from(o, "utf8"))));
   return raws.some((raw) => {
     const key = decode(raw);
     return key !== null && otherBlocks.has(block(key));

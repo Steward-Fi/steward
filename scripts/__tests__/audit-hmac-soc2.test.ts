@@ -80,6 +80,48 @@ describe("SOC2 CC7.2 audit HMAC keyring", () => {
     ).toBe("pass");
   });
 
+  test("isolation covers the trimmed master password, the JWT fallback and raw exec entries", () => {
+    // Synthetic material generated per run: never printed, never a real secret.
+    const secret = `s${randomBytes(24).toString("base64url")}`;
+    const asHex = Buffer.from(secret, "utf8").toString("hex");
+    const hexEntry = randomBytes(32).toString("hex");
+    const cases: [string, Record<string, string>][] = [
+      // The vault trims the master password before scrypt.
+      [
+        "trimmed master",
+        { STEWARD_AUDIT_HMAC_KEY: asHex, STEWARD_MASTER_PASSWORD: ` ${secret}\n` },
+      ],
+      // getJwtSecret falls back to STEWARD_SESSION_SECRET when the canonical one is unset.
+      ["session fallback bytes", { STEWARD_AUDIT_HMAC_KEY: asHex, STEWARD_SESSION_SECRET: secret }],
+      ["session fallback raw", { STEWARD_AUDIT_HMAC_KEY: secret, STEWARD_SESSION_SECRET: secret }],
+      // A hex audit key literally equal to an execution-auth entry's secret string.
+      [
+        "raw exec entry",
+        {
+          STEWARD_AUDIT_HMAC_KEY: hexEntry,
+          STEWARD_EXECUTION_AUTH_SECRET: `v1:${hexEntry},v0:${randomBytes(32).toString("hex")}`,
+        },
+      ],
+    ];
+    for (const [name, env] of cases) {
+      const r = checkAuditHmacKeyring(env);
+      expect({ name, id: r.id, status: r.status }).toEqual({
+        name,
+        id: "audit_hmac_key_isolation",
+        status: "fail",
+      });
+      for (const v of [secret, asHex, hexEntry]) expect(r.reason.includes(v)).toBe(false);
+    }
+    // The canonical JWT secret wins: an unused fallback is not the effective secret.
+    expect(
+      checkAuditHmacKeyring({
+        STEWARD_AUDIT_HMAC_KEY: asHex,
+        STEWARD_SESSION_SECRET: secret,
+        STEWARD_JWT_SECRET: `${secret}x`,
+      }).status,
+    ).toBe("pass");
+  });
+
   test("every configured audit key, including the active keyring key, is isolated", () => {
     for (const other of ["STEWARD_JWT_SECRET", "STEWARD_MASTER_PASSWORD"]) {
       const r = checkAuditHmacKeyring({
