@@ -1,5 +1,5 @@
 // covered_files: packages/api/src/routes/oidc-provider.ts, packages/api/src/routes/auth.ts, packages/auth/src/challenge-store.ts, packages/auth/src/store-backends.ts
-// last_checked_sha: 9fc080641c
+// last_checked_sha: ea4d43b50a
 // drift_reviewed: shared revocation outages now return 503 before admitting a session. See DRIFT.md.
 //
 // Downstream OIDC provider profile: authorization code + S256 PKCE
