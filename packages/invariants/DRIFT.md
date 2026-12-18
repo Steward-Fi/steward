@@ -2554,7 +2554,10 @@ Pins: `identity_key_rotation.qnt` and `auth_session_tenant_switch.qnt` cover
 `jwt.ts` and move to `f27ed535e0` (develop after the B1a merge),
 then to `c41c20afc6` with the review fixes (per-key retirement windows, one
 clock sample, strict parsing, whole-second lifetimes), then to `47fab00824`
-with the predecessor cleanup timing and the `NODE_ENV=test` seam guard. For
+with the predecessor cleanup timing and the `NODE_ENV=test` seam guard, and
+finally to `5c134c11d0`, the squash merge of #1068 on develop, because the
+branch-only `47fab00824` does not exist after the squash. The spec and
+`jwt.ts` at `5c134c11d0` are the reviewed pair from #1068. For
 `auth_session_tenant_switch` the change adds identity-key resolution and a
 lifetime cap to `signIdentityJwtPayload` only; HS256 session, refresh and
 tenant-switch signing and verification are untouched, so no transition

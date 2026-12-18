@@ -1,5 +1,5 @@
 // covered_files: packages/api/src/routes/auth.ts, packages/api/src/routes/user.ts, packages/auth/src/session.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/jwt.ts, packages/auth/src/store-backends.ts
-// last_checked_sha: 47fab00824
+// last_checked_sha: 5c134c11d0
 // drift_reviewed: shared revocation outages now return 503 before admitting a session. See DRIFT.md.
 // drift_reviewed: jwt.ts identity keyring and lifetime cap touch only RS256 identity signing; HS256 session, refresh and tenant-switch tokens are unchanged. See DRIFT.md.
 // drift_reviewed: jwt.ts r1 review fixes touch only RS256 identity keyring parsing and signing; HS256 session, refresh and tenant-switch tokens are unchanged.
