@@ -14,7 +14,8 @@
  * existing importers are unaffected.
  *
  * Every audit event extends a per-tenant HMAC chain. Each row's `hmac` commits
- * to `prev_hash || canonical_json(event)` keyed by STEWARD_AUDIT_HMAC_KEY.
+ * to `prev_hash || canonical_json(event + hmac_kid)` under the active kid of the
+ * audit HMAC keyring (audit-hmac-keyring.ts); legacy rows have no kid.
  * Mutating any historical row breaks verification of every subsequent row.
  *
  * Concurrency: writers serialize chain extensions per tenant with
@@ -22,9 +23,15 @@
  * (PGLite). Cross-tenant writes do not contend.
  */
 
-import { createHmac } from "node:crypto";
 import { observeSecurityAuditEvent } from "@stwd/shared";
 import { type SQL, sql } from "drizzle-orm";
+import {
+  __resetAuditHmacKeyringCacheForTests,
+  auditHmacFault,
+  auditHmacSigner,
+  canonicalAuditJsonValue,
+  computeAuditRowHmac,
+} from "./audit-hmac-keyring";
 import { DatabaseDeadlineExceededError, getDb, hasTenantTransactionDatabase } from "./client";
 import { LockClass, markLockOrderSavepoint, noteLockAcquisition } from "./lock-order-tracker";
 
@@ -124,61 +131,9 @@ export function redactWebhookSecrets<T>(value: T): T {
 
 // ─── HMAC key ─────────────────────────────────────────────────────────────────
 
-// Minimum entropy for the audit HMAC key: 32 bytes. Hex-encoded keys must be
-// >= 64 hex chars (= 32 bytes); raw/passphrase keys must be >= 32 chars.
-const MIN_HMAC_RAW_BYTES = 32;
-
-let warnedDevFallback = false;
-let cachedKey: Uint8Array | null = null;
-
-/** @internal test hook: forget the memoized HMAC key so env changes take effect. */
+/** @internal test hook: forget the memoized HMAC keyring so env changes take effect. */
 export function __resetAuditHmacKeyCacheForTests(): void {
-  cachedKey = null;
-  warnedDevFallback = false;
-}
-
-function getHmacKey(): Uint8Array {
-  if (cachedKey) return cachedKey;
-  const env = process.env.STEWARD_AUDIT_HMAC_KEY;
-  if (env && env.length > 0) {
-    const isHex = /^[0-9a-fA-F]+$/.test(env) && env.length % 2 === 0;
-    // Hex keys decode to env.length/2 bytes; raw keys count chars directly.
-    const effectiveBytes = isHex ? env.length / 2 : env.length;
-    if (effectiveBytes < MIN_HMAC_RAW_BYTES) {
-      throw new Error(
-        `STEWARD_AUDIT_HMAC_KEY is too weak: needs >= ${MIN_HMAC_RAW_BYTES} bytes of entropy ` +
-          `(>= ${MIN_HMAC_RAW_BYTES * 2} hex chars, or >= ${MIN_HMAC_RAW_BYTES} raw chars). ` +
-          "Generate with `openssl rand -hex 32`.",
-      );
-    }
-    cachedKey =
-      isHex && env.length >= MIN_HMAC_RAW_BYTES * 2 ? toU8(env) : new TextEncoder().encode(env);
-    return cachedKey;
-  }
-  if (process.env.NODE_ENV === "production") {
-    throw new Error(
-      "STEWARD_AUDIT_HMAC_KEY is required in production. Generate with `openssl rand -hex 32`.",
-    );
-  }
-  // Default-deny: the dev fallback is only allowed with an explicit opt-in
-  // consistent with the rest of the repo (STEWARD_ALLOW_DEV_SECRETS).
-  if (process.env.STEWARD_ALLOW_DEV_SECRETS !== "true") {
-    throw new Error(
-      "STEWARD_AUDIT_HMAC_KEY is required. For local development only, set " +
-        "STEWARD_ALLOW_DEV_SECRETS=true to use the insecure dev key.",
-    );
-  }
-  if (!warnedDevFallback) {
-    warnedDevFallback = true;
-    console.warn(
-      "⚠️ [audit] STEWARD_AUDIT_HMAC_KEY not set — using INSECURE dev fallback " +
-        "(STEWARD_ALLOW_DEV_SECRETS=true). Audit chain is NOT tamper-evident. Never use in production.",
-    );
-  }
-  cachedKey = new TextEncoder().encode(
-    "dev-audit-hmac-key-do-not-use-in-production-aaaaaaaaaaaaaaaaaaaaaaaa",
-  );
-  return cachedKey;
+  __resetAuditHmacKeyringCacheForTests();
 }
 
 export type ActorType = "user" | "agent" | "platform" | "system" | "api-key";
@@ -197,35 +152,7 @@ export interface AuditEventInput {
   requestId?: string | null;
 }
 
-/**
- * Canonical JSON: keys sorted, no whitespace, ISO timestamps. The HMAC commits
- * to this exact byte sequence — changing any field changes the digest.
- */
-function canonicalJsonValue(value: unknown): unknown {
-  if (value === undefined) return null;
-  if (value === null) return null;
-  if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) return value.map((item) => canonicalJsonValue(item));
-  if (typeof value === "object") {
-    const ordered: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      ordered[key] = canonicalJsonValue((value as Record<string, unknown>)[key]);
-    }
-    return ordered;
-  }
-  return value;
-}
-
-function canonicalize(fields: Record<string, unknown>): string {
-  return JSON.stringify(canonicalJsonValue(fields));
-}
-
-function computeHmac(key: Uint8Array, prevHash: Uint8Array, canonical: string): Uint8Array {
-  const h = createHmac("sha256", key);
-  h.update(prevHash);
-  h.update(canonical);
-  return new Uint8Array(h.digest());
-}
+const canonicalJsonValue = canonicalAuditJsonValue;
 
 function isAuditSequenceConflict(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
@@ -340,16 +267,24 @@ export async function appendAuditEventWithinTx(
   tx: AuditTxLike,
   ev: AuditEventInput,
 ): Promise<void> {
-  const key = getHmacKey();
+  const { kid, key } = auditHmacSigner();
 
-  const headRows = rowsFromExecute<{ seq: number | string; hmac: unknown }>(
+  const headRows = rowsFromExecute<{
+    seq: number | string;
+    hmac: unknown;
+    hmac_kid: string | null;
+  }>(
     await tx.execute(
-      sql`SELECT seq, hmac FROM audit_events WHERE tenant_id = ${ev.tenantId} ORDER BY seq DESC LIMIT 1`,
+      sql`SELECT seq, hmac, hmac_kid FROM audit_events WHERE tenant_id = ${ev.tenantId} ORDER BY seq DESC LIMIT 1`,
     ),
   );
   const head = headRows[0];
   const seq = head ? Number(head.seq) + 1 : 1;
-  const prevHash = head ? toU8(head.hmac) : ZERO_HASH;
+  // Rotation needs no special case: the first row under a new kid chains from
+  // the previous row's MAC, whatever kid signed it.
+  const unlinked =
+    auditHmacFault() === "unlinked_rotation" && head && (head.hmac_kid ?? "legacy") !== kid;
+  const prevHash = head && !unlinked ? toU8(head.hmac) : ZERO_HASH;
 
   const createdAt = new Date();
   // postgres-js does not auto-stringify Date objects in raw sql template
@@ -366,7 +301,7 @@ export async function appendAuditEventWithinTx(
     string,
     unknown
   >;
-  const canonical = canonicalize({
+  const fields = {
     tenant_id: ev.tenantId,
     seq,
     actor_type: ev.actorType,
@@ -379,17 +314,17 @@ export async function appendAuditEventWithinTx(
     user_agent: ev.userAgent ?? null,
     request_id: ev.requestId ?? null,
     created_at: createdAt.toISOString(),
-  });
+  };
 
-  const hmac = computeHmac(key, prevHash, canonical);
+  const hmac = computeAuditRowHmac(key, prevHash, fields, kid);
 
   await tx.execute(sql`
     INSERT INTO audit_events
-      (tenant_id, seq, prev_hash, hmac, actor_type, actor_id, action,
+      (tenant_id, seq, prev_hash, hmac, hmac_kid, actor_type, actor_id, action,
        resource_type, resource_id, metadata, ip_address, user_agent,
        request_id, created_at)
     VALUES
-      (${ev.tenantId}, ${seq}, ${prevHash}, ${hmac}, ${ev.actorType},
+      (${ev.tenantId}, ${seq}, ${prevHash}, ${hmac}, ${kid}, ${ev.actorType},
        ${ev.actorId ?? null}, ${ev.action}, ${ev.resourceType ?? null},
        ${ev.resourceId ?? null}, ${JSON.stringify(metadata)}::jsonb,
        ${ev.ipAddress ?? null}, ${ev.userAgent ?? null},

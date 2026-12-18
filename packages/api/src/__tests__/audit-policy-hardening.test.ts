@@ -5,6 +5,11 @@ import { join } from "node:path";
 const apiRoot = join(import.meta.dir, "..");
 const auditSource = readFileSync(join(apiRoot, "routes", "audit.ts"), "utf8");
 const auditServiceSource = readFileSync(join(apiRoot, "services", "audit.ts"), "utf8");
+// The verifier's canonical JSON and MAC construction live in the shared keyring module.
+const auditKeyringSource = readFileSync(
+  join(apiRoot, "..", "..", "db", "src", "audit-hmac-keyring.ts"),
+  "utf8",
+);
 const policiesSource = readFileSync(join(apiRoot, "routes", "policies-standalone.ts"), "utf8");
 const conditionSetsSource = readFileSync(join(apiRoot, "routes", "condition-sets.ts"), "utf8");
 const tenantConfigSource = readFileSync(join(apiRoot, "routes", "tenant-config.ts"), "utf8");
@@ -30,8 +35,9 @@ describe("audit and policy route hardening", () => {
 
   it("uses constant-time recursive canonical audit verification", () => {
     expect(auditServiceSource).toContain("timingSafeEqual");
-    expect(auditServiceSource).toContain("function canonicalJsonValue");
-    expect(auditServiceSource).toContain("Object.keys(value as Record<string, unknown>).sort()");
+    expect(auditServiceSource).toContain("computeAuditRowHmac(key, prevHash, fields, kid)");
+    expect(auditKeyringSource).toContain("export function canonicalAuditJsonValue");
+    expect(auditKeyringSource).toContain("Object.keys(value as Record<string, unknown>).sort()");
     expect(auditServiceSource).toContain("return timingSafeEqual(a, b)");
   });
 

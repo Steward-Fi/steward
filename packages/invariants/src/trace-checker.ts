@@ -27,13 +27,15 @@
  *
  * Usage:
  *   bun packages/invariants/src/trace-checker.ts <audit|gate> <file.jsonl>
- *     (set `STEWARD_AUDIT_HMAC_KEY` to also verify the HMAC chain)
+ *     (set `STEWARD_AUDIT_HMAC_KEY` and/or the `STEWARD_AUDIT_HMAC_KEYS` keyring to
+ *      also verify the HMAC chain; each row is checked under its own kid)
  *   bun packages/invariants/src/trace-checker.ts selftest [receipt.json ...]
  *     (valid fixtures must pass, every adversarial fixture must be rejected with
  *      its named rule, and any given gate receipts must satisfy the gate invariants)
  */
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { getAuditHmacKeyring, LEGACY_AUDIT_HMAC_KID } from "@stwd/db/audit-hmac-keyring";
 
 export interface TraceViolation {
   readonly line: number;
@@ -46,6 +48,8 @@ export interface AuditRow {
   readonly seq: number;
   readonly prev_hash: string;
   readonly hmac: string;
+  /** Keyring kid bound into the MAC. Absent or null: legacy row, legacy key. */
+  readonly hmac_kid?: string | null;
   readonly actor_type: string;
   readonly actor_id?: string | null;
   readonly action: string;
@@ -59,8 +63,10 @@ export interface AuditRow {
 }
 
 export interface AuditCheckOptions {
-  /** Raw HMAC key bytes. When omitted the HMAC recomputation check is skipped. */
+  /** Raw legacy-kid HMAC key bytes. When no key is given the HMAC check is skipped. */
   readonly hmacKey?: Uint8Array;
+  /** Keyring by kid; takes precedence over `hmacKey`. A row with an absent kid fails. */
+  readonly hmacKeys?: ReadonlyMap<string, Uint8Array>;
   /** Accept an export whose first row per tenant is not seq 1 (archived prefix). */
   readonly allowPrefixFloor?: boolean;
   readonly executionActions?: ReadonlySet<string>;
@@ -120,8 +126,10 @@ function canonicalJsonValue(value: unknown): unknown {
 
 /** Canonical HMAC preimage body, byte-identical to the `@stwd/db` audit-chain writer. */
 export function canonicalAuditJson(row: AuditRow): string {
+  const kid = row.hmac_kid ?? null;
   return JSON.stringify(
     canonicalJsonValue({
+      ...(kid === null ? {} : { hmac_kid: kid }),
       tenant_id: row.tenant_id,
       seq: row.seq,
       actor_type: row.actor_type,
@@ -174,6 +182,7 @@ function isAuditRow(v: unknown): v is AuditRow {
     Number.isSafeInteger(r.seq) &&
     typeof r.prev_hash === "string" &&
     typeof r.hmac === "string" &&
+    (r.hmac_kid === undefined || r.hmac_kid === null || typeof r.hmac_kid === "string") &&
     typeof r.actor_type === "string" &&
     typeof r.action === "string" &&
     typeof r.created_at === "string" &&
@@ -256,9 +265,18 @@ export function checkAuditTrace(text: string, options: AuditCheckOptions = {}): 
       }
     }
 
-    if (options.hmacKey) {
-      const expected = computeAuditHmac(options.hmacKey, prev, row);
-      if (expected !== hmac) {
+    const keys =
+      options.hmacKeys ??
+      (options.hmacKey ? new Map([[LEGACY_AUDIT_HMAC_KID, options.hmacKey]]) : undefined);
+    if (keys) {
+      const key = keys.get(row.hmac_kid ?? LEGACY_AUDIT_HMAC_KID);
+      if (!key) {
+        violations.push({
+          line,
+          rule: "AUDIT_HMAC_UNKNOWN_KID",
+          detail: `seq ${String(row.seq)} names a kid that is not configured`,
+        });
+      } else if (computeAuditHmac(key, prev, row) !== hmac) {
         violations.push({
           line,
           rule: "AUDIT_HMAC",
@@ -402,11 +420,9 @@ export function checkGateReceipts(text: string): TraceViolation[] {
   return violations;
 }
 
-function hmacKeyFromEnv(): Uint8Array | undefined {
-  const env = process.env.STEWARD_AUDIT_HMAC_KEY;
-  if (!env) return undefined;
-  const isHex = /^[0-9a-fA-F]+$/.test(env) && env.length % 2 === 0 && env.length >= 64;
-  return isHex ? new Uint8Array(Buffer.from(env, "hex")) : new TextEncoder().encode(env);
+function hmacKeysFromEnv(): ReadonlyMap<string, Uint8Array> | undefined {
+  if (!process.env.STEWARD_AUDIT_HMAC_KEY && !process.env.STEWARD_AUDIT_HMAC_KEYS) return undefined;
+  return getAuditHmacKeyring().keys;
 }
 
 /** Runs fixtures through the checker. Returns human-readable failures (empty = OK). */
@@ -454,7 +470,7 @@ if (import.meta.main) {
   const text = readFileSync(file, "utf8");
   const violations =
     kind === "audit"
-      ? checkAuditTrace(text, { hmacKey: hmacKeyFromEnv() })
+      ? checkAuditTrace(text, { hmacKeys: hmacKeysFromEnv() })
       : checkGateReceipts(text);
   for (const v of violations) console.error(`${file}:${String(v.line)} ${v.rule}: ${v.detail}`);
   console.log(

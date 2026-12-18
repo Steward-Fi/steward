@@ -337,7 +337,7 @@ function checkAuditIntegritySource() {
     migrationSource.includes("head_hmac");
   const hasServiceSigning =
     serviceSource.includes("STEWARD_AUDIT_HMAC_KEY") &&
-    serviceSource.includes("computeHmac") &&
+    serviceSource.includes("computeAuditRowHmac") &&
     serviceSource.includes("prevHash") &&
     serviceSource.includes("verifyAuditChain") &&
     serviceSource.includes("audit_chain_heads") &&

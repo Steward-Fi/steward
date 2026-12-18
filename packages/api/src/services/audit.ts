@@ -2,9 +2,10 @@
  * Tamper-evident audit log writer & verifier.
  *
  * Every audit event extends a per-tenant HMAC chain. Each row's `hmac`
- * commits to `prev_hash || canonical_json(event)` keyed by
- * STEWARD_AUDIT_HMAC_KEY. Mutating any historical row breaks verification
- * of every subsequent row.
+ * commits to `prev_hash || canonical_json(event)` (plus `hmac_kid` for rows
+ * that record a kid) keyed by that kid's key in the audit HMAC keyring
+ * (STEWARD_AUDIT_HMAC_KEY[S], see @stwd/db audit-hmac-keyring). Mutating any
+ * historical row breaks verification of every subsequent row.
  *
  * Trust boundary: the HMAC key is held in app config, separate from
  * Postgres credentials. An attacker with DB-only write access cannot
@@ -15,13 +16,17 @@
  * Cross-tenant writes do not contend.
  */
 
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import {
   type AppendRequiredAudit,
   type AuditEventInput,
   appendAuditEvent,
   appendAuditEventWithinTx,
   auditCheckpoints,
+  auditHmacFault,
+  auditHmacKeyFor,
+  computeAuditRowHmac,
+  getAuditHmacKeyring,
   getDb,
   waitUntilRequestDatabaseTask,
   withDeletionAuditedTransaction,
@@ -119,86 +124,6 @@ function u8Equals(a: Uint8Array, b: Uint8Array): boolean {
   return timingSafeEqual(a, b);
 }
 
-// Minimum entropy for the audit HMAC key: 32 bytes. Hex-encoded keys must be
-// >= 64 hex chars (= 32 bytes); raw/passphrase keys must be >= 32 chars.
-const MIN_HMAC_RAW_BYTES = 32;
-
-let warnedDevFallback = false;
-let cachedKey: Uint8Array | null = null;
-function getHmacKey(): Uint8Array {
-  if (cachedKey) return cachedKey;
-  const env = process.env.STEWARD_AUDIT_HMAC_KEY;
-  if (env && env.length > 0) {
-    const isHex = /^[0-9a-fA-F]+$/.test(env) && env.length % 2 === 0;
-    // Hex keys decode to env.length/2 bytes; raw keys count chars directly.
-    const effectiveBytes = isHex ? env.length / 2 : env.length;
-    if (effectiveBytes < MIN_HMAC_RAW_BYTES) {
-      throw new Error(
-        `STEWARD_AUDIT_HMAC_KEY is too weak: needs >= ${MIN_HMAC_RAW_BYTES} bytes of entropy ` +
-          `(>= ${MIN_HMAC_RAW_BYTES * 2} hex chars, or >= ${MIN_HMAC_RAW_BYTES} raw chars). ` +
-          "Generate with `openssl rand -hex 32`.",
-      );
-    }
-    cachedKey =
-      isHex && env.length >= MIN_HMAC_RAW_BYTES * 2 ? toU8(env) : new TextEncoder().encode(env);
-    return cachedKey;
-  }
-  if (process.env.NODE_ENV === "production") {
-    throw new Error(
-      "STEWARD_AUDIT_HMAC_KEY is required in production. Generate with `openssl rand -hex 32`.",
-    );
-  }
-  // Default-deny: the dev fallback is only allowed with an explicit opt-in
-  // consistent with the rest of the repo (STEWARD_ALLOW_DEV_SECRETS).
-  if (process.env.STEWARD_ALLOW_DEV_SECRETS !== "true") {
-    throw new Error(
-      "STEWARD_AUDIT_HMAC_KEY is required. For local development only, set " +
-        "STEWARD_ALLOW_DEV_SECRETS=true to use the insecure dev key.",
-    );
-  }
-  if (!warnedDevFallback) {
-    warnedDevFallback = true;
-    console.warn(
-      "⚠️ [audit] STEWARD_AUDIT_HMAC_KEY not set — using INSECURE dev fallback " +
-        "(STEWARD_ALLOW_DEV_SECRETS=true). Audit chain is NOT tamper-evident. Never use in production.",
-    );
-  }
-  cachedKey = new TextEncoder().encode(
-    "dev-audit-hmac-key-do-not-use-in-production-aaaaaaaaaaaaaaaaaaaaaaaa",
-  );
-  return cachedKey;
-}
-
-/**
- * Canonical JSON: keys sorted, no whitespace, ISO timestamps. The HMAC commits
- * to this exact byte sequence — changing any field changes the digest.
- */
-function canonicalJsonValue(value: unknown): unknown {
-  if (value === undefined) return null;
-  if (value === null) return null;
-  if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) return value.map((item) => canonicalJsonValue(item));
-  if (typeof value === "object") {
-    const ordered: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      ordered[key] = canonicalJsonValue((value as Record<string, unknown>)[key]);
-    }
-    return ordered;
-  }
-  return value;
-}
-
-function canonicalize(fields: Record<string, unknown>): string {
-  return JSON.stringify(canonicalJsonValue(fields));
-}
-
-function computeHmac(key: Uint8Array, prevHash: Uint8Array, canonical: string): Uint8Array {
-  const h = createHmac("sha256", key);
-  h.update(prevHash);
-  h.update(canonical);
-  return new Uint8Array(h.digest());
-}
-
 function rowsFromExecute<T>(result: unknown): T[] {
   if (Array.isArray(result)) return result as T[];
   if (result && typeof result === "object" && Array.isArray((result as { rows?: unknown }).rows)) {
@@ -257,7 +182,8 @@ export async function verifyAuditChain(
 ): Promise<
   { valid: true; count: number } | { valid: false; brokenAt: number; limitExceeded?: boolean }
 > {
-  const key = getHmacKey();
+  // Resolve (and validate) the keyring up front: config errors throw, as before.
+  getAuditHmacKeyring();
   const db = opts.executor ?? getDb();
   const requestedFromSeq = opts.fromSeq ?? 1;
   const toSeq = opts.toSeq;
@@ -346,6 +272,7 @@ export async function verifyAuditChain(
     seq: number | string;
     prev_hash: unknown;
     hmac: unknown;
+    hmac_kid: string | null;
     actor_type: string;
     actor_id: string | null;
     action: string;
@@ -387,8 +314,21 @@ export async function verifyAuditChain(
       return { valid: false, brokenAt: rowSeq };
     }
 
+    // Pick the key by the row's own kid. The kid is bound into the MAC, so a
+    // forged kid cannot select a different key; an unknown kid never verifies.
+    const kid = row.hmac_kid ?? null;
+    const key = auditHmacKeyFor(kid);
+    if (!key) {
+      if (auditHmacFault() === "accept_unknown_kid") {
+        prevHash = rowHmac;
+        count++;
+        expectedSeq++;
+        continue;
+      }
+      return { valid: false, brokenAt: rowSeq };
+    }
     const created = row.created_at instanceof Date ? row.created_at : new Date(row.created_at);
-    const canonical = canonicalize({
+    const fields = {
       tenant_id: row.tenant_id,
       seq: Number(row.seq),
       actor_type: row.actor_type,
@@ -401,8 +341,8 @@ export async function verifyAuditChain(
       user_agent: row.user_agent,
       request_id: row.request_id,
       created_at: created.toISOString(),
-    });
-    const expected = computeHmac(key, prevHash, canonical);
+    };
+    const expected = computeAuditRowHmac(key, prevHash, fields, kid);
     if (!u8Equals(rowHmac, expected)) {
       return { valid: false, brokenAt: rowSeq };
     }
@@ -414,6 +354,14 @@ export async function verifyAuditChain(
 
   if (toSeq !== undefined && expectedSeq <= toSeq) {
     return { valid: false, brokenAt: expectedSeq };
+  }
+
+  // When the walk ends at the high-water-mark, the last MAC must be the stored
+  // head MAC: a row swapped in at the head under another kid cannot match it.
+  if (head && count > 0 && expectedSeq - 1 === Number(head.expected_seq)) {
+    if (!u8Equals(prevHash, toU8(head.head_hmac))) {
+      return { valid: false, brokenAt: expectedSeq - 1 };
+    }
   }
 
   return { valid: true, count };

@@ -23,6 +23,20 @@ export {
   withTenantAuditQueue,
   writeAuditEvent,
 } from "./audit-chain";
+export {
+  __resetAuditHmacKeyringCacheForTests,
+  __setAuditHmacFaultForTests,
+  AuditHmacConfigError,
+  type AuditHmacFault,
+  type AuditHmacKeyring,
+  auditHmacFault,
+  auditHmacKeyFor,
+  auditHmacSigner,
+  canonicalAuditJsonValue,
+  computeAuditRowHmac,
+  getAuditHmacKeyring,
+  LEGACY_AUDIT_HMAC_KID,
+} from "./audit-hmac-keyring";
 export type { DatabaseDriver, NeonTransactionDbHandle } from "./client";
 export {
   afterTenantTransactionCommit,

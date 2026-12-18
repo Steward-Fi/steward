@@ -20,7 +20,7 @@ This runbook is for self-hosted Steward operators. It describes behavior present
 | `STEWARD_JWT_SECRET` (`STEWARD_SESSION_SECRET` is deprecated fallback) | Symmetric access and session JWT signing and verification | Restart cutover, no overlap keyring | Existing JWTs are invalid immediately; users reauthenticate |
 | `STEWARD_IDENTITY_JWT_PRIVATE_KEY` | Optional RS256 or ES256 identity tokens | Restart cutover; verifier overlap is external through public-key/JWKS trust | Old tokens verify only while old public key remains trusted |
 | `STEWARD_EXECUTION_AUTH_SECRET` | Provider execution authorization v2 HMAC commitments | Online keyring overlap. First entry signs, every entry verifies | Old commitments verify while their key entry remains and TTL has not expired |
-| `STEWARD_AUDIT_HMAC_KEY` | Database audit-chain links and HMAC checkpoints | No keyring and no transparent rotation | Historical chain requires old key. A direct replacement creates an unverifiable boundary |
+| `STEWARD_AUDIT_HMAC_KEY` with `STEWARD_AUDIT_HMAC_KEYS` and `STEWARD_AUDIT_HMAC_ACTIVE_KID` | Database audit-chain links | Online kid keyring. One active kid signs, every configured kid verifies the rows it signed | Old rows verify while their kid stays configured. Removing a kid breaks verification of its history |
 | `STEWARD_AUDIT_SIGNING_KEY` | Ed25519 offline evidence bundle signatures | Restart cutover with external public-key trust overlap | Old evidence requires old public key forever |
 | `STEWARD_PROXY_REQUEST_SIGNING_SECRETS` (singular fallback also consumed) | Proxy request HMAC authentication | Comma-separated overlap, as parsed by proxy middleware | Requests signed by removed roots fail |
 | `STEWARD_REQUEST_SIGNING_SECRETS` (singular fallback also consumed) | API authorization-signature HMAC authentication | Comma-separated overlap | Requests signed by removed roots fail |
@@ -145,17 +145,28 @@ For optional asymmetric identity JWTs, publish and distribute the new public key
 
 ## Audit HMAC and checkpoints
 
-`STEWARD_AUDIT_HMAC_KEY` creates the chain links. Checkpoints using that HMAC do not create an independent trust root. Current code has one key and no key ID, so seamless rotation is unsupported. Replacing it makes historical verification under the new process fail.
+Each audit row records the keyring kid that signed it (`audit_events.hmac_kid`) and the kid is part of the MAC input, so a row cannot be relabelled to pick another key. Rows written before migration 0141 carry no kid and verify under `STEWARD_AUDIT_HMAC_KEY` (the implicit kid `legacy`). The first row under a new kid chains from the previous row's MAC, so the chain stays one continuous verification across rotations.
 
-Controlled break-glass procedure:
+Configuration, placeholders only:
 
-1. Stop audit writers and export a final checkpoint and sequence under the old key.
-2. Preserve the old key in restricted archive storage for historical verification.
-3. Record the cutover time, last old sequence/hash, and new key fingerprint in an external incident record.
-4. Replace the key and restart.
-5. Treat pre-cutover and post-cutover evidence as two verification epochs. Verify each epoch with its own key.
+```
+STEWARD_AUDIT_HMAC_KEY=<legacy key, kid "legacy">
+STEWARD_AUDIT_HMAC_KEYS=[{"kid":"<new-kid>","key":"<openssl rand -hex 32>","state":"active"}]
+STEWARD_AUDIT_HMAC_ACTIVE_KID=<new-kid>
+```
 
-There is no automated rollback or multi-epoch verifier in Steward today. Do not describe this as continuous chain verification.
+`state` is `active` or `verify`. Exactly one kid is active and `STEWARD_AUDIT_HMAC_ACTIVE_KID` must name it; the legacy key is active only when the selector is `legacy`. Duplicate kids, the same key under two kids, a keyring entry named `legacy` while the legacy key is set, no or two active kids, a weak key, or the development key in production are configuration errors on first use. There is no development fallback once any audit key variable is set.
+
+Rotation:
+
+1. Stage: add the new kid as `verify` while the current kid stays active, and roll it out to every API, Worker and proxy process. Nothing signs with it yet.
+2. Activate: flip `state` so the new kid is `active` and the old one is `verify`, and set `STEWARD_AUDIT_HMAC_ACTIVE_KID`. During a rolling restart both kids sign; that is valid because verification picks each row's key by its own kid.
+3. Verify: run `GET /audit/verify?fromSeq=1` (or `steward doctor`) for affected tenants and confirm the newest rows carry the new kid.
+4. Keep the old kid configured as `verify` for as long as history it signed must verify, which is normally forever. Removing a kid is an explicit, unsafe operator action: every row it signed then fails verification at that row (an unknown kid is never skipped). Before removal, archive the old key with the evidence it protects.
+
+Rollback: set the old kid active again (keep the new one as `verify`). Rows already signed by the new kid stay verifiable only while it remains configured.
+
+`STEWARD_SIGNER_CREDENTIAL_PEPPER` is a separate secret and is not affected by audit key rotation.
 
 ## Ed25519 audit signing
 

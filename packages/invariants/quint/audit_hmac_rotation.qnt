@@ -1,5 +1,6 @@
-// covered_files: packages/db/src/audit-chain.ts, packages/api/src/services/audit.ts
+// covered_files: packages/db/src/audit-hmac-keyring.ts, packages/db/src/audit-chain.ts, packages/api/src/services/audit.ts, packages/db/drizzle/0141_audit_hmac_kid.sql
 // last_checked_sha: 90d7bbbf0d
+// drift_reviewed: the keyring fault seam now refuses unless NODE_ENV is exactly "test"; sign and verify unchanged.
 // Audit HMAC key rotation for one tenant chain. Keys are 1 (`legacy`, the
 // STEWARD_AUDIT_HMAC_KEY kid), 2 and 3; kid 0 on a stored row means NULL (a
 // row written before kids existed, verified under key 1 with the unbound

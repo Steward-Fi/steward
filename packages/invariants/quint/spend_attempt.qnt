@@ -1,5 +1,6 @@
 // covered_files: docs/design/701-spend-recovery-state-machine.md, packages/db/src/spend-attempt.ts, packages/db/src/schema.ts, packages/db/drizzle/0133_spend_attempts.sql, packages/db/drizzle/0137_spend_attempt_nonce.sql, packages/db/drizzle/0138_spend_attempt_ack.sql, packages/db/drizzle/0139_spend_attempt_receipt.sql, packages/vault/src/evm-nonce-manager.ts, packages/db/drizzle/0140_spend_attempt_link.sql, packages/api/src/routes/vault.ts
-// last_checked_sha: 129ab4eb
+// last_checked_sha: 90d7bbbf0d
+// drift_reviewed: schema.ts adds only audit_events.hmac_kid (0141). No spend attempt schema changes.
 // drift_reviewed: Agent-before-transaction lock order, deletion and retention are real-PG obligations; link parity unchanged.
 // drift_reviewed: 0140 links at T1; both legacy relabel surfaces refuse even after T3 or settlement. No T6 or Q2.
 // drift_reviewed: r1: writers snapshot commands before awaits; identity text and unbindable numbers are refused before SQL (outside modeled CAS inputs); duplicate identity adds block hash and status.

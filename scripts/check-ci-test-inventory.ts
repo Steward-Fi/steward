@@ -74,6 +74,7 @@ const ROTATION_SETUP_RUN = [
 
 export const REAL_PG_PROOFS: RealPgProofRegistry = {
   guarded: [
+    "packages/api/src/__tests__/audit-hmac-kid.real-pg.test.ts",
     "packages/api/src/__tests__/delegation-chains-race.real-pg.test.ts",
     "packages/api/src/__tests__/discovery-cors.real-pg.test.ts",
     "packages/api/src/__tests__/protected-agent-deletion-guard.real-pg.test.ts",
