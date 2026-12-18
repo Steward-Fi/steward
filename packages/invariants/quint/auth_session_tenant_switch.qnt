@@ -1,5 +1,5 @@
 // covered_files: packages/api/src/routes/auth.ts, packages/api/src/routes/user.ts, packages/auth/src/session.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/jwt.ts, packages/auth/src/store-backends.ts
-// last_checked_sha: ea4d43b50a
+// last_checked_sha: c4582549
 // drift_reviewed: shared revocation outages now return 503 before admitting a session. See DRIFT.md.
 // One user's refresh lineage, starting with a session in tenant 0.
 // provenance is the session's stored authMethod claim: "email" or "passkey" (verified),

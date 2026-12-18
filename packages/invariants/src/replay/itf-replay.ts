@@ -42,6 +42,11 @@ import {
   replayDelegationChains,
 } from "./delegation-chains-adapter";
 import {
+  ROTATION_MUTANTS,
+  type RotationMutant,
+  replayIdentityKeyRotation,
+} from "./identity-key-rotation-adapter";
+import {
   generateMbtTraces,
   generateTestWitnessTraces,
   type ItfTrace,
@@ -86,7 +91,8 @@ export type ReplayMutant =
   | SpendRecoveryMutant
   | DelegationMutant
   | OidcMutant
-  | SafeMutant;
+  | SafeMutant
+  | RotationMutant;
 
 export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...POLICY_MUTANTS,
@@ -100,6 +106,7 @@ export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...OIDC_MUTANTS,
   ...SAFE_MUTANTS,
   ...REVOCATION_MUTANTS,
+  ...ROTATION_MUTANTS,
 ];
 
 export interface ReplaySummary {
@@ -114,7 +121,8 @@ export interface ReplaySummary {
     | "delegation_chains_attenuation"
     | "token_revocation"
     | "oidc_pkce_auth_code"
-    | "safe_multisig_orchestrator";
+    | "safe_multisig_orchestrator"
+    | "identity_key_rotation";
   readonly seed: string;
   readonly traces: number;
   readonly stepsReplayed: number;
@@ -401,6 +409,7 @@ interface TraceCorpus {
   readonly revocation: readonly ItfTrace[];
   readonly oidc: readonly ItfTrace[];
   readonly safe: readonly ItfTrace[];
+  readonly rotation: readonly ItfTrace[];
 }
 
 /**
@@ -605,6 +614,31 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
     revocation: [
       ...generateTestWitnessTraces("token_revocation.qnt"),
       ...generateMbtTraces({ spec: "token_revocation.qnt", seed, traces: 30, maxSteps: 16 }),
+    ],
+    rotation: [
+      // Gated rotations, then today's untimed env swaps (I2/I3 counterexamples).
+      // The unsanitized publisher is a faulty model, not today's code.
+      ...generateTestWitnessTraces("identity_key_rotation.qnt").filter(
+        (t) => !t.source.startsWith("unsanitizedPublish"),
+      ),
+      ...generateMbtTraces({ spec: "identity_key_rotation.qnt", seed, traces: 24, maxSteps: 20 }),
+      ...generateMbtTraces({
+        spec: "identity_key_rotation.qnt",
+        seed,
+        traces: 24,
+        maxSteps: 20,
+        step: "envSwapStep",
+        invariant: "invCurrentCode",
+      }),
+      // Today's code with a previous-keys list discovery cannot publish.
+      ...generateMbtTraces({
+        spec: "identity_key_rotation.qnt",
+        seed,
+        traces: 24,
+        maxSteps: 20,
+        step: "brokenConfigStep",
+        invariant: "invCurrentCode",
+      }),
     ],
     oidc: [
       // Every reachability and rejection witness, then random schedules.
@@ -883,6 +917,37 @@ export async function replayCorpus(
       protocol: "token_revocation",
       seed,
       traces: corpus.revocation.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
+  if (mutant === "none" || (ROTATION_MUTANTS as readonly string[]).includes(mutant)) {
+    const res = await replayIdentityKeyRotation(corpus.rotation, mutant as RotationMutant | "none");
+    if (mutant === "none")
+      assertCoverage("identity_key_rotation", res.outcomes, [
+        "stage:ok",
+        "stage:private_stripped",
+        "activate:ok",
+        "swap:ok",
+        "retire:ok",
+        "issue:ok",
+        "verify:ok",
+        "verify:ok_refreshed",
+        "verify:expired",
+        "verify:unknown_kid",
+        "tick:ok",
+        "verify:jwks_unavailable",
+        "breakConfig:ok",
+        "repairConfig:ok",
+        "issue:signed_unpublished",
+        "dedup:active_first",
+        "dedup:previous_first",
+      ]);
+    summaries.push({
+      protocol: "identity_key_rotation",
+      seed,
+      traces: corpus.rotation.length,
       stepsReplayed: res.steps,
       mutant,
       outcomes: res.outcomes,

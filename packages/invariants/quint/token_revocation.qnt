@@ -1,5 +1,5 @@
 // covered_files: packages/auth/src/revocation.ts, packages/auth/src/revocation-script.ts
-// last_checked_sha: ea4d43b50a
+// last_checked_sha: c4582549
 // One live token per marker kind, checked within its TTL and at the cutoff.
 // ack is ghost history of successful revokes, independent of store contents.
 module token_revocation {

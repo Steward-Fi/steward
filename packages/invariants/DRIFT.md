@@ -2019,7 +2019,9 @@ Scope notes (not drift in the relation, but limits of what is proven):
   unless named otherwise):
   - `response_mode=redirect` (302 with code): `:249`.
   - Key rotation (active and previous keys published, pre-rotation tokens
-    verify): `:386`, comma-separated previous PEMs `:452`. Private material
+    verify): `:386`, comma-separated previous PEMs `:452`. The key lifecycle
+    is modeled separately in `identity_key_rotation.qnt` (see "Identity
+    signing key rotation" below). Private material
     in previous keys fails closed with 503 at `/.well-known/jwks.json`
     (`:438`); that is the discovery route, not `/token`.
   - `response_type` other than `code`: `:316` (`response_type=token`, 400).
@@ -2310,3 +2312,118 @@ still retry all failed revocations before writing completion evidence.
 
 `spend_recovery.qnt`: `context.ts` rethrows `RevocationUnavailableError` for
 `app.ts` to return 503 before admission. Spend transitions and transaction scope are unchanged.
+
+## Identity signing key rotation (pre-B1, #954 overlap)
+
+`identity_key_rotation.qnt` models the identity/OIDC RS256/ES256 signing key
+lifecycle `next -> active -> retiring -> removed`, the published JWKS, issued
+tokens (`kid`, `exp`), two verifier caches with fetch time and the SDK
+refresh-on-miss cooldown, on an abstract clock (`maxTokenTtl = 2`,
+`jwksCacheTtl = 2`, cooldown 1). HS256 access, agent and refresh tokens are out
+of scope: they have no kid and no JWKS.
+
+Publication is a transform of the supplied material. `doc` records which JWK
+members each key contributes: the active key is always supplied as private
+PKCS8 material, and a staged key may be a pasted private JWK (`privateInput`).
+Sanitization strips the private members and whatever survives is published.
+`available` is false while the configured previous-keys list cannot be
+published.
+
+Invariants: I1 the signing kid is served; I2 every token's kid stays served
+until `exp + jwksCacheTtl`; I3 a key signs only after a full `jwksCacheTtl` of
+publication; I4 exactly one active key, and it is the signer; I5 every
+published key contributes only public members and only staged keys are
+published. `validTokenAccepted` is the consequence that matters to relying
+parties: no verifier answers `unknown_kid` or `jwks_unavailable` for an
+unexpired token. `invCurrentCode` is I4, I5 and I1 while the keyset publishes.
+
+`step` is the planned gated rotation and keeps `inv`. Every action is
+reachable today by editing env, without the gates. With seed 0x5157, 300
+samples and 20 steps, the current-code relations `legacyRetireStep`,
+`earlyActivateStep`, `envSwapStep` and `brokenConfigStep` each keep
+`invCurrentCode`. The faulty `unsanitizedPublishStep` is not current code and
+is not checked against `invCurrentCode`. `check:quint` requires exactly four
+violations and fails if any disappears: `unsanitizedPublishStep:I5`,
+`brokenConfigStep:I1`, `legacyRetireStep:I2` and `earlyActivateStep:I3`.
+The `envSwapStep` violations below are reported only; no check asserts them.
+
+- `legacyRetireStep` (no retirement gate): I2. Reproduce with `--seed=0x521f`.
+  Witness `legacyRetireCounterexampleTest`: key 1 signs a token with exp 4,
+  key 2 is activated and key 1 is dropped from
+  `STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS` at once. A verifier whose cache
+  expired refetches and rejects the live token with `unknown_kid`.
+- `earlyActivateStep` (no activation gate): I3. Witness
+  `earlyActivateCounterexampleTest`: key 2 is staged and activated in the same
+  tick. A verifier holding a fresh cache from before the stage gets
+  `unknown_kid`, because the refetch cooldown suppresses the refresh.
+- `envSwapStep` (today's code, including replacing the private key with an
+  unstaged one): I2, I3 and `validTokenAccepted`. `envSwapRefreshTest` shows
+  the mitigation that exists: after the cooldown, one refresh on the unknown
+  kid succeeds.
+- `brokenConfigStep` (today's code plus a malformed or 11-entry previous-keys
+  list): I1. `getIdentityJwks` throws, so discovery answers 503, but
+  `signIdentityJwtPayload` only reads the private key and keeps issuing
+  tokens that verifiers requiring a JWKS fetch cannot check. Witness `brokenConfigCounterexampleTest`.
+- `unsanitizedPublishStep` (a faulty publisher, not today's code): I5. Witness
+  `unsanitizedPublishCounterexampleTest` publishes private members of both
+  keys. `privateInputRejectTest` shows the sanitized path: a pasted private
+  JWK is published as public members only.
+
+Scope and assumptions, all B1b requirements:
+
+- One ring, one clock and one served JWKS. In a rolling env deployment replica
+  A can count a key as published while replica B still serves the old JWKS,
+  and retirement timed from one replica's demotion is unsafe while another
+  still signs. B1b must make the publication timestamp mean "served by every
+  replica" and the retirement timestamp bound the last signature on any
+  replica, using a phased rollout with completion barriers (no database
+  needed). The guarantee holds only for verifiers caching at most the chosen
+  `jwksCacheTtl`.
+- Valid configurations only within the gated relation: at most 10 previous
+  keys, unique kids, successful publication. B1b must validate the keyring at
+  startup so the signer refuses a configuration it cannot publish (closes the
+  `brokenConfigStep` gap).
+- Typed env keyring (next/active/retiring with timestamps), activation gate
+  (I3), retirement gate (I2) and an enforced identity token lifetime cap so
+  `maxTokenTtl` is a real bound (`jwt.ts` accepts any `expiresIn` today).
+  Until then I2 and I3 are operator procedure only
+  (`docs/runbooks/key-rotation.md`). The published `Cache-Control:
+  max-age=300` (`discovery.ts`) is the natural `jwksCacheTtl`, but SDK
+  verifiers can cache for up to 24 hours.
+- Two private-material paths in `jwt.ts`: a previous entry given as a JWK has
+  its private members stripped and is published; a previous entry given as a
+  PEM containing `PRIVATE KEY` is rejected (JWKS 503). The model and replay
+  cover the JWK stripping path; the PEM rejection path is covered by
+  `oidc-pkce-provider.test.ts:438`.
+
+Live ITF (`identity-key-rotation-adapter.ts`): the witnesses except the faulty
+unsanitized publisher, plus 24 traces each of `step`, `envSwapStep` and
+`brokenConfigStep`. Each key change rewrites `STEWARD_IDENTITY_JWT_*` with
+generated RSA keys (the SDK verifier is RS256 only, so ES256 is not replayed);
+a key staged with `privateInput` is passed as a private JWK, and a broken
+config sets an unparseable previous-keys list. After every step:
+
+- `getIdentityJwtConfig` must return the model signing kid;
+- with the keyset available, the `getIdentityJwks` document must contain
+  exactly one entry per model key, each equal member-for-member to
+  `{kty, n, e, alg, use, kid}` of that key's public material (no extra or
+  private members);
+- with the keyset broken, `getIdentityJwks` must throw
+  `IdentityJwtConfigurationError` while `signIdentityJwtPayload` still signs.
+
+Before the traces, two deterministic duplicate-kid probes check first-key-wins:
+an active kid reused by a previous entry publishes only the active key, and
+two previous entries sharing a kid publish only the first. Issued tokens must
+carry the active kid and verify under the active key alone. Each verify step
+runs the SDK `createStewardJwtVerifier` against a JWKS URL serving the real
+document (503 when it throws) and must reproduce the model verdict (`ok`,
+`ok_refreshed`, `expired`, `unknown_kid`, `jwks_unavailable`) and whether it
+fetched. The replay verifier uses a 120 s cache TTL, a 60 s refetch cooldown
+and 0 skew, not the SDK defaults (300 s, 30 s, 30 s), so that one model tick
+is one cooldown. I2 and I3 are not checked against code: the `unknown_kid`
+counterexamples replay as the model predicts, which is the current behaviour.
+
+Mutants: publish the private JWK, sign with the previous key (only around
+issuance, killed by the active-key signature check), drop the active key,
+drop the previous-keys list, and publish without the kid dedup (each entry
+published alone and concatenated).
