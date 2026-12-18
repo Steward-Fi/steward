@@ -2339,8 +2339,13 @@ unexpired token. `invCurrentCode` is I4, I5 and I1 while the keyset publishes.
 
 `step` is the planned gated rotation and keeps `inv`. Every action is
 reachable today by editing env, without the gates. With seed 0x5157, 300
-samples and 20 steps, each step below keeps `invCurrentCode` and violates the
-named invariant (`check:quint` fails if the violation disappears):
+samples and 20 steps, the current-code relations `legacyRetireStep`,
+`earlyActivateStep`, `envSwapStep` and `brokenConfigStep` each keep
+`invCurrentCode`. The faulty `unsanitizedPublishStep` is not current code and
+is not checked against `invCurrentCode`. `check:quint` requires exactly four
+violations and fails if any disappears: `unsanitizedPublishStep:I5`,
+`brokenConfigStep:I1`, `legacyRetireStep:I2` and `earlyActivateStep:I3`.
+The `envSwapStep` violations below are reported only; no check asserts them.
 
 - `legacyRetireStep` (no retirement gate): I2. Reproduce with `--seed=0x521f`.
   Witness `legacyRetireCounterexampleTest`: key 1 signs a token with exp 4,
@@ -2358,7 +2363,7 @@ named invariant (`check:quint` fails if the violation disappears):
 - `brokenConfigStep` (today's code plus a malformed or 11-entry previous-keys
   list): I1. `getIdentityJwks` throws, so discovery answers 503, but
   `signIdentityJwtPayload` only reads the private key and keeps issuing
-  tokens no verifier can check. Witness `brokenConfigCounterexampleTest`.
+  tokens that verifiers requiring a JWKS fetch cannot check. Witness `brokenConfigCounterexampleTest`.
 - `unsanitizedPublishStep` (a faulty publisher, not today's code): I5. Witness
   `unsanitizedPublishCounterexampleTest` publishes private members of both
   keys. `privateInputRejectTest` shows the sanitized path: a pasted private

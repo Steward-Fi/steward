@@ -1,5 +1,5 @@
 // covered_files: packages/api/src/routes/auth.ts, packages/api/src/routes/user.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/email.ts, packages/auth/src/recovery-codes.ts, packages/api/src/routes/oidc-provider.ts
-// last_checked_sha: ea4d43b50a
+// last_checked_sha: c4582549
 // drift_reviewed: shared revocation outages now return 503 before admitting a session. See DRIFT.md.
 //
 // One email-addressed account, one tenant/RP. Mail can request, read, redeem

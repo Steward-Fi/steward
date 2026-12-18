@@ -1,5 +1,5 @@
 // covered_files: packages/proxy/src/middleware/auth.ts, packages/plugin-capabilities/src/invoke.ts, packages/plugin-capabilities/src/store.ts
-// last_checked_sha: ea4d43b50a
+// last_checked_sha: c4582549
 // drift_reviewed: shared revocation outages now return 503 before admitting a session. See DRIFT.md.
 //
 // Protocol: zero-readback credential proxy for capability invocations.
