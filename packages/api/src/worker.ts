@@ -48,6 +48,7 @@
 import {
   createJwtRuntimeAuthority,
   type JwtRuntimeEnvironment,
+  validateIdentityJwtEnv,
   validateJwtSecretEnv,
   withJwtRuntimeAuthority,
 } from "@stwd/auth/jwt";
@@ -154,6 +155,9 @@ export interface Env {
   STEWARD_IDENTITY_JWT_ISSUER?: string;
   STEWARD_IDENTITY_JWT_AUDIENCE?: string;
   STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS?: string;
+  STEWARD_IDENTITY_JWT_KEYRING?: string;
+  STEWARD_IDENTITY_JWT_GATE_TTL?: string;
+  STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL?: string;
   STEWARD_OIDC_CLIENTS?: string;
   RESEND_API_KEY?: string;
   EMAIL_FROM?: string;
@@ -506,6 +510,9 @@ function workerJwtEnvironment(env: Env): Readonly<JwtRuntimeEnvironment> {
     STEWARD_IDENTITY_JWT_ISSUER: env.STEWARD_IDENTITY_JWT_ISSUER,
     STEWARD_IDENTITY_JWT_AUDIENCE: env.STEWARD_IDENTITY_JWT_AUDIENCE,
     STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS: env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS,
+    STEWARD_IDENTITY_JWT_KEYRING: env.STEWARD_IDENTITY_JWT_KEYRING,
+    STEWARD_IDENTITY_JWT_GATE_TTL: env.STEWARD_IDENTITY_JWT_GATE_TTL,
+    STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL: env.STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL,
     APP_URL: env.APP_URL,
   });
 }
@@ -568,6 +575,8 @@ async function initializeWorker(env: Env): Promise<void> {
   // secret or malformed AGENT_TOKEN_EXPIRY fails closed at cold start instead
   // of surfacing at first token sign/verify.
   validateWorkerSecurityEnv();
+  // An identity keyring discovery cannot publish must stop the isolate, not just the JWKS route.
+  await validateIdentityJwtEnv();
   const expectedRole = env.STEWARD_APP_DATABASE_ROLE?.trim();
   const expectedPlatformRole = env.STEWARD_PLATFORM_DATABASE_ROLE?.trim();
   const expectedBootstrapRole = env.STEWARD_BOOTSTRAP_DATABASE_ROLE?.trim();

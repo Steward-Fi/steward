@@ -616,12 +616,20 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
       ...generateMbtTraces({ spec: "token_revocation.qnt", seed, traces: 30, maxSteps: 16 }),
     ],
     rotation: [
-      // Gated rotations, then today's untimed env swaps (I2/I3 counterexamples).
-      // The unsanitized publisher is a faulty model, not today's code.
+      // Gated keyring rotations, then the legacy env path's untimed swaps
+      // (I2/I3 counterexamples). The unsanitized publisher and the signer that
+      // ignores an unpublishable keyset are faulty models, not the code.
       ...generateTestWitnessTraces("identity_key_rotation.qnt").filter(
-        (t) => !t.source.startsWith("unsanitizedPublish"),
+        (t) =>
+          !t.source.startsWith("unsanitizedPublish") &&
+          !t.source.startsWith("unpublishedIssueCounterexample"),
       ),
-      ...generateMbtTraces({ spec: "identity_key_rotation.qnt", seed, traces: 24, maxSteps: 20 }),
+      ...generateMbtTraces({
+        spec: "identity_key_rotation.qnt",
+        seed,
+        traces: 24,
+        maxSteps: 20,
+      }).map((t) => ({ ...t, source: `keyring:${t.source}` })),
       ...generateMbtTraces({
         spec: "identity_key_rotation.qnt",
         seed,
@@ -940,7 +948,13 @@ export async function replayCorpus(
         "verify:jwks_unavailable",
         "breakConfig:ok",
         "repairConfig:ok",
-        "issue:signed_unpublished",
+        "probe:refused_unpublished",
+        "probe:ttl_capped",
+        "probe:gate_open",
+        "probe:gate_closed",
+        "tick:auto_removed",
+        "keyring:activate",
+        "keyring:verify",
         "dedup:active_first",
         "dedup:previous_first",
       ]);

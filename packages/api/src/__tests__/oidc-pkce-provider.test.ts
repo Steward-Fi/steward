@@ -31,6 +31,8 @@ const MANAGED_KEYS = [
   "STEWARD_IDENTITY_JWT_ISSUER",
   "STEWARD_IDENTITY_JWT_AUDIENCE",
   "STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS",
+  "STEWARD_IDENTITY_JWT_KEYRING",
+  "STEWARD_IDENTITY_JWT_GATE_TTL",
   "STEWARD_OIDC_CLIENTS",
   "STEWARD_MASTER_PASSWORD",
   "STEWARD_PGLITE_MEMORY",
@@ -467,6 +469,88 @@ describe("downstream OIDC provider: authorization code + S256 PKCE", () => {
       expect(first.keys.map((k) => k.kid)).toEqual(second.keys.map((k) => k.kid));
     } finally {
       process.env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS = original;
+    }
+  });
+
+  it("refuses to mint tokens while the previous-keys list cannot be published", async () => {
+    const original = process.env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS;
+    const verifier = newVerifier();
+    const { code } = await mintCode(verifier);
+    process.env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS = "[not json";
+    try {
+      const jwks = await identityDiscoveryRoutes.request(`${ISSUER}/.well-known/jwks.json`);
+      expect(jwks.status).toBe(503);
+      const res = await token({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: REDIRECT_URI,
+        client_id: CLIENT_ID,
+        code_verifier: verifier,
+      });
+      expect(res.status).toBe(503);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body.error).toBe("temporarily_unavailable");
+      expect(body.id_token).toBeUndefined();
+    } finally {
+      process.env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS = original;
+    }
+  });
+
+  it("signs id and access tokens with the keyring handoff key and publishes both keys", async () => {
+    const saved = ["PRIVATE_KEY", "KID", "PREVIOUS_PUBLIC_KEYS"].map((k) => {
+      const name = `STEWARD_IDENTITY_JWT_${k}`;
+      const value = process.env[name];
+      delete process.env[name];
+      return [name, value] as const;
+    });
+    const next = await generateKeyPair("RS256", { extractable: true });
+    const longAgo = new Date(Date.now() - 2 * 86_400_000).toISOString();
+    const verifier = newVerifier();
+    const { code } = await mintCode(verifier);
+    process.env.STEWARD_IDENTITY_JWT_KEYRING = JSON.stringify([
+      {
+        kid: "ring-old",
+        alg: "RS256",
+        state: "active",
+        privateKey: await exportPKCS8(activeKeys.privateKey),
+        publishedAt: longAgo,
+      },
+      {
+        kid: "ring-new",
+        alg: "RS256",
+        state: "next",
+        privateKey: await exportPKCS8(next.privateKey),
+        publishedAt: longAgo,
+        activateNotBefore: longAgo,
+      },
+    ]);
+    try {
+      const jwks = (await (
+        await identityDiscoveryRoutes.request(`${ISSUER}/.well-known/jwks.json`)
+      ).json()) as { keys: Array<{ kid: string }> };
+      expect(jwks.keys.map((k) => k.kid)).toEqual(["ring-new", "ring-old"]);
+      const res = await token({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: REDIRECT_URI,
+        client_id: CLIENT_ID,
+        code_verifier: verifier,
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { id_token: string; access_token: string };
+      const keySet = createLocalJWKSet(jwks as never);
+      for (const t of [body.id_token, body.access_token]) {
+        expect(decodeProtectedHeader(t).kid).toBe("ring-new");
+        await expect(
+          jwtVerify(t, keySet, { issuer: ISSUER, audience: CLIENT_ID }),
+        ).resolves.toBeDefined();
+      }
+    } finally {
+      delete process.env.STEWARD_IDENTITY_JWT_KEYRING;
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
     }
   });
 

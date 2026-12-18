@@ -2313,7 +2313,7 @@ still retry all failed revocations before writing completion evidence.
 `spend_recovery.qnt`: `context.ts` rethrows `RevocationUnavailableError` for
 `app.ts` to return 503 before admission. Spend transitions and transaction scope are unchanged.
 
-## Identity signing key rotation (pre-B1, #954 overlap)
+## Identity signing key rotation (#954 overlap, keyring)
 
 `identity_key_rotation.qnt` models the identity/OIDC RS256/ES256 signing key
 lifecycle `next -> active -> retiring -> removed`, the published JWKS, issued
@@ -2335,16 +2335,18 @@ publication; I4 exactly one active key, and it is the signer; I5 every
 published key contributes only public members and only staged keys are
 published. `validTokenAccepted` is the consequence that matters to relying
 parties: no verifier answers `unknown_kid` or `jwks_unavailable` for an
-unexpired token. `invCurrentCode` is I4, I5 and I1 while the keyset publishes.
+unexpired token. I6: a token is only issued while its keyset is published.
+`invCurrentCode` is I4, I5, I6 and I1 while the keyset publishes.
 
-`step` is the planned gated rotation and keeps `inv`. Every action is
-reachable today by editing env, without the gates. With seed 0x5157, 300
-samples and 20 steps, the current-code relations `legacyRetireStep`,
+`step` is the keyring's gated rotation and keeps `inv`. Every action is also
+reachable through the legacy env variables, without the gates. With seed
+0x5157, 300 samples and 20 steps, the legacy relations `legacyRetireStep`,
 `earlyActivateStep`, `envSwapStep` and `brokenConfigStep` each keep
-`invCurrentCode`. The faulty `unsanitizedPublishStep` is not current code and
-is not checked against `invCurrentCode`. `check:quint` requires exactly four
-violations and fails if any disappears: `unsanitizedPublishStep:I5`,
-`brokenConfigStep:I1`, `legacyRetireStep:I2` and `earlyActivateStep:I3`.
+`invCurrentCode`. The faulty `unsanitizedPublishStep` and
+`unpublishedIssueStep` are not the code and are not checked against
+`invCurrentCode`. `check:quint` requires exactly five violations and fails if
+any disappears: `unsanitizedPublishStep:I5`, `brokenConfigStep:I1`,
+`legacyRetireStep:I2`, `earlyActivateStep:I3` and `unpublishedIssueStep:I6`.
 The `envSwapStep` violations below are reported only; no check asserts them.
 
 - `legacyRetireStep` (no retirement gate): I2. Reproduce with `--seed=0x521f`.
@@ -2356,74 +2358,145 @@ The `envSwapStep` violations below are reported only; no check asserts them.
   `earlyActivateCounterexampleTest`: key 2 is staged and activated in the same
   tick. A verifier holding a fresh cache from before the stage gets
   `unknown_kid`, because the refetch cooldown suppresses the refresh.
-- `envSwapStep` (today's code, including replacing the private key with an
-  unstaged one): I2, I3 and `validTokenAccepted`. `envSwapRefreshTest` shows
+- `envSwapStep` (the legacy variables, including replacing the private key
+  with an unstaged one): I2, I3 and `validTokenAccepted`. `envSwapRefreshTest` shows
   the mitigation that exists: after the cooldown, one refresh on the unknown
   kid succeeds.
-- `brokenConfigStep` (today's code plus a malformed or 11-entry previous-keys
-  list): I1. `getIdentityJwks` throws, so discovery answers 503, but
-  `signIdentityJwtPayload` only reads the private key and keeps issuing
-  tokens that verifiers requiring a JWKS fetch cannot check. Witness `brokenConfigCounterexampleTest`.
-- `unsanitizedPublishStep` (a faulty publisher, not today's code): I5. Witness
+- `brokenConfigStep` (the legacy variables plus a malformed or 11-entry
+  previous-keys list): I1, because the configured signer is not served.
+  Witness `brokenConfigCounterexampleTest`. The code no longer issues tokens
+  in that state (I6 holds); before the keyring change it kept issuing tokens
+  that verifiers requiring a JWKS fetch cannot check, which is
+  `unpublishedIssueStep`: I6, witness `unpublishedIssueCounterexampleTest`.
+- `unsanitizedPublishStep` (a faulty publisher, not the code): I5. Witness
   `unsanitizedPublishCounterexampleTest` publishes private members of both
   keys. `privateInputRejectTest` shows the sanitized path: a pasted private
   JWK is published as public members only.
 
-Scope and assumptions, all B1b requirements:
+Enforced by `STEWARD_IDENTITY_JWT_KEYRING` (`jwt.ts`): I2, I3, I6 and
+`validTokenAccepted` now hold against code for the gated `step`, not only as
+operator procedure. The legacy variables (`STEWARD_IDENTITY_JWT_PRIVATE_KEY`,
+`_KID`, `_PREVIOUS_PUBLIC_KEYS`) keep today's untimed behaviour, so
+`envSwapStep`, `legacyRetireStep` and `earlyActivateStep` stay valid as the
+legacy relation and keep replaying against it. Since the keyring change the
+legacy signer also resolves the whole published set before signing, so the
+`brokenConfigStep` traces show JWKS, discovery config and signing all
+refusing (503) while the previous-keys list is broken; the signer that kept
+issuing is the faulty `unpublishedIssueStep` (I6, below).
 
-- One ring, one clock and one served JWKS. In a rolling env deployment replica
-  A can count a key as published while replica B still serves the old JWKS,
-  and retirement timed from one replica's demotion is unsafe while another
-  still signs. B1b must make the publication timestamp mean "served by every
-  replica" and the retirement timestamp bound the last signature on any
-  replica, using a phased rollout with completion barriers (no database
-  needed). The guarantee holds only for verifiers caching at most the chosen
-  `jwksCacheTtl`.
-- Valid configurations only within the gated relation: at most 10 previous
-  keys, unique kids, successful publication. B1b must validate the keyring at
-  startup so the signer refuses a configuration it cannot publish (closes the
-  `brokenConfigStep` gap).
-- Typed env keyring (next/active/retiring with timestamps), activation gate
-  (I3), retirement gate (I2) and an enforced identity token lifetime cap so
-  `maxTokenTtl` is a real bound (`jwt.ts` accepts any `expiresIn` today).
-  Until then I2 and I3 are operator procedure only
-  (`docs/runbooks/key-rotation.md`). The published `Cache-Control:
-  max-age=300` (`discovery.ts`) is the natural `jwksCacheTtl`, but SDK
-  verifiers can cache for up to 24 hours.
-- Two private-material paths in `jwt.ts`: a previous entry given as a JWK has
-  its private members stripped and is published; a previous entry given as a
-  PEM containing `PRIVATE KEY` is rejected (JWKS 503). The model and replay
-  cover the JWK stripping path; the PEM rejection path is covered by
-  `oidc-pkce-provider.test.ts:438`.
+Keyring semantics as built:
 
-Live ITF (`identity-key-rotation-adapter.ts`): the witnesses except the faulty
-unsanitized publisher, plus 24 traces each of `step`, `envSwapStep` and
-`brokenConfigStep`. Each key change rewrites `STEWARD_IDENTITY_JWT_*` with
-generated RSA keys (the SDK verifier is RS256 only, so ES256 is not replayed);
-a key staged with `privateInput` is passed as a private JWK, and a broken
-config sets an unparseable previous-keys list. After every step:
+- Entries `{kid, alg, state: next|active|retiring, privateKey (next/active:
+  PKCS8 PEM or private JWK) | publicJwk (retiring: public members only),
+  publishedAt, activateNotBefore? (next/active), retireNotBefore (retiring)}`,
+  RFC 3339 UTC timestamps, 1 to 10 entries. Rejected: unknown fields,
+  duplicate kids, one key under two kids, private members in `publicJwk`,
+  material of the wrong kind or algorithm, RSA under 2048 bits, zero or two
+  active keys, two next keys with `activateNotBefore`, and the keyring
+  together with any legacy key variable.
+- Gate TTL `STEWARD_IDENTITY_JWT_GATE_TTL` (300 s to 7 d), default
+  `max(IDENTITY_JWKS_MAX_AGE_SECONDS, SDK jwksCacheTtlMs maximum)` = 24 h.
+  The published JWKS and discovery `Cache-Control` is `max-age=300`, taken
+  from the same exported constant; the 24 h default covers SDK verifiers
+  configured with their maximum cache. The model's `jwksCacheTtl` is this
+  gate TTL.
+- Token lifetime cap `STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL` (default 15 m, at
+  most 24 h, also applied on the legacy path): `signIdentityJwtPayload`
+  rejects a lifetime that is not a positive duration at or under the cap.
+  The model's `maxTokenTtl` is this cap.
+- Activation (I3): a key signs only once `now >= max(publishedAt + gateTtl,
+  activateNotBefore)`. The one `next` key with `activateNotBefore` takes
+  over from the `active` key at that instant; a `next` key without it is
+  staged and never signs. Only one key can be eligible as the handoff, and it
+  beats the active key, so at most one key signs at any instant (I4). If no
+  key is eligible (a fresh active key still inside its gate), signing and the
+  discovery config fail closed while JWKS still publishes the key.
+- Retirement (I2): every superseded key must be listed as `retiring` with
+  `retireNotBefore`, and the active key must carry `activateNotBefore` (its
+  handoff instant, the last moment a superseded key may sign on any replica).
+  The latest `retireNotBefore` must be at least that activation instant +
+  max token TTL + gate TTL, otherwise the keyring is rejected. A retiring key
+  is published until `retireNotBefore` and dropped automatically from then
+  on (the model's `autoTick`); removing the entry from env afterwards is
+  cleanup.
+- Startup: `validateIdentityJwtEnv()` runs in the Bun entry and in Worker
+  init and fails on a keyring or previous-keys list that cannot be published;
+  every sign also resolves the full published set first, so such a
+  configuration never signs (I6), not just the JWKS route. A valid keyring
+  whose active key is still inside its gate starts and publishes but refuses
+  to sign; for the first key of a new issuer no verifier holds a cache, so
+  operators may backdate its `publishedAt`.
 
-- `getIdentityJwtConfig` must return the model signing kid;
-- with the keyset available, the `getIdentityJwks` document must contain
-  exactly one entry per model key, each equal member-for-member to
-  `{kty, n, e, alg, use, kid}` of that key's public material (no extra or
-  private members);
-- with the keyset broken, `getIdentityJwks` must throw
-  `IdentityJwtConfigurationError` while `signIdentityJwtPayload` still signs.
+Scope and assumptions:
 
-Before the traces, two deterministic duplicate-kid probes check first-key-wins:
-an active kid reused by a previous entry publishes only the active key, and
-two previous entries sharing a kid publish only the first. Issued tokens must
-carry the active kid and verify under the active key alone. Each verify step
-runs the SDK `createStewardJwtVerifier` against a JWKS URL serving the real
-document (503 when it throws) and must reproduce the model verdict (`ok`,
-`ok_refreshed`, `expired`, `unknown_kid`, `jwks_unavailable`) and whether it
-fetched. The replay verifier uses a 120 s cache TTL, a 60 s refetch cooldown
-and 0 skew, not the SDK defaults (300 s, 30 s, 30 s), so that one model tick
-is one cooldown. I2 and I3 are not checked against code: the `unknown_kid`
-counterexamples replay as the model predicts, which is the current behaviour.
+- One ring, one clock and one served JWKS. Replicas agree because the gates
+  are wall-clock timestamps in identical env, not local events. Operators
+  must set `publishedAt` only after every serving replica publishes the key
+  (rollout complete), and set the active key's `activateNotBefore` so that
+  the rollout that removes the old key's private material completes before it
+  (the handoff). Rollouts are phased with completion barriers; clock skew
+  between replicas shifts the handoff by the skew, so leave margin. The
+  guarantee holds only for verifiers caching at most the gate TTL.
+- Two private-material paths in `jwt.ts` on the legacy list: a previous entry
+  given as a JWK has its private members stripped and is published; a
+  previous entry given as a PEM containing `PRIVATE KEY` is rejected (503).
+  The keyring rejects private members in `publicJwk` outright.
+- Out of scope: HS256 session, agent, access and refresh tokens. Discovery
+  `id_token_signing_alg_values_supported` still lists the signer's algorithm
+  only; listing every algorithm across a mixed RS256/ES256 overlap, the
+  doctor keyring checks and the runbooks are a follow-up.
 
-Mutants: publish the private JWK, sign with the previous key (only around
-issuance, killed by the active-key signature check), drop the active key,
-drop the previous-keys list, and publish without the kid dedup (each entry
-published alone and concatenated).
+Model changes for the keyring: `autoTick` (automatic removal at
+`retiredAt + maxTokenTtl + jwksCacheTtl`) replaces the manual gated `retire`
+in `step`; `issue` requires `available`; new invariant I6 (an issued token's
+keyset is published) is part of `inv` and `invCurrentCode`.
+`unpublishedIssueStep` (a signer that issues while unpublishable, the
+pre-keyring code) must violate I6, and `unpublishedIssueRejectTest` shows the
+refusal. `check:quint` runs every invariant separately, keeps every
+`--invariant` flag, and fails if any of the five expected violations
+disappears.
+
+Live ITF (`identity-key-rotation-adapter.ts`): the witnesses except the two
+faulty models (unsanitized publisher, unpublished issue), plus 24 traces each
+of `step`, `envSwapStep` and `brokenConfigStep`, on RSA keys (the SDK
+verifier is RS256 only). Gated traces (`step`, tagged `keyring:`, and the
+gated witnesses) rewrite `STEWARD_IDENTITY_JWT_KEYRING` from the model ring
+on every stage and activate: the signer is `active` with `activateNotBefore`
+= its model activation, staged keys are `next`, and retiring and removed
+keys stay in env as `retiring` with `retireNotBefore = retiredAt +
+maxTokenTtl + jwksCacheTtl`, so the code itself must drop them at the model's
+`autoTick`. Legacy traces rewrite the legacy variables as before. One tick is
+150 s, so gate TTL and max token TTL are both 300 s. After every step:
+
+- with the keyset available, `getIdentityJwtConfig` returns the model signing
+  kid and the `getIdentityJwks` document contains exactly one entry per model
+  key, each equal member-for-member to `{kty, n, e, alg, use, kid}`;
+- with the keyset broken, `getIdentityJwks`, `getIdentityJwtConfig` and
+  `signIdentityJwtPayload` all throw `IdentityJwtConfigurationError`;
+- on keyring traces, for every staged key, a keyring that schedules its
+  handoff at the current instant must sign with it exactly when the model's
+  activation gate is open (`clock >= publishedAt + jwksCacheTtl`);
+- on each issue, a lifetime one second over the cap is refused.
+
+Before the traces, two deterministic duplicate-kid probes check
+first-key-wins on the legacy list. Issued tokens must carry the model kid and
+verify under that key alone. Each verify step runs the SDK
+`createStewardJwtVerifier` against a JWKS URL serving the real document (503
+when it throws) and must reproduce the model verdict (`ok`, `ok_refreshed`,
+`expired`, `unknown_kid`, `jwks_unavailable`) and whether it fetched. The
+replay verifier uses a 300 s cache TTL, a 150 s refetch cooldown and 0 skew.
+
+Mutants: publish the private JWK, sign with the previous key, drop the active
+key, drop the previous-keys list, publish without the kid dedup, and four
+keyring mutants: `rotation_activate_before_gate` (keys count as published a
+gate TTL early), `rotation_retire_before_window` (retiring keys leave one
+max token TTL early), `rotation_no_ttl_cap` (the over-cap probe runs with a
+1 d cap) and `rotation_sign_unpublished` (the signer ignores the broken
+previous-keys list). All are killed with seed 0x5157.
+
+Pins: `identity_key_rotation.qnt` and `auth_session_tenant_switch.qnt` cover
+`jwt.ts` and move to `f27ed535e0` (develop after the B1a merge). For
+`auth_session_tenant_switch` the change adds identity-key resolution and a
+lifetime cap to `signIdentityJwtPayload` only; HS256 session, refresh and
+tenant-switch signing and verification are untouched, so no transition
+changes.

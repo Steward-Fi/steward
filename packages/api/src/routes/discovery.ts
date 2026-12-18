@@ -3,6 +3,7 @@ import {
   getIdentityJwks,
   getIdentityJwtConfig,
   getIdentityJwtIssuer,
+  IDENTITY_JWKS_MAX_AGE_SECONDS,
   IdentityJwtConfigurationError,
   isAsymmetricIdentityJwtConfigured,
 } from "@stwd/auth";
@@ -11,6 +12,8 @@ import { sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 
 const IDENTITY_DISCOVERY_UNAVAILABLE = "Identity discovery unavailable";
+// The rotation gate default is derived from this max-age (see @stwd/auth).
+const DISCOVERY_CACHE_CONTROL = `public, max-age=${IDENTITY_JWKS_MAX_AGE_SECONDS}`;
 
 function tenantIdentityIssuer(baseUrl: string, tenantId: string): string {
   return `${baseUrl}/tenants/${encodeURIComponent(tenantId)}`;
@@ -72,7 +75,7 @@ export const identityDiscoveryRoutes = new Hono();
 async function jwksResponse(c: Context) {
   try {
     const jwks = await getIdentityJwks();
-    c.header("Cache-Control", "public, max-age=300");
+    c.header("Cache-Control", DISCOVERY_CACHE_CONTROL);
     return c.json(jwks);
   } catch (error) {
     if (error instanceof IdentityJwtConfigurationError) {
@@ -98,7 +101,7 @@ async function tenantExists(tenantId: string): Promise<boolean> {
 identityDiscoveryRoutes.get("/.well-known/jwks.json", (c) => jwksResponse(c));
 
 identityDiscoveryRoutes.get("/.well-known/openid-configuration", async (c) => {
-  c.header("Cache-Control", "public, max-age=300");
+  c.header("Cache-Control", DISCOVERY_CACHE_CONTROL);
   try {
     const config = await getIdentityJwtConfig(getIdentityDiscoveryBaseUrl(c.req.url));
     return c.json({
@@ -132,7 +135,7 @@ identityDiscoveryRoutes.get("/tenants/:tenantId/.well-known/openid-configuration
   if (!(await tenantExists(tenantId))) {
     return c.json({ ok: false, error: "Tenant not found" }, 404);
   }
-  c.header("Cache-Control", "public, max-age=300");
+  c.header("Cache-Control", DISCOVERY_CACHE_CONTROL);
   try {
     const config = await getIdentityJwtConfig(getIdentityDiscoveryBaseUrl(c.req.url));
     return c.json({

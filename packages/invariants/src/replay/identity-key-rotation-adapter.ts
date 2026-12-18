@@ -1,16 +1,18 @@
 /**
- * `identity_key_rotation.qnt` -> real identity JWT code. Each model key change
- * is applied the only way today's code allows: by rewriting
- * STEWARD_IDENTITY_JWT_PRIVATE_KEY, _KID, _ALG and _PREVIOUS_PUBLIC_KEYS.
- * After every step `getIdentityJwks` and `getIdentityJwtConfig` must match the
- * model: the published set is exactly {kty, n, e, alg, use, kid} per model key
- * (I1 signing kid published, I4 one signer, I5 no private members). A broken
- * previous-keys list must make JWKS throw while signing continues. Issued
- * tokens come from `signIdentityJwtPayload` and verification uses the SDK
- * `createStewardJwtVerifier` with a JWKS cache on the model clock (one tick is
- * 60 s). I2 and I3 are not enforced by code yet (planned keyring, see DRIFT.md):
- * the traces include today's untimed env swaps, where the real verifier must
- * reproduce the model's `unknown_kid` verdicts.
+ * `identity_key_rotation.qnt` -> real identity JWT code, in two modes.
+ * Keyring traces (gated `step` and its witnesses) rewrite
+ * STEWARD_IDENTITY_JWT_KEYRING from the model ring: the code applies the
+ * activation gate (I3) and removes a retiring key itself once its
+ * retireNotBefore passes (I2). Legacy traces (`envSwapStep`, `brokenConfigStep`
+ * and the ungated counterexamples) rewrite STEWARD_IDENTITY_JWT_PRIVATE_KEY,
+ * _KID and _PREVIOUS_PUBLIC_KEYS. After every step `getIdentityJwks` and
+ * `getIdentityJwtConfig` must match the model: the published set is exactly
+ * {kty, n, e, alg, use, kid} per model key (I1, I4, I5); while the keyset is
+ * unpublishable both throw and signing is refused (I6). Probes per step: a
+ * scheduled handoff signs iff the model's activation gate is open, a token
+ * above the lifetime cap is refused, and an unpublishable keyset refuses to
+ * sign. Verification uses the SDK `createStewardJwtVerifier` with a JWKS
+ * cache on the model clock (one tick is 150 s, so both TTLs are 300 s).
  */
 
 import { setSystemTime } from "bun:test";
@@ -34,10 +36,16 @@ export const ROTATION_MUTANTS = [
   "rotation_drop_active",
   "rotation_drop_previous",
   "rotation_no_kid_dedup",
+  "rotation_activate_before_gate",
+  "rotation_retire_before_window",
+  "rotation_no_ttl_cap",
+  "rotation_sign_unpublished",
 ] as const;
 export type RotationMutant = (typeof ROTATION_MUTANTS)[number];
 
-const TICK_MS = 60_000;
+const TICK_MS = 150_000;
+const GATE_TICKS = 2;
+const MAX_TTL_SECONDS = 2 * (TICK_MS / 1000);
 const BASE_MS = Date.UTC(2026, 0, 1);
 const ISSUER = "https://issuer.rotation.test";
 const AUDIENCE = "rotation-replay";
@@ -50,7 +58,24 @@ const ENV_KEYS = [
   "STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS",
   "STEWARD_IDENTITY_JWT_ISSUER",
   "STEWARD_IDENTITY_JWT_AUDIENCE",
+  "STEWARD_IDENTITY_JWT_KEYRING",
+  "STEWARD_IDENTITY_JWT_GATE_TTL",
+  "STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL",
 ] as const;
+/** Witnesses of the gated relation; every other witness is the legacy env path. */
+const KEYRING_WITNESSES = [
+  "rotationReachableTest",
+  "secondRotationReachableTest",
+  "activateGateRejectTest",
+  "retireGateRejectTest",
+  "retireAfterWindowReachableTest",
+  "privateInputRejectTest",
+];
+/** Keyring traces: tagged gated MBT traces and the gated witnesses. */
+export const isKeyringTrace = (source: string) =>
+  source.startsWith("keyring:") || KEYRING_WITNESSES.some((w) => source.startsWith(`${w}_`));
+const iso = (tick: number) => new Date(BASE_MS + tick * TICK_MS).toISOString();
+type ModelKey = { phase: string; publishedAt: number; activatedAt: number; retiredAt: number };
 
 interface TestKey {
   readonly pkcs8: string;
@@ -88,6 +113,7 @@ function sameJwk(actual: Record<string, unknown>, expected: Record<string, strin
  * active key and for each previous entry alone (under a probe kid).
  */
 async function jwksWithoutDedup() {
+  if (process.env.STEWARD_IDENTITY_JWT_KEYRING) return asKeys();
   const previous = process.env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS;
   const kid = process.env.STEWARD_IDENTITY_JWT_KID;
   const keys: Record<string, unknown>[] = [];
@@ -117,6 +143,7 @@ async function probeKidDedup(
   publish: () => Promise<{ keys: Record<string, unknown>[] }>,
   outcomes: Record<string, number>,
 ) {
+  delete process.env.STEWARD_IDENTITY_JWT_KEYRING;
   process.env.STEWARD_IDENTITY_JWT_PRIVATE_KEY = keyOf(1).pkcs8;
   process.env.STEWARD_IDENTITY_JWT_KID = kidOf(1);
   const cases = [
@@ -142,6 +169,49 @@ async function probeKidDedup(
   }
 }
 
+/** The keyring an operator writes for the model ring; the code applies the gates itself. */
+function keyringFor(
+  ring: Map<number, ModelKey>,
+  signing: number,
+  privateInput: Set<number>,
+  keyOf: (k: number) => TestKey,
+  opts: { handoff?: { k: number; at: number }; backdate?: number } = {},
+) {
+  const entries = [];
+  for (const [k, key] of ring) {
+    if (key.phase === "unused") continue;
+    const published = iso(key.publishedAt - (opts.backdate ?? 0));
+    const base = { kid: kidOf(k), alg: "RS256", publishedAt: published };
+    const privateKey = privateInput.has(k) ? { ...keyOf(k).jwk, kid: kidOf(k) } : keyOf(k).pkcs8;
+    if (k === signing)
+      entries.push({
+        ...base,
+        state: "active",
+        privateKey,
+        activateNotBefore: iso(key.activatedAt),
+      });
+    else if (key.phase === "next")
+      entries.push({
+        ...base,
+        state: "next",
+        privateKey,
+        ...(k === opts.handoff?.k ? { activateNotBefore: iso(opts.handoff.at) } : {}),
+      });
+    // Removed keys stay in the env: the code must drop them after retireNotBefore.
+    else
+      entries.push({
+        ...base,
+        state: "retiring",
+        publicJwk: { ...publicOf(keyOf(k)), kid: kidOf(k) },
+        retireNotBefore: iso(key.retiredAt + 2 * GATE_TICKS),
+      });
+  }
+  return JSON.stringify(entries);
+}
+
+const isConfigError = (error: unknown, pattern = /./) =>
+  error instanceof IdentityJwtConfigurationError && pattern.test(error.message);
+
 function diverge(where: string, detail: string): never {
   throw new ReplayDivergence(`[identity_key_rotation] divergence ${where}: ${detail}`);
 }
@@ -154,9 +224,18 @@ export async function replayIdentityKeyRotation(
   const keyOf = (k: number) => keys.get(k) ?? diverge("keys", `unknown model key ${String(k)}`);
   const saved = new Map(ENV_KEYS.map((k) => [k, process.env[k]]));
   const outcomes: Record<string, number> = {};
+  const count = (key: string) => {
+    outcomes[key] = (outcomes[key] ?? 0) + 1;
+  };
   let steps = 0;
   try {
+    process.env.STEWARD_IDENTITY_JWT_ALG = "RS256";
+    process.env.STEWARD_IDENTITY_JWT_ISSUER = ISSUER;
+    process.env.STEWARD_IDENTITY_JWT_AUDIENCE = AUDIENCE;
+    process.env.STEWARD_IDENTITY_JWT_GATE_TTL = `${String((GATE_TICKS * TICK_MS) / 1000)}s`;
+    process.env.STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL = `${String(MAX_TTL_SECONDS)}s`;
     for (const trace of traces) {
+      const keyring = isKeyringTrace(trace.source);
       // Model-visible env: the signer and the published previous keys.
       let signer = 1;
       let lastDemoted = 1;
@@ -166,10 +245,8 @@ export async function replayIdentityKeyRotation(
       let nowMs = BASE_MS;
       setSystemTime(new Date(nowMs));
 
-      const configure = (jwks: Set<number>, privateInput: Set<number>) => {
-        process.env.STEWARD_IDENTITY_JWT_ALG = "RS256";
-        process.env.STEWARD_IDENTITY_JWT_ISSUER = ISSUER;
-        process.env.STEWARD_IDENTITY_JWT_AUDIENCE = AUDIENCE;
+      const setLegacy = (jwks: Set<number>, privateInput: Set<number>) => {
+        delete process.env.STEWARD_IDENTITY_JWT_KEYRING;
         process.env.STEWARD_IDENTITY_JWT_PRIVATE_KEY = keyOf(signer).pkcs8;
         process.env.STEWARD_IDENTITY_JWT_KID = kidOf(signer);
         // A staged key an operator pasted as a private JWK must be stripped.
@@ -185,6 +262,20 @@ export async function replayIdentityKeyRotation(
           process.env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS = JSON.stringify(previous);
         else delete process.env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS;
       };
+      const setKeyring = (
+        ring: Map<number, ModelKey>,
+        privateInput: Set<number>,
+        handoff?: { k: number; at: number },
+      ) => {
+        for (const k of ["PRIVATE_KEY", "KID", "PREVIOUS_PUBLIC_KEYS"])
+          delete process.env[`STEWARD_IDENTITY_JWT_${k}`];
+        // Mutant: the activation gate is skipped (keys count as published a gate earlier).
+        const backdate = mutant === "rotation_activate_before_gate" ? GATE_TICKS : 0;
+        process.env.STEWARD_IDENTITY_JWT_KEYRING = keyringFor(ring, signer, privateInput, keyOf, {
+          handoff,
+          backdate,
+        });
+      };
 
       // The published document, with each mutant's regression at the seam.
       const publish = async (): Promise<{ keys: Record<string, unknown>[] }> => {
@@ -192,8 +283,21 @@ export async function replayIdentityKeyRotation(
         if (mutant === "rotation_drop_active") return { keys: doc.keys.slice(1) };
         if (mutant === "rotation_publish_private")
           return { keys: doc.keys.map((k, i) => (i === 0 ? { ...keyOf(signer).jwk, ...k } : k)) };
+        if (mutant === "rotation_retire_before_window" && keyring) {
+          // Mutant: retiring keys leave one token TTL early (window without maxTokenTtl).
+          const early = new Set(
+            [...ringNow]
+              .filter(
+                ([, key]) => key.retiredAt !== NEVER && clockNow >= key.retiredAt + GATE_TICKS,
+              )
+              .map(([k]) => kidOf(k)),
+          );
+          return { keys: doc.keys.filter((k) => !early.has(String(k.kid))) };
+        }
         return doc;
       };
+      let ringNow = new Map<number, ModelKey>();
+      let clockNow = 0;
 
       const verifierFor = (): StewardJwtVerifier =>
         createStewardJwtVerifier({
@@ -201,7 +305,7 @@ export async function replayIdentityKeyRotation(
           issuer: ISSUER,
           audience: AUDIENCE,
           jwksUrl: JWKS_URL,
-          jwksCacheTtlMs: 2 * TICK_MS,
+          jwksCacheTtlMs: GATE_TICKS * TICK_MS,
           jwksRefetchCooldownMs: TICK_MS,
           clockSkewSeconds: 0,
           now: () => nowMs,
@@ -220,11 +324,35 @@ export async function replayIdentityKeyRotation(
         v: verifierFor(),
         lastFetch: Number.NEGATIVE_INFINITY,
       }));
-      configure(new Set([1]), new Set());
+      setLegacy(new Set([1]), new Set());
       if (trace === traces[0]) {
         await probeKidDedup(keyOf, publish, outcomes);
-        configure(new Set([1]), new Set());
+        setLegacy(new Set([1]), new Set());
       }
+      if (keyring) {
+        ringNow = readRing(trace.states[0]?.vars.ring);
+        setKeyring(ringNow, new Set());
+      }
+
+      const sign = (lifetimeSeconds: number, probe = false) => {
+        // Mutant: the signer reads only the private key, as before the keyring.
+        const previous = process.env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS;
+        if (mutant === "rotation_sign_unpublished" && !available)
+          delete process.env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS;
+        // Mutant: no lifetime cap on the over-cap probe.
+        if (mutant === "rotation_no_ttl_cap" && probe)
+          process.env.STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL = "1d";
+        return signIdentityJwtPayload(
+          { sub: "u1", tenant_id: "t1" },
+          `${String(lifetimeSeconds)}s`,
+          ISSUER,
+          AUDIENCE,
+        ).finally(() => {
+          if (previous !== undefined)
+            process.env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS = previous;
+          process.env.STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL = `${String(MAX_TTL_SECONDS)}s`;
+        });
+      };
 
       for (const { index, vars } of trace.states.slice(1)) {
         // `.fail()` witnesses end in an empty state: the step was disabled.
@@ -233,14 +361,15 @@ export async function replayIdentityKeyRotation(
         const e = asRecord(vars.event, "event");
         const op = asStr(e.op, "op");
         const kid = asInt(e.kid, "kid");
-        const ring = asMap(vars.ring, "ring");
+        const ring = readRing(vars.ring);
         const jwks = new Set([...asSet(vars.jwks, "jwks")].map((k) => asInt(k, "jwks kid")));
         const privateInput = new Set<number>();
-        for (const [k, v] of ring)
+        for (const [k, v] of asMap(vars.ring, "ring"))
           if (asRecord(v, "key").privateInput === true) privateInput.add(asInt(k, "ring kid"));
         const clock = asInt(vars.clock, "clock");
         nowMs = BASE_MS + clock * TICK_MS;
         setSystemTime(new Date(nowMs));
+        clockNow = clock;
 
         let actual = "ok";
         if (op === "activate" || op === "swap") {
@@ -253,27 +382,27 @@ export async function replayIdentityKeyRotation(
           if (members.join() !== "n")
             diverge(where, `trace publishes ${members.join()} for ${kidOf(k)}`);
         }
-        if (op === "breakConfig" || op === "repairConfig") {
-          available = op === "repairConfig";
-          configure(jwks, privateInput);
-        } else if (op === "stage" || op === "activate" || op === "swap" || op === "retire")
-          configure(jwks, privateInput);
-        else if (op === "tick") actual = "ok";
-        else if (op === "issue") {
+        const rewrite = ["stage", "activate", "swap", "retire", "breakConfig", "repairConfig"];
+        if (op === "breakConfig" || op === "repairConfig") available = op === "repairConfig";
+        if (rewrite.includes(op)) {
+          if (!keyring) setLegacy(jwks, privateInput);
+          else if (op === "stage" || op === "activate") setKeyring(ring, privateInput);
+          else diverge(where, `${op} is not a keyring operation`);
+        } else if (op === "tick") {
+          // The keyring env is unchanged: the code drops retiring keys on the clock.
+          for (const [k, key] of ring)
+            if (key.phase === "removed" && ringNow.get(k)?.phase === "retiring")
+              count("tick:auto_removed");
+        } else if (op === "issue") {
           const exp = asInt(e.exp, "exp");
           // Mutant: the previous key's material signs; restored before parity checks.
-          if (mutant === "rotation_sign_previous")
+          if (mutant === "rotation_sign_previous" && !keyring)
             process.env.STEWARD_IDENTITY_JWT_PRIVATE_KEY = keyOf(lastDemoted).pkcs8;
-          const token = await signIdentityJwtPayload(
-            { sub: "u1", tenant_id: "t1" },
-            `${String((exp - clock) * 60)}s`,
-            ISSUER,
-            AUDIENCE,
-          ).finally(() => {
-            process.env.STEWARD_IDENTITY_JWT_PRIVATE_KEY = keyOf(signer).pkcs8;
-          });
-          if (!available)
-            outcomes["issue:signed_unpublished"] = (outcomes["issue:signed_unpublished"] ?? 0) + 1;
+          const token = await sign(((exp - clock) * TICK_MS) / 1000)
+            .catch((error: unknown) => diverge(where, `issue refused: ${String(error)}`))
+            .finally(() => {
+              if (!keyring) process.env.STEWARD_IDENTITY_JWT_PRIVATE_KEY = keyOf(signer).pkcs8;
+            });
           const header = JSON.parse(Buffer.from(token.split(".")[0] ?? "", "base64url").toString());
           if (header.kid !== kidOf(kid))
             diverge(where, `issued kid ${String(header.kid)}, model ${kidOf(kid)}`);
@@ -288,13 +417,20 @@ export async function replayIdentityKeyRotation(
           const own = await only.verifyResult(token);
           if (!own.ok) diverge(where, `token not signed by the active key: ${own.code}`);
           tokens.set(`${String(kid)}:${String(exp)}`, token);
+          // Lifetime cap: one second over maxTokenTtl is refused before signing.
+          const over = await sign(MAX_TTL_SECONDS + 1, true).then(
+            () => false,
+            (error: unknown) => isConfigError(error, /lifetime/),
+          );
+          if (!over) diverge(where, "a token above the lifetime cap was signed");
+          count("probe:ttl_capped");
         } else if (op === "verify") {
           const token = tokens.get(`${String(kid)}:${String(asInt(e.exp, "exp"))}`);
           if (!token) diverge(where, "verify of a token the replay never issued");
           const slot = verifiers[asInt(e.verifier, "verifier")];
           if (!slot) diverge(where, "unknown verifier");
           const before = fetches;
-          const fresh = nowMs - slot.lastFetch < 2 * TICK_MS;
+          const fresh = nowMs - slot.lastFetch < GATE_TICKS * TICK_MS;
           try {
             await slot.v.verify(token);
             actual = "ok";
@@ -312,18 +448,34 @@ export async function replayIdentityKeyRotation(
         if (actual !== e.result)
           diverge(where, `${op}/${String(kid)}: ${actual}, model ${String(e.result)}`);
         if (modelAvailable !== available) diverge(where, "availability out of step with the model");
-        await assertPublished(
-          where,
-          jwks,
-          asInt(vars.signing, "signing"),
-          keyOf,
-          publish,
-          available,
-        );
-        const key = `${op}:${actual}`;
-        outcomes[key] = (outcomes[key] ?? 0) + 1;
-        if (op === "stage" && privateInput.has(kid))
-          outcomes["stage:private_stripped"] = (outcomes["stage:private_stripped"] ?? 0) + 1;
+        const signing = asInt(vars.signing, "signing");
+        await assertPublished(where, jwks, signing, keyOf, publish, available);
+        if (!available) {
+          // I6: an unpublishable keyset never signs.
+          const refused = await sign(TICK_MS / 1000, true).then(() => false, isConfigError);
+          if (!refused) diverge(where, "signed while the keyset cannot be published");
+          count("probe:refused_unpublished");
+        }
+        if (keyring) {
+          // I3: scheduling each staged key's handoff for now signs with it iff the gate is open.
+          for (const [k, key] of ring) {
+            if (key.phase !== "next") continue;
+            setKeyring(ring, privateInput, { k, at: clock });
+            const open = clock >= key.publishedAt + GATE_TICKS;
+            const got = (await getIdentityJwtConfig(ISSUER))?.kid;
+            if (got !== kidOf(open ? k : signing))
+              diverge(
+                where,
+                `handoff to ${kidOf(k)} signs with ${String(got)}, gate open=${String(open)}`,
+              );
+            count(open ? "probe:gate_open" : "probe:gate_closed");
+          }
+          setKeyring(ring, privateInput);
+        }
+        ringNow = ring;
+        count(`${op}:${actual}`);
+        if (op === "stage" && privateInput.has(kid)) count("stage:private_stripped");
+        if (keyring) count(`keyring:${op}`);
         steps++;
       }
     }
@@ -337,11 +489,27 @@ export async function replayIdentityKeyRotation(
   return { steps, outcomes };
 }
 
+const NEVER = -100;
+
+function readRing(value: Parameters<typeof asMap>[0]): Map<number, ModelKey> {
+  const ring = new Map<number, ModelKey>();
+  for (const [k, v] of asMap(value, "ring")) {
+    const key = asRecord(v, "key");
+    ring.set(asInt(k, "ring kid"), {
+      phase: asStr(key.phase, "phase"),
+      publishedAt: asInt(key.publishedAt, "publishedAt"),
+      activatedAt: asInt(key.activatedAt, "activatedAt"),
+      retiredAt: asInt(key.retiredAt, "retiredAt"),
+    });
+  }
+  return ring;
+}
+
 function publicOf(key: TestKey) {
   return { kty: "RSA", n: String(key.jwk.n), e: String(key.jwk.e), alg: "RS256", use: "sig" };
 }
 
-/** I1, I4 and I5 against the live JWKS and config: exact public projection per model key. */
+/** I1, I4, I5 and I6 against the live JWKS and config: exact public projection per model key. */
 async function assertPublished(
   where: string,
   jwks: Set<number>,
@@ -350,18 +518,18 @@ async function assertPublished(
   publish: () => Promise<{ keys: Record<string, unknown>[] }>,
   available: boolean,
 ) {
+  if (!available) {
+    // An unpublishable keyset fails JWKS and the signer config alike (503).
+    const failed = await Promise.all([
+      publish().then(() => false, isConfigError),
+      getIdentityJwtConfig(ISSUER).then(() => false, isConfigError),
+    ]);
+    if (failed.includes(false)) diverge(where, "broken previous-keys list still published");
+    return;
+  }
   const config = await getIdentityJwtConfig(ISSUER);
   if (config?.kid !== kidOf(signing))
     diverge(where, `signing kid ${String(config?.kid)}, model ${kidOf(signing)}`);
-  if (!available) {
-    // Today's gap: the signer stays configured while JWKS cannot be published.
-    const failed = await publish().then(
-      () => false,
-      (error: unknown) => error instanceof IdentityJwtConfigurationError,
-    );
-    if (!failed) diverge(where, "broken previous-keys list still published");
-    return;
-  }
   const doc = await publish();
   const kids = doc.keys.map((k) => String(k.kid));
   if (!kids.includes(config.kid)) diverge(where, `I1: signing kid ${config.kid} not published`);

@@ -85,6 +85,10 @@ export interface JwtRuntimeEnvironment {
    * objects, or public JWKs; or a comma-separated list of SPKI PEMs.
    */
   readonly STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS?: string;
+  /** Typed signing keyring (JSON); replaces the four legacy key variables. */
+  readonly STEWARD_IDENTITY_JWT_KEYRING?: string;
+  readonly STEWARD_IDENTITY_JWT_GATE_TTL?: string;
+  readonly STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL?: string;
   readonly APP_URL?: string;
 }
 
@@ -99,6 +103,9 @@ export interface JwtRuntimeAuthority {
   readonly identityJwtIssuer?: string;
   readonly identityJwtAudience: string;
   readonly identityJwtPreviousPublicKeys?: string;
+  readonly identityJwtKeyring?: string;
+  readonly identityJwtGateTtl?: string;
+  readonly identityJwtMaxTokenTtl?: string;
   readonly appUrl?: string;
 }
 
@@ -334,7 +341,10 @@ function getIdentityJwtPrivateKeyInput(): string | undefined {
 }
 
 export function isAsymmetricIdentityJwtConfigured(): boolean {
-  return Boolean(getIdentityJwtPrivateKeyInput());
+  return Boolean(
+    getIdentityJwtPrivateKeyInput() ||
+      identityInput("identityJwtKeyring", "STEWARD_IDENTITY_JWT_KEYRING"),
+  );
 }
 
 function resolveIdentityJwtBase(requestOrigin?: string): string {
@@ -522,37 +532,342 @@ async function previousIdentityPublicJwk(entry: PreviousIdentityKeyEntry): Promi
   return jwk;
 }
 
-/**
- * Publish the active identity signing key plus any retired public keys
- * (STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS) so tokens minted before a key
- * rotation keep verifying until they expire. The active key is always first.
- */
-export async function getIdentityJwks(): Promise<{ keys: JWK[] }> {
-  const alg = getIdentityJwtAlgorithm();
-  const publicJwk = await identityPublicJwk(alg);
-  const keys: JWK[] = publicJwk ? [publicJwk] : [];
-  const previousInput = getIdentityJwtPreviousPublicKeysInput();
-  if (previousInput) {
-    const seen = new Set(keys.map((key) => key.kid));
-    for (const entry of parsePreviousIdentityKeys(previousInput)) {
-      const jwk = await previousIdentityPublicJwk(entry);
-      if (seen.has(jwk.kid)) continue;
-      seen.add(jwk.kid);
-      keys.push(jwk);
+/** Cache-Control max-age, in seconds, of the published identity JWKS and discovery documents. */
+export const IDENTITY_JWKS_MAX_AGE_SECONDS = 300;
+/** Longest JWKS cache the Steward SDK verifier accepts (its `jwksCacheTtlMs` upper bound). */
+export const IDENTITY_JWKS_VERIFIER_MAX_CACHE_SECONDS = 24 * 60 * 60;
+/** Default rotation gate: the slowest cache among the published max-age and the SDK verifier. */
+export const DEFAULT_IDENTITY_JWT_GATE_TTL_SECONDS = Math.max(
+  IDENTITY_JWKS_MAX_AGE_SECONDS,
+  IDENTITY_JWKS_VERIFIER_MAX_CACHE_SECONDS,
+);
+/** Default cap on identity and OIDC token lifetimes (the current 15 minute lifetimes). */
+export const DEFAULT_IDENTITY_TOKEN_MAX_TTL_SECONDS = 15 * 60;
+const MAX_IDENTITY_JWT_GATE_TTL_SECONDS = 7 * 24 * 60 * 60;
+const MAX_IDENTITY_TOKEN_TTL_CAP_SECONDS = 24 * 60 * 60;
+const MAX_IDENTITY_KEYRING_KEYS = 10;
+const KEYRING_FIELDS = new Set([
+  "kid",
+  "alg",
+  "state",
+  "privateKey",
+  "publicJwk",
+  "publishedAt",
+  "activateNotBefore",
+  "retireNotBefore",
+]);
+const UTC_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+// 2048-bit RSA modulus, base64url without padding.
+const MIN_RSA_MODULUS_CHARS = 342;
+
+type IdentityKeyState = "next" | "active" | "retiring";
+type IdentitySigningKey = Awaited<ReturnType<typeof importPKCS8>>;
+
+/** One identity key with its gate timestamps. Legacy env keys use open-ended bounds. */
+interface IdentityKeyEntry {
+  readonly kid: string;
+  readonly alg: IdentityJwtAlgorithm;
+  readonly state: IdentityKeyState;
+  readonly publishedAtMs: number;
+  readonly activateNotBeforeMs?: number;
+  readonly retireNotBeforeMs?: number;
+  readonly signingKey?: IdentitySigningKey;
+  readonly publicJwk: JWK;
+}
+
+function identityInput(
+  field: "identityJwtKeyring" | "identityJwtGateTtl" | "identityJwtMaxTokenTtl" | "identityJwtKid",
+  name: string,
+): string | undefined {
+  const authority = jwtRuntimeAuthorityStorage.getStore();
+  if (authority) return authority[field];
+  return process.env[name]?.trim() || undefined;
+}
+
+function identityDurationSeconds(name: string, min: number, max: number, fallback: number) {
+  const raw = identityInput(
+    name.endsWith("GATE_TTL") ? "identityJwtGateTtl" : "identityJwtMaxTokenTtl",
+    name,
+  );
+  if (raw === undefined) return fallback;
+  const seconds = parseDurationSeconds(raw);
+  if (seconds === null || seconds < min || seconds > max) {
+    throw new IdentityJwtConfigurationError(`${name} must be a duration from ${min}s to ${max}s`);
+  }
+  return seconds;
+}
+
+/** Seconds a key must be published before it signs and after its last token expires. */
+export function getIdentityJwtGateTtlSeconds(): number {
+  return identityDurationSeconds(
+    "STEWARD_IDENTITY_JWT_GATE_TTL",
+    IDENTITY_JWKS_MAX_AGE_SECONDS,
+    MAX_IDENTITY_JWT_GATE_TTL_SECONDS,
+    DEFAULT_IDENTITY_JWT_GATE_TTL_SECONDS,
+  );
+}
+
+/** Longest lifetime `signIdentityJwtPayload` accepts. */
+export function getIdentityTokenMaxTtlSeconds(): number {
+  return identityDurationSeconds(
+    "STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL",
+    1,
+    MAX_IDENTITY_TOKEN_TTL_CAP_SECONDS,
+    DEFAULT_IDENTITY_TOKEN_MAX_TTL_SECONDS,
+  );
+}
+
+function keyringError(detail: string): never {
+  throw new IdentityJwtConfigurationError(`STEWARD_IDENTITY_JWT_KEYRING: ${detail}`);
+}
+
+function keyringTimestamp(value: unknown, where: string): number {
+  const ms =
+    typeof value === "string" && UTC_TIMESTAMP.test(value) ? Date.parse(value) : Number.NaN;
+  if (!Number.isFinite(ms)) keyringError(`${where} must be an RFC 3339 UTC timestamp`);
+  return ms;
+}
+
+function optionalTimestamp(value: unknown, where: string): number | undefined {
+  return value === undefined ? undefined : keyringTimestamp(value, where);
+}
+
+/** The public JWK as published: key members plus kid, alg and use. */
+function publishedJwk(key: JWK, kid: string, alg: IdentityJwtAlgorithm, at: string): JWK {
+  if (key.kty === "RSA" && String(key.n ?? "").length < MIN_RSA_MODULUS_CHARS) {
+    keyringError(`${at} RSA keys must be at least 2048 bits`);
+  }
+  return { ...stripPrivateJwkMembers(key), kid, alg, use: "sig" };
+}
+
+async function parseKeyringEntry(raw: unknown, index: number): Promise<IdentityKeyEntry> {
+  const at = `entry ${index}`;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    keyringError(`${at} must be an object`);
+  const r = raw as Record<string, unknown>;
+  if (Object.keys(r).some((field) => !KEYRING_FIELDS.has(field))) {
+    keyringError(`${at} has an unknown field`);
+  }
+  const kid = typeof r.kid === "string" ? r.kid.trim() : "";
+  if (!kid || kid.length > 128) keyringError(`${at} needs a kid of 1 to 128 characters`);
+  if (r.alg !== "RS256" && r.alg !== "ES256") keyringError(`${at} alg must be RS256 or ES256`);
+  const alg: IdentityJwtAlgorithm = r.alg;
+  const state = r.state;
+  if (state !== "next" && state !== "active" && state !== "retiring") {
+    keyringError(`${at} state must be next, active or retiring`);
+  }
+  const publishedAtMs = keyringTimestamp(r.publishedAt, `${at} publishedAt`);
+  const activateNotBeforeMs = optionalTimestamp(r.activateNotBefore, `${at} activateNotBefore`);
+  const retireNotBeforeMs = optionalTimestamp(r.retireNotBefore, `${at} retireNotBefore`);
+  const material = state === "retiring" ? r.publicJwk : r.privateKey;
+  const stray = state === "retiring" ? r.privateKey : r.publicJwk;
+  if (stray !== undefined) {
+    keyringError(
+      `${at} ${state} keys take ${state === "retiring" ? "publicJwk" : "privateKey"} only`,
+    );
+  }
+  if ((state === "retiring") !== (retireNotBeforeMs !== undefined)) {
+    keyringError(`${at} retireNotBefore is required on retiring keys and only there`);
+  }
+  if (state === "retiring" && activateNotBeforeMs !== undefined) {
+    keyringError(`${at} retiring keys take no activateNotBefore`);
+  }
+  if (state === "retiring") {
+    const jwk = material as JWK;
+    if (!jwk || typeof jwk !== "object" || Array.isArray(jwk))
+      keyringError(`${at} needs publicJwk`);
+    if (PRIVATE_JWK_MEMBERS.some((member) => member in jwk)) {
+      keyringError(`${at} publicJwk carries private key members`);
+    }
+    if ((jwk.kid !== undefined && jwk.kid !== kid) || (jwk.alg !== undefined && jwk.alg !== alg)) {
+      keyringError(`${at} publicJwk kid or alg disagrees with the entry`);
+    }
+    const key = await importJWK(jwk, alg, { extractable: true }).catch(() => null);
+    if (!key || key instanceof Uint8Array || key.type !== "public") {
+      keyringError(`${at} publicJwk is not a valid ${alg} public key`);
+    }
+    const publicJwk = publishedJwk(await exportJWK(key), kid, alg, at);
+    return { kid, alg, state, publishedAtMs, retireNotBeforeMs, publicJwk };
+  }
+  let signingKey: IdentitySigningKey | null = null;
+  if (typeof material === "string") {
+    signingKey = await importPKCS8(normalizePrivateKeyInput(material), alg, {
+      extractable: true,
+    }).catch(() => null);
+  } else if (material && typeof material === "object" && !Array.isArray(material)) {
+    const key = await importJWK(material as JWK, alg, { extractable: true }).catch(() => null);
+    signingKey = key && !(key instanceof Uint8Array) && key.type === "private" ? key : null;
+  }
+  if (!signingKey) keyringError(`${at} privateKey must be a PKCS8 PEM or private JWK for ${alg}`);
+  const publicJwk = publishedJwk(await exportJWK(signingKey), kid, alg, at);
+  return { kid, alg, state, publishedAtMs, activateNotBeforeMs, signingKey, publicJwk };
+}
+
+/** First instant a key may sign: a full gate TTL after publication, and not before activateNotBefore. */
+function activationInstant(entry: IdentityKeyEntry, gateMs: number): number {
+  return Math.max(
+    entry.publishedAtMs + gateMs,
+    entry.activateNotBeforeMs ?? Number.NEGATIVE_INFINITY,
+  );
+}
+
+async function parseIdentityKeyring(input: string, gateMs: number, maxTtlMs: number) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(input);
+  } catch {
+    keyringError("must be a JSON array of key entries");
+  }
+  if (!Array.isArray(parsed) || parsed.length < 1 || parsed.length > MAX_IDENTITY_KEYRING_KEYS) {
+    keyringError(`must be a JSON array of 1 to ${MAX_IDENTITY_KEYRING_KEYS} key entries`);
+  }
+  const entries: IdentityKeyEntry[] = [];
+  for (const [index, raw] of parsed.entries()) entries.push(await parseKeyringEntry(raw, index));
+  const thumbprints = await Promise.all(entries.map((e) => calculateJwkThumbprint(e.publicJwk)));
+  if (new Set(entries.map((e) => e.kid)).size !== entries.length)
+    keyringError("kids must be unique");
+  if (new Set(thumbprints).size !== entries.length) keyringError("each key may appear only once");
+  const active = entries.filter((e) => e.state === "active");
+  if (active.length !== 1) keyringError("exactly one key must be active");
+  // Several keys may be staged; only one may carry a scheduled handoff.
+  if (entries.filter((e) => e.state === "next" && e.activateNotBeforeMs !== undefined).length > 1) {
+    keyringError("at most one next key may set activateNotBefore");
+  }
+  const retiring = entries.filter((e) => e.state === "retiring");
+  if (retiring.length > 0) {
+    // The active key's activateNotBefore is the handoff: no replica signs with
+    // a superseded key after it, so every superseded token expires by handoff
+    // + maxTokenTtl and the slowest cache drops the key a gate TTL later.
+    const [current] = active;
+    if (current?.activateNotBeforeMs === undefined) {
+      keyringError("the active key needs activateNotBefore while a key is retiring");
+    }
+    // The latest-retiring key is the one the active key superseded; older
+    // retiring keys were checked against their own successor.
+    const latest = Math.max(...retiring.map((e) => e.retireNotBeforeMs ?? 0));
+    if (latest < activationInstant(current, gateMs) + maxTtlMs + gateMs) {
+      keyringError(
+        "the latest retireNotBefore must be at least the active key's activation + max token TTL + gate TTL",
+      );
     }
   }
-  return { keys: keys.map(stripPrivateJwkMembers) };
+  return entries;
+}
+
+/** Today's variables: one active key and previous public keys published until removed. */
+async function legacyIdentityEntries(): Promise<IdentityKeyEntry[]> {
+  const entries: IdentityKeyEntry[] = [];
+  const alg = getIdentityJwtAlgorithm();
+  const signingKey = await importIdentityPrivateKey(alg);
+  if (signingKey instanceof Uint8Array) {
+    throw new IdentityJwtConfigurationError("STEWARD_IDENTITY_JWT_PRIVATE_KEY must be asymmetric");
+  }
+  const activeJwk = signingKey ? await identityPublicJwk(alg) : null;
+  if (signingKey && activeJwk?.kid) {
+    entries.push({
+      kid: activeJwk.kid,
+      alg,
+      state: "active",
+      publishedAtMs: Number.NEGATIVE_INFINITY,
+      signingKey,
+      publicJwk: activeJwk,
+    });
+  }
+  const previousInput = getIdentityJwtPreviousPublicKeysInput();
+  if (!previousInput) return entries;
+  const seen = new Set(entries.map((e) => e.kid));
+  for (const entry of parsePreviousIdentityKeys(previousInput)) {
+    const jwk = await previousIdentityPublicJwk(entry);
+    const kid = String(jwk.kid);
+    if (seen.has(kid)) continue;
+    seen.add(kid);
+    entries.push({
+      kid,
+      alg: jwk.alg as IdentityJwtAlgorithm,
+      state: "retiring",
+      publishedAtMs: Number.NEGATIVE_INFINITY,
+      retireNotBeforeMs: Number.POSITIVE_INFINITY,
+      publicJwk: jwk,
+    });
+  }
+  return entries;
+}
+
+const identityKeyCache = new Map<string, Promise<IdentityKeyEntry[]>>();
+
+async function loadIdentityKeyEntries(gateMs: number, maxTtlMs: number) {
+  const keyring = identityInput("identityJwtKeyring", "STEWARD_IDENTITY_JWT_KEYRING");
+  const privateInput = getIdentityJwtPrivateKeyInput();
+  const kid = identityInput("identityJwtKid", "STEWARD_IDENTITY_JWT_KID");
+  const previous = getIdentityJwtPreviousPublicKeysInput();
+  if (keyring && (privateInput || kid || previous)) {
+    keyringError(
+      "replaces STEWARD_IDENTITY_JWT_PRIVATE_KEY, _KID and _PREVIOUS_PUBLIC_KEYS; unset them",
+    );
+  }
+  const cacheKey = JSON.stringify(
+    keyring
+      ? ["keyring", keyring, gateMs, maxTtlMs]
+      : ["legacy", getIdentityJwtAlgorithm(), privateInput, kid, previous],
+  );
+  let pending = identityKeyCache.get(cacheKey);
+  if (!pending) {
+    if (identityKeyCache.size >= 8) identityKeyCache.clear();
+    pending = keyring ? parseIdentityKeyring(keyring, gateMs, maxTtlMs) : legacyIdentityEntries();
+    identityKeyCache.set(cacheKey, pending);
+    pending.catch(() => identityKeyCache.delete(cacheKey));
+  }
+  return pending;
+}
+
+/**
+ * Resolve the published keys and the one signer at `nowMs` (wall clock, so
+ * replicas agree without coordinating):
+ * - the one `next` key with activateNotBefore signs once its activation
+ *   instant has passed, and then takes precedence over the `active` key (the
+ *   later handoff wins), so at most one key signs at any instant;
+ * - otherwise the `active` key signs once its activation instant has passed;
+ * - `next` and `active` keys are always published; a `retiring` key is
+ *   published until retireNotBefore and removed automatically afterwards.
+ * Any configuration that cannot be published throws, so nothing signs with it.
+ */
+async function resolveIdentityKeys(nowMs: number = Date.now()) {
+  const gateMs = getIdentityJwtGateTtlSeconds() * 1000;
+  const entries = await loadIdentityKeyEntries(gateMs, getIdentityTokenMaxTtlSeconds() * 1000);
+  const ready = (e: IdentityKeyEntry) => nowMs >= activationInstant(e, gateMs);
+  const signer =
+    entries.find((e) => e.state === "next" && e.activateNotBeforeMs !== undefined && ready(e)) ??
+    entries.find((e) => e.state === "active" && ready(e));
+  const published = entries.filter(
+    (e) => e !== signer && (e.state !== "retiring" || nowMs < (e.retireNotBeforeMs ?? 0)),
+  );
+  return { signer, published: signer ? [signer, ...published] : published };
+}
+
+/**
+ * Publish every key a verifier may meet: the signer first, then the staged,
+ * superseded and retiring keys still inside their windows.
+ */
+export async function getIdentityJwks(): Promise<{ keys: JWK[] }> {
+  const { published } = await resolveIdentityKeys();
+  return { keys: published.map((e) => stripPrivateJwkMembers(e.publicJwk)) };
+}
+
+async function requireIdentitySigner(nowMs?: number) {
+  const { signer } = await resolveIdentityKeys(nowMs);
+  if (!signer?.signingKey) {
+    throw new IdentityJwtConfigurationError(
+      "No identity signing key is eligible: the active key's publishedAt + gate TTL or activateNotBefore is still ahead",
+    );
+  }
+  return signer;
 }
 
 export async function getIdentityJwtConfig(
   requestOrigin?: string,
 ): Promise<IdentityJwtConfig | null> {
   if (!isAsymmetricIdentityJwtConfigured()) return null;
-  const alg = getIdentityJwtAlgorithm();
-  const kid = (await identityPublicJwk(alg))?.kid;
-  if (typeof kid !== "string" || !kid) {
-    throw new Error("Unable to derive identity JWT key id");
-  }
+  const { alg, kid } = await requireIdentitySigner();
   return {
     alg,
     kid,
@@ -561,12 +876,14 @@ export async function getIdentityJwtConfig(
   };
 }
 
-async function getIdentityJwtSigningConfig(
-  issuer: string,
-  audience: string,
-): Promise<IdentityJwtConfig | null> {
-  const config = await getIdentityJwtConfig(issuer);
-  return config ? { ...config, issuer, audience } : null;
+/**
+ * Startup check for the identity keys: a keyring or previous-keys list that
+ * discovery cannot publish stops the service before it serves a request. A
+ * valid keyring whose active key is still inside its gate starts, publishes,
+ * and refuses to sign until the gate opens.
+ */
+export async function validateIdentityJwtEnv(nowMs: number = Date.now()): Promise<void> {
+  await resolveIdentityKeys(nowMs);
 }
 
 /** Validate JWT env at service startup; throws clear errors for invalid production config. */
@@ -693,6 +1010,10 @@ export function createJwtRuntimeAuthority(
   const identityJwtAudience = environment.STEWARD_IDENTITY_JWT_AUDIENCE?.trim() || JWT_AUDIENCE;
   const identityJwtPreviousPublicKeys =
     environment.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS?.trim() || undefined;
+  const identityJwtKeyring = environment.STEWARD_IDENTITY_JWT_KEYRING?.trim() || undefined;
+  const identityJwtGateTtl = environment.STEWARD_IDENTITY_JWT_GATE_TTL?.trim() || undefined;
+  const identityJwtMaxTokenTtl =
+    environment.STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL?.trim() || undefined;
   const appUrl = environment.APP_URL?.trim().replace(/\/$/, "") || undefined;
   return Object.freeze({
     nodeEnv: environment.NODE_ENV,
@@ -704,6 +1025,9 @@ export function createJwtRuntimeAuthority(
     identityJwtIssuer,
     identityJwtAudience,
     identityJwtPreviousPublicKeys,
+    identityJwtKeyring,
+    identityJwtGateTtl,
+    identityJwtMaxTokenTtl,
     appUrl,
   });
 }
@@ -723,6 +1047,9 @@ export function withJwtRuntimeAuthority<T>(
     identityJwtIssuer: authority.identityJwtIssuer,
     identityJwtAudience: authority.identityJwtAudience,
     identityJwtPreviousPublicKeys: authority.identityJwtPreviousPublicKeys,
+    identityJwtKeyring: authority.identityJwtKeyring,
+    identityJwtGateTtl: authority.identityJwtGateTtl,
+    identityJwtMaxTokenTtl: authority.identityJwtMaxTokenTtl,
     appUrl: authority.appUrl,
   });
   return jwtRuntimeAuthorityStorage.run(immutableAuthority, callback);
@@ -767,26 +1094,32 @@ export async function signIdentityJwtPayload(
   issuer: string = getIdentityJwtIssuer(),
   audience: string = getIdentityJwtAudience(),
 ): Promise<string> {
-  const config = await getIdentityJwtSigningConfig(issuer, audience);
-  if (!config) {
+  if (!isAsymmetricIdentityJwtConfigured()) {
     throw new Error("Identity JWT private key is not configured");
   }
-
-  const privateKey = await importIdentityPrivateKey(config.alg);
-  if (!privateKey) {
-    throw new Error("Identity JWT private key is not configured");
+  // Same issuer-base validation as discovery (production needs an explicit base).
+  getIdentityJwtIssuer(issuer);
+  // Fail closed above the cap: rotation windows are sized from it.
+  const maxTtl = getIdentityTokenMaxTtlSeconds();
+  const seconds = expiresIn === expiresIn.trim() ? parseDurationSeconds(expiresIn) : null;
+  if (seconds === null || seconds > maxTtl) {
+    throw new IdentityJwtConfigurationError(
+      `Identity token lifetime must be a positive duration of at most ${maxTtl}s`,
+    );
   }
+  // Resolves the whole published set first: an unpublishable keyset never signs.
+  const signer = await requireIdentitySigner();
 
   const jti = (typeof payload.jti === "string" && payload.jti) || randomUUID();
   const { issuedAt, expiration } = jwtTimestamps(expiresIn);
   return new SignJWT({ ...payload, jti })
-    .setProtectedHeader({ alg: config.alg, kid: config.kid })
+    .setProtectedHeader({ alg: signer.alg, kid: signer.kid })
     .setIssuedAt(issuedAt)
-    .setIssuer(config.issuer)
-    .setAudience(config.audience)
+    .setIssuer(issuer)
+    .setAudience(audience)
     .setJti(jti)
     .setExpirationTime(expiration)
-    .sign(privateKey);
+    .sign(signer.signingKey as IdentitySigningKey);
 }
 
 export async function verifyJwtPayload(
