@@ -19,6 +19,7 @@ import {
   IDENTITY_JWKS_MAX_AGE_SECONDS,
   IdentityJwtConfigurationError,
   type JwtRuntimeEnvironment,
+  setIdentityRetirementAdmissionForTests,
   signIdentityJwtPayload,
   validateIdentityJwtEnv,
   withJwtRuntimeAuthority,
@@ -252,7 +253,7 @@ describe("identity keyring gates", () => {
       expect(await signedKid()).toBe("c");
     });
     await at(floor - 1, good, async () => expect(await kids()).toEqual(["c", "b", "a"]));
-    // A's own window closes first (its demotion was earlier), then B's.
+    // B's window closes at its own floor; A, listed with a later deadline, goes 1 ms after.
     await at(floor, good, async () => expect(await kids()).toEqual(["c", "a"]));
     await at(floor + 1, good, async () => expect(await kids()).toEqual(["c"]));
     // Mislabelled predecessor: nobody is superseded at the handoff.
@@ -263,6 +264,98 @@ describe("identity keyring gates", () => {
     await at(h2, ring({ supersededAt: iso(h2 + 1), retireNotBefore: iso(floor + 1) }), async () => {
       await expect(validateIdentityJwtEnv()).rejects.toThrow(/after the active key/);
     });
+  });
+
+  it("allows cleaning up the handoff predecessor only from its own retirement floor", async () => {
+    // A superseded before B with a later deadline; B superseded by C at H.
+    const h = T0 + 4 * GATE_MS;
+    const floor = h + TTL_MS + GATE_MS; // H + 1200 s: B's deadline
+    const c = active("c", keys.c, T0 - GATE_MS, { activateNotBefore: iso(h) });
+    const a = {
+      kid: "a",
+      alg: "RS256",
+      state: "retiring",
+      publicJwk: keys.a.publicJwk,
+      publishedAt: iso(T0 - 9 * GATE_MS),
+      supersededAt: iso(T0),
+      retireNotBefore: iso(h + 1_800_000),
+    };
+    const withoutB = env([c, a]);
+    for (const [ms, ok] of [
+      [h, false],
+      [floor - 1, false],
+      [floor, true],
+      [floor + 1, true],
+    ] as const) {
+      await at(ms, withoutB, async () => {
+        if (ok) {
+          await validateIdentityJwtEnv();
+          expect(await kids()).toEqual(["c", "a"]);
+          expect(await signedKid()).toBe("c");
+        } else {
+          await expect(validateIdentityJwtEnv()).rejects.toThrow(/predecessor/);
+          await expect(getIdentityJwks()).rejects.toBeInstanceOf(IdentityJwtConfigurationError);
+          await expect(signedKid()).rejects.toBeInstanceOf(IdentityJwtConfigurationError);
+        }
+      });
+    }
+    // The verdict follows the clock, not the import cache: one process sees both.
+    const authority = createJwtRuntimeAuthority(withoutB);
+    for (const [ms, ok] of [
+      [floor - 1, false],
+      [floor, true],
+      [floor - 1, false],
+    ] as const) {
+      setSystemTime(new Date(ms));
+      const result = withJwtRuntimeAuthority(authority, () => validateIdentityJwtEnv());
+      if (ok) await result;
+      else await expect(result).rejects.toThrow(/predecessor/);
+    }
+    // Explicit samples agree with the wall clock.
+    await withJwtRuntimeAuthority(authority, async () => {
+      await expect(validateIdentityJwtEnv(floor - 1)).rejects.toThrow(/predecessor/);
+      await validateIdentityJwtEnv(floor);
+    });
+  });
+
+  it("supports cleaning up each superseded key in turn after its own floor", async () => {
+    // A -> B at h1, B -> C at h2: each removal is valid only after that key's floor.
+    const h1 = T0;
+    const h2 = T0 + 2 * GATE_MS;
+    const floorA = h1 + TTL_MS + GATE_MS;
+    const floorB = h2 + TTL_MS + GATE_MS;
+    const retired = (kid: "a" | "b", superseded: number, deadline: number) => ({
+      kid,
+      alg: "RS256",
+      state: "retiring",
+      publicJwk: keys[kid].publicJwk,
+      publishedAt: iso(T0 - 9 * GATE_MS),
+      supersededAt: iso(superseded),
+      retireNotBefore: iso(deadline),
+    });
+    const c = active("c", keys.c, T0 - GATE_MS, { activateNotBefore: iso(h2) });
+    const a = retired("a", h1, floorA);
+    const b = retired("b", h2, floorB);
+    await at(h2, env([c, b, a]), async () => expect(await kids()).toEqual(["c", "b", "a"]));
+    // A first: allowed any time (it is not the predecessor), and its window has closed.
+    await at(floorA, env([c, b]), async () => expect(await kids()).toEqual(["c", "b"]));
+    // Then B: removing it before its floor while A remains is refused; from the floor it is allowed.
+    await at(floorB - 1, env([c, a]), async () => {
+      await expect(validateIdentityJwtEnv()).rejects.toThrow(/predecessor/);
+    });
+    await at(floorB, env([c, a]), async () => {
+      await validateIdentityJwtEnv();
+      // A's own deadline (floorA) passed earlier, so it is no longer published.
+      expect(await kids()).toEqual(["c"]);
+    });
+    await at(floorB, env([c]), async () => {
+      await validateIdentityJwtEnv();
+      expect(await kids()).toEqual(["c"]);
+    });
+    // Limitation: a ring with no retiring entries reads as a first issuer and is
+    // accepted even before B's floor. The validator cannot tell it from omitted
+    // history, so the guarantee rests on the operator listing complete history.
+    await at(floorB - 1, env([c]), () => validateIdentityJwtEnv());
   });
 
   it("selects the signer and stamps iat/exp from one clock sample taken after key resolution", async () => {
@@ -460,5 +553,50 @@ describe("legacy identity key variables", () => {
         await expect(signedKid()).rejects.toBeInstanceOf(IdentityJwtConfigurationError);
       });
     }
+  });
+});
+
+describe("retirement admission test seam", () => {
+  const original = process.env.NODE_ENV;
+  afterEach(() => {
+    process.env.NODE_ENV = "test";
+    setIdentityRetirementAdmissionForTests("enforce");
+    if (original === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = original;
+  });
+
+  it("refuses to change admission unless NODE_ENV is exactly test", async () => {
+    // Floor - 1 ms premature retirement: must stay refused whenever the seam throws.
+    const h = T0 + 4 * GATE_MS;
+    const premature = env([
+      active("c", keys.c, T0 - GATE_MS, { activateNotBefore: iso(h) }),
+      {
+        kid: "b",
+        alg: "RS256",
+        state: "retiring",
+        publicJwk: keys.b.publicJwk,
+        publishedAt: iso(T0 - 2 * GATE_MS),
+        supersededAt: iso(h),
+        retireNotBefore: iso(h),
+      },
+    ]);
+    for (const value of [undefined, "staging", "production", "development", "Test", ""]) {
+      if (value === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = value;
+      expect(() => setIdentityRetirementAdmissionForTests("skip")).toThrow(/NODE_ENV is test/);
+      expect(() => setIdentityRetirementAdmissionForTests("skip_predecessor")).toThrow(
+        /NODE_ENV is test/,
+      );
+      await at(h, premature, async () => {
+        await expect(validateIdentityJwtEnv()).rejects.toThrow(/retireNotBefore/);
+      });
+    }
+    process.env.NODE_ENV = "test";
+    setIdentityRetirementAdmissionForTests("skip");
+    await at(h, premature, () => validateIdentityJwtEnv());
+    setIdentityRetirementAdmissionForTests("enforce");
+    await at(h, premature, async () => {
+      await expect(validateIdentityJwtEnv()).rejects.toThrow(/retireNotBefore/);
+    });
   });
 });

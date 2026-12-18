@@ -2425,14 +2425,30 @@ Keyring semantics as built:
   successor's activation) and `retireNotBefore`, and the active key must
   carry `activateNotBefore` (its handoff). Each retiring key is checked on
   its own: `retireNotBefore >= supersededAt + max token TTL + gate TTL`, and
-  `supersededAt` may not follow the active key's activation. At least one
-  retiring key must have `supersededAt` equal to that activation (the
-  predecessor), so a mislabelled predecessor is refused. A single bound
+  `supersededAt` may not follow the active key's activation. A single bound
   across all retiring keys would let an older key's later retirement cover a
-  predecessor that leaves at the handoff. A retiring key
-  is published until `retireNotBefore` and dropped automatically from then
-  on (the model's `autoTick`); removing the entry from env afterwards is
-  cleanup.
+  predecessor that leaves at the handoff. A retiring key is published until
+  `retireNotBefore` and dropped automatically from then on (the model's
+  `autoTick`).
+- Handoff predecessor: while the handoff's own floor (activation + max token
+  TTL + gate TTL) is ahead, a ring that lists retiring keys must keep at
+  least one with `supersededAt` equal to the active key's activation.
+  "At least one" is intentional: several keys claiming the handoff are all
+  retained. This is judged against each clock sample (validation, JWKS and
+  signing), never cached with the parsed ring, so a process started before
+  the floor cannot keep an omission verdict past it.
+- Supported cleanup order: an entry may be deleted from env once its own
+  `retireNotBefore` has passed (it is no longer published by then). Older
+  keys can go in any order once their deadlines pass; the handoff
+  predecessor can go from its floor on, also while an older key with a later
+  deadline stays listed. Deleting the predecessor earlier is refused (startup
+  and signing stop) unless every retiring entry is removed.
+- What the validator cannot check: a ring with no retiring entries is
+  accepted as a first issuer, and the validator cannot tell an honest first
+  issuer from omitted history, nor verify that a claimed `supersededAt` is
+  the real last signing instant. Not every mislabelled or missing
+  predecessor is detectable; the guarantee rests on the operator supplying
+  accurate and complete history.
 - Startup: `validateIdentityJwtEnv()` runs in the Bun entry and in Worker
   init and fails on a keyring or previous-keys list that cannot be published;
   every sign also resolves the full published set first, so such a
@@ -2502,7 +2518,15 @@ maxTokenTtl + jwksCacheTtl`, so the code itself must drop them at the model's
 - on keyring traces, for every retiring or removed key, the real parser
   (`validateIdentityJwtEnv`) refuses a keyring whose `retireNotBefore` for
   that key is one ms short of its own floor, also while every other retiring
-  key retires later, and accepts it at the floor.
+  key retires later, and accepts it at the floor;
+- on keyring traces with both a handoff predecessor and an older retiring
+  key, omitting the predecessor is refused at its floor - 1 ms and accepted
+  at its floor (explicit clock samples to the real validator).
+
+The model is unchanged for cleanup: model keys are never deleted from the
+ring, only dropped from JWKS at their window, so env-entry deletion is
+covered by the adapter probe and `jwt-keyring.test.ts` rather than by
+transitions.
 
 Before the traces, two deterministic duplicate-kid probes check
 first-key-wins on the legacy list. Issued tokens must carry the model kid and
@@ -2513,11 +2537,12 @@ when it throws) and must reproduce the model verdict (`ok`, `ok_refreshed`,
 replay verifier uses a 300 s cache TTL, a 150 s refetch cooldown and 0 skew.
 
 Mutants: publish the private JWK, sign with the previous key, drop the active
-key, drop the previous-keys list, publish without the kid dedup, and five
-keyring mutants: `rotation_skip_retire_admission` (the production
-retirement-window check is disabled through
-`setIdentityRetirementAdmissionForTests`, which refuses
-`NODE_ENV=production`), `rotation_activate_before_gate` (keys count as published a
+key, drop the previous-keys list, publish without the kid dedup, and six
+keyring mutants: `rotation_skip_retire_admission` and
+`rotation_skip_predecessor_check` (the production retirement-window check,
+or the time-dependent predecessor check, is disabled through
+`setIdentityRetirementAdmissionForTests`, which throws unless `NODE_ENV` is
+exactly `test`; the replay CLI defaults an unset `NODE_ENV` to `test`), `rotation_activate_before_gate` (keys count as published a
 gate TTL early), `rotation_retire_before_window` (retiring keys leave one
 max token TTL early), `rotation_no_ttl_cap` (the over-cap probe runs with a
 1 d cap) and `rotation_sign_unpublished` (the signer ignores the broken
@@ -2526,7 +2551,8 @@ previous-keys list). All are killed with seed 0x5157.
 Pins: `identity_key_rotation.qnt` and `auth_session_tenant_switch.qnt` cover
 `jwt.ts` and move to `f27ed535e0` (develop after the B1a merge),
 then to `c41c20afc6` with the review fixes (per-key retirement windows, one
-clock sample, strict parsing, whole-second lifetimes). For
+clock sample, strict parsing, whole-second lifetimes), then to `47fab00824`
+with the predecessor cleanup timing and the `NODE_ENV=test` seam guard. For
 `auth_session_tenant_switch` the change adds identity-key resolution and a
 lifetime cap to `signIdentityJwtPayload` only; HS256 session, refresh and
 tenant-switch signing and verification are untouched, so no transition

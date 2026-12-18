@@ -769,8 +769,7 @@ function activationInstant(entry: IdentityKeyEntry, gateMs: number): number {
  * until supersededAt + max token TTL + gate TTL, so its last token expires and
  * the slowest cache drops it before removal. supersededAt is the last instant
  * the key could sign on any replica, so it cannot follow the active key's
- * activation, and the active key's predecessor must be listed with
- * supersededAt equal to that activation (the handoff).
+ * activation. These checks are static and run once per configuration.
  */
 function assertRetirementWindows(
   entries: readonly IdentityKeyEntry[],
@@ -795,24 +794,51 @@ function assertRetirementWindows(
       );
     }
   }
+}
+
+/**
+ * While the handoff's own retirement floor (activation + max token TTL + gate
+ * TTL) is ahead, a ring that lists retiring keys must keep at least one with
+ * supersededAt equal to the active key's activation: the predecessor. After
+ * that floor the predecessor may be cleaned up, also while older keys with
+ * later deadlines remain. Evaluated against each clock sample, never cached,
+ * so a process started before the floor cannot keep an omission verdict.
+ * Several keys claiming the handoff are all retained. A ring with no retiring
+ * keys is accepted as a first issuer: the validator cannot tell it apart from
+ * omitted history, nor verify a claimed supersededAt, so the guarantee rests
+ * on the operator listing accurate and complete history.
+ */
+function assertHandoffPredecessor(
+  entries: readonly IdentityKeyEntry[],
+  gateMs: number,
+  maxTtlMs: number,
+  nowMs: number,
+): void {
+  const retiring = entries.filter((e) => e.state === "retiring");
+  const current = entries.find((e) => e.state === "active");
+  if (retiring.length === 0 || current?.activateNotBeforeMs === undefined) return;
+  const handoff = activationInstant(current, gateMs);
+  if (nowMs >= handoff + maxTtlMs + gateMs) return;
   if (!retiring.some((e) => e.supersededAtMs === handoff)) {
     keyringError(
-      "the active key's predecessor must be retiring with supersededAt equal to the active key's activation",
+      "the active key's predecessor must stay retiring with supersededAt equal to the active key's activation until its retirement floor",
     );
   }
 }
 
-let retirementAdmission = assertRetirementWindows;
+type RetirementAdmissionMode = "enforce" | "skip" | "skip_predecessor";
+let retirementAdmissionMode: RetirementAdmissionMode = "enforce";
 
 /**
- * Replay mutant seam: disables the retirement-window admission check so the
- * replay can prove its probes detect the missing check. Refused in production.
+ * Replay mutant seam: disables retirement admission checks so the replay can
+ * prove its probes detect each missing check. Allowed only when NODE_ENV is
+ * exactly "test"; any other value, including unset, throws.
  */
-export function setIdentityRetirementAdmissionForTests(enabled: boolean): void {
-  if (process.env.NODE_ENV === "production") {
-    throw new Error("identity retirement admission cannot be disabled in production");
+export function setIdentityRetirementAdmissionForTests(mode: RetirementAdmissionMode): void {
+  if (process.env.NODE_ENV !== "test") {
+    throw new Error("identity retirement admission can only be changed when NODE_ENV is test");
   }
-  retirementAdmission = enabled ? assertRetirementWindows : () => undefined;
+  retirementAdmissionMode = mode;
   identityKeyCache.clear();
 }
 
@@ -838,7 +864,7 @@ async function parseIdentityKeyring(input: string, gateMs: number, maxTtlMs: num
   if (entries.filter((e) => e.state === "next" && e.activateNotBeforeMs !== undefined).length > 1) {
     keyringError("at most one next key may set activateNotBefore");
   }
-  retirementAdmission(entries, gateMs, maxTtlMs);
+  if (retirementAdmissionMode !== "skip") assertRetirementWindows(entries, gateMs, maxTtlMs);
   return entries;
 }
 
@@ -910,8 +936,9 @@ async function loadIdentityKeyEntries(gateMs: number, maxTtlMs: number) {
 
 async function loadIdentityKeys() {
   const gateMs = getIdentityJwtGateTtlSeconds() * 1000;
-  const entries = await loadIdentityKeyEntries(gateMs, getIdentityTokenMaxTtlSeconds() * 1000);
-  return { entries, gateMs };
+  const maxTtlMs = getIdentityTokenMaxTtlSeconds() * 1000;
+  const entries = await loadIdentityKeyEntries(gateMs, maxTtlMs);
+  return { entries, gateMs, maxTtlMs };
 }
 
 /**
@@ -931,10 +958,13 @@ async function loadIdentityKeys() {
  * replicas. Any configuration that cannot be published throws on load.
  */
 function selectIdentityKeys(
-  loaded: { entries: readonly IdentityKeyEntry[]; gateMs: number },
+  loaded: { entries: readonly IdentityKeyEntry[]; gateMs: number; maxTtlMs: number },
   nowMs: number,
 ) {
-  const { entries, gateMs } = loaded;
+  const { entries, gateMs, maxTtlMs } = loaded;
+  if (retirementAdmissionMode === "enforce") {
+    assertHandoffPredecessor(entries, gateMs, maxTtlMs, nowMs);
+  }
   const ready = (e: IdentityKeyEntry) => nowMs >= activationInstant(e, gateMs);
   const signer =
     entries.find((e) => e.state === "next" && e.activateNotBeforeMs !== undefined && ready(e)) ??

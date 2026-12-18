@@ -955,6 +955,7 @@ export async function replayCorpus(
         "tick:auto_removed",
         "probe:retire_short",
         "probe:retire_short_older_later",
+        "probe:predecessor_cleanup",
         "keyring:activate",
         "keyring:verify",
         "dedup:active_first",

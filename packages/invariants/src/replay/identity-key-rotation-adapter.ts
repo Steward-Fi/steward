@@ -43,6 +43,7 @@ export const ROTATION_MUTANTS = [
   "rotation_no_ttl_cap",
   "rotation_sign_unpublished",
   "rotation_skip_retire_admission",
+  "rotation_skip_predecessor_check",
 ] as const;
 export type RotationMutant = (typeof ROTATION_MUTANTS)[number];
 
@@ -182,11 +183,12 @@ function keyringFor(
     handoff?: { k: number; at: number };
     backdate?: number;
     retireMs?: Map<number, number>;
+    omit?: number;
   } = {},
 ) {
   const entries = [];
   for (const [k, key] of ring) {
-    if (key.phase === "unused") continue;
+    if (key.phase === "unused" || k === opts.omit) continue;
     const published = iso(key.publishedAt - (opts.backdate ?? 0));
     const base = { kid: kidOf(k), alg: "RS256", publishedAt: published };
     const privateKey = privateInput.has(k) ? { ...keyOf(k).jwk, kid: kidOf(k) } : keyOf(k).pkcs8;
@@ -242,7 +244,14 @@ export async function replayIdentityKeyRotation(
   let steps = 0;
   try {
     // Mutant: the production retirement-window admission check is disabled.
-    setIdentityRetirementAdmissionForTests(mutant !== "rotation_skip_retire_admission");
+    // Mutants: a production retirement admission check is disabled (NODE_ENV=test only).
+    setIdentityRetirementAdmissionForTests(
+      mutant === "rotation_skip_retire_admission"
+        ? "skip"
+        : mutant === "rotation_skip_predecessor_check"
+          ? "skip_predecessor"
+          : "enforce",
+    );
     process.env.STEWARD_IDENTITY_JWT_ALG = "RS256";
     process.env.STEWARD_IDENTITY_JWT_ISSUER = ISSUER;
     process.env.STEWARD_IDENTITY_JWT_AUDIENCE = AUDIENCE;
@@ -281,6 +290,7 @@ export async function replayIdentityKeyRotation(
         privateInput: Set<number>,
         handoff?: { k: number; at: number },
         retireMs?: Map<number, number>,
+        omit?: number,
       ) => {
         for (const k of ["PRIVATE_KEY", "KID", "PREVIOUS_PUBLIC_KEYS"])
           delete process.env[`STEWARD_IDENTITY_JWT_${k}`];
@@ -290,6 +300,7 @@ export async function replayIdentityKeyRotation(
           handoff,
           backdate,
           retireMs,
+          omit,
         });
       };
 
@@ -403,6 +414,32 @@ export async function replayIdentityKeyRotation(
           await validateIdentityJwtEnv().catch((e: unknown) =>
             diverge(where, `${kidOf(k)} refused at its floor: ${String(e)}`),
           );
+        }
+        // Cleanup of the handoff predecessor: omitting it is refused one ms before
+        // its own floor and accepted from the floor on, while an older key with a
+        // later deadline stays listed (the omission is judged per clock sample).
+        const signerKey = ring.get(signer);
+        const predecessor = demoted.find(([, key]) => key.retiredAt === signerKey?.activatedAt);
+        const older = demoted.filter(([o]) => o !== predecessor?.[0]);
+        if (predecessor && older.length > 0) {
+          const floor = retireFloorMs(predecessor[1]);
+          const late = new Map(older.map(([o]) => [o, floor + TICK_MS]));
+          setKeyring(ring, privateInput, undefined, late, predecessor[0]);
+          for (const [at, ok] of [
+            [floor - 1, false],
+            [floor, true],
+          ] as const) {
+            const admitted = await validateIdentityJwtEnv(at).then(
+              () => true,
+              (e: unknown) => (isConfigError(e, /predecessor/) ? false : diverge(where, String(e))),
+            );
+            if (admitted !== ok)
+              diverge(
+                where,
+                `omitting ${kidOf(predecessor[0])} at floor${ok ? "" : " - 1 ms"}: admitted=${String(admitted)}`,
+              );
+          }
+          count("probe:predecessor_cleanup");
         }
         setKeyring(ring, privateInput);
       };
@@ -538,7 +575,7 @@ export async function replayIdentityKeyRotation(
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    setIdentityRetirementAdmissionForTests(true);
+    setIdentityRetirementAdmissionForTests("enforce");
     setSystemTime();
   }
   return { steps, outcomes };
