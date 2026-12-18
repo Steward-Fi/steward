@@ -2019,7 +2019,9 @@ Scope notes (not drift in the relation, but limits of what is proven):
   unless named otherwise):
   - `response_mode=redirect` (302 with code): `:249`.
   - Key rotation (active and previous keys published, pre-rotation tokens
-    verify): `:386`, comma-separated previous PEMs `:452`. Private material
+    verify): `:386`, comma-separated previous PEMs `:452`. The key lifecycle
+    is modeled separately in `identity_key_rotation.qnt` (see "Identity
+    signing key rotation" below). Private material
     in previous keys fails closed with 503 at `/.well-known/jwks.json`
     (`:438`); that is the discovery route, not `/token`.
   - `response_type` other than `code`: `:316` (`response_type=token`, 400).
@@ -2310,3 +2312,61 @@ still retry all failed revocations before writing completion evidence.
 
 `spend_recovery.qnt`: `context.ts` rethrows `RevocationUnavailableError` for
 `app.ts` to return 503 before admission. Spend transitions and transaction scope are unchanged.
+
+## Identity signing key rotation (pre-B1, #954 overlap)
+
+`identity_key_rotation.qnt` models the identity/OIDC RS256/ES256 signing key
+lifecycle `next -> active -> retiring -> removed`, the published JWKS, issued
+tokens (`kid`, `exp`), two verifier caches with fetch time and the SDK
+refresh-on-miss cooldown, on an abstract clock (`maxTokenTtl = 2`,
+`jwksCacheTtl = 2`, cooldown 1). HS256 access, agent and refresh tokens are out
+of scope: they have no kid and no JWKS.
+
+Invariants: I1 the signing kid is published; I2 every token's kid stays
+published until `exp + jwksCacheTtl`; I3 a key signs only after a full
+`jwksCacheTtl` of publication; I4 exactly one active key, and it is the
+signer; I5 no private material is published and only staged keys are
+published. `validTokenAccepted` is the consequence that matters to relying
+parties: no verifier answers `unknown_kid` for an unexpired token.
+
+`step` is the planned gated rotation and keeps `inv`. Every action is
+reachable today by editing env, without the gates. Each step below breaks a
+planned invariant and keeps `invCurrentCode` (I1, I4, I5), with seed 0x5157,
+300 samples, 20 steps:
+
+- `legacyRetireStep` (no retirement gate): I2 violated. Reproduce with
+  `--seed=0x521f`. Witness `legacyRetireCounterexampleTest`: key 1 signs a
+  token with exp 4, key 2 is activated and key 1 is dropped from
+  `STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS` at once. A verifier whose cache
+  expired then refetches and rejects the live token with `unknown_kid`.
+- `earlyActivateStep` (no activation gate): I3 violated at 0x5157. Witness
+  `earlyActivateCounterexampleTest`: key 2 is staged and activated in the same
+  tick. A verifier holding a fresh cache from before the stage gets
+  `unknown_kid`, because the refetch cooldown suppresses the refresh.
+- `envSwapStep` (today's code, including replacing the private key with an
+  unstaged one): I2, I3 and `validTokenAccepted` all violated at 0x5157.
+  `envSwapRefreshTest` shows the mitigation that exists: after the cooldown,
+  one refresh on the unknown kid succeeds.
+
+Planned for B1b: a typed env keyring (next/active/retiring with timestamps), an
+activation gate (I3), a retirement gate (I2) and an enforced identity token
+lifetime cap so `maxTokenTtl` is a real bound (`jwt.ts` accepts any
+`expiresIn` today). Until then I2 and I3 are operator procedure only
+(`docs/runbooks/key-rotation.md`). The published `Cache-Control: max-age=300`
+(`discovery.ts`) is the natural `jwksCacheTtl`, but SDK verifiers can be set to
+cache for up to 24 hours.
+
+Live ITF (`identity-key-rotation-adapter.ts`): witnesses plus 24 `step` and 24
+`envSwapStep` traces. Each key change rewrites `STEWARD_IDENTITY_JWT_*` with
+generated RSA keys; a key staged with `privateInput` is passed as a private
+JWK in the previous list. After every step `getIdentityJwks` and
+`getIdentityJwtConfig` must match the model kid set and material exactly
+(I1, I4, I5 parity). Tokens come from `signIdentityJwtPayload` and must verify
+under the active key alone. Each verify step runs the SDK
+`createStewardJwtVerifier` with a JWKS URL, a 2-tick cache and a 1-tick
+cooldown on the model clock, and must reproduce the model verdict (`ok`,
+`ok_refreshed`, `expired`, `unknown_kid`) and whether it fetched. I2 and I3
+are not checked against code: the `unknown_kid` counterexamples replay as the
+model predicts, which is the current behaviour. Mutants: publish the private
+JWK, sign with the previous key, drop the active key from JWKS, drop the
+previous-keys list.
