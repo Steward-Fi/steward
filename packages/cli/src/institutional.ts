@@ -352,12 +352,17 @@ function checkCors(env: Env): InstitutionalCheck[] {
 
 // Bind the file + process snapshot rather than mutating process.env. Import
 // the leaf only for rotation checks; it has no database or network clients.
-async function checkIdentityRotation(env: Env): Promise<InstitutionalCheck[]> {
+export async function checkIdentityRotation(
+  env: Env,
+  loadValidator = () => import("../../auth/src/jwt"),
+): Promise<InstitutionalCheck[]> {
   const raw = env.STEWARD_IDENTITY_JWT_KEYRING?.trim();
   const name = "institutional:identity-keyring";
   const fail = (detail: string) => [{ name, ok: false, detail }];
   if (
     raw === undefined &&
+    !env.STEWARD_IDENTITY_JWT_PRIVATE_KEY?.trim() &&
+    !env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS?.trim() &&
     !env.STEWARD_IDENTITY_JWT_GATE_TTL &&
     !env.STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL
   )
@@ -378,16 +383,37 @@ async function checkIdentityRotation(env: Env): Promise<InstitutionalCheck[]> {
   }
   // Never forward an exception: a kid, parser snippet or library error can
   // contain arbitrary user input. Report the rule, not the offending data.
+  let jwt: Awaited<ReturnType<typeof loadValidator>>;
+  try {
+    jwt = await loadValidator();
+  } catch {
+    return fail("Cannot load the identity validator; run doctor from a Steward checkout");
+  }
   let problem = "Invalid JWT authority or identity rotation configuration";
   try {
-    const jwt = await import("../../auth/src/jwt");
     const authority = jwt.createJwtRuntimeAuthority(env, { warn: null });
     return await jwt.withJwtRuntimeAuthority(authority, async () => {
       problem = `Invalid identity gate TTL (minimum ${jwt.IDENTITY_JWKS_MAX_AGE_SECONDS}s)`;
       const gateMs = jwt.getIdentityJwtGateTtlSeconds() * 1000;
-      problem = "Invalid identity maximum token TTL";
+      problem = `Invalid identity maximum token TTL (minimum ${jwt.DEFAULT_IDENTITY_TOKEN_MAX_TTL_SECONDS}s)`;
       jwt.getIdentityTokenMaxTtlSeconds();
-      if (!raw) return [{ name, ok: true, detail: "Identity rotation TTLs valid" }];
+      if (!raw) {
+        problem = "Invalid legacy identity private key, previous public keys or issuer";
+        await jwt.validateIdentityJwtEnv();
+        const signer = await jwt.getIdentityJwtConfig();
+        if (!signer && env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS?.trim()) {
+          return fail("Legacy identity previous keys require a current signer");
+        }
+        return [
+          {
+            name,
+            ok: true,
+            detail: signer
+              ? "Legacy identity keys valid; signer eligible"
+              : "Identity rotation TTLs valid",
+          },
+        ];
+      }
       problem =
         "Invalid keyring: check schema, key material, publishedAt, exactly one active and at most one scheduled next";
       const now = Date.now();
@@ -425,19 +451,14 @@ async function checkIdentityRotation(env: Env): Promise<InstitutionalCheck[]> {
         : [{ name, ok: true, detail: "Identity keyring and overlap valid; signer eligible" }];
     });
   } catch (error) {
-    if (error instanceof Error) {
-      if (
-        error.message.endsWith(
-          "retireNotBefore must be at least its supersededAt + max token TTL + gate TTL",
-        )
-      ) {
-        return fail("Retirement too early: require supersededAt + max token TTL + gate TTL");
-      }
-      if (error.message.includes("predecessor must stay retiring")) {
-        return fail("Missing retiring predecessor at the handoff before its retirement floor");
-      }
-      if (error.message.endsWith("supersededAt is after the active key's activation")) {
-        return fail("Retiring supersededAt cannot follow active activation");
+    if (error instanceof jwt.IdentityJwtConfigurationError) {
+      switch (error.code) {
+        case "retirement_too_early":
+          return fail("Retirement too early: require supersededAt + max token TTL + gate TTL");
+        case "missing_predecessor":
+          return fail("Missing retiring predecessor at the handoff before its retirement floor");
+        case "late_supersession":
+          return fail("Retiring supersededAt cannot follow active activation");
       }
     }
     return fail(problem);

@@ -8,7 +8,11 @@ import { ApiError, type StewardApiClient } from "../api";
 import { auditKeyReused, otherSecretForms, validateAuditHmacEnv } from "../audit-hmac";
 import { runDoctor } from "../doctor";
 import { describeSecret } from "../format";
-import { INSTITUTIONAL_ENV_KEYS, revocationRequiresRedisFor } from "../institutional";
+import {
+  checkIdentityRotation,
+  INSTITUTIONAL_ENV_KEYS,
+  revocationRequiresRedisFor,
+} from "../institutional";
 
 // runDoctor deliberately lets the real process env override the .env file
 // ({ ...parseEnv(envPath), ...process.env }). These tests assert on exact
@@ -400,6 +404,11 @@ describe("steward doctor --institutional", () => {
     return randomBytes(32).toString("base64url");
   }
 
+  const legacyPem = generateKeyPairSync("rsa", { modulusLength: 2048 })
+    .privateKey.export({ format: "pem", type: "pkcs8" })
+    .toString()
+    .replaceAll("\n", "\\n");
+
   function goodEnv(): Record<string, string> {
     return {
       NODE_ENV: "production",
@@ -416,7 +425,7 @@ describe("steward doctor --institutional", () => {
       PASSKEY_ALLOWED_ORIGINS: "https://wallet.institution.test,https://ops.institution.test",
       STEWARD_INSTITUTIONAL_JWT_ALG: "RS256",
       STEWARD_IDENTITY_JWT_ALG: "RS256",
-      STEWARD_IDENTITY_JWT_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----fake-----END PRIVATE KEY-----",
+      STEWARD_IDENTITY_JWT_PRIVATE_KEY: legacyPem,
       STEWARD_IDENTITY_JWT_KID: "2026-01",
       STEWARD_IDENTITY_JWT_ISSUER: "https://steward.institution.test",
       STEWARD_IDENTITY_JWT_AUDIENCE: "institution-api",
@@ -618,6 +627,29 @@ describe("steward doctor --institutional", () => {
     expect(await okOf(hsWeak, "institutional:jwt-algorithm")).toBe(false);
   });
 
+  test("distinguishes a missing validator from invalid configuration", async () => {
+    const checks = await checkIdentityRotation(goodEnv(), async () => {
+      throw new Error("private module path");
+    });
+    expect(checks[0]).toEqual({
+      name: "institutional:identity-keyring",
+      ok: false,
+      detail: "Cannot load the identity validator; run doctor from a Steward checkout",
+    });
+  });
+
+  test("validates legacy identity signing and previous key material without disclosure", async () => {
+    for (const key of [
+      "STEWARD_IDENTITY_JWT_PRIVATE_KEY",
+      "STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS",
+    ]) {
+      const result = await run({ ...goodEnv(), [key]: "malformed-private-input" });
+      expect(result.ok).toBe(false);
+      expect(check(result, "institutional:identity-keyring").ok).toBe(false);
+      expect(JSON.stringify(result)).not.toContain("malformed-private-input");
+    }
+  });
+
   test("checks real keyring admission, readiness and handoff without disclosing inputs", async () => {
     const base = without(
       goodEnv(),
@@ -700,6 +732,8 @@ describe("steward doctor --institutional", () => {
     }
     expect((await inspect([active], { STEWARD_IDENTITY_JWT_GATE_TTL: "299s" })).ok).toBe(false);
     expect((await inspect([active], { STEWARD_IDENTITY_JWT_GATE_TTL: "300s" })).ok).toBe(true);
+    expect((await inspect([active], { STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL: "10m" })).ok).toBe(false);
+    expect((await inspect([active], { STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL: "15m" })).ok).toBe(true);
     expect((await inspect([active], { STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL: "invalid" })).ok).toBe(
       false,
     );

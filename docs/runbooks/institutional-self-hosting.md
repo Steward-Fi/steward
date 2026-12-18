@@ -310,7 +310,7 @@ rollout or history. Use one synchronized UTC clock and record these barriers:
 4. Never roll back configuration or clocks. There is no persistent retirement
    record. If timing is uncertain, halt signing, preserve publication and
    reconcile the evidence. Recover forward with a fresh rotation, not an old
-   snapshot. For compromise, follow the incident guidance in the runbook.
+   snapshot. For compromise, follow the [incident guidance](key-rotation.md#identity-signing-keyring).
 
 HS256 deployments have no keyring. Rotating `STEWARD_JWT_SECRET` is a
 maintenance-window operation described in `key-rotation.md`
