@@ -79,6 +79,7 @@ import {
   getProviderConfig,
   hashSha256Hex,
   hasRecentOwnMfaStepUp,
+  IDENTITY_TOKEN_EXPIRY,
   IdentityJwtConfigurationError,
   InMemoryRecoveryCodeStore,
   isAsymmetricIdentityJwtConfigured,
@@ -1039,7 +1040,7 @@ async function createIdentityToken(
       walletChain: claims.walletChain ?? undefined,
       customMetadata: claims.customMetadata,
     },
-    ACCESS_TOKEN_EXPIRY,
+    IDENTITY_TOKEN_EXPIRY,
     tenantIdentityJwtIssuer(claims.tenantId),
   );
 }

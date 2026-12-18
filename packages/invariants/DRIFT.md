@@ -2405,7 +2405,7 @@ Keyring semantics as built:
   gate TTL.
 - Token lifetime cap `STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL` (whole seconds,
   minimum and default 15 m, at most 24 h, also applied on the legacy path):
-  `signIdentityJwtPayload` accepts only a whole number of seconds `s` with
+  `signIdentityJwtPayload` accepts a per-call lifetime of whole seconds `s` with
   `1 <= s <= cap` and stamps `exp = iat + s`, so `exp - iat` is exactly the
   checked lifetime (`0.1s` would otherwise give `exp == iat`).
   The model's `maxTokenTtl` is this cap.

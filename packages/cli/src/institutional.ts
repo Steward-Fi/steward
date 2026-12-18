@@ -402,7 +402,15 @@ export async function checkIdentityRotation(
         await jwt.validateIdentityJwtEnv();
         const signer = await jwt.getIdentityJwtConfig();
         if (!signer && env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS?.trim()) {
-          return fail("Legacy identity previous keys require a current signer");
+          return [
+            {
+              name,
+              ok: true,
+              warning: true,
+              detail:
+                "Legacy previous keys configured without an identity signer; verify this is an intentional drain",
+            },
+          ];
         }
         return [
           {

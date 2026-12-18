@@ -650,6 +650,21 @@ describe("steward doctor --institutional", () => {
     }
   });
 
+  test("warns while draining previous keys under HS256 but still requires a signer for RS256", async () => {
+    const env = without(goodEnv(), "STEWARD_IDENTITY_JWT_PRIVATE_KEY", "STEWARD_IDENTITY_JWT_KID");
+    const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS = JSON.stringify([
+      publicKey.export({ format: "jwk" }),
+    ]);
+    const drain = await run({ ...env, STEWARD_INSTITUTIONAL_JWT_ALG: "HS256" });
+    expect(drain.ok).toBe(true);
+    expect(check(drain, "institutional:identity-keyring")).toMatchObject({
+      ok: true,
+      warning: true,
+    });
+    expect(await okOf(env, "institutional:jwt-algorithm")).toBe(false);
+  });
+
   test("checks real keyring admission, readiness and handoff without disclosing inputs", async () => {
     const base = without(
       goodEnv(),
