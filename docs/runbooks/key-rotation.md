@@ -18,7 +18,7 @@ This runbook is for self-hosted Steward operators. It describes behavior present
 | `STEWARD_KDF_SALT` | scrypt roots for the same encrypted inventory | Not independent. Rotate only with the master-password script | Old ciphertext becomes undecryptable without old salt |
 | `STEWARD_WEBHOOK_SECRET_ENCRYPTION_KEY` and `STEWARD_WEBHOOK_SECRET_KDF_SALT` | `webhook_configs.secret` | Offline re-encryption by the same script using matching `*_NEW` values | Preserved after re-encryption |
 | `STEWARD_JWT_SECRET` (`STEWARD_SESSION_SECRET` is deprecated fallback) | Symmetric access and session JWT signing and verification | Restart cutover, no overlap keyring | Existing JWTs are invalid immediately; users reauthenticate |
-| `STEWARD_IDENTITY_JWT_PRIVATE_KEY` | Optional RS256 or ES256 identity tokens | Restart cutover; verifier overlap is external through public-key/JWKS trust | Old tokens verify only while old public key remains trusted |
+| `STEWARD_IDENTITY_JWT_KEYRING` | RS256 or ES256 identity and OIDC tokens | Pre-publish, scheduled handoff and timed JWKS retirement | Old public keys overlap through the token and cache windows |
 | `STEWARD_EXECUTION_AUTH_SECRET` | Provider execution authorization v2 HMAC commitments | Online keyring overlap. First entry signs, every entry verifies | Old commitments verify while their key entry remains and TTL has not expired |
 | `STEWARD_AUDIT_HMAC_KEY` with `STEWARD_AUDIT_HMAC_KEYS` and `STEWARD_AUDIT_HMAC_ACTIVE_KID` | Database audit-chain links | Online kid keyring. One active kid signs, every configured kid verifies the rows it signed | Old rows verify while their kid stays configured. Removing a kid breaks verification of its history |
 | `STEWARD_AUDIT_SIGNING_KEY` | Ed25519 offline evidence bundle signatures | Restart cutover with external public-key trust overlap | Old evidence requires old public key forever |
@@ -141,7 +141,83 @@ Steward has no symmetric JWT verification keyring and does not consume `STEWARD_
 
 Rollback means restoring the old secret, but tokens minted under the new secret then fail. A compromise response should not roll back to a compromised root. `STEWARD_SESSION_SECRET` is only a deprecated compatibility fallback and should be removed. Embedded development can fall back to the master password, but production cannot.
 
-For optional asymmetric identity JWTs, publish and distribute the new public key before replacing `STEWARD_IDENTITY_JWT_PRIVATE_KEY`. Keep the old public key trusted until every old token expires. Steward does not provide that external verifier trust store.
+### Identity signing keyring
+
+This rotates asymmetric identity and OIDC signing keys, not the symmetric
+session secret. Root and tenant JWKS publish the signer first, staged keys
+and retained predecessors. Discovery advertises their distinct algorithms.
+Do not change verifier algorithm pins just because another algorithm appears.
+The institutional verifier profile requires RS256 for this procedure.
+
+Use one synchronized UTC clock across replicas. Keep an external rollout log
+with publication, activation and last-sign evidence. The ring is a snapshot,
+not a persistent retirement record. An empty history looks like a new issuer:
+neither startup nor doctor can detect a deleted history or false timestamps.
+Never roll back the clock or config. Keep TTLs fixed across the rotation:
+
+```dotenv
+STEWARD_IDENTITY_JWT_GATE_TTL=24h
+STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL=15m
+```
+
+These are the defaults. The gate must cover the slowest verifier cache
+(the SDK allows 24h), never less than the published 300s max-age. Include
+additional margins for delays or clock uncertainty. The token cap must cover
+all outstanding lifetimes and the tokens being issued. Do not lower either
+value to accelerate removal.
+
+1. **Prepare.** Replace the legacy `STEWARD_IDENTITY_JWT_PRIVATE_KEY`,
+   `_KID`, `_ALG` and `_PREVIOUS_PUBLIC_KEYS` settings together. Preserve
+   the existing signer, kid, true publication time and any still-needed
+   predecessor history. If history is unknown, finish the legacy overlap
+   before migrating. Use unique kids, RSA of at least 2048 bits or EC P-256,
+   and 1 to 10 entries. Supply PKCS8 PEM (JSON-escaped newlines) or a private
+   JWK for active and next keys. Use your secret manager to substitute the
+   placeholders below; never print a ring or paste real keys into a shell.
+2. **Stage without scheduling.** Add `next` with a conservative future
+   `publishedAt` and **no** `activateNotBefore`. This publishes it but cannot
+   switch signing. Check both kids and public material at every replica's
+   `/.well-known/jwks.json` and tenant JWKS. Only after rollout completes,
+   record that completion time as `publishedAt` everywhere. For example, if
+   the last replica is confirmed at 2027-01-02 12:00 UTC, deploy:
+
+```dotenv
+STEWARD_IDENTITY_JWT_KEYRING='[{"kid":"a","alg":"RS256","state":"active","publishedAt":"2026-12-01T00:00:00Z","privateKey":"<A-PKCS8>"},{"kid":"b","alg":"RS256","state":"next","publishedAt":"2027-01-02T12:00:00Z","privateKey":"<B-PKCS8>"}]'
+```
+
+3. **Wait and schedule.** Wait through 2027-01-03 12:00 UTC. Add
+   `"activateNotBefore":"2027-01-03T14:00:00Z"` to **b** only. Keep **a**
+   active. Exactly one active entry is required and only one next entry can
+   have a schedule. Distribute before 14:00; fence stale replicas and drain
+   old signing work. At the later of publication plus gate and the schedule,
+   **b** automatically wins. Verify fresh tokens carry **b** on every replica
+   and both generations verify. A staged key without a schedule never signs.
+4. **Retain.** Once no replica can sign with **a**, make **b** active, keeping
+   its schedule. Replace **a**'s private material with its public JWK and mark
+   it retiring. Set `supersededAt` to the last possible signing instant,
+   here the handoff itself. Set each `retireNotBefore` at or after its own
+   `supersededAt + maxTokenTtl + gateTtl`: 14:00 + 15m + 24h gives 14:15 UTC
+   the next day. Keep all older retiring entries at their own deadlines.
+
+```dotenv
+STEWARD_IDENTITY_JWT_KEYRING='[{"kid":"b","alg":"RS256","state":"active","publishedAt":"2027-01-02T12:00:00Z","activateNotBefore":"2027-01-03T14:00:00Z","privateKey":"<B-PKCS8>"},{"kid":"a","alg":"RS256","state":"retiring","publishedAt":"2026-12-01T00:00:00Z","supersededAt":"2027-01-03T14:00:00Z","retireNotBefore":"2027-01-04T14:15:00Z","publicJwk":{"kty":"RSA","n":"<A-MODULUS>","e":"<A-EXPONENT>"}}]'
+```
+
+5. **Clean up.** Verify no old private key remains deployed and destroy it
+   per policy. At `retireNotBefore` JWKS drops the public key automatically,
+   even with the entry still configured. Verify removal everywhere before
+   deleting that entry and any verifier pins. Keep the active schedule while
+   any retiring entries remain. Archive evidence, not private material.
+
+**Recovery:** Before scheduling, leave the old signer in place and correct
+staging forward. After scheduling, do not restore an earlier snapshot, even
+on application rollback. If clocks diverge, a stale replica signs late or
+last-sign evidence is missing, stop issuance, keep both public keys published
+and reconcile the true handoff and full windows before resuming. Never
+backdate a handoff. To switch again, perform a new gated rotation. Compromise
+is an incident: isolate signing, distrust the compromised key at verifiers
+(including caches), revoke affected sessions and expect reauthentication;
+normal overlap deliberately continues trusting the old public key.
 
 ## Audit HMAC and checkpoints
 
