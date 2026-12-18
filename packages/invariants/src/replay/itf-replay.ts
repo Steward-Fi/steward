@@ -617,7 +617,10 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
     ],
     rotation: [
       // Gated rotations, then today's untimed env swaps (I2/I3 counterexamples).
-      ...generateTestWitnessTraces("identity_key_rotation.qnt"),
+      // The unsanitized publisher is a faulty model, not today's code.
+      ...generateTestWitnessTraces("identity_key_rotation.qnt").filter(
+        (t) => !t.source.startsWith("unsanitizedPublish"),
+      ),
       ...generateMbtTraces({ spec: "identity_key_rotation.qnt", seed, traces: 24, maxSteps: 20 }),
       ...generateMbtTraces({
         spec: "identity_key_rotation.qnt",
@@ -625,6 +628,15 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         traces: 24,
         maxSteps: 20,
         step: "envSwapStep",
+        invariant: "invCurrentCode",
+      }),
+      // Today's code with a previous-keys list discovery cannot publish.
+      ...generateMbtTraces({
+        spec: "identity_key_rotation.qnt",
+        seed,
+        traces: 24,
+        maxSteps: 20,
+        step: "brokenConfigStep",
         invariant: "invCurrentCode",
       }),
     ],
@@ -925,6 +937,12 @@ export async function replayCorpus(
         "verify:expired",
         "verify:unknown_kid",
         "tick:ok",
+        "verify:jwks_unavailable",
+        "breakConfig:ok",
+        "repairConfig:ok",
+        "issue:signed_unpublished",
+        "dedup:active_first",
+        "dedup:previous_first",
       ]);
     summaries.push({
       protocol: "identity_key_rotation",
