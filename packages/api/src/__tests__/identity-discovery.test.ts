@@ -9,7 +9,14 @@ import {
 import { closeDb, getDb, tenants, users, userTenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
 import { type IoredisLike, setRedisClientResolverForRuntime } from "@stwd/redis";
-import { decodeProtectedHeader, exportPKCS8, generateKeyPair, importJWK, jwtVerify } from "jose";
+import {
+  decodeProtectedHeader,
+  exportJWK,
+  exportPKCS8,
+  generateKeyPair,
+  importJWK,
+  jwtVerify,
+} from "jose";
 import { getRedisClient } from "../middleware/redis";
 import { identityDiscoveryRoutes } from "../routes/discovery";
 import { hydrateProcessEnv, withWorkerJwtAuthority } from "../worker";
@@ -406,6 +413,97 @@ describe("identity JWKS discovery", () => {
       "https://api.example.test/tenants/bad%20tenant/.well-known/openid-configuration",
     );
     expect(invalidTenantConfigResponse.status).toBe(400);
+  });
+
+  it("advertises only distinct published algorithms through the retirement boundary", async () => {
+    const { db, client } = await createPGLiteDb("memory://");
+    setPGLiteOverride(db, async () => {
+      await client.close();
+    });
+    await getDb().insert(tenants).values({
+      id: "mixed",
+      name: "Mixed",
+      apiKeyHash: "hash",
+      ownerAddress: "0x0000000000000000000000000000000000000000",
+    });
+    const rsa = await generateKeyPair("RS256", { extractable: true });
+    const ec = await generateKeyPair("ES256", { extractable: true });
+    const staged = await generateKeyPair("ES256", { extractable: true });
+    const publishedAt = "2027-01-01T00:00:00Z";
+    const handoff = "2027-01-02T00:00:00Z";
+    const retirement = "2027-01-03T00:15:00Z";
+    const env = {
+      DATABASE_URL: "unused",
+      NODE_ENV: "production",
+      STEWARD_JWT_SECRET: "mixed-worker-session-secret-at-least-32-characters",
+      STEWARD_IDENTITY_JWT_ISSUER: "https://mixed.example.test",
+    };
+    async function check(expected: string[]) {
+      for (const prefix of ["", "/tenants/mixed"]) {
+        const response = await identityDiscoveryRoutes.request(
+          `https://mixed.example.test${prefix}/.well-known/openid-configuration`,
+        );
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({
+          id_token_signing_alg_values_supported: expected,
+        });
+      }
+    }
+    await withWorkerJwtAuthority(env, () => check([]));
+    const ring = [
+      {
+        kid: "old",
+        alg: "RS256",
+        state: "retiring",
+        publishedAt,
+        supersededAt: handoff,
+        retireNotBefore: retirement,
+        publicJwk: await exportJWK(rsa.publicKey),
+      },
+      {
+        kid: "new",
+        alg: "ES256",
+        state: "active",
+        publishedAt,
+        activateNotBefore: handoff,
+        privateKey: await exportPKCS8(ec.privateKey),
+      },
+      {
+        kid: "later",
+        alg: "ES256",
+        state: "next",
+        publishedAt,
+        privateKey: await exportPKCS8(staged.privateKey),
+      },
+    ];
+    try {
+      setSystemTime(new Date(handoff));
+      const before = [
+        {
+          kid: "old",
+          alg: "RS256",
+          state: "active",
+          publishedAt,
+          privateKey: await exportPKCS8(rsa.privateKey),
+        },
+        ring[2],
+      ];
+      await withWorkerJwtAuthority(
+        { ...env, STEWARD_IDENTITY_JWT_KEYRING: JSON.stringify(before) },
+        () => check(["RS256", "ES256"]),
+      );
+      await withWorkerJwtAuthority(
+        { ...env, STEWARD_IDENTITY_JWT_KEYRING: JSON.stringify(ring) },
+        async () => {
+          setSystemTime(new Date(Date.parse(retirement) - 1));
+          await check(["ES256", "RS256"]);
+          setSystemTime(new Date(retirement));
+          await check(["ES256"]);
+        },
+      );
+    } finally {
+      setSystemTime();
+    }
   });
 
   it("carries the Worker keyring binding: published before signing, then signing", async () => {

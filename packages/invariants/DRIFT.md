@@ -2563,6 +2563,12 @@ lifetime cap to `signIdentityJwtPayload` only; HS256 session, refresh and
 tenant-switch signing and verification are untouched, so no transition
 changes.
 
+The discovery metadata review moves `identity_key_rotation.qnt` to develop
+base `57b48156a6`. Root and tenant metadata project the distinct algorithms
+of the published JWKS instead of only the signer. The JWKS, readiness and
+cache rules observed by replay are unchanged. `identity-discovery.test.ts`
+checks this projection through staging and the retirement boundary.
+
 ## Audit HMAC key rotation (B3a)
 
 `audit_hmac_rotation.qnt` models one tenant chain under a kid keyring: key 1
