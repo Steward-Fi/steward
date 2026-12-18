@@ -1,5 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Redis } from "ioredis";
+import { RedisRevocationStore, RevocationUnavailableError } from "../revocation";
 import { MONOTONIC_REVOCATION_SCRIPT } from "../revocation-script";
 
 const redisUrl = process.env.REDIS_URL;
@@ -51,3 +55,84 @@ describe("Redis revocation line monotonicity", () => {
     }
   });
 });
+
+// Never terminate the service supplied in REDIS_URL. The destructive probe
+// owns a private Redis with no TCP listener and a unique Unix socket.
+const binary = process.env.STEWARD_TEST_REDIS_SERVER;
+(binary ? test : test.skip)(
+  "revocation survives replica replacement and fails closed after Redis dies",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rv-"));
+    const path = join(dir, "redis.sock");
+    const name = `revocation-${crypto.randomUUID()}`;
+    const docker = binary === "docker";
+    const command = docker
+      ? [
+          "docker",
+          "run",
+          "--rm",
+          "--name",
+          name,
+          "--network",
+          "none",
+          "--user",
+          `${process.getuid?.()}:${process.getgid?.()}`,
+          "-v",
+          `${dir}:/data`,
+          "redis:7-alpine",
+          "redis-server",
+        ]
+      : [String(binary)];
+    const server = Bun.spawn(
+      [
+        ...command,
+        "--port",
+        "0",
+        "--unixsocket",
+        docker ? "/data/redis.sock" : path,
+        "--save",
+        "",
+        "--appendonly",
+        "no",
+      ],
+      { cwd: dir, stdout: "ignore" },
+    );
+    const clients: Redis[] = [];
+    function instance() {
+      const client = new Redis({ path, retryStrategy: () => null, maxRetriesPerRequest: 0 });
+      clients.push(client);
+      return new RedisRevocationStore(() => client);
+    }
+    try {
+      for (let i = 0; i < 500 && !existsSync(path) && server.exitCode === null; i++)
+        await Bun.sleep(20);
+      expect(existsSync(path)).toBe(true);
+      const a = instance(),
+        b = instance();
+      expect(await b.isRevoked("j")).toBe(false);
+      await a.revokeToken("j", Date.now() + 60000);
+      await a.revokeAgentTokens("a", 123);
+      await a.revokeUserTokens("u", 456);
+      clients[0].disconnect();
+      for (const reader of [b, instance()]) {
+        expect(await reader.isRevoked("j")).toBe(true);
+        expect(await reader.getAgentRevokedBefore("a")).toBe(123);
+        expect(await reader.getUserRevokedBefore("u")).toBe(456);
+      }
+      if (docker) expect(Bun.spawnSync(["docker", "kill", name]).exitCode).toBe(0);
+      else server.kill("SIGKILL");
+      await server.exited;
+      await expect(b.isRevoked("j")).rejects.toBeInstanceOf(RevocationUnavailableError);
+      await expect(b.revokeToken("other", Date.now() + 60000)).rejects.toBeInstanceOf(
+        RevocationUnavailableError,
+      );
+    } finally {
+      for (const client of clients) client.disconnect();
+      if (docker && server.exitCode === null) Bun.spawnSync(["docker", "rm", "-f", name]);
+      if (server.exitCode === null) server.kill();
+      await server.exited;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  20000,
+);

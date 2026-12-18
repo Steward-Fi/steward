@@ -1,5 +1,6 @@
 // covered_files: packages/shared/src/delegation.ts, packages/api/src/services/delegation-chains.ts, packages/api/src/routes/delegations.ts, packages/db/drizzle/0129_delegation_chains.sql, packages/db/drizzle/0132_delegation_grantor_type.sql, packages/db/src/audit-chain.ts, packages/api/src/services/context.ts, packages/api/src/app.ts
-// last_checked_sha: a8cbbc68
+// last_checked_sha: ea4d43b50a
+// drift_reviewed: shared revocation outages now return 503 before admitting a session. See DRIFT.md.
 //
 // Hierarchical delegation grants (#955): attenuated child creation, use
 // (budget reservation, settle, release), cascading revocation and expiry,

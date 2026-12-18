@@ -1023,8 +1023,15 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Verify Redis revocation monotonicity
-        run: bun test ./packages/auth/src/__tests__/redis-revocation.integration.test.ts
+      - name: Build revocation runtime dependencies
+        run: bun x turbo run build --filter=@stwd/redis... --filter=@stwd/shared...
+
+      - name: Verify Redis revocation monotonicity, durability and outage handling
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 STEWARD_TEST_REDIS_SERVER=docker bun test ./packages/auth/src/__tests__/redis-revocation.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/redis-revocation.log"
+          grep -Eq '^[[:space:]]*2 pass$' "$RUNNER_TEMP/redis-revocation.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/redis-revocation.log"
 
       - name: Start embedded API
         env:

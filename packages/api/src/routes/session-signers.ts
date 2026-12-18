@@ -30,7 +30,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { revocationStore, signAgentToken } from "@stwd/auth";
+import { RevocationUnavailableError, revocationStore, signAgentToken } from "@stwd/auth";
 import { auditEvents, sessionSigners } from "@stwd/db";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { and, desc, eq, isNull } from "drizzle-orm";
@@ -258,6 +258,7 @@ sessionSignerRoutes.post("/", async (c) => {
       await revocationStore.revokeToken(jti, Math.floor(expiresAt.getTime() / 1000));
       await db.delete(sessionSigners).where(eq(sessionSigners.id, row.id));
     } catch (rollbackErr) {
+      if (rollbackErr instanceof RevocationUnavailableError) throw rollbackErr;
       // Best-effort cleanup failed; the jti was at least revocation-attempted.
       console.error(
         `[session-signer] rollback after audit failure failed for ${row.id}`,

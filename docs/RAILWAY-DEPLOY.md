@@ -600,7 +600,7 @@ curl -sf "$BASE/platform/tenants" \
 | `RPC_URL` | No | `https://sepolia.base.org` | EVM RPC endpoint |
 | `CHAIN_ID` | No | `84532` | Default chain ID |
 | `STEWARD_NATIVE_PRICE_FALLBACK_USD` | No | `10000` | Positive finite native-token USD valuation used to record spend when the price oracle is unavailable. |
-| `REDIS_URL` | **Yes for the production proxy** | — | Redis for rate limiting + spend tracking; the proxy fails closed without it unless its explicit soft-fail override is enabled. |
+| `REDIS_URL` | **Yes for production API and proxy token revocation** | none | Also used for rate limiting and spend tracking. No soft-fail override applies to token revocation. |
 | `RESEND_API_KEY` | No | — | Resend key for magic-link delivery. Without a provider, production email login fails closed. |
 | `EMAIL_FROM` | No | `login@steward.fi` | Magic link sender address |
 | `APP_URL` | No | `https://steward.fi` | Base URL for magic link callbacks |

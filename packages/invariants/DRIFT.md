@@ -2283,3 +2283,30 @@ registration version bounds, custody/source matching, signature recovery,
 preflight at proposal creation or during signature submission, delegatecall
 rejection, terminal cancelled/rejected guards on signing and cancellation,
 the rejected-status payload guard, or audit atomicity.
+
+## Shared access-token revocation
+
+`token_revocation.qnt` is separate from refresh lineage and OIDC code consumption:
+access-token markers outlive a process and apply across both protocols. Within
+one live token lifetime per marker kind, `inv` compares acknowledged writes to
+shared Redis and rejects acceptance after revocation. Two instances can restart
+independently. No assumption is made that a failed write actually committed;
+the model samples the no-write case. Redis dataset loss, eviction, wall time and
+replication lag are outside the model. The real Redis tests cover cutoff/TTL
+monotonicity and a killed backend. `legacyStep` models an unbound runtime using
+local memory (explicit production already rejected missing REDIS_URL). Running
+with `--step=legacyStep --invariant=neverAcceptRevoked --seed=0x5157` exposes a
+peer accepting a locally revoked token; `quint test --match=legacyLoss` also
+checks the restart case.
+
+Live ITF drives `RedisRevocationStore` with shared command doubles, one missing
+binding and one failed transport during outages. Mutants substitute a local
+posture, allow a failed read or acknowledge a failed write. The API maps the
+typed outage to 503. Reviewing the auth, user, proxy, context and app diffs:
+no change to factor proofs, rotation, OIDC code consumption, capability or
+delegation decisions on admitted requests. The error mapping does not alter
+request transaction boundaries or tenant scoping. Committed deletion outboxes
+still retry all failed revocations before writing completion evidence.
+
+`spend_recovery.qnt`: `context.ts` rethrows `RevocationUnavailableError` for
+`app.ts` to return 503 before admission. Spend transitions and transaction scope are unchanged.

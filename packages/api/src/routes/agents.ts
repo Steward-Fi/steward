@@ -8,6 +8,7 @@ import {
   getAgentTokenExpiry,
   hashSha256Hex,
   importP256PublicKey,
+  RevocationUnavailableError,
   revocationStore,
 } from "@stwd/auth";
 import {
@@ -2354,6 +2355,7 @@ agentRoutes.delete("/:agentId", async (c) => {
       data: { deleted: agentId },
     });
   } catch (e: unknown) {
+    if (e instanceof RevocationUnavailableError) throw e;
     const requestId = c.get("requestId") || "unknown";
     console.error(`[${requestId}] Failed to delete agent ${agentId}`, redactedThrownDiagnostics(e));
     return c.json<ApiResponse>({ ok: false, error: sanitizeErrorMessage(e) }, 500);

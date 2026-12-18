@@ -40,10 +40,8 @@ const DEPOSIT_FILE =
 const ROTATION_FILE = "packages/vault/src/__tests__/rotate-master-password.real-pg.test.ts";
 const UNREGISTERED_FILE = "packages/api/src/__tests__/new-lock.integration.test.ts";
 const INTEGRATION_HEADER = "  integration:\n    name: Integration Tests (Postgres)";
-const REDIS_REVOCATION_STEP = [
-  "      - name: Verify Redis revocation monotonicity",
-  "        run: bun test ./packages/auth/src/__tests__/redis-revocation.integration.test.ts",
-].join("\n");
+const REDIS_REVOCATION_STEP =
+  "      - name: Verify Redis revocation monotonicity, durability and outage handling";
 
 function removeStep(workflow: string, header: string): string {
   const start = workflow.indexOf(header);
@@ -527,7 +525,7 @@ describe("CI test inventory", () => {
           `${REDIS_REVOCATION_STEP}\n`,
           `${REDIS_REVOCATION_STEP}\n        env: *race_postgres_env\n`,
         ),
-      `.github/workflows/pr.yml job e2e-smoke step "Verify Redis revocation monotonicity" uses race_postgres_env outside job integration`,
+      `.github/workflows/pr.yml job e2e-smoke step "Verify Redis revocation monotonicity, durability and outage handling" uses race_postgres_env outside job integration`,
     );
   });
 

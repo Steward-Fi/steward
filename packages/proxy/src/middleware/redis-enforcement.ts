@@ -35,7 +35,7 @@ let redisAvailable = false;
  */
 export async function initProxyRedis(): Promise<boolean> {
   const url = process.env.REDIS_URL;
-  if (!url) {
+  if (!url && process.env.REDIS_DRIVER?.trim().toLowerCase() !== "upstash") {
     redisAvailable = false;
     console.log("[proxy:redis] REDIS_URL not set — Redis enforcement disabled");
     return false;

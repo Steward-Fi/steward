@@ -221,7 +221,13 @@ describe("generated OpenAPI contract", () => {
         "^\\+[1-9]\\d{6,14}$",
       );
       expect(verify.description).toContain("separate from phone login");
-      expect(Boolean(verify.responses["503"])).toBe(channel === "whatsapp");
+      const unavailable = verify.responses["503"];
+      if (channel === "whatsapp")
+        expect(unavailable.content["application/json"].schema.required).toEqual(["ok", "error"]);
+      else
+        expect(unavailable).toEqual({
+          $ref: "#/components/responses/RevocationUnavailable",
+        });
     }
     const totpComplete = spec.paths["/auth/mfa/totp/complete"].post;
     expect(totpComplete.description).toContain("Consumes exactly one pending TOTP MFA challenge");

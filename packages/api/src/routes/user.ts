@@ -40,6 +40,7 @@ import {
   NamespacedStoreBackend,
   OAuthClient,
   REFRESH_TENANT_SWITCH_STEP_UP_MAX_AGE_MS,
+  RevocationUnavailableError,
   readOwnStringClaim,
   revocationStore,
   type StoreBackend,
@@ -1921,7 +1922,8 @@ export async function userSessionAuth(
     const verified = await verifySessionToken(token);
     if (!verified) throw new Error("invalid session token");
     payload = verified as unknown as UserSessionPayload;
-  } catch {
+  } catch (error) {
+    if (error instanceof RevocationUnavailableError) throw error;
     return c.json<ApiResponse>({ ok: false, error: "Invalid or expired session token" }, 401);
   }
 

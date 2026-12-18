@@ -8,11 +8,15 @@ import {
 } from "@stwd/auth";
 import { closeDb, getDb, tenants, users, userTenants } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { type IoredisLike, setRedisClientResolverForRuntime } from "@stwd/redis";
 import { decodeProtectedHeader, exportPKCS8, generateKeyPair, importJWK, jwtVerify } from "jose";
+import { getRedisClient } from "../middleware/redis";
 import { identityDiscoveryRoutes } from "../routes/discovery";
 import { hydrateProcessEnv, withWorkerJwtAuthority } from "../worker";
 
 const ORIGINAL_ENV = {
+  REDIS_DRIVER: process.env.REDIS_DRIVER,
+  STEWARD_RUNTIME: process.env.STEWARD_RUNTIME,
   NODE_ENV: process.env.NODE_ENV,
   APP_URL: process.env.APP_URL,
   STEWARD_IDENTITY_JWT_PRIVATE_KEY: process.env.STEWARD_IDENTITY_JWT_PRIVATE_KEY,
@@ -35,6 +39,7 @@ async function configureRs256IdentityKey() {
 }
 
 afterEach(async () => {
+  setRedisClientResolverForRuntime(getRedisClient);
   for (const [key, value] of Object.entries(ORIGINAL_ENV)) {
     if (value === undefined) {
       delete process.env[key];
@@ -89,7 +94,10 @@ describe("identity JWKS discovery", () => {
 
     const firstKeys = await generateKeyPair("RS256", { extractable: true });
     const secondKeys = await generateKeyPair("ES256", { extractable: true });
+    const revocations: Pick<IoredisLike, "get"> = { get: async () => null };
+    setRedisClientResolverForRuntime(() => revocations as IoredisLike);
     const firstEnv = {
+      REDIS_DRIVER: "upstash",
       NODE_ENV: "production",
       STEWARD_JWT_SECRET: "discovery-first-session-secret-at-least-32-characters",
       STEWARD_IDENTITY_JWT_ALG: "RS256",
@@ -99,6 +107,7 @@ describe("identity JWKS discovery", () => {
       STEWARD_IDENTITY_JWT_AUDIENCE: "authority-a-audience",
     };
     const secondEnv = {
+      REDIS_DRIVER: "upstash",
       NODE_ENV: "production",
       STEWARD_JWT_SECRET: "discovery-second-session-secret-at-least-32-characters",
       STEWARD_IDENTITY_JWT_ALG: "ES256",
@@ -109,7 +118,7 @@ describe("identity JWKS discovery", () => {
     };
 
     async function exerciseRoutes(userId: string, requestOrigin: string) {
-      // Session revocation intentionally uses its in-memory test backend here;
+      // A shared Redis test double supplies the Worker revocation binding.
       // JWT and discovery readers must still retain the production authority
       // captured above rather than this hostile compatibility-mirror change.
       process.env.NODE_ENV = "test";
