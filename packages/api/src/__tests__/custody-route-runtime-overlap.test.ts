@@ -12,9 +12,11 @@ import {
   userTenants,
 } from "@stwd/db";
 import { createPGLiteDb, setPGLiteOverride } from "@stwd/db/pglite";
+import { type IoredisLike, setRedisClientResolverForRuntime } from "@stwd/redis";
 import { withRuntimeEnvironment } from "@stwd/shared/runtime-env";
 import { asc, eq } from "drizzle-orm";
 import { Hono } from "hono";
+import { getRedisClient } from "../middleware/redis";
 import type { AppVariables } from "../services/context";
 
 const USER = "79500000-0000-4000-8000-000000000099";
@@ -71,8 +73,8 @@ const baseAuthority = {
   STEWARD_AUDIT_HMAC_KEY: "custody-runtime-overlap-audit-hmac-key-with-enough-entropy",
   STEWARD_JWT_SECRET: JWT_SECRET,
   STEWARD_PGLITE_MEMORY: "true",
-  // Request-local Worker authority on in-memory auth stores, acknowledged the
-  // way a single-instance deployment must be.
+  // The mounted route harness supplies the Worker revocation binding separately.
+  REDIS_DRIVER: "upstash",
   STEWARD_ALLOW_MEMORY_AUTH_STORES: "true",
 };
 
@@ -125,6 +127,8 @@ describe("mounted custody route request authority", () => {
         import("../routes/user"),
         import("../routes/auth"),
       ]);
+    const revocations: Pick<IoredisLike, "get"> = { get: async () => null };
+    setRedisClientResolverForRuntime(() => revocations as IoredisLike);
     app = new Hono<{ Variables: AppVariables }>();
     app.use("*", async (c, next) => {
       if (c.req.header("x-overlap-request") === "a" && suspendA) {
@@ -179,6 +183,7 @@ describe("mounted custody route request authority", () => {
   });
 
   afterAll(async () => {
+    setRedisClientResolverForRuntime(getRedisClient);
     await closeDb();
     for (const key of mutatedEnvironmentKeys) {
       const previous = previousEnvironment.get(key);
