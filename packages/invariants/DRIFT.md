@@ -2562,3 +2562,69 @@ branch-only `47fab00824` does not exist after the squash. The spec and
 lifetime cap to `signIdentityJwtPayload` only; HS256 session, refresh and
 tenant-switch signing and verification are untouched, so no transition
 changes.
+
+## Audit HMAC key rotation (B3a)
+
+`audit_hmac_rotation.qnt` models one tenant chain under a kid keyring: key 1
+is `STEWARD_AUDIT_HMAC_KEY` (kid `legacy`), keys 2 and 3 are
+`STEWARD_AUDIT_HMAC_KEYS` entries, and a stored kid 0 is a NULL kid (a row
+written before migration 0141 or by a replica still on older code). MACs are
+abstract and unforgeable. The operator stages verify-only keys, activates one
+(the previous active becomes verify-only) and retires verify-only keys, either
+safely (no stored row names it) or as the explicit unsafe removal. A DB-write
+attacker relabels a row's kid, edits a body, truncates the tail, or swaps
+neighbours; the keyring and the chain head row are out of its reach.
+
+Invariants, each checked with `--invariant` at seed 0x5157, 300 samples and 20
+steps: I1 exactly one active kid; I2 the untampered chain verifies while every
+kid it uses is configured; I3 a chain with a row whose kid is not configured
+never verifies; I4 every honest row was signed by a then-active kid; I5 every
+tamper is detected. `check:quint` requires one violation per faulty relation:
+`unboundStep:I5` (MAC input without the kid: a legacy row relabelled to NULL
+verifies), `acceptUnknownStep:I3` (unknown kids skipped),
+`verifyOnlySignStep:I4` (a verify-only key signs) and
+`unlinkedRotationStep:I2` (the first row under a new key restarts from the
+genesis hash).
+
+Replay (`audit-hmac-rotation-adapter.ts`) drives the real `writeAuditEvent`
+and `verifyAuditChain` on in-memory PGlite, rewriting the three env variables
+to the model ring at every step, and asserts the stored kid, the predecessor
+link and every verify verdict. Mutants through the keyring's test-only fault
+seam (refused in production): `audit_hmac_unbound_kid`,
+`audit_hmac_accept_unknown_kid`, `audit_hmac_sign_verify_only`,
+`audit_hmac_unlinked_rotation`.
+
+Scope and known gaps:
+- Model kid 0 appends are emulated by the adapter (current code always records
+  a kid). `audit-hmac-kid.real-pg.test.ts` proves the same interleaving with an
+  old-code writer on Postgres.
+- The model treats `audit_chain_heads` as attacker-immutable. A DB-only
+  attacker who also rewrites the head row can still drop the tail, as before
+  this change; signed checkpoints bound that. `verifyAuditChain` now also
+  checks the walk's last MAC against `head_hmac` when it reaches the head.
+- Checkpoints do not record a kid yet; the checkpoint payload, integrity route
+  and offline bundle verifier are the B3a-2 follow-up. Archived rows keep
+  linkage-only verification as before and do not carry a kid.
+- Interleaved kids are valid (rolling restarts sign with both kids), so there
+  is no contiguity rule; continuity comes from prev_hash and the bound kid.
+
+Review fixes (keyring validation and canonicalization):
+- Canonicalization (option a). Objects in the keyed-row encoding are built
+  with `Object.fromEntries`, so an own `__proto__` key in metadata is part of
+  the MAC input; a DB-only edit that adds or changes one breaks verification.
+  NULL-kid (legacy) rows keep the original encoding, where assignment into
+  `{}` drops an own `__proto__` key, because changing it would make any stored
+  legacy row with such a key fail verification. The gap cannot reach new rows:
+  every new row is keyed (the writer always records a kid), and the writer
+  drops `__proto__`, `constructor` and `prototype` keys from metadata before
+  the MAC and INSERT. The offline trace checker shares the same two encodings.
+  The model abstracts the MAC input, so it is unchanged; the gap is covered by
+  a persisted-row test rather than a model action.
+- Keyring validation is one function, `parseAuditHmacKeyring`, used by the
+  writer, the verifier, the offline trace checker and the SOC2 check (the CLI
+  mirrors it and a test pins the two). Every configured key on every path is
+  checked against the dev key in production, and two kids whose keys
+  normalize to the same HMAC-SHA256 key block (trailing zero bytes, or a key
+  longer than 64 bytes and its SHA-256) are rejected. A variable that is set
+  but empty is a config error, not "unset". The trace checker runs
+  unauthenticated only when all three variables are unset and says so.

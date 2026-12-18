@@ -700,6 +700,14 @@ jobs:
           grep -Eq '^[[:space:]]*[1-9][0-9]* pass$' "$RUNNER_TEMP/lock-order.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/lock-order.log"
 
+      - name: Audit HMAC kid migration and rotation (real Postgres)
+        env: *race_postgres_env
+        run: |
+          set -eo pipefail
+          NO_COLOR=1 bun test ./packages/api/src/__tests__/audit-hmac-kid.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/audit-hmac-kid.log"
+          grep -Eq '^[[:space:]]*4 pass$' "$RUNNER_TEMP/audit-hmac-kid.log"
+          ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/audit-hmac-kid.log"
+
       - name: Spend attempt dispatch and cancellation race (real Postgres)
         env: *race_postgres_env
         run: |

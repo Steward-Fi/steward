@@ -6,6 +6,7 @@
   "main": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./audit-hmac-keyring": "./src/audit-hmac-keyring.ts",
     "./pglite": "./src/pglite-entry.ts",
     "./pglite-replay": "./src/pglite-replay.ts",
     "./steward-core-repair": "./src/steward-core-repair.ts",

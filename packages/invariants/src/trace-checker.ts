@@ -27,13 +27,21 @@
  *
  * Usage:
  *   bun packages/invariants/src/trace-checker.ts <audit|gate> <file.jsonl>
- *     (set `STEWARD_AUDIT_HMAC_KEY` to also verify the HMAC chain)
+ *     (set `STEWARD_AUDIT_HMAC_KEY` and/or the `STEWARD_AUDIT_HMAC_KEYS` keyring to
+ *      also verify the HMAC chain; each row is checked under its own kid)
  *   bun packages/invariants/src/trace-checker.ts selftest [receipt.json ...]
  *     (valid fixtures must pass, every adversarial fixture must be rejected with
  *      its named rule, and any given gate receipts must satisfy the gate invariants)
  */
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
+import {
+  AuditHmacConfigError,
+  type AuditHmacEnv,
+  canonicalAuditRowJson,
+  LEGACY_AUDIT_HMAC_KID,
+  parseAuditHmacKeyring,
+} from "@stwd/db/audit-hmac-keyring";
 
 export interface TraceViolation {
   readonly line: number;
@@ -46,6 +54,8 @@ export interface AuditRow {
   readonly seq: number;
   readonly prev_hash: string;
   readonly hmac: string;
+  /** Keyring kid bound into the MAC. Absent or null: legacy row, legacy key. */
+  readonly hmac_kid?: string | null;
   readonly actor_type: string;
   readonly actor_id?: string | null;
   readonly action: string;
@@ -59,8 +69,10 @@ export interface AuditRow {
 }
 
 export interface AuditCheckOptions {
-  /** Raw HMAC key bytes. When omitted the HMAC recomputation check is skipped. */
+  /** Raw legacy-kid HMAC key bytes. When no key is given the HMAC check is skipped. */
   readonly hmacKey?: Uint8Array;
+  /** Keyring by kid; takes precedence over `hmacKey`. A row with an absent kid fails. */
+  readonly hmacKeys?: ReadonlyMap<string, Uint8Array>;
   /** Accept an export whose first row per tenant is not seq 1 (archived prefix). */
   readonly allowPrefixFloor?: boolean;
   readonly executionActions?: ReadonlySet<string>;
@@ -104,24 +116,12 @@ function normalizeHex(value: string): string {
   return v.toLowerCase();
 }
 
-function canonicalJsonValue(value: unknown): unknown {
-  if (value === undefined || value === null) return null;
-  if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) return value.map((item) => canonicalJsonValue(item));
-  if (typeof value === "object") {
-    const ordered: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      ordered[key] = canonicalJsonValue((value as Record<string, unknown>)[key]);
-    }
-    return ordered;
-  }
-  return value;
-}
-
 /** Canonical HMAC preimage body, byte-identical to the `@stwd/db` audit-chain writer. */
 export function canonicalAuditJson(row: AuditRow): string {
-  return JSON.stringify(
-    canonicalJsonValue({
+  const kid = row.hmac_kid ?? null;
+  return canonicalAuditRowJson(
+    {
+      ...(kid === null ? {} : { hmac_kid: kid }),
       tenant_id: row.tenant_id,
       seq: row.seq,
       actor_type: row.actor_type,
@@ -134,7 +134,8 @@ export function canonicalAuditJson(row: AuditRow): string {
       user_agent: row.user_agent ?? null,
       request_id: row.request_id ?? null,
       created_at: new Date(row.created_at).toISOString(),
-    }),
+    },
+    kid,
   );
 }
 
@@ -174,6 +175,7 @@ function isAuditRow(v: unknown): v is AuditRow {
     Number.isSafeInteger(r.seq) &&
     typeof r.prev_hash === "string" &&
     typeof r.hmac === "string" &&
+    (r.hmac_kid === undefined || r.hmac_kid === null || typeof r.hmac_kid === "string") &&
     typeof r.actor_type === "string" &&
     typeof r.action === "string" &&
     typeof r.created_at === "string" &&
@@ -256,9 +258,18 @@ export function checkAuditTrace(text: string, options: AuditCheckOptions = {}): 
       }
     }
 
-    if (options.hmacKey) {
-      const expected = computeAuditHmac(options.hmacKey, prev, row);
-      if (expected !== hmac) {
+    const keys =
+      options.hmacKeys ??
+      (options.hmacKey ? new Map([[LEGACY_AUDIT_HMAC_KID, options.hmacKey]]) : undefined);
+    if (keys) {
+      const key = keys.get(row.hmac_kid ?? LEGACY_AUDIT_HMAC_KID);
+      if (!key) {
+        violations.push({
+          line,
+          rule: "AUDIT_HMAC_UNKNOWN_KID",
+          detail: `seq ${String(row.seq)} names a kid that is not configured`,
+        });
+      } else if (computeAuditHmac(key, prev, row) !== hmac) {
         violations.push({
           line,
           rule: "AUDIT_HMAC",
@@ -402,11 +413,27 @@ export function checkGateReceipts(text: string): TraceViolation[] {
   return violations;
 }
 
-function hmacKeyFromEnv(): Uint8Array | undefined {
-  const env = process.env.STEWARD_AUDIT_HMAC_KEY;
-  if (!env) return undefined;
-  const isHex = /^[0-9a-fA-F]+$/.test(env) && env.length % 2 === 0 && env.length >= 64;
-  return isHex ? new Uint8Array(Buffer.from(env, "hex")) : new TextEncoder().encode(env);
+/**
+ * Keys for offline HMAC verification. Structural-only (unauthenticated) mode
+ * applies only when all three audit HMAC variables are unset; any of them set,
+ * including set-but-empty, runs the shared keyring validation and throws on a
+ * config error instead of silently skipping the HMAC check.
+ */
+export function auditHmacKeysForTrace(
+  env: AuditHmacEnv,
+): { mode: "authenticated"; keys: ReadonlyMap<string, Uint8Array> } | { mode: "unauthenticated" } {
+  if (
+    env.STEWARD_AUDIT_HMAC_KEY === undefined &&
+    env.STEWARD_AUDIT_HMAC_KEYS === undefined &&
+    env.STEWARD_AUDIT_HMAC_ACTIVE_KID === undefined
+  ) {
+    return { mode: "unauthenticated" };
+  }
+  // Offline verification never accepts the dev fallback key.
+  return {
+    mode: "authenticated",
+    keys: parseAuditHmacKeyring({ ...env, STEWARD_ALLOW_DEV_SECRETS: undefined }).keys,
+  };
 }
 
 /** Runs fixtures through the checker. Returns human-readable failures (empty = OK). */
@@ -452,10 +479,32 @@ if (import.meta.main) {
     process.exit(2);
   }
   const text = readFileSync(file, "utf8");
+  let hmacKeys: ReadonlyMap<string, Uint8Array> | undefined;
+  if (kind === "audit") {
+    let resolved: ReturnType<typeof auditHmacKeysForTrace> | null = null;
+    try {
+      resolved = auditHmacKeysForTrace(process.env);
+    } catch (error) {
+      if (!(error instanceof AuditHmacConfigError)) throw error;
+    }
+    if (resolved === null) {
+      // Fixed text only; validate the keyring with the API or doctor for the reason.
+      console.error(
+        "[trace-checker] audit HMAC configuration is invalid; refusing to check (run steward doctor)",
+      );
+      process.exit(2);
+    }
+    if (resolved.mode === "unauthenticated") {
+      console.log(
+        "[trace-checker] UNAUTHENTICATED: no audit HMAC key configured; HMACs are NOT checked " +
+          "(structure and linkage only).",
+      );
+    } else {
+      hmacKeys = resolved.keys;
+    }
+  }
   const violations =
-    kind === "audit"
-      ? checkAuditTrace(text, { hmacKey: hmacKeyFromEnv() })
-      : checkGateReceipts(text);
+    kind === "audit" ? checkAuditTrace(text, { hmacKeys }) : checkGateReceipts(text);
   for (const v of violations) console.error(`${file}:${String(v.line)} ${v.rule}: ${v.detail}`);
   console.log(
     `[trace-checker] ${kind} ${file}: ${violations.length === 0 ? "OK" : `${String(violations.length)} violation(s)`}`,

@@ -3471,7 +3471,7 @@ export type NewAgentPolicyRow = typeof agentPolicies.$inferInsert;
 // Per-tenant append-only HMAC chain. Each row's `hmac` commits to the previous
 // row's `hmac` plus a canonical encoding of the event, so tampering with any
 // historical row invalidates verification of every subsequent row. The HMAC
-// key is held in app config (STEWARD_AUDIT_HMAC_KEY) separately from DB
+// keyring is held in app config (STEWARD_AUDIT_HMAC_KEY[S]) separately from DB
 // credentials, so DB-only write access cannot forge rows that verify.
 // See packages/api/src/services/audit.ts for the writer and verifier.
 export const auditEvents = pgTable(
@@ -3485,6 +3485,9 @@ export const auditEvents = pgTable(
     seq: bigint("seq", { mode: "number" }).notNull(),
     prevHash: bytea("prev_hash").notNull(),
     hmac: bytea("hmac").notNull(),
+    // Keyring kid that signed `hmac` and is bound into its preimage. NULL marks
+    // a row written before kids existed (legacy key, original preimage).
+    hmacKid: varchar("hmac_kid", { length: 64 }),
     actorType: varchar("actor_type", { length: 32 }).notNull(),
     actorId: varchar("actor_id", { length: 255 }),
     action: varchar("action", { length: 128 }).notNull(),

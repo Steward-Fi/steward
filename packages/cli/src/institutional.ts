@@ -9,6 +9,7 @@
  * byte length, and which rule failed (see describeSecret).
  */
 
+import { AUDIT_HMAC_ENV_KEYS, auditKeyReused, otherSecretForms } from "./audit-hmac";
 import { describeSecret } from "./format";
 
 export type InstitutionalCheck = {
@@ -285,7 +286,7 @@ function checkSecrets(env: Env): InstitutionalCheck[] {
   const distinct =
     Boolean(env.STEWARD_MASTER_PASSWORD) &&
     env.STEWARD_MASTER_PASSWORD !== env.STEWARD_JWT_SECRET &&
-    env.STEWARD_MASTER_PASSWORD !== env.STEWARD_AUDIT_HMAC_KEY &&
+    !auditKeyReused(env, otherSecretForms(env, ["master"])) &&
     env.STEWARD_MASTER_PASSWORD !== env.STEWARD_EXECUTION_AUTH_SECRET;
   checks.push({
     name: "institutional:master-key-distinct",
@@ -293,6 +294,18 @@ function checkSecrets(env: Env): InstitutionalCheck[] {
     detail: distinct
       ? "master key is not reused as another secret"
       : "STEWARD_MASTER_PASSWORD must be set and must not equal the JWT, audit HMAC, or execution-auth secret",
+  });
+  // Every configured audit HMAC key (legacy and keyring) must be its own root,
+  // compared as configured strings and as effective key bytes. The JWT form
+  // includes the deprecated STEWARD_SESSION_SECRET fallback; this profile also
+  // fails without the canonical STEWARD_JWT_SECRET (jwt-secret-strength).
+  const auditIsolated = !auditKeyReused(env, otherSecretForms(env, ["jwt", "execution"]));
+  checks.push({
+    name: "institutional:audit-hmac-distinct",
+    ok: auditIsolated,
+    detail: auditIsolated
+      ? "audit HMAC keys are not reused as another secret"
+      : "no audit HMAC key may equal the JWT or execution-auth secret, as a string or as key bytes",
   });
   return checks;
 }
@@ -609,7 +622,7 @@ export const INSTITUTIONAL_ENV_KEYS = [
   "STEWARD_EMBEDDED_MODE",
   "STEWARD_MASTER_PASSWORD",
   "STEWARD_JWT_SECRET",
-  "STEWARD_AUDIT_HMAC_KEY",
+  ...AUDIT_HMAC_ENV_KEYS,
   "STEWARD_EXECUTION_AUTH_SECRET",
   "PASSKEY_ALLOWED_ORIGINS",
   "PASSKEY_ORIGIN",

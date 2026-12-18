@@ -1,5 +1,6 @@
 // covered_files: packages/api/src/routes/safe.ts, packages/policy-engine/src/signer-independence.ts, packages/vault/src/safe-orchestrator.ts, packages/db/src/schema.ts, packages/auth/src/tenant-switch.ts
-// last_checked_sha: 129ab4eb
+// last_checked_sha: 90d7bbbf0d
+// drift_reviewed: schema.ts adds only audit_events.hmac_kid (0141). No Safe schema changes.
 // drift_reviewed: 0140 adds only attempt links and a transaction index. No Safe schema or nonce changes.
 // drift_reviewed: 0139 adds only attempt receipt fields, phases and uniqueness. No Safe schema changes.
 // drift_reviewed: 0138 adds only attempt ACK fields, phase and uniqueness. No Safe schema changes.

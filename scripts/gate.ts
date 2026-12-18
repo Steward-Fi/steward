@@ -206,6 +206,10 @@ const REPLAYED_SOURCES = [
   "packages/db/drizzle/0140_spend_attempt_link.sql",
   "packages/db/src/spend-attempt.ts",
   "packages/vault/src/evm-nonce-manager.ts",
+  "packages/db/src/audit-hmac-keyring.ts",
+  "packages/db/src/audit-chain.ts",
+  "packages/api/src/services/audit.ts",
+  "packages/db/drizzle/0141_audit_hmac_kid.sql",
   "bun.lock",
 ];
 
@@ -273,7 +277,8 @@ export function defaultGateSpecs(root: string): readonly GateStepSpec[] {
       command: ["bun", "run", "--cwd", "packages/invariants", "check:quint"],
       requiredTool: "quint",
       toolSearchDirs: bins,
-      timeoutMs: 180_000,
+      // 202s locally with audit_hmac_rotation's nine required runs.
+      timeoutMs: 300_000,
     },
     {
       name: "itf-replay",

@@ -101,7 +101,9 @@ rejected before any database handle is selected.
 | `STEWARD_KDF_SALT`              | Per-deployment hex salt for the KeyStore KDF. Required in production.  |
 | `STEWARD_WEBHOOK_SECRET_ENCRYPTION_KEY` | Optional dedicated webhook-secret root. Falls back to `STEWARD_MASTER_PASSWORD`. |
 | `STEWARD_WEBHOOK_SECRET_KDF_SALT` | Optional dedicated webhook KDF salt. Falls back to `STEWARD_KDF_SALT`. |
-| `STEWARD_AUDIT_HMAC_KEY`        | Separate high-entropy root for the tamper-evident audit chain. Required in production. |
+| `STEWARD_AUDIT_HMAC_KEY`        | Separate high-entropy root for the tamper-evident audit chain (kid `legacy`). Required in production unless the keyring below is set. |
+| `STEWARD_AUDIT_HMAC_KEYS`       | Optional audit HMAC keyring, JSON `[{"kid","key","state":"active"\|"verify"}]`. See "Audit HMAC key rotation". |
+| `STEWARD_AUDIT_HMAC_ACTIVE_KID` | Required with the keyring: the one kid that signs new audit rows. |
 | `STEWARD_IDENTITY_JWT_PRIVATE_KEY` | Optional PKCS#8 RS256/ES256 identity-token key. Set separately in each environment that serves identity tokens. |
 | `RESEND_API_KEY`                | Magic-link email delivery.                                             |
 | `EMAIL_FROM`                    | Optional: from address for magic links.                                |
@@ -201,6 +203,17 @@ production posture locally instead, remove the development override and set
 complete high-entropy roots, including `STEWARD_JWT_SECRET`,
 `STEWARD_MASTER_PASSWORD`, `STEWARD_KDF_SALT`, and
 `STEWARD_AUDIT_HMAC_KEY`.
+
+### Audit HMAC key rotation
+
+Every audit row stores the kid that signed it and binds it into the MAC.
+Verification picks each row's key by that kid, so history signed by an older
+kid keeps verifying while the kid stays in the keyring as `verify`. Rows from
+before kids existed verify under `STEWARD_AUDIT_HMAC_KEY`. Stage a new kid as
+`verify` on every binding set, then make it `active` (the previous kid becomes
+`verify`) and update `STEWARD_AUDIT_HMAC_ACTIVE_KID`. Never remove a kid while
+history it signed must verify; an unknown kid fails verification. The full
+procedure is in `docs/runbooks/key-rotation.md`.
 
 ### Custody binding rotation
 

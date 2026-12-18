@@ -3,7 +3,13 @@ import { createHmac } from "node:crypto";
 import { decodeItfValue, parseItfTrace } from "../replay/itf";
 import { ALL_MUTANTS, generateCorpus, killMutants, replayCorpus } from "../replay/itf-replay";
 import { requestDigest } from "../replay/policy-approval-adapter";
-import { canonicalAuditJson, checkAuditTrace, checkGateReceipts, selfTest } from "../trace-checker";
+import {
+  auditHmacKeysForTrace,
+  canonicalAuditJson,
+  checkAuditTrace,
+  checkGateReceipts,
+  selfTest,
+} from "../trace-checker";
 import {
   adversarialAuditCases,
   adversarialGateCases,
@@ -31,6 +37,72 @@ describe("trace-checker: audit log", () => {
       .digest("hex");
     expect(row.hmac).toBe(expected);
     expect(canonicalAuditJson(row)).toContain('"metadata":{"a":null,"b":1}');
+  });
+
+  it("checks each row under its own kid and rejects unknown or relabelled kids", () => {
+    const k2 = new TextEncoder().encode("fixture-audit-key-k2-0123456789abcdef0123");
+    const legacy = chainRows([{ actor_type: "system", action: "a.legacy", hmac_kid: "legacy" }]);
+    const [first] = legacy;
+    if (!first) throw new Error("fixture");
+    const [second] = chainRows([{ actor_type: "system", action: "a.k2", hmac_kid: "k2" }], k2).map(
+      (r) => ({ ...r, seq: 2, prev_hash: first.hmac }),
+    );
+    if (!second) throw new Error("fixture");
+    const rekeyed = {
+      ...second,
+      hmac: createHmac("sha256", k2)
+        .update(Buffer.from(first.hmac, "hex"))
+        .update(canonicalAuditJson(second))
+        .digest("hex"),
+    };
+    const keys = new Map([
+      ["legacy", FIXTURE_HMAC_KEY],
+      ["k2", k2],
+    ]);
+    expect(checkAuditTrace(toJsonl([first, rekeyed]), { hmacKeys: keys })).toEqual([]);
+    const rules = (rows: unknown[], ring = keys) =>
+      checkAuditTrace(toJsonl(rows), { hmacKeys: ring }).map((v) => v.rule);
+    expect(rules([first, rekeyed], new Map([["legacy", FIXTURE_HMAC_KEY]]))).toContain(
+      "AUDIT_HMAC_UNKNOWN_KID",
+    );
+    expect(rules([{ ...first, hmac_kid: null }, rekeyed])).toContain("AUDIT_HMAC");
+  });
+
+  it("runs keyring validation whenever any audit HMAC variable is set", () => {
+    expect(auditHmacKeysForTrace({})).toEqual({ mode: "unauthenticated" });
+    // Selector-only: no key configured, so the offline check must not pass silently.
+    expect(() => auditHmacKeysForTrace({ STEWARD_AUDIT_HMAC_ACTIVE_KID: "k2" })).toThrow(
+      "requires STEWARD_AUDIT_HMAC_KEYS",
+    );
+    expect(() => auditHmacKeysForTrace({ STEWARD_AUDIT_HMAC_KEYS: "" })).toThrow("set but empty");
+    // No dev fallback offline, even with the opt-in.
+    expect(() =>
+      auditHmacKeysForTrace({ STEWARD_AUDIT_HMAC_KEY: "", STEWARD_ALLOW_DEV_SECRETS: "true" }),
+    ).toThrow("set but empty");
+    const ok = auditHmacKeysForTrace({ STEWARD_AUDIT_HMAC_KEY: "ab".repeat(32) });
+    expect(ok.mode === "authenticated" && [...ok.keys.keys()]).toEqual(["legacy"]);
+  });
+
+  it("authenticates an own __proto__ key in keyed rows offline", () => {
+    const k2 = new TextEncoder().encode("fixture-audit-key-k2-0123456789abcdef0123");
+    const [row] = chainRows(
+      [
+        {
+          actor_type: "system",
+          action: "a.k2",
+          hmac_kid: "k2",
+          metadata: JSON.parse('{"n":{"__proto__":1}}'),
+        },
+      ],
+      k2,
+    );
+    if (!row) throw new Error("fixture");
+    const keys = new Map([["k2", k2]]);
+    expect(checkAuditTrace(toJsonl([row]), { hmacKeys: keys })).toEqual([]);
+    const edited = { ...row, metadata: { n: {} } };
+    expect(checkAuditTrace(toJsonl([edited]), { hmacKeys: keys }).map((v) => v.rule)).toContain(
+      "AUDIT_HMAC",
+    );
   });
 
   for (const c of adversarialAuditCases()) {
@@ -119,9 +191,10 @@ describe("ITF replay against real Steward code", () => {
       "safe_multisig_orchestrator",
       "token_revocation",
       "identity_key_rotation",
+      "audit_hmac_rotation",
     ]);
     for (const s of summaries) expect(s.stepsReplayed).toBeGreaterThan(100);
-    // Twelve replayed protocols, including the Safe router on a fresh in-memory PGLite.
+    // Thirteen replayed protocols, including the Safe router on a fresh in-memory PGLite.
   }, 120_000);
 
   it("kills every injected protocol mutant", async () => {

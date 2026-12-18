@@ -18,6 +18,7 @@
  * - `oidc_pkce_auth_code.qnt` -> `/auth/oidc/authorize` and `/auth/oidc/token`
  *   routes (in-memory PGLite, memory challenge store)
  * - `safe_multisig_orchestrator.qnt` -> `/safe` routes (in-memory PGLite, injected RPC)
+ * - `audit_hmac_rotation.qnt` -> `@stwd/db` audit writer + api `verifyAuditChain` (in-memory PGLite)
  *
  * State and verdict parity is asserted after EVERY transition.
  *
@@ -29,6 +30,11 @@
  *
  * The gate's `itf-mutant` target inverts the exit code: the mutant run must FAIL.
  */
+import {
+  AUDIT_HMAC_MUTANTS,
+  type AuditHmacMutant,
+  replayAuditHmacRotation,
+} from "./audit-hmac-rotation-adapter";
 import { AUTH_MUTANTS, type AuthMutant, replayAuth } from "./auth-session-tenant-switch-adapter";
 import {
   CREDENTIAL_PROXY_MUTANTS,
@@ -92,7 +98,8 @@ export type ReplayMutant =
   | DelegationMutant
   | OidcMutant
   | SafeMutant
-  | RotationMutant;
+  | RotationMutant
+  | AuditHmacMutant;
 
 export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...POLICY_MUTANTS,
@@ -107,6 +114,7 @@ export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...SAFE_MUTANTS,
   ...REVOCATION_MUTANTS,
   ...ROTATION_MUTANTS,
+  ...AUDIT_HMAC_MUTANTS,
 ];
 
 export interface ReplaySummary {
@@ -122,7 +130,8 @@ export interface ReplaySummary {
     | "token_revocation"
     | "oidc_pkce_auth_code"
     | "safe_multisig_orchestrator"
-    | "identity_key_rotation";
+    | "identity_key_rotation"
+    | "audit_hmac_rotation";
   readonly seed: string;
   readonly traces: number;
   readonly stepsReplayed: number;
@@ -410,6 +419,7 @@ interface TraceCorpus {
   readonly oidc: readonly ItfTrace[];
   readonly safe: readonly ItfTrace[];
   readonly rotation: readonly ItfTrace[];
+  readonly auditHmac: readonly ItfTrace[];
 }
 
 /**
@@ -647,6 +657,13 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         step: "brokenConfigStep",
         invariant: "invCurrentCode",
       }),
+    ],
+    auditHmac: [
+      // Rotation, retirement and tamper witnesses (not the faulty counterexamples).
+      ...generateTestWitnessTraces("audit_hmac_rotation.qnt").filter(
+        (t) => !/^\w+CounterexampleTest_/.test(t.source),
+      ),
+      ...generateMbtTraces({ spec: "audit_hmac_rotation.qnt", seed, traces: 40, maxSteps: 14 }),
     ],
     oidc: [
       // Every reachability and rejection witness, then random schedules.
@@ -965,6 +982,35 @@ export async function replayCorpus(
       protocol: "identity_key_rotation",
       seed,
       traces: corpus.rotation.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
+  if (mutant === "none" || (AUDIT_HMAC_MUTANTS as readonly string[]).includes(mutant)) {
+    const res = await replayAuditHmacRotation(corpus.auditHmac, mutant as AuditHmacMutant | "none");
+    if (mutant === "none")
+      assertCoverage("audit_hmac_rotation", res.outcomes, [
+        "append:ok",
+        "append:legacy_row",
+        "append:across_kids",
+        "verify:valid",
+        "verify:valid_multi_kid",
+        "verify:broken",
+        "verify:broken_unknown_kid",
+        "relabel",
+        "edit",
+        "truncate",
+        "swap",
+        "stage",
+        "activate",
+        "retire",
+        "unsafeRetire",
+      ]);
+    summaries.push({
+      protocol: "audit_hmac_rotation",
+      seed,
+      traces: corpus.auditHmac.length,
       stepsReplayed: res.steps,
       mutant,
       outcomes: res.outcomes,

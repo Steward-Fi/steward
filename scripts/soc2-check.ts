@@ -20,6 +20,7 @@
 
 import { execSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { checkAuditHmacKeyring } from "./lib/audit-hmac-soc2";
 
 type Status = "pass" | "fail" | "warn" | "skip";
 
@@ -110,39 +111,8 @@ function checkKdfSalt() {
 }
 
 function checkAuditHmacKey() {
-  const v = process.env.STEWARD_AUDIT_HMAC_KEY;
-  if (!v) {
-    return record(
-      "audit_hmac_key_set",
-      "CC7.2",
-      isProd() ? "fail" : "warn",
-      "STEWARD_AUDIT_HMAC_KEY not set — audit chain falls back to dev key",
-    );
-  }
-  if (v.length < 32) {
-    return record(
-      "audit_hmac_key_strength",
-      "CC7.2",
-      "warn",
-      `STEWARD_AUDIT_HMAC_KEY is ${v.length} chars — require ≥32 hex`,
-    );
-  }
-  // Trust-boundary check: the audit HMAC key MUST differ from JWT secret and
-  // master password, else DB-write attackers may also hold the audit key.
-  if (v === process.env.STEWARD_JWT_SECRET || v === process.env.STEWARD_MASTER_PASSWORD) {
-    return record(
-      "audit_hmac_key_isolation",
-      "CC7.2",
-      "fail",
-      "STEWARD_AUDIT_HMAC_KEY must be distinct from JWT/master secrets (trust-boundary violation)",
-    );
-  }
-  record(
-    "audit_hmac_key_set",
-    "CC7.2",
-    "pass",
-    "Audit HMAC key set and isolated from other secrets",
-  );
+  const r = checkAuditHmacKeyring(process.env);
+  record(r.id, "CC7.2", r.status, r.reason);
 }
 
 function checkDatabaseTls() {
@@ -337,7 +307,7 @@ function checkAuditIntegritySource() {
     migrationSource.includes("head_hmac");
   const hasServiceSigning =
     serviceSource.includes("STEWARD_AUDIT_HMAC_KEY") &&
-    serviceSource.includes("computeHmac") &&
+    serviceSource.includes("computeAuditRowHmac") &&
     serviceSource.includes("prevHash") &&
     serviceSource.includes("verifyAuditChain") &&
     serviceSource.includes("audit_chain_heads") &&
