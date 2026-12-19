@@ -50,17 +50,26 @@ export async function checkRlsDeploymentConfig(
       return fail("Use four distinct database role names matching [A-Za-z_][A-Za-z0-9_$-]{0,62}");
     }
   }
-  let owned: boolean;
+  let config: ReturnType<typeof migrations.resolveStewardMigrationReadinessConfig>;
   try {
-    const config = migrations.resolveStewardMigrationReadinessConfig(env);
-    owned = config.mode === "steward-owned";
-    const enabledPlugins = plugins.resolveEnabledPlugins(env);
-    migrations.assertStewardOwnedPluginMigrationReadiness(config, enabledPlugins);
+    config = migrations.resolveStewardMigrationReadinessConfig(env);
   } catch {
     return fail(
-      "Check STEWARD_MIGRATION_READINESS_MODE (drizzle or steward-owned), expected schema and STEWARD_PLUGINS compatibility",
+      "Check STEWARD_MIGRATION_READINESS_MODE (drizzle or steward-owned) and, for steward-owned, STEWARD_CORE_REPAIR_EXPECTED_SCHEMA (public or steward)",
     );
   }
+  let enabledPlugins: ReturnType<typeof plugins.resolveEnabledPlugins>;
+  try {
+    enabledPlugins = plugins.resolveEnabledPlugins(env);
+  } catch {
+    return fail("Check STEWARD_PLUGINS for unknown or invalid plugin names");
+  }
+  try {
+    migrations.assertStewardOwnedPluginMigrationReadiness(config, enabledPlugins);
+  } catch {
+    return fail("steward-owned migration readiness is incompatible with the enabled plugins");
+  }
+  const owned = config.mode === "steward-owned";
   if (owned && (env.STEWARD_DB_MODE === "pglite" || !env.DATABASE_URL)) {
     return fail("steward-owned migration readiness requires PostgreSQL");
   }
