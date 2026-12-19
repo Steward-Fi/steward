@@ -286,7 +286,9 @@ platform login. Keep a separate `STEWARD_MIGRATION_DATABASE_URL` for the
 with only narrow table privileges. The app loses EXECUTE on destructive global
 functions; only the platform login receives those named grants.
 
-Production API containers must set `SKIP_MIGRATIONS=true`: their `DATABASE_URL`
+Production API containers must set `SKIP_MIGRATIONS=true` together with
+`STEWARD_MIGRATION_READINESS_MODE=drizzle` (startup refuses production
+`SKIP_MIGRATIONS` without an explicit mode): their `DATABASE_URL`
 is the restricted `steward_app` login and cannot own or create schema objects.
 Run `bun run --cwd packages/api migrate` as a separate release job with
 `DATABASE_URL="$STEWARD_MIGRATION_DATABASE_URL"`, wait for it to succeed, rerun

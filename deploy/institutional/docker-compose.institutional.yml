@@ -304,6 +304,9 @@ services:
       STEWARD_BIND_HOST: "0.0.0.0"
       # Migrations ran out of band above; production with RLS refuses inline migrations.
       SKIP_MIGRATIONS: "true"
+      # Production SKIP_MIGRATIONS needs an explicit readiness mode or startup
+      # throws. The migrate jobs above use the ordinary Drizzle ledger.
+      STEWARD_MIGRATION_READINESS_MODE: drizzle
       STEWARD_REPLICA_COUNT: "${STEWARD_REPLICA_COUNT:?STEWARD_REPLICA_COUNT required}"
 
       # Database: the API connects as the least-privileged RLS-subject role.

@@ -242,6 +242,9 @@ services:
       X_CLIENT_ID: "${X_CLIENT_ID:-}"
       X_CLIENT_SECRET: "${X_CLIENT_SECRET:-}"
       SKIP_MIGRATIONS: "true"
+      # Production SKIP_MIGRATIONS needs an explicit readiness mode or startup
+      # throws. The migrate jobs above use the ordinary Drizzle ledger.
+      STEWARD_MIGRATION_READINESS_MODE: drizzle
       STEWARD_ALLOW_INSECURE_DB: "${STEWARD_ALLOW_INSECURE_DB:-}"
       STEWARD_ALLOW_UNVERIFIED_DB_TLS: "${STEWARD_ALLOW_UNVERIFIED_DB_TLS:-}"
     depends_on:
