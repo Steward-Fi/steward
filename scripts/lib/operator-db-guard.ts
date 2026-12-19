@@ -11,6 +11,12 @@
  * `steward_migration_maintenance` policy that scripts/postgres/rls-activate.sql
  * installs and verifies, and no restrictive policy that applies to the role
  * directly, through membership, or through PUBLIC.
+ *
+ * Each name is resolved the way the script's unqualified queries resolve it,
+ * through the session search_path, and must land in `public`, the schema that
+ * activation and the RLS manifests verify. A role or URL search_path that puts
+ * a same-named table elsewhere first is refused: the script would rewrite that
+ * table instead and report success while `public` keeps the old root.
  */
 import type { createDb } from "../../packages/db/src/client";
 import { hasPGLiteOverride } from "../../packages/db/src/client";
@@ -46,7 +52,7 @@ export async function assertOperatorDatabase(
   }
   const rows = await client<{ role: string; full: boolean | null }[]>`
     SELECT r.rolname AS role,
-      r.rolsuper OR r.rolbypassrls OR NOT c.relrowsecurity
+      c.oid IS NOT NULL AND (r.rolsuper OR r.rolbypassrls OR NOT c.relrowsecurity
       OR (c.relowner = r.oid AND NOT c.relforcerowsecurity) OR (
         c.relowner = r.oid
         AND EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid
@@ -57,10 +63,10 @@ export async function assertOperatorDatabase(
         AND NOT EXISTS (SELECT 1 FROM pg_policy p, unnest(p.polroles) AS pr(oid)
           WHERE p.polrelid = c.oid AND NOT p.polpermissive
           AND (pr.oid = 0 OR pg_has_role(r.oid, pr.oid, 'USAGE')))
-      ) AS full
+      )) AS full
     FROM unnest(string_to_array(${tables.join(",")}, ',')) AS t(name)
     CROSS JOIN pg_roles r
-    LEFT JOIN pg_class c ON c.relname = t.name AND c.relkind IN ('r', 'p')
+    LEFT JOIN pg_class c ON c.oid = to_regclass(quote_ident(t.name)) AND c.relkind IN ('r', 'p')
       AND c.relnamespace = 'public'::regnamespace
     WHERE r.rolname = current_user`;
   const appRole = env.STEWARD_APP_DATABASE_ROLE?.trim();

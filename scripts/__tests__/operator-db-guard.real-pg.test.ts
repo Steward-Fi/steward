@@ -10,6 +10,7 @@ import {
 import { isolatedRlsDatabase } from "../../packages/api/src/__tests__/isolated-rls-database";
 import { createPostgresClient } from "../../packages/db/src/client";
 import { type EncryptedKey, KeyStore } from "../../packages/vault/src/keystore";
+import { assertOperatorDatabase } from "../lib/operator-db-guard";
 
 // Whole-database operator scripts against activated four-role RLS. Without the
 // guard the application login reads 0 protected rows, every dry run passes,
@@ -202,10 +203,12 @@ suite("operator DB guard on activated RLS (real PostgreSQL)", () => {
     const r = run("rotate-master-password", roles.migration, "--dry-run");
     return { ...r, keysLine: "encrypted_keys: rotated=1 already=0 failed=0" };
   }
-  async function migratorSeesSecrets() {
+  // A fresh migrator session, so a role-level search_path applies. The default
+  // relation is unqualified, exactly as the scripts' drizzle queries are.
+  async function migratorSeesSecrets(relation = "secrets") {
     const c = createPostgresClient(login(roles.migration), iso?.options);
     try {
-      const [{ n }] = await c`select count(*)::int as n from secrets`;
+      const [{ n }] = await c.unsafe(`select count(*)::int as n from ${relation}`);
       return n as number;
     } finally {
       await c.end();
@@ -277,6 +280,63 @@ suite("operator DB guard on activated RLS (real PostgreSQL)", () => {
       expect(off.code).toBe(0);
       expect(off.out).toContain(off.keysLine);
     } finally {
+      await restoreActivated();
+    }
+    expect(await migratorSeesSecrets()).toBe(2);
+  });
+
+  test("the guard checks the table the script resolves through search_path, and only public", async () => {
+    const shadow = "opguard_shadow";
+    const scriptSees = () => run("migrate-legacy-secret-root", roles.migration, "--dry-run");
+    const refused = (r: { code: number | null; out: string }) => {
+      expect(r.code).toBe(1);
+      expect(r.out).toContain("OPERATOR_DB_ROLE_REFUSED");
+      expect(r.out).not.toContain("scanned=");
+    };
+    try {
+      await admin.unsafe(`create schema ${shadow}`);
+      await admin.unsafe(`grant usage on schema ${shadow} to ${roles.migration}`);
+      await admin.unsafe(`create table ${shadow}.secrets (like public.secrets including all)`);
+      await admin.unsafe(`alter table ${shadow}.secrets owner to ${roles.migration}`);
+      await admin.unsafe(`insert into ${shadow}.secrets select * from public.secrets`);
+      await admin.unsafe(`alter role ${roles.migration} set search_path = ${shadow}, public`);
+
+      // Shadow first with RLS off, public FORCED without the maintenance
+      // policy: the script would read and rewrite the shadow copy (2 rows) and
+      // report success while public (0 visible) keeps the old root. Refused.
+      await admin.unsafe("drop policy steward_migration_maintenance on public.secrets");
+      expect(await migratorSeesSecrets()).toBe(2);
+      expect(await migratorSeesSecrets("public.secrets")).toBe(0);
+      refused(scriptSees());
+      await restoreActivated();
+
+      // Inverse: public is fully readable, but the script would read the
+      // FORCED shadow table and see 0 rows. Refused, never a silent pass.
+      await admin.unsafe(`alter table ${shadow}.secrets enable row level security`);
+      await admin.unsafe(`alter table ${shadow}.secrets force row level security`);
+      expect(await migratorSeesSecrets()).toBe(0);
+      expect(await migratorSeesSecrets("public.secrets")).toBe(2);
+      refused(scriptSees());
+
+      // A superuser session resolving to the shadow table is refused as well.
+      await admin.unsafe(`set search_path = ${shadow}, public`);
+      try {
+        await expect(assertOperatorDatabase(admin, ["secrets"], {})).rejects.toThrow(
+          "OPERATOR_DB_ROLE_REFUSED",
+        );
+      } finally {
+        await admin.unsafe("reset search_path");
+      }
+
+      // With no shadow table the same search_path resolves to public: pass.
+      await admin.unsafe(`drop table ${shadow}.secrets`);
+      expect(await migratorSeesSecrets()).toBe(2);
+      const resolved = scriptSees();
+      expect(resolved.code).toBe(0);
+      expect(resolved.out).toContain("scanned=2 migrated=1 already=1 failed=0 (dry-run)");
+    } finally {
+      await admin.unsafe(`alter role ${roles.migration} reset search_path`);
+      await admin.unsafe(`drop schema if exists ${shadow} cascade`);
       await restoreActivated();
     }
     expect(await migratorSeesSecrets()).toBe(2);
