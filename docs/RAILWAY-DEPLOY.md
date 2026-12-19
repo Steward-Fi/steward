@@ -140,6 +140,7 @@ PASSKEY_ORIGIN=https://your-app.com
 # ─── Migrations ──────────────────────────────────────────────────────────────
 # The restricted API login must never own or migrate schema objects.
 SKIP_MIGRATIONS=true
+STEWARD_MIGRATION_READINESS_MODE=drizzle
 ```
 
 Before rolling out a build that enforces scoped operator recovery, update the
@@ -615,6 +616,7 @@ curl -sf "$BASE/platform/tenants" \
 | `TWITTER_CLIENT_SECRET` | No | — | Twitter/X OAuth client secret |
 | `AGENT_TOKEN_EXPIRY` | No | `24h` | Agent JWT token lifetime |
 | `SKIP_MIGRATIONS` | **Yes in production** | `false` | Set `true`; the complete release gate must finish first. |
+| `STEWARD_MIGRATION_READINESS_MODE` | **Yes in production** | none | Set `drizzle`; startup refuses production `SKIP_MIGRATIONS` without an explicit mode. |
 | `STEWARD_PROXY_PORT` | No | `8080` | Proxy service listen port |
 | `STEWARD_PROXY_REQUEST_SIGNING_SECRET` / `_SECRETS` | **Yes for production proxy traffic** | — | Dedicated HMAC root used by proxy clients to sign requests and by the proxy to verify them. |
 | `STEWARD_PROXY_URL` | No | — | API-side proxy URL used by `/ready` for the optional proxy clock check. |

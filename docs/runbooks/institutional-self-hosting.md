@@ -130,7 +130,9 @@ The compose chain runs, in order and each only after the previous one exits 0:
    `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` on every tenant
    table in one transaction.
 
-The API starts with `SKIP_MIGRATIONS=true`. Production with RLS refuses inline
+The API starts with `SKIP_MIGRATIONS=true` and
+`STEWARD_MIGRATION_READINESS_MODE=drizzle` (startup refuses production
+`SKIP_MIGRATIONS` without an explicit mode). Production with RLS refuses inline
 migrations, so a misconfigured API cannot migrate the schema itself.
 
 For a managed Postgres instead of the bundled container, run the same SQL files

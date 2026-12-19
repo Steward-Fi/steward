@@ -135,6 +135,7 @@ NODE_ENV=production
 # Database runtime identity (restricted app role only)
 DATABASE_URL=postgresql://steward_app:password@your-db-host/steward?sslmode=verify-full
 SKIP_MIGRATIONS=1
+STEWARD_MIGRATION_READINESS_MODE=drizzle
 
 # Vault encryption — 32+ random bytes, hex-encoded
 STEWARD_MASTER_PASSWORD=<run: openssl rand -hex 32>
@@ -239,6 +240,7 @@ sudo nginx -t
 | `STEWARD_MASTER_PASSWORD` | **Yes** | — | AES-256 vault encryption key. Use `openssl rand -hex 32`. Rotating this requires re-encrypting all vault entries. |
 | `DATABASE_URL` | **Yes** | — | Restricted app-role PostgreSQL URL. Production startup rejects owner/bypass credentials and an incomplete RLS catalog. |
 | `SKIP_MIGRATIONS` | **Yes in production** | — | Must be `1`; use the out-of-band core/bootstrap/plugin/activation sequence in `docs/security/database-rls-rollout.mdx`. |
+| `STEWARD_MIGRATION_READINESS_MODE` | **Yes with production `SKIP_MIGRATIONS`** | none | `drizzle` for the standard migrate jobs. Startup refuses production `SKIP_MIGRATIONS` without it. |
 | `STEWARD_PLATFORM_KEYS` | **Yes** | — | Comma-separated platform admin keys. Used for `/platform/*` routes (cross-tenant admin). |
 | `PORT` | No | `3200` | API listen port. |
 | `STEWARD_BIND_HOST` | No | `127.0.0.1` | Set to `0.0.0.0` when behind a reverse proxy or in Docker. |

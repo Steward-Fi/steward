@@ -80,6 +80,7 @@ STEWARD_BIND_HOST=0.0.0.0
 # Database (shared Neon Postgres — restricted app role; never the owner)
 DATABASE_URL=postgresql://steward_app:<password>@<neon-host>/neondb?sslmode=verify-full&options=-c search_path=steward,public
 SKIP_MIGRATIONS=1
+STEWARD_MIGRATION_READINESS_MODE=drizzle
 
 # Before first start or schema upgrade, execute the admin → bootstrap →
 # migration-role → activation procedure in docs/security/database-rls-rollout.mdx.
