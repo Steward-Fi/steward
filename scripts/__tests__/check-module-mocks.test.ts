@@ -313,6 +313,23 @@ describe("module mock export check", () => {
     );
   });
 
+  test("an unusable TMPDIR fails on one line without a stack", () => {
+    const root = fixture(COMPLETE);
+    const missing = join(root, "no-such-tmpdir");
+    const message =
+      "check-module-mocks: cannot create a temporary output directory (ENOENT); set TMPDIR to a writable directory";
+    // The CLI checks this repository; it must stop at the first output directory.
+    const cli = Bun.spawnSync(["bun", "scripts/check-module-mocks.ts"], {
+      cwd: join(import.meta.dir, "../.."),
+      env: { ...process.env, TMPDIR: missing },
+      timeout: 60_000,
+      killSignal: "SIGKILL",
+    });
+    expect(cli.exitCode).toBe(1);
+    expect(cli.stdout.toString()).toBe("");
+    expect(cli.stderr.toString()).toBe(`${message}\n`);
+  });
+
   test("refuses to run under a repository-root bunfig.toml", async () => {
     const root = fixture(COMPLETE, { "bunfig.toml": "[test]\n" });
     await expect(checkModuleMocks(root)).rejects.toThrow("repository-root bunfig.toml");

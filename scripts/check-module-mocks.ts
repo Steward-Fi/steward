@@ -55,6 +55,12 @@ export interface MockedFile {
   specifiers: string[];
 }
 
+/**
+ * The check cannot run at all, e.g. no usable temporary directory. The CLI
+ * prints only this fixed message, never the stack or environment.
+ */
+export class CheckSetupError extends Error {}
+
 export interface StandaloneFailure {
   file: string;
   message: string;
@@ -277,7 +283,16 @@ export async function runStandalone(
 ): Promise<StandaloneFailure | undefined> {
   // Descendants can keep pipes open after the direct child is killed. Regular
   // files let us collect diagnostics at child exit without waiting for EOF.
-  const dir = mkdtempSync(resolve(tmpdir(), "steward-mock-output-"));
+  let dir: string;
+  try {
+    dir = mkdtempSync(resolve(tmpdir(), "steward-mock-output-"));
+  } catch (error) {
+    // Only a plain errno name is safe to print; anything else stays generic.
+    const code = (error as NodeJS.ErrnoException).code;
+    throw new CheckSetupError(
+      `check-module-mocks: cannot create a temporary output directory (${typeof code === "string" && /^E[A-Z]+$/.test(code) ? code : "unknown error"}); set TMPDIR to a writable directory`,
+    );
+  }
   const stdout = resolve(dir, "stdout");
   const stderr = resolve(dir, "stderr");
   const handles: number[] = [];
@@ -333,7 +348,16 @@ export async function checkModuleMocks(
 }
 
 if (import.meta.main) {
-  const failures = await checkModuleMocks();
-  for (const failure of failures) console.error(`::error file=${failure.file}::${failure.message}`);
-  if (failures.length > 0) process.exit(1);
+  let failed: boolean;
+  try {
+    const failures = await checkModuleMocks();
+    for (const failure of failures)
+      console.error(`::error file=${failure.file}::${failure.message}`);
+    failed = failures.length > 0;
+  } catch (error) {
+    if (!(error instanceof CheckSetupError)) throw error;
+    console.error(error.message);
+    failed = true;
+  }
+  if (failed) process.exit(1);
 }
