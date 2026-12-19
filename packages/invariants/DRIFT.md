@@ -2726,3 +2726,11 @@ Scope and known gaps:
   Moving the db helpers alone would disagree with the remaining call sites
   and change dev/test suites that set the flags without installing an
   override, so the alignment is a separate whole-repo change.
+
+## Historical wallet tenant lookup under RLS
+
+After SIWE verification, `auth.ts` prefers the canonical `eth:` tenant, then
+checks the historical `t-` plus eight lowercase hex digits against the full
+owner address. Only canonical ids are created. Arbitrary `t-` ids, including
+Solana rows, have no supported derivation here. A `SECURITY DEFINER` owner
+resolver is parked pending supervisor sign-off.
