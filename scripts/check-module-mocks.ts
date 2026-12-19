@@ -43,7 +43,8 @@
  * 9 files for plugin-trading alone and 26 with every preload package firing.
  * That is acceptable for a CI gate, but expect a slower job when it fires.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 
@@ -274,31 +275,40 @@ export async function runStandalone(
   command: StandaloneCommand = bunTestCommand,
   timeout = 300_000,
 ): Promise<StandaloneFailure | undefined> {
-  const proc = Bun.spawn(command(mocked), {
-    cwd: rootDir,
-    stdin: "ignore",
-    timeout,
-    killSignal: "SIGKILL",
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { ...process.env, NO_COLOR: "1" },
-  });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  // A signal-terminated child is a failure even if its exit code reads as 0.
-  if (code === 0 && proc.signalCode === null) return undefined;
-  return {
-    file: mocked.file,
-    message: describeStandaloneFailure(
-      rootDir,
-      mocked,
-      `${stdout}${stderr}`,
-      exitStatus(proc.exitCode, proc.signalCode),
-    ),
-  };
+  // Descendants can keep pipes open after the direct child is killed. Regular
+  // files let us collect diagnostics at child exit without waiting for EOF.
+  const dir = mkdtempSync(resolve(tmpdir(), "steward-mock-output-"));
+  const stdout = resolve(dir, "stdout");
+  const stderr = resolve(dir, "stderr");
+  const handles: number[] = [];
+  try {
+    handles.push(openSync(stdout, "wx"));
+    handles.push(openSync(stderr, "wx"));
+    const proc = Bun.spawn(command(mocked), {
+      cwd: rootDir,
+      stdin: "ignore",
+      timeout,
+      killSignal: "SIGKILL",
+      stdout: handles[0],
+      stderr: handles[1],
+      env: { ...process.env, NO_COLOR: "1" },
+    });
+    const code = await proc.exited;
+    // A signal-terminated child is a failure even if its exit code reads as 0.
+    if (code === 0 && proc.signalCode === null) return undefined;
+    return {
+      file: mocked.file,
+      message: describeStandaloneFailure(
+        rootDir,
+        mocked,
+        readFileSync(stdout, "utf8") + readFileSync(stderr, "utf8"),
+        exitStatus(proc.exitCode, proc.signalCode),
+      ),
+    };
+  } finally {
+    for (const handle of handles) closeSync(handle);
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 export async function checkModuleMocks(
