@@ -26,6 +26,10 @@ describe("master-password rotation command contract", () => {
     const transaction = source.indexOf("await db.transaction", preflight);
     expect(preflight).toBeGreaterThan(0);
     expect(transaction).toBeGreaterThan(preflight);
+    // The DB role guard runs before the first read, dry run included.
+    const guard = source.indexOf("await assertOperatorDatabase(client, READ_RELATIONS)");
+    expect(guard).toBeGreaterThan(source.indexOf("const { client, db } = createDb()"));
+    expect(guard).toBeLessThan(preflight);
     expect(source.match(/if \(failures\.length > 0\)/g)?.length).toBe(1);
     expect(source).toContain("await db.transaction");
     expect(source).toContain("transaction rolled back");

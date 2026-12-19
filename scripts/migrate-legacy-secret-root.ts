@@ -33,7 +33,8 @@
  * Env:
  *   STEWARD_MASTER_PASSWORD   required (the CURRENT password — unchanged)
  *   STEWARD_KDF_SALT          optional (same value the runtime uses)
- *   DATABASE_URL              required
+ *   DATABASE_URL              required; the migration (table owner) login.
+ *                             Roles that RLS hides rows from are refused.
  *
  * Flags:
  *   --dry-run    classify and authenticate every row, write nothing
@@ -47,6 +48,7 @@
 
 import { createDb, sql } from "../packages/db/src/index";
 import { type LegacyRootSecretMigration, SecretVault } from "../packages/vault/src/secret-vault";
+import { assertOperatorDatabase } from "./lib/operator-db-guard";
 
 const LOCK_KEY_SQL = sql`hashtext('steward_legacy_secret_root_migration')::bigint`;
 
@@ -92,6 +94,8 @@ async function main() {
   const { client, db } = createDb();
 
   try {
+    // Before any read: under RLS the app role sees 0 secrets and would "pass".
+    await assertOperatorDatabase(client, ["secrets"]);
     // Complete no-write preflight before the first mutation: a wrong password
     // or one corrupt row must never produce a partially migrated table.
     const preflight = await vault.migrateLegacyRootSecrets({ dryRun: true, db });

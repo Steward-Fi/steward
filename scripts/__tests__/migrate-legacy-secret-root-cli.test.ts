@@ -22,6 +22,10 @@ describe("legacy-root secret migration command contract (SEC-164)", () => {
     const transaction = source.indexOf("await db.transaction", preflight);
     expect(preflight).toBeGreaterThan(0);
     expect(transaction).toBeGreaterThan(preflight);
+    // The DB role guard runs before the first read, dry run included.
+    const guard = source.indexOf('await assertOperatorDatabase(client, ["secrets"])');
+    expect(guard).toBeGreaterThan(source.indexOf("const { client, db } = createDb()"));
+    expect(guard).toBeLessThan(preflight);
     // In-transaction drift guard: a row that fails to authenticate DURING the
     // write pass must abort the whole transaction, not commit a partial walk.
     expect(source).toContain("pg_advisory_xact_lock");
