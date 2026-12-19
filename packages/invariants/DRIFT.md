@@ -2642,3 +2642,53 @@ Review fixes (keyring validation and canonicalization):
   longer than 64 bytes and its SHA-256) are rejected. A variable that is set
   but empty is a config error, not "unset". The trace checker runs
   unauthenticated only when all three variables are unset and says so.
+
+## RLS deployment readiness gate (B3b-1a)
+
+`rls_readiness.qnt` models the readiness decision and the per-authority cache
+in front of `assertRlsDeploymentSafety` (abstracted as a per-authority `safe`
+verdict). Covered files: `packages/db/src/rls-readiness.ts` (env policy,
+typed `RlsReadinessError`) and `packages/api/src/rls-readiness.ts` (authority
+key, promise cache, cap). Bun startup and Workers (per request and init) call
+those modules; `index.ts` and `worker.ts` are not covered files.
+
+Decision order: the embedded PGlite override skips; an explicit `development`
+or `test` NODE_ENV skips; otherwise PGlite env flags without the override
+refuse (`RLS_READINESS_PGLITE_WITHOUT_OVERRIDE`), and everything else checks.
+Per key the gate is `unchecked`, `checking` or `ready`; a failed check returns
+to `unchecked` (retry) and a new key past the cap is the `cap_exhausted`
+refusal. Three authorities, cap 2, five env values (including unset and an
+unknown `staging`).
+
+Invariants, each checked with `--invariant` at seed 0x5157, 300 samples and 20
+steps: `NoServeUnlessReady`, `FailureNeverReady`, `ConcurrentShareOne`,
+`AuthorityChangeRechecks`, `UnknownEnvEnforced`,
+`PgliteBypassOnlyWithOverride` (plus `CapBounded` inside `inv`).
+`check:quint` requires one violation per faulty relation:
+`cacheFailureStep:FailureNeverReady`, `servePendingStep:NoServeUnlessReady`,
+`duplicateCheckStep:ConcurrentShareOne`,
+`sharedKeyStep:AuthorityChangeRechecks`, `unknownEnvStep:UnknownEnvEnforced`,
+`pgliteModeSkipStep:PgliteBypassOnlyWithOverride`.
+
+Replay (`rls-readiness-adapter.ts`) drives the real `createRlsReadinessGate`
+and `decideRlsReadiness` with an injected deferred `assertReady`, one distinct
+`DATABASE_URL` per model authority. After every step it asserts the request
+verdict (skip reason, typed refusal code, served or parked), the catalog
+checks started, the parked callers served at completion, and `status()` plus
+in-flight count per authority. Mutants through the test-only fault seam
+(refused unless NODE_ENV is exactly `test`): `rls_cache_failure_as_success`,
+`rls_skip_pglite_mode_without_override`, `rls_unknown_env_not_enforced`,
+`rls_serve_before_ready`, `rls_authority_key_ignores_url`,
+`rls_duplicate_check`.
+
+Scope and known gaps:
+- The catalog check itself is not modeled; `rls-deployment-safety.ts` keeps
+  its own real-PG proofs.
+- Bun `/ready` still runs the catalog check only for `NODE_ENV=production`
+  and drops `rlsDeployment` on failure; the proxy keeps its own env check
+  without a timeout or readiness mode; Workers still surface refusals as
+  untyped 500s. These are the B3b-1b follow-up (G1 `/ready`, G5, G7).
+- Other `STEWARD_DB_MODE` readers (advisory-lock and repeatable-read skips,
+  the tenant transaction driver) still read env. Bun and Workers now refuse
+  to start in an enforced env without the override, so they are unreachable
+  there; the proxy's driver choice is closed in B3b-1b.

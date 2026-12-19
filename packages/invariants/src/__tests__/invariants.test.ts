@@ -192,9 +192,10 @@ describe("ITF replay against real Steward code", () => {
       "token_revocation",
       "identity_key_rotation",
       "audit_hmac_rotation",
+      "rls_readiness",
     ]);
     for (const s of summaries) expect(s.stepsReplayed).toBeGreaterThan(100);
-    // Thirteen replayed protocols, including the Safe router on a fresh in-memory PGLite.
+    // Fourteen replayed protocols, including the Safe router on a fresh in-memory PGLite.
   }, 120_000);
 
   it("kills every injected protocol mutant", async () => {

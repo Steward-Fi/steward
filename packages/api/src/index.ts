@@ -18,7 +18,13 @@ import {
   validateIdentityJwtEnv,
   validateJwtSecretEnv,
 } from "@stwd/auth";
-import { assertRlsDeploymentSafety, closeDb, getDb, getMigrationExpectation } from "@stwd/db";
+import {
+  assertRlsDeploymentSafety,
+  closeDb,
+  getDb,
+  getMigrationExpectation,
+  hasPGLiteOverride,
+} from "@stwd/db";
 import { shouldUsePGLite } from "@stwd/db/pglite";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { composeApp, getComposedPluginMigrationSources } from "./compose";
@@ -34,6 +40,7 @@ import {
 import { readMigrationReadiness } from "./migration-readiness";
 import { resolveEnabledPlugins } from "./plugin-config";
 import { createReadinessHandler, type ReadinessCheck } from "./readiness";
+import { createRlsReadinessGate, decideRlsReadiness } from "./rls-readiness";
 import { assertAuthStoresAreSafe, getAuthStoreSources, initAuthStores } from "./routes/auth";
 import { startAccountWalletLifecycleRecoveryScheduler } from "./services/account-wallet-lifecycle";
 import { checkCapabilityRateLimitReadiness } from "./services/capability-rate-limit-readiness";
@@ -83,9 +90,17 @@ if (!isRedisConfigured()) assertRevocationReady(false);
 
 const skipMigrations =
   process.env.SKIP_MIGRATIONS === "true" || process.env.SKIP_MIGRATIONS === "1";
-const productionPostgresRuntime =
-  !shouldUsePGLite() && process.env.NODE_ENV !== "development" && process.env.NODE_ENV !== "test";
-if (productionPostgresRuntime && !skipMigrations) {
+// One RLS readiness decision (rls-readiness.ts). PGlite env flags skip the
+// catalog gate and the Postgres migrator only when the embedded entry has put
+// PGlite behind getDb(); otherwise getDb() opens Postgres, so an enforced env
+// refuses here (RLS_READINESS_PGLITE_WITHOUT_OVERRIDE) before compose.
+const rlsDecision = decideRlsReadiness(process.env, { pgliteOverride: hasPGLiteOverride() });
+const embeddedPGlite = rlsDecision.kind === "skip" && rlsDecision.reason === "embedded";
+// Development and test keep the env-driven PGlite selection unchanged.
+const pgliteRuntime =
+  embeddedPGlite ||
+  (rlsDecision.kind === "skip" && rlsDecision.reason === "unenforced-env" && shouldUsePGLite());
+if (rlsDecision.kind === "check" && !skipMigrations) {
   throw new Error("PRODUCTION_RLS_REQUIRES_OUT_OF_BAND_MIGRATIONS: set SKIP_MIGRATIONS=1");
 }
 
@@ -297,7 +312,7 @@ app.get(
 
 // ─── Database migrations (blocking — must complete before serving traffic) ───
 
-if (shouldUsePGLite()) {
+if (pgliteRuntime) {
   if (migrationReadinessConfig.mode === "steward-owned") {
     throw new Error("steward-owned migration readiness requires PostgreSQL");
   }
@@ -367,20 +382,11 @@ if (shouldUsePGLite()) {
   }
 }
 
-if (productionPostgresRuntime) {
-  const expectedRole = process.env.STEWARD_APP_DATABASE_ROLE;
-  const expectedPlatformRole = process.env.STEWARD_PLATFORM_DATABASE_ROLE;
-  const expectedBootstrapRole = process.env.STEWARD_BOOTSTRAP_DATABASE_ROLE;
-  const expectedMigrationRole = process.env.STEWARD_MIGRATION_DATABASE_ROLE;
-  if (!expectedRole || !expectedPlatformRole || !expectedBootstrapRole || !expectedMigrationRole) {
-    throw new Error("STEWARD database role expectations are required in production");
-  }
+if (rlsDecision.kind === "check") {
   await runStartupPhase("rls", () =>
-    assertRlsDeploymentSafety(getDb(), {
-      expectedRole,
-      expectedPlatformRole,
-      expectedBootstrapRole,
-      expectedMigrationRole,
+    createRlsReadinessGate({ maxAuthorities: 1 }).ensure(process.env, {
+      pgliteOverride: hasPGLiteOverride(),
+      db: getDb,
       migrationReadinessMode: migrationReadinessConfig.mode,
     }),
   );

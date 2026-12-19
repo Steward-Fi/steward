@@ -62,6 +62,7 @@ import {
 } from "@stwd/db";
 import { runtimeEnvironmentValue, withRuntimeEnvironment } from "@stwd/shared/runtime-env";
 import { initRedis } from "./middleware/redis";
+import { createRlsReadinessGate } from "./rls-readiness";
 
 export interface Env {
   DATABASE_URL: string;
@@ -433,50 +434,27 @@ export function hydrateProcessEnv(env: Env): void {
 }
 
 let workerInit: Promise<void> | null = null;
-const workerRlsReadyByDatabase = new Map<string, Promise<void>>();
-const MAX_WORKER_RLS_AUTHORITIES = 8;
+const workerRlsGate = createRlsReadinessGate({ maxAuthorities: 8 });
 
 export function __resetWorkerRlsReadinessForTests(): void {
-  workerRlsReadyByDatabase.clear();
+  workerRlsGate.reset();
 }
 
+/**
+ * Per-authority RLS readiness for this isolate (see rls-readiness.ts). Workers
+ * never install the embedded PGlite override, so PGlite bindings in an
+ * enforced env are refused rather than skipped.
+ */
 export async function ensureWorkerRlsReady(
   env: Env,
   assertReady: typeof assertRlsDeploymentSafety = assertRlsDeploymentSafety,
 ): Promise<void> {
-  if (env.NODE_ENV === "development" || env.NODE_ENV === "test") return;
-  const databaseUrl = env.DATABASE_URL?.trim();
-  const expectedRole = env.STEWARD_APP_DATABASE_ROLE?.trim();
-  const expectedPlatformRole = env.STEWARD_PLATFORM_DATABASE_ROLE?.trim();
-  const expectedBootstrapRole = env.STEWARD_BOOTSTRAP_DATABASE_ROLE?.trim();
-  const expectedMigrationRole = env.STEWARD_MIGRATION_DATABASE_ROLE?.trim();
-  if (
-    !databaseUrl ||
-    !expectedRole ||
-    !expectedPlatformRole ||
-    !expectedBootstrapRole ||
-    !expectedMigrationRole
-  ) {
-    throw new Error("WORKER_RLS_DATABASE_AUTHORITY_REQUIRED");
-  }
-  const key = `${env.DATABASE_DRIVER?.trim().toLowerCase() ?? ""}\n${databaseUrl}\n${expectedRole}\n${expectedPlatformRole}\n${expectedBootstrapRole}\n${expectedMigrationRole}`;
-  let ready = workerRlsReadyByDatabase.get(key);
-  if (!ready) {
-    if (workerRlsReadyByDatabase.size >= MAX_WORKER_RLS_AUTHORITIES) {
-      throw new Error("WORKER_RLS_AUTHORITY_CACHE_EXHAUSTED");
-    }
-    ready = assertReady(getDb(), {
-      expectedRole,
-      expectedPlatformRole,
-      expectedBootstrapRole,
-      expectedMigrationRole,
-    }).catch((error) => {
-      workerRlsReadyByDatabase.delete(key);
-      throw error;
-    });
-    workerRlsReadyByDatabase.set(key, ready);
-  }
-  await ready;
+  await workerRlsGate.ensure(env as unknown as Record<string, string | undefined>, {
+    pgliteOverride: false,
+    db: getDb,
+    migrationReadinessMode: "drizzle",
+    assertReady,
+  });
 }
 
 export async function runWorkerRlsGuardedTask<T>(
@@ -577,20 +555,9 @@ async function initializeWorker(env: Env): Promise<void> {
   validateWorkerSecurityEnv();
   // An identity keyring discovery cannot publish must stop the isolate, not just the JWKS route.
   await validateIdentityJwtEnv();
-  const expectedRole = env.STEWARD_APP_DATABASE_ROLE?.trim();
-  const expectedPlatformRole = env.STEWARD_PLATFORM_DATABASE_ROLE?.trim();
-  const expectedBootstrapRole = env.STEWARD_BOOTSTRAP_DATABASE_ROLE?.trim();
-  const expectedMigrationRole = env.STEWARD_MIGRATION_DATABASE_ROLE?.trim();
-  if (!expectedRole || !expectedPlatformRole || !expectedBootstrapRole || !expectedMigrationRole) {
-    throw new Error("STEWARD database role expectations are required on Workers");
-  }
-  await assertRlsDeploymentSafety(getDb(), {
-    expectedRole,
-    expectedPlatformRole,
-    expectedBootstrapRole,
-    expectedMigrationRole,
-    migrationReadinessMode: "drizzle",
-  });
+  // Same gate and cache as the per-request guard, so a cold start runs the
+  // catalog check once per authority.
+  await ensureWorkerRlsReady(env);
   await assertWorkerMigrationReadiness();
   const redisOk = await initRedis(env);
   assertWorkerRedisReady(redisOk);
