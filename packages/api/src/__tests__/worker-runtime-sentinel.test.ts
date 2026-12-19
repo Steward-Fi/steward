@@ -31,8 +31,22 @@ import {
   default as worker,
 } from "../worker";
 
+// The reset seam is refused outside NODE_ENV=test. Suites also run under
+// NODE_ENV=production and Worker hydration can copy production bindings into
+// process.env, so call the seam under an explicit test env and restore after.
+function resetWorkerGate(now?: () => number): void {
+  const previous = process.env.NODE_ENV;
+  process.env.NODE_ENV = "test";
+  try {
+    __resetWorkerRlsReadinessForTests(now);
+  } finally {
+    if (previous === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previous;
+  }
+}
+
 test("Worker RLS readiness is authority-keyed, retryable, and gates work", async () => {
-  __resetWorkerRlsReadinessForTests();
+  resetWorkerGate();
   const requestDb = { marker: "rls-readiness" } as unknown as ReturnType<typeof getDb>;
   const baseEnv = {
     DATABASE_URL: "postgresql://worker.invalid/steward-a",
@@ -101,7 +115,7 @@ test("Worker RLS readiness is authority-keyed, retryable, and gates work", async
     { createHandle },
   );
   expect(assertions).toBe(3);
-  __resetWorkerRlsReadinessForTests();
+  resetWorkerGate();
 });
 
 test("Worker hydration cannot be overridden by a STEWARD_RUNTIME binding", () => {
@@ -383,8 +397,11 @@ test("cold Worker skips cron and returns typed fetch failures before serving", a
     STEWARD_JWT_SECRET: "worker-hostile-role-secret-at-least-32-chars",
   };
   const previousEnv = new Map(Object.keys(env).map((key) => [key, process.env[key]] as const));
+  // Pin the catalog failure TTL clock so the cached refusal cannot expire
+  // between requests on a slow runner.
+  let now = 0;
   __setWorkerInitForTests(null);
-  __resetWorkerRlsReadinessForTests();
+  resetWorkerGate(() => now);
   try {
     await worker.scheduled({}, env, {
       waitUntil(promise) {
@@ -412,6 +429,12 @@ test("cold Worker skips cron and returns typed fetch failures before serving", a
     };
     await checkResponse(env, "RLS_DEPLOYMENT_ROLE_UNSAFE");
     expect(catalogCalls).toBe(1);
+    now = 999;
+    await checkResponse(env, "RLS_DEPLOYMENT_ROLE_UNSAFE");
+    expect(catalogCalls).toBe(1);
+    now = 1_000;
+    await checkResponse(env, "RLS_DEPLOYMENT_ROLE_UNSAFE");
+    expect(catalogCalls).toBe(2);
     await checkResponse({ ...env, DATABASE_URL: "" }, "RLS_READINESS_DATABASE_URL_REQUIRED");
     for (let i = 0; i < 8; i++) {
       const other = { ...env, DATABASE_URL: `postgresql://worker.invalid/${i}` };
@@ -434,7 +457,7 @@ test("cold Worker skips cron and returns typed fetch failures before serving", a
   } finally {
     logs.mockRestore();
     __setWorkerInitForTests(null);
-    __resetWorkerRlsReadinessForTests();
+    resetWorkerGate();
     initRedisSpy.mockRestore();
     createDbSpy.mockRestore();
     for (const [key, value] of previousEnv) {

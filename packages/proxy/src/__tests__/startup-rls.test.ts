@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { assertProxyRlsReady } from "../startup-rls";
+import { redactedThrownDiagnostics } from "@stwd/shared";
+import { assertProxyRlsReady, migrationConfigFailureCode } from "../startup-rls";
 
 describe("proxy RLS startup gate", () => {
   const db = { execute: async () => [] };
@@ -45,8 +46,39 @@ describe("proxy RLS startup gate", () => {
     for (const NODE_ENV of ["development", "test", "production"]) {
       await expect(
         assertProxyRlsReady(db, { ...pg, NODE_ENV, STEWARD_MIGRATION_READINESS_MODE: "unknown" }),
-      ).rejects.toThrow("RLS_READINESS_MIGRATION_CONFIG_INVALID");
+      ).rejects.toThrow("RLS_READINESS_MIGRATION_CONFIG_MODE_INVALID");
     }
+  });
+
+  test("names the rejected migration setting with a fixed allowlisted code", async () => {
+    const cases = [
+      [{ NODE_ENV: "production", SKIP_MIGRATIONS: "1" }, "MODE_REQUIRED"],
+      [{ STEWARD_MIGRATION_READINESS_MODE: "secret-mode-value" }, "MODE_INVALID"],
+      [
+        {
+          STEWARD_MIGRATION_READINESS_MODE: "steward-owned",
+          STEWARD_CORE_REPAIR_EXPECTED_SCHEMA: "secret_schema",
+        },
+        "SCHEMA_REQUIRED",
+      ],
+    ] as const;
+    for (const [env, suffix] of cases) {
+      const code = `RLS_READINESS_MIGRATION_CONFIG_${suffix}`;
+      const error = await assertProxyRlsReady(db, { ...pg, ...env }, async () => {}).then(
+        () => null,
+        (thrown: unknown) => thrown,
+      );
+      expect(redactedThrownDiagnostics(error)).toEqual({ errorClass: "Error", errorCode: code });
+      expect((error as Error).message).toBe(code);
+      expect((error as Error).message).not.toContain("secret");
+    }
+    // Anything the resolver throws untyped stays the generic fixed code.
+    expect(migrationConfigFailureCode(new Error("private value"))).toBe(
+      "RLS_READINESS_MIGRATION_CONFIG_INVALID",
+    );
+    expect(migrationConfigFailureCode({ reason: "mode_invalid" })).toBe(
+      "RLS_READINESS_MIGRATION_CONFIG_INVALID",
+    );
   });
 
   test("times out a pending catalog check and refuses invalid budgets", async () => {

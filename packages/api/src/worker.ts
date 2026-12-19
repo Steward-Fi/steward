@@ -440,8 +440,13 @@ const workerRlsGate = createRlsReadinessGate({ maxAuthorities: 8 });
 
 let checkWorkerCatalog = createWorkerCatalogCheck();
 
-export function __resetWorkerRlsReadinessForTests(): void {
-  checkWorkerCatalog = createWorkerCatalogCheck();
+/**
+ * Test-only reset. `now` pins the catalog failure TTL clock for a test.
+ * Refused, leaving the live gate untouched, unless NODE_ENV is exactly "test".
+ */
+export function __resetWorkerRlsReadinessForTests(now: () => number = Date.now): void {
+  if (process.env.NODE_ENV !== "test") throw new Error("Worker RLS readiness reset is test-only");
+  checkWorkerCatalog = createWorkerCatalogCheck(now);
   workerRlsGate.reset();
 }
 

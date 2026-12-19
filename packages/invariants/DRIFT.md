@@ -2703,3 +2703,26 @@ Scope and known gaps:
 - Transport, diagnostic filtering, timeout and startup wiring are not model
   state. Runtime tests, not ITF replay, cover dropping the probe failure key,
   returning 500 instead of 503 and ignoring proxy PGlite refusal.
+- Proxy startup reports which migration readiness setting was rejected with a
+  fixed code (`RLS_READINESS_MIGRATION_CONFIG_MODE_REQUIRED`, `_MODE_INVALID`,
+  `_SCHEMA_REQUIRED`) mapped from the resolver's typed reason, never its
+  message; an untyped failure stays `RLS_READINESS_MIGRATION_CONFIG_INVALID`.
+  These are refusal labels, not gate transitions.
+- Embedded detection is split on purpose. The proxy tenant transaction picks
+  its driver from the installed override only. The db helpers
+  (`committed-unit.ts` `embedded()`, `audit-chain.ts` `isPGLiteRuntime()`,
+  `lock-order.ts` `usesAdvisoryLocks()`) and about 25 API, vault and plugin
+  call sites still read `STEWARD_DB_MODE` / `STEWARD_PGLITE_MEMORY`. Only the
+  gated serving entrypoints refuse those flags without the override in every
+  enforced env (`RLS_READINESS_PGLITE_WITHOUT_OVERRIDE`): Bun API startup,
+  proxy startup and each Workers request (config phase, before the request
+  database). Behind those entrypoints the flags reach the helpers only in an
+  explicit development or test env. Paths outside them run no readiness
+  decision and are outstanding alignment work: standalone operator scripts
+  such as `scripts/rotate-master-password.ts` (its completion audit goes
+  through `writeAuditEvent` to `audit-chain.ts` `isPGLiteRuntime()`, which
+  would skip the tenant binding and chain lock if the flags were set), and
+  library hosts that import `@stwd/api` without one of those entrypoints.
+  Moving the db helpers alone would disagree with the remaining call sites
+  and change dev/test suites that set the flags without installing an
+  override, so the alignment is a separate whole-repo change.

@@ -313,6 +313,8 @@ export function toTxRecord(transaction: Transaction): DbTxRecord {
 }
 
 export {
+  MigrationReadinessConfigError,
+  type MigrationReadinessConfigReason,
   resolveStewardMigrationReadinessConfig,
   type StewardMigrationReadinessConfig,
 } from "./migration-readiness-config";

@@ -12,8 +12,27 @@ import {
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { assertProxyRlsReady } from "../../../proxy/src/startup-rls";
 import { createRlsReadinessGate, decideRlsReadiness } from "../rls-readiness";
-import { createRlsCatalogCache, createRlsDeploymentProbe, rlsFailureCode } from "../rls-signals";
+import {
+  createRlsCatalogCache,
+  createRlsDeploymentProbe,
+  retainBounded,
+  rlsFailureCode,
+} from "../rls-signals";
 import { __resetWorkerRlsReadinessForTests, ensureWorkerRlsReady } from "../worker";
+
+// The reset seam is refused outside NODE_ENV=test. Suites also run under
+// NODE_ENV=production and Worker hydration can copy production bindings into
+// process.env, so call the seam under an explicit test env and restore after.
+function resetWorkerGate(now?: () => number): void {
+  const previous = process.env.NODE_ENV;
+  process.env.NODE_ENV = "test";
+  try {
+    __resetWorkerRlsReadinessForTests(now);
+  } finally {
+    if (previous === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previous;
+  }
+}
 
 const ROLES = {
   STEWARD_APP_DATABASE_ROLE: "steward_app",
@@ -53,7 +72,7 @@ function bunVerdict(env: Env): Verdict {
 
 // Workers run the same decision through the isolate gate.
 async function workerVerdict(env: Env): Promise<Verdict> {
-  __resetWorkerRlsReadinessForTests();
+  resetWorkerGate();
   let checked = false;
   try {
     await ensureWorkerRlsReady(
@@ -117,7 +136,7 @@ describe("RLS readiness env policy", () => {
       expect({ name, bun: bunVerdict(env) }).toEqual({ name, bun: expected });
       expect({ name, workers: await workerVerdict(env) }).toEqual({ name, workers: expected });
     }
-    __resetWorkerRlsReadinessForTests();
+    resetWorkerGate();
   });
 
   test("only explicit development and test are unenforced", () => {
@@ -211,7 +230,7 @@ describe("RLS readiness gate", () => {
   });
 
   test("the Workers cap of 8 surfaces the typed code", async () => {
-    __resetWorkerRlsReadinessForTests();
+    resetWorkerGate();
     const ok = (async () => undefined) as never;
     for (let i = 0; i < 8; i += 1) {
       await ensureWorkerRlsReady({ ...env, DATABASE_URL: `postgresql://w.invalid/${i}` }, ok);
@@ -222,7 +241,38 @@ describe("RLS readiness gate", () => {
       },
       (error) => expect(codeOf(error)).toBe("RLS_READINESS_AUTHORITY_CACHE_EXHAUSTED"),
     );
-    __resetWorkerRlsReadinessForTests();
+    resetWorkerGate();
+  });
+
+  test("the Workers reset seam is refused outside NODE_ENV=test and keeps the gate", async () => {
+    resetWorkerGate();
+    let calls = 0;
+    const ok = (async () => {
+      calls += 1;
+    }) as never;
+    const held = { ...env, DATABASE_URL: "postgresql://w.invalid/held" };
+    await ensureWorkerRlsReady(held, ok);
+    expect(calls).toBe(1);
+    const previous = process.env.NODE_ENV;
+    try {
+      for (const NODE_ENV of ["production", "development", "", undefined]) {
+        if (NODE_ENV === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = NODE_ENV;
+        expect(() => __resetWorkerRlsReadinessForTests(() => 0)).toThrow(
+          "Worker RLS readiness reset is test-only",
+        );
+      }
+    } finally {
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
+    // The refused reset left the held authority ready: no second catalog check.
+    await ensureWorkerRlsReady(held, ok);
+    expect(calls).toBe(1);
+    resetWorkerGate();
+    await ensureWorkerRlsReady(held, ok);
+    expect(calls).toBe(2);
+    resetWorkerGate();
   });
 
   test("Workers init reuses the request gate instead of a second catalog check", () => {
@@ -327,6 +377,19 @@ test("probe coalesces checks, expires success after 5s and failure after 1s per 
   now = 6000;
   expect(await probe(PG, request)).toEqual({ rlsDeployment: { ok: true } });
   expect(calls).toBe(4);
+});
+
+test("bounded retention re-sets an existing key at capacity without evicting others", () => {
+  const map = new Map<string, number>();
+  for (let i = 0; i < 8; i++) retainBounded(map, `k${i}`, i, 8);
+  retainBounded(map, "k3", 33, 8);
+  expect(map.size).toBe(8);
+  expect([...map.keys()]).toEqual(["k0", "k1", "k2", "k4", "k5", "k6", "k7", "k3"]);
+  expect(map.get("k3")).toBe(33);
+  // Only a new key at capacity evicts, and it evicts the oldest entry.
+  retainBounded(map, "k8", 8, 8);
+  expect(map.has("k0")).toBe(false);
+  expect(map.size).toBe(8);
 });
 
 test("Worker catalog retries reject until failure expiry and never cache success", async () => {

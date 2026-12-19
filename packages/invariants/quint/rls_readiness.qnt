@@ -1,6 +1,7 @@
 // covered_files: packages/api/src/rls-readiness.ts, packages/db/src/rls-readiness.ts
-// last_checked_sha: 013101e458
+// last_checked_sha: 1e54808bbd
 // drift_reviewed: include the empty environment; proxy timeout and config codes add no gate transitions.
+// drift_reviewed: proxy migration config sub-codes (mode required, mode invalid, schema required) are refusal labels only; decision order and gate transitions unchanged.
 // RLS deployment readiness gate shared by Bun startup and Workers. One env
 // policy decides skip, refuse, or check: the embedded PGlite override skips;
 // an explicit development or test NODE_ENV skips; otherwise PGlite env flags
