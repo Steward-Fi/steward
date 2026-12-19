@@ -1,5 +1,7 @@
 // covered_files: packages/auth/src/jwt.ts, packages/sdk/src/token-verify.ts, packages/api/src/routes/discovery.ts
-// last_checked_sha: 5c134c11d0
+// last_checked_sha: 57b48156a6
+// drift_reviewed: Reject caps below the 900s issuance floor; replay scales each tick to 450s. Error codes and discovery comments do not change transitions.
+// drift_reviewed: discovery metadata projects distinct algorithms from the live JWKS; no change to publication, signing, cache TTL or replay observables.
 // drift_reviewed: jwt.ts gains STEWARD_IDENTITY_JWT_KEYRING with wall-clock activation and retirement gates, a token lifetime cap and a signer that refuses an unpublishable keyset; discovery.ts takes max-age from IDENTITY_JWKS_MAX_AGE_SECONDS. See DRIFT.md.
 // drift_reviewed: r1 review: per-key supersededAt retirement windows, one clock sample for signer and iat/exp, strict timestamps, JWK metadata and RSA bit length, whole-second lifetimes. Transitions unchanged; see DRIFT.md.
 // drift_reviewed: r2 review: the handoff-predecessor check is judged per clock sample and lifts at its own floor, so cleanup after the floor is valid; the admission test seam requires NODE_ENV=test. Transitions unchanged; see DRIFT.md.

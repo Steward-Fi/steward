@@ -14,12 +14,17 @@ import {
 
 export const JWT_ISSUER = "steward";
 export const JWT_AUDIENCE = "steward-api";
-export const ACCESS_TOKEN_EXPIRY = "15m";
-export const ACCESS_TOKEN_EXPIRY_SECONDS = 900;
+const ACCESS_TOKEN_MINUTES = 15;
+export const ACCESS_TOKEN_EXPIRY = `${ACCESS_TOKEN_MINUTES}m` as const;
+export const ACCESS_TOKEN_EXPIRY_SECONDS = ACCESS_TOKEN_MINUTES * 60;
 /** Stable default retained for API compatibility. Runtime overrides are read by getAgentTokenExpiry. */
 export const AGENT_TOKEN_EXPIRY = "30d";
 export const REFRESH_TOKEN_EXPIRY = "30d";
 export const IDENTITY_TOKEN_EXPIRY = ACCESS_TOKEN_EXPIRY;
+export const IDENTITY_TOKEN_EXPIRY_SECONDS = ACCESS_TOKEN_EXPIRY_SECONDS;
+const OIDC_TOKEN_MINUTES = 15;
+export const OIDC_TOKEN_EXPIRY = `${OIDC_TOKEN_MINUTES}m` as const;
+export const OIDC_TOKEN_EXPIRY_SECONDS = OIDC_TOKEN_MINUTES * 60;
 
 export type IdentityJwtAlgorithm = "RS256" | "ES256";
 
@@ -118,8 +123,16 @@ export interface IdentityJwtConfig {
   audience: string;
 }
 
+export type IdentityRotationErrorCode =
+  | "retirement_too_early"
+  | "missing_predecessor"
+  | "late_supersession";
+
 export class IdentityJwtConfigurationError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly code?: IdentityRotationErrorCode,
+  ) {
     super(message);
     this.name = "IdentityJwtConfigurationError";
   }
@@ -542,7 +555,10 @@ export const DEFAULT_IDENTITY_JWT_GATE_TTL_SECONDS = Math.max(
   IDENTITY_JWKS_VERIFIER_MAX_CACHE_SECONDS,
 );
 /** Default cap on identity and OIDC token lifetimes (the current 15 minute lifetimes). */
-export const DEFAULT_IDENTITY_TOKEN_MAX_TTL_SECONDS = 15 * 60;
+export const DEFAULT_IDENTITY_TOKEN_MAX_TTL_SECONDS = Math.max(
+  IDENTITY_TOKEN_EXPIRY_SECONDS,
+  OIDC_TOKEN_EXPIRY_SECONDS,
+);
 const MAX_IDENTITY_JWT_GATE_TTL_SECONDS = 7 * 24 * 60 * 60;
 const MAX_IDENTITY_TOKEN_TTL_CAP_SECONDS = 24 * 60 * 60;
 const MAX_IDENTITY_KEYRING_KEYS = 10;
@@ -615,14 +631,15 @@ export function getIdentityJwtGateTtlSeconds(): number {
 export function getIdentityTokenMaxTtlSeconds(): number {
   return identityDurationSeconds(
     "STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL",
-    1,
+    // Startup must admit the fixed lifetimes issued by both HTTP routes.
+    DEFAULT_IDENTITY_TOKEN_MAX_TTL_SECONDS,
     MAX_IDENTITY_TOKEN_TTL_CAP_SECONDS,
     DEFAULT_IDENTITY_TOKEN_MAX_TTL_SECONDS,
   );
 }
 
-function keyringError(detail: string): never {
-  throw new IdentityJwtConfigurationError(`STEWARD_IDENTITY_JWT_KEYRING: ${detail}`);
+function keyringError(detail: string, code?: IdentityRotationErrorCode): never {
+  throw new IdentityJwtConfigurationError(`STEWARD_IDENTITY_JWT_KEYRING: ${detail}`, code);
 }
 
 /** Strict RFC 3339 UTC: the parsed instant must round-trip to the same calendar fields. */
@@ -786,11 +803,15 @@ function assertRetirementWindows(
   for (const e of retiring) {
     const supersededAt = e.supersededAtMs ?? Number.POSITIVE_INFINITY;
     if (supersededAt > handoff) {
-      keyringError(`${e.kid} supersededAt is after the active key's activation`);
+      keyringError(
+        `${e.kid} supersededAt is after the active key's activation`,
+        "late_supersession",
+      );
     }
     if ((e.retireNotBeforeMs ?? 0) < supersededAt + maxTtlMs + gateMs) {
       keyringError(
         `${e.kid} retireNotBefore must be at least its supersededAt + max token TTL + gate TTL`,
+        "retirement_too_early",
       );
     }
   }
@@ -822,6 +843,7 @@ function assertHandoffPredecessor(
   if (!retiring.some((e) => e.supersededAtMs === handoff)) {
     keyringError(
       "the active key's predecessor must stay retiring with supersededAt equal to the active key's activation until its retirement floor",
+      "missing_predecessor",
     );
   }
 }

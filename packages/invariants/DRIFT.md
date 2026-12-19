@@ -2404,8 +2404,8 @@ Keyring semantics as built:
   configured with their maximum cache. The model's `jwksCacheTtl` is this
   gate TTL.
 - Token lifetime cap `STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL` (whole seconds,
-  default 15 m, at most 24 h, also applied on the legacy path):
-  `signIdentityJwtPayload` accepts only a whole number of seconds `s` with
+  minimum and default 15 m, at most 24 h, also applied on the legacy path):
+  `signIdentityJwtPayload` accepts a per-call lifetime of whole seconds `s` with
   `1 <= s <= cap` and stamps `exp = iat + s`, so `exp - iat` is exactly the
   checked lifetime (`0.1s` would otherwise give `exp == iat`).
   The model's `maxTokenTtl` is this cap.
@@ -2504,7 +2504,9 @@ on every stage and activate: the signer is `active` with `activateNotBefore`
 keys stay in env as `retiring` with `retireNotBefore = retiredAt +
 maxTokenTtl + jwksCacheTtl`, so the code itself must drop them at the model's
 `autoTick`. Legacy traces rewrite the legacy variables as before. One tick is
-150 s, so gate TTL and max token TTL are both 300 s. After every step:
+450 s, so gate TTL and max token TTL are both 900 s. This preserves the
+model's two-tick windows while respecting the new minimum cap: startup must
+admit the longest lifetime actually issued by identity and OIDC. After every step:
 
 - with the keyset available, `getIdentityJwtConfig` returns the model signing
   kid and the `getIdentityJwks` document contains exactly one entry per model
@@ -2536,7 +2538,7 @@ verify under that key alone. Each verify step runs the SDK
 `createStewardJwtVerifier` against a JWKS URL serving the real document (503
 when it throws) and must reproduce the model verdict (`ok`, `ok_refreshed`,
 `expired`, `unknown_kid`, `jwks_unavailable`) and whether it fetched. The
-replay verifier uses a 300 s cache TTL, a 150 s refetch cooldown and 0 skew.
+replay verifier uses a 900 s cache TTL, a 450 s refetch cooldown and 0 skew.
 
 Mutants: publish the private JWK, sign with the previous key, drop the active
 key, drop the previous-keys list, publish without the kid dedup, and six
@@ -2562,6 +2564,18 @@ branch-only `47fab00824` does not exist after the squash. The spec and
 lifetime cap to `signIdentityJwtPayload` only; HS256 session, refresh and
 tenant-switch signing and verification are untouched, so no transition
 changes.
+
+The discovery metadata review moves `identity_key_rotation.qnt` to develop
+base `57b48156a6`. Root and tenant metadata project the distinct algorithms
+of the published JWKS instead of only the signer. The JWKS, readiness and
+cache rules observed by replay are unchanged. `identity-discovery.test.ts`
+checks this projection through staging and the retirement boundary.
+HS256-only deployments advertise `[]` and ES256-only rings omit RS256. This
+intentionally departs from OIDC's RS256 MUST rather than advertising a key
+that cannot be retrieved. The cap and OIDC lifetime review also pins
+`auth_session_tenant_switch`, `auth_factor_recovery` and `oidc_pkce_auth_code`
+to `57b48156a6`: session and OIDC lifetimes remain 15 minutes and no session,
+factor or code-flow transition changes.
 
 ## Audit HMAC key rotation (B3a)
 

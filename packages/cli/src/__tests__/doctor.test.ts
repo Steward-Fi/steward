@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,7 +8,11 @@ import { ApiError, type StewardApiClient } from "../api";
 import { auditKeyReused, otherSecretForms, validateAuditHmacEnv } from "../audit-hmac";
 import { runDoctor } from "../doctor";
 import { describeSecret } from "../format";
-import { INSTITUTIONAL_ENV_KEYS, revocationRequiresRedisFor } from "../institutional";
+import {
+  checkIdentityRotation,
+  INSTITUTIONAL_ENV_KEYS,
+  revocationRequiresRedisFor,
+} from "../institutional";
 
 // runDoctor deliberately lets the real process env override the .env file
 // ({ ...parseEnv(envPath), ...process.env }). These tests assert on exact
@@ -400,6 +404,11 @@ describe("steward doctor --institutional", () => {
     return randomBytes(32).toString("base64url");
   }
 
+  const legacyPem = generateKeyPairSync("rsa", { modulusLength: 2048 })
+    .privateKey.export({ format: "pem", type: "pkcs8" })
+    .toString()
+    .replaceAll("\n", "\\n");
+
   function goodEnv(): Record<string, string> {
     return {
       NODE_ENV: "production",
@@ -416,7 +425,7 @@ describe("steward doctor --institutional", () => {
       PASSKEY_ALLOWED_ORIGINS: "https://wallet.institution.test,https://ops.institution.test",
       STEWARD_INSTITUTIONAL_JWT_ALG: "RS256",
       STEWARD_IDENTITY_JWT_ALG: "RS256",
-      STEWARD_IDENTITY_JWT_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----fake-----END PRIVATE KEY-----",
+      STEWARD_IDENTITY_JWT_PRIVATE_KEY: legacyPem,
       STEWARD_IDENTITY_JWT_KID: "2026-01",
       STEWARD_IDENTITY_JWT_ISSUER: "https://steward.institution.test",
       STEWARD_IDENTITY_JWT_AUDIENCE: "institution-api",
@@ -616,6 +625,148 @@ describe("steward doctor --institutional", () => {
       STEWARD_JWT_SECRET: "x".repeat(40),
     };
     expect(await okOf(hsWeak, "institutional:jwt-algorithm")).toBe(false);
+  });
+
+  test("distinguishes a missing validator from invalid configuration", async () => {
+    const checks = await checkIdentityRotation(goodEnv(), async () => {
+      throw new Error("private module path");
+    });
+    expect(checks[0]).toEqual({
+      name: "institutional:identity-keyring",
+      ok: false,
+      detail: "Cannot load the identity validator; run doctor from a Steward checkout",
+    });
+  });
+
+  test("validates legacy identity signing and previous key material without disclosure", async () => {
+    for (const key of [
+      "STEWARD_IDENTITY_JWT_PRIVATE_KEY",
+      "STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS",
+    ]) {
+      const result = await run({ ...goodEnv(), [key]: "malformed-private-input" });
+      expect(result.ok).toBe(false);
+      expect(check(result, "institutional:identity-keyring").ok).toBe(false);
+      expect(JSON.stringify(result)).not.toContain("malformed-private-input");
+    }
+  });
+
+  test("warns while draining previous keys under HS256 but still requires a signer for RS256", async () => {
+    const env = without(goodEnv(), "STEWARD_IDENTITY_JWT_PRIVATE_KEY", "STEWARD_IDENTITY_JWT_KID");
+    const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS = JSON.stringify([
+      publicKey.export({ format: "jwk" }),
+    ]);
+    const drain = await run({ ...env, STEWARD_INSTITUTIONAL_JWT_ALG: "HS256" });
+    expect(drain.ok).toBe(true);
+    expect(check(drain, "institutional:identity-keyring")).toMatchObject({
+      ok: true,
+      warning: true,
+    });
+    expect(await okOf(env, "institutional:jwt-algorithm")).toBe(false);
+  });
+
+  test("checks real keyring admission, readiness and handoff without disclosing inputs", async () => {
+    const base = without(
+      goodEnv(),
+      "STEWARD_IDENTITY_JWT_ALG",
+      "STEWARD_IDENTITY_JWT_KID",
+      "STEWARD_IDENTITY_JWT_PRIVATE_KEY",
+    );
+    const generate = () => generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const first = generate();
+    const second = generate();
+    const now = Date.now();
+    const iso = (offset: number) => new Date(now + offset).toISOString();
+    const publishedAt = iso(-2 * 86400000);
+    const active = {
+      kid: "first",
+      alg: "RS256",
+      state: "active",
+      publishedAt,
+      privateKey: first.privateKey.export({ format: "jwk" }),
+    };
+    const next = {
+      kid: "second",
+      alg: "RS256",
+      state: "next",
+      publishedAt: iso(0),
+      privateKey: second.privateKey.export({ format: "jwk" }),
+    };
+    const scheduled = { ...next, activateNotBefore: iso(86400000) };
+    const handoff = { ...next, state: "active", publishedAt, activateNotBefore: iso(-1000) };
+    const retiring = {
+      kid: "sensitive-kid",
+      alg: "RS256",
+      state: "retiring",
+      publishedAt,
+      supersededAt: iso(-1000),
+      retireNotBefore: iso(-1000 + 87300000),
+      publicJwk: first.publicKey.export({ format: "jwk" }),
+    };
+    const name = "institutional:identity-keyring";
+    async function inspect(ring: unknown, extra: Record<string, string> = {}) {
+      const result = await run({
+        ...base,
+        STEWARD_IDENTITY_JWT_KEYRING: JSON.stringify(ring),
+        ...extra,
+      });
+      expect(JSON.stringify(result)).not.toContain(String(active.privateKey.d));
+      expect(JSON.stringify(result)).not.toContain("sensitive-kid");
+      return check(result, name);
+    }
+    expect((await inspect([active])).ok).toBe(true);
+    expect(await inspect([active, next])).toMatchObject({ ok: true, warning: true });
+    expect(await inspect([active, scheduled])).toMatchObject({ ok: true, warning: true });
+    expect(
+      (await inspect([active, { ...scheduled, publishedAt, activateNotBefore: iso(-1000) }])).ok,
+    ).toBe(true);
+    expect((await inspect([handoff, retiring])).ok).toBe(true);
+    expect((await inspect([handoff, { ...retiring, supersededAt: iso(-1001) }])).detail).toContain(
+      "predecessor",
+    );
+    expect(
+      (await inspect([handoff, { ...retiring, retireNotBefore: iso(-1001 + 87300000) }])).detail,
+    ).toContain("Retirement too early");
+    for (const ring of [
+      [],
+      {},
+      [next],
+      [active, handoff],
+      [{ ...active, publishedAt: iso(0) }],
+      [active, { ...next, publishedAt: undefined }],
+      [active, { ...scheduled, activateNotBefore: iso(60000) }],
+      [{ ...active, privateKey: "sensitive-kid" }],
+      [{ ...active, unknown: true }],
+      [handoff, { ...retiring, publicJwk: active.privateKey }],
+    ])
+      expect((await inspect(ring)).ok).toBe(false);
+    for (const key of ["ALG", "KID", "PRIVATE_KEY", "PREVIOUS_PUBLIC_KEYS"]) {
+      expect(
+        (await inspect([active], { [`STEWARD_IDENTITY_JWT_${key}`]: "sensitive-kid" })).ok,
+      ).toBe(false);
+    }
+    expect((await inspect([active], { STEWARD_IDENTITY_JWT_GATE_TTL: "299s" })).ok).toBe(false);
+    expect((await inspect([active], { STEWARD_IDENTITY_JWT_GATE_TTL: "300s" })).ok).toBe(true);
+    expect((await inspect([active], { STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL: "10m" })).ok).toBe(false);
+    expect((await inspect([active], { STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL: "15m" })).ok).toBe(true);
+    expect((await inspect([active], { STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL: "invalid" })).ok).toBe(
+      false,
+    );
+    const ec = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const ecNext = { ...next, alg: "ES256", privateKey: ec.privateKey.export({ format: "jwk" }) };
+    expect((await inspect([active, ecNext])).detail).toContain("RS256 pin");
+    const third = {
+      ...scheduled,
+      kid: "third",
+      privateKey: generate().privateKey.export({ format: "jwk" }),
+    };
+    expect((await inspect([active, scheduled, third])).ok).toBe(false);
+    const ringEnv = { ...base, STEWARD_IDENTITY_JWT_KEYRING: JSON.stringify([active, next]) };
+    expect((await run(ringEnv)).ok).toBe(true);
+    expect((await run({ ...ringEnv, STEWARD_INSTITUTIONAL_JWT_ALG: "HS256" })).ok).toBe(false);
+    const malformed = await run({ ...base, STEWARD_IDENTITY_JWT_KEYRING: "{sensitive-kid" });
+    expect(malformed.ok).toBe(false);
+    expect(JSON.stringify(malformed)).not.toContain("sensitive-kid");
   });
 
   test("requires an exact https issuer and a single explicit audience", async () => {

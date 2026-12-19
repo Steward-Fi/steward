@@ -274,41 +274,43 @@ Every code is a denial. Map all of them to `401` and log only the code.
 
 ## 5. Identity key rotation with overlapping JWKS
 
-Steward signs identity tokens with one private key
-(`STEWARD_IDENTITY_JWT_PRIVATE_KEY`, identified by `STEWARD_IDENTITY_JWT_KID`)
-and publishes that key's public half. To rotate without rejecting valid
-tokens, relying parties trust both the outgoing and incoming keys for one full
-token lifetime. The verifier supports this by combining `jwksUrl` (the key
-Steward currently publishes) with a pinned static `jwks` (the other key in the
-overlap window). A `kid` that appears in both sets with different key material
-fails closed.
+Use the [identity signing keyring procedure](key-rotation.md#identity-signing-keyring)
+for the full staged and retiring JSON examples. Keep the institutional RS256
+pin. `jwksUrl` alone can retrieve both public keys during overlap; static
+pins are not required. If you also maintain pins, never bind the same kid to
+different material. Replace legacy identity ALG, KID, PRIVATE_KEY and
+PREVIOUS_PUBLIC_KEYS together, retaining any required history.
 
-Let `T` be the maximum identity token lifetime plus the configured clock skew.
+```dotenv
+STEWARD_INSTITUTIONAL_JWT_ALG=RS256
+STEWARD_IDENTITY_JWT_GATE_TTL=24h
+STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL=15m
+STEWARD_IDENTITY_JWT_KEYRING='<single-line JSON array from the secret manager>'
+```
 
-1. **Generate the new key** in your secret manager:
-   `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072`. Assign a new,
-   unique `kid` (for example `2026-q2`). Derive its public JWK.
-2. **Pre-publish to relying parties.** Add the new public JWK to every relying
-   party's pinned `jwks` alongside the `jwksUrl`. Deploy them. They now accept
-   both keys.
-3. **Cut over Steward.** Replace `STEWARD_IDENTITY_JWT_PRIVATE_KEY` and
-   `STEWARD_IDENTITY_JWT_KID` atomically on every replica and restart. Run
-   `steward doctor --institutional`. New tokens carry the new `kid`; the JWKS
-   endpoint now serves the new key.
-4. **Swap the pin.** In each relying party, replace the pinned new key with the
-   pinned old key, so tokens minted before the cutover keep verifying. Deploy.
-5. **Wait `T`.** Every token signed by the old key has expired.
-6. **Retire.** Remove the pinned old key from every relying party. Destroy the
-   old private key according to your key-destruction policy and record it.
+Run `steward doctor --institutional` on each proposed snapshot. The
+`institutional:identity-keyring` check validates schema, keys, activation
+and retirement windows locally. A staged next key inside its gate warns;
+an ineligible signer or premature schedule fails. Doctor cannot prove fleet
+rollout or history. Use one synchronized UTC clock and record these barriers:
 
-Relying parties that only use `jwksUrl` (no pinned keys) see a hard cutover at
-step 3. During steps 3 to 5 they will reject still-valid old tokens, which is
-safe (fail closed) but forces re-authentication. Use the pinned overlap above
-for zero-downtime rotation.
-
-Emergency rotation after a key compromise skips steps 2, 4, and 5: cut over,
-remove the compromised key everywhere immediately, revoke refresh sessions,
-and accept that every outstanding token is invalidated.
+1. Stage a new RS256 `next` key without a schedule. Set `publishedAt` to a
+   conservative future time initially, then to the publication barrier after
+   every replica serves both keys, e.g. `2027-01-02T12:00:00Z`.
+2. Wait the full gate TTL (24h by default, covering all verifier caches;
+   300s minimum). After `2027-01-03T12:00:00Z`, schedule `activateNotBefore`
+   for `2027-01-03T14:00:00Z`. Complete rollout and fence stale signers before
+   then. Verify the new kid on every replica at handoff.
+3. Promote the scheduled key to `active`, retaining its timestamps. Convert
+   the old signer to `retiring` with public JWK only and `supersededAt` equal
+   to the last possible sign time (`2027-01-03T14:00:00Z`). Keep it through
+   `retireNotBefore >= supersededAt + maxTokenTtl + gateTtl`, here at least
+   `2027-01-04T14:15:00Z`. Retire private material per policy, verify automatic
+   JWKS removal at the deadline, then remove the entry and any old pins.
+4. Never roll back configuration or clocks. There is no persistent retirement
+   record. If timing is uncertain, halt signing, preserve publication and
+   reconcile the evidence. Recover forward with a fresh rotation, not an old
+   snapshot. For compromise, follow the [incident guidance](key-rotation.md#identity-signing-keyring).
 
 HS256 deployments have no keyring. Rotating `STEWARD_JWT_SECRET` is a
 maintenance-window operation described in `key-rotation.md`

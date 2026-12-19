@@ -12,7 +12,7 @@
  * scheduled handoff signs iff the model's activation gate is open, a token
  * above the lifetime cap is refused, and an unpublishable keyset refuses to
  * sign. Verification uses the SDK `createStewardJwtVerifier` with a JWKS
- * cache on the model clock (one tick is 150 s, so both TTLs are 300 s).
+ * cache on the model clock (one tick is 450 s, so both TTLs are 900 s).
  */
 
 import { setSystemTime } from "bun:test";
@@ -47,7 +47,8 @@ export const ROTATION_MUTANTS = [
 ] as const;
 export type RotationMutant = (typeof ROTATION_MUTANTS)[number];
 
-const TICK_MS = 150_000;
+// Two model ticks must cover the real identity and OIDC issuance floor.
+const TICK_MS = 450_000;
 const GATE_TICKS = 2;
 const MAX_TTL_SECONDS = 2 * (TICK_MS / 1000);
 const BASE_MS = Date.UTC(2026, 0, 1);

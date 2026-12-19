@@ -68,6 +68,7 @@ test("logout reports a revocation outage instead of a successful logout", async 
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: "{}",
     });
+    expect(response.headers.has("set-cookie")).toBe(false);
     expect(response.status).toBe(503);
     expect((await response.json()) as unknown).toEqual({
       ok: false,

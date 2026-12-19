@@ -350,7 +350,130 @@ function checkCors(env: Env): InstitutionalCheck[] {
   ];
 }
 
-function checkJwt(env: Env): InstitutionalCheck[] {
+// Bind the file + process snapshot rather than mutating process.env. Import
+// the leaf only for rotation checks; it has no database or network clients.
+export async function checkIdentityRotation(
+  env: Env,
+  loadValidator = () => import("../../auth/src/jwt"),
+): Promise<InstitutionalCheck[]> {
+  const raw = env.STEWARD_IDENTITY_JWT_KEYRING?.trim();
+  const name = "institutional:identity-keyring";
+  const fail = (detail: string) => [{ name, ok: false, detail }];
+  if (
+    raw === undefined &&
+    !env.STEWARD_IDENTITY_JWT_PRIVATE_KEY?.trim() &&
+    !env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS?.trim() &&
+    !env.STEWARD_IDENTITY_JWT_GATE_TTL &&
+    !env.STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL
+  )
+    return [];
+  if (raw === "") return fail("STEWARD_IDENTITY_JWT_KEYRING cannot be empty");
+  if (
+    raw &&
+    [
+      env.STEWARD_IDENTITY_JWT_ALG,
+      env.STEWARD_IDENTITY_JWT_PRIVATE_KEY,
+      env.STEWARD_IDENTITY_JWT_KID,
+      env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS,
+    ].some((value) => value?.trim())
+  ) {
+    return fail(
+      "Unset legacy identity ALG, PRIVATE_KEY, KID and PREVIOUS_PUBLIC_KEYS with a keyring",
+    );
+  }
+  // Never forward an exception: a kid, parser snippet or library error can
+  // contain arbitrary user input. Report the rule, not the offending data.
+  let jwt: Awaited<ReturnType<typeof loadValidator>>;
+  try {
+    jwt = await loadValidator();
+  } catch {
+    return fail("Cannot load the identity validator; run doctor from a Steward checkout");
+  }
+  let problem = "Invalid JWT authority or identity rotation configuration";
+  try {
+    const authority = jwt.createJwtRuntimeAuthority(env, { warn: null });
+    return await jwt.withJwtRuntimeAuthority(authority, async () => {
+      problem = `Invalid identity gate TTL (minimum ${jwt.IDENTITY_JWKS_MAX_AGE_SECONDS}s)`;
+      const gateMs = jwt.getIdentityJwtGateTtlSeconds() * 1000;
+      problem = `Invalid identity maximum token TTL (minimum ${jwt.DEFAULT_IDENTITY_TOKEN_MAX_TTL_SECONDS}s)`;
+      jwt.getIdentityTokenMaxTtlSeconds();
+      if (!raw) {
+        problem = "Invalid legacy identity private key, previous public keys or issuer";
+        await jwt.validateIdentityJwtEnv();
+        const signer = await jwt.getIdentityJwtConfig();
+        if (!signer && env.STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS?.trim()) {
+          return [
+            {
+              name,
+              ok: true,
+              warning: true,
+              detail:
+                "Legacy previous keys configured without an identity signer; verify this is an intentional drain",
+            },
+          ];
+        }
+        return [
+          {
+            name,
+            ok: true,
+            detail: signer
+              ? "Legacy identity keys valid; signer eligible"
+              : "Identity rotation TTLs valid",
+          },
+        ];
+      }
+      problem =
+        "Invalid keyring: check schema, key material, publishedAt, exactly one active and at most one scheduled next";
+      const now = Date.now();
+      await jwt.validateIdentityJwtEnv(now);
+      // Only inspect fields after the real parser has checked every entry.
+      const entries: {
+        state: string;
+        alg: string;
+        publishedAt: string;
+        activateNotBefore?: string;
+      }[] = JSON.parse(raw);
+      if (entries.some((entry) => entry.state !== "retiring" && entry.alg !== "RS256")) {
+        return fail("Institutional RS256 pin requires RS256 active and next keys");
+      }
+      problem = "No eligible identity signer: check the activation gate and issuer";
+      await jwt.getIdentityJwtConfig();
+      let waiting = false;
+      for (const entry of entries) {
+        if (entry.state !== "next") continue;
+        const readyAt = Date.parse(entry.publishedAt) + gateMs;
+        if (entry.activateNotBefore && Date.parse(entry.activateNotBefore) < readyAt) {
+          return fail("Next activateNotBefore precedes publishedAt + gate TTL");
+        }
+        if (now < readyAt) waiting = true;
+      }
+      return waiting
+        ? [
+            {
+              name,
+              ok: true,
+              warning: true,
+              detail: "Next key inside publication gate; wait a full gate TTL before activation",
+            },
+          ]
+        : [{ name, ok: true, detail: "Identity keyring and overlap valid; signer eligible" }];
+    });
+  } catch (error) {
+    if (error instanceof jwt.IdentityJwtConfigurationError) {
+      switch (error.code) {
+        case "retirement_too_early":
+          return fail("Retirement too early: require supersededAt + max token TTL + gate TTL");
+        case "missing_predecessor":
+          return fail("Missing retiring predecessor at the handoff before its retirement floor");
+        case "late_supersession":
+          return fail("Retiring supersededAt cannot follow active activation");
+      }
+    }
+    return fail(problem);
+  }
+}
+
+async function checkJwt(env: Env): Promise<InstitutionalCheck[]> {
   const declared = (env.STEWARD_INSTITUTIONAL_JWT_ALG ?? "").trim();
   const identityAlg = (env.STEWARD_IDENTITY_JWT_ALG ?? "").trim();
   const issuer = (env.STEWARD_IDENTITY_JWT_ISSUER ?? "").trim();
@@ -387,9 +510,12 @@ function checkJwt(env: Env): InstitutionalCheck[] {
   let algOk = false;
   let algDetail: string;
   if (!PINNED_JWT_ALGORITHMS.has(declared)) {
-    algDetail = `STEWARD_INSTITUTIONAL_JWT_ALG must pin HS256 or RS256 (got ${
-      declared ? JSON.stringify(declared) : "unset"
-    })`;
+    algDetail = "STEWARD_INSTITUTIONAL_JWT_ALG must pin HS256 or RS256";
+  } else if (env.STEWARD_IDENTITY_JWT_KEYRING !== undefined) {
+    algOk = declared === "RS256";
+    algDetail = algOk
+      ? "RS256 pinned; keyring checked separately"
+      : "Identity keyring requires the institutional RS256 pin";
   } else if (declared === "RS256") {
     const problems: string[] = [];
     if (identityAlg !== "RS256") problems.push("STEWARD_IDENTITY_JWT_ALG must be RS256");
@@ -402,9 +528,7 @@ function checkJwt(env: Env): InstitutionalCheck[] {
   } else {
     const problems: string[] = [];
     if (identityAlg && identityAlg !== "RS256") {
-      problems.push(
-        `STEWARD_IDENTITY_JWT_ALG=${identityAlg} is outside the pinned HS256/RS256 set`,
-      );
+      problems.push("STEWARD_IDENTITY_JWT_ALG is outside the pinned HS256/RS256 set");
     }
     if (weakSecretReasons(env.STEWARD_JWT_SECRET, MIN_JWT_SECRET_BYTES).length > 0) {
       problems.push("HS256 requires a strong STEWARD_JWT_SECRET");
@@ -415,6 +539,7 @@ function checkJwt(env: Env): InstitutionalCheck[] {
       : problems.join("; ");
   }
   checks.push({ name: "institutional:jwt-algorithm", ok: algOk, detail: algDetail });
+  checks.push(...(await checkIdentityRotation(env)));
   return checks;
 }
 
@@ -591,13 +716,13 @@ function checkRpc(env: Env): InstitutionalCheck[] {
 }
 
 /** Every institutional invariant, in a stable order. */
-export function institutionalChecks(env: Env): InstitutionalCheck[] {
+export async function institutionalChecks(env: Env): Promise<InstitutionalCheck[]> {
   return [
     ...checkProduction(env),
     ...checkDatabase(env),
     ...checkSecrets(env),
     ...checkCors(env),
-    ...checkJwt(env),
+    ...(await checkJwt(env)),
     ...checkRedis(env),
     ...checkTokenRevocation(env),
     ...checkRpc(env),
@@ -622,6 +747,7 @@ export const INSTITUTIONAL_ENV_KEYS = [
   "STEWARD_EMBEDDED_MODE",
   "STEWARD_MASTER_PASSWORD",
   "STEWARD_JWT_SECRET",
+  "STEWARD_SESSION_SECRET",
   ...AUDIT_HMAC_ENV_KEYS,
   "STEWARD_EXECUTION_AUTH_SECRET",
   "PASSKEY_ALLOWED_ORIGINS",
@@ -634,6 +760,10 @@ export const INSTITUTIONAL_ENV_KEYS = [
   "STEWARD_IDENTITY_JWT_AUDIENCE",
   "STEWARD_IDENTITY_JWT_PRIVATE_KEY",
   "STEWARD_IDENTITY_JWT_KID",
+  "STEWARD_IDENTITY_JWT_PREVIOUS_PUBLIC_KEYS",
+  "STEWARD_IDENTITY_JWT_KEYRING",
+  "STEWARD_IDENTITY_JWT_GATE_TTL",
+  "STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL",
   "STEWARD_REPLICA_COUNT",
   "REDIS_URL",
   "REDIS_DRIVER",

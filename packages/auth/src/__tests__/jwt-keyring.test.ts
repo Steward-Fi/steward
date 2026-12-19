@@ -208,8 +208,11 @@ describe("identity keyring gates", () => {
       await expect(getIdentityJwks()).rejects.toBeInstanceOf(IdentityJwtConfigurationError);
     });
     await at(T0, ring(floor), () => validateIdentityJwtEnv());
-    // A shorter token cap shortens the window it requires.
-    await at(T0, ring(floor - 1, "14m"), () => validateIdentityJwtEnv());
+    // A longer token cap lengthens the required window by the same amount.
+    await at(T0, ring(floor + 59_999, "16m"), async () => {
+      await expect(validateIdentityJwtEnv()).rejects.toThrow(/retireNotBefore/);
+    });
+    await at(T0, ring(floor + 60_000, "16m"), () => validateIdentityJwtEnv());
   });
 
   it("checks every superseded key against its own demotion, not the latest retirement", async () => {
@@ -420,9 +423,20 @@ describe("identity keyring gates", () => {
         await expect(signIdentityJwtPayload({ sub: "u" }, "60s")).rejects.toThrow(/whole-second/);
       });
     }
-    await at(T0, { ...e, STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL: "5m" }, async () => {
-      await expect(signIdentityJwtPayload({ sub: "u" }, "300s")).resolves.toBeString();
-      await expect(signIdentityJwtPayload({ sub: "u" }, "301s")).rejects.toThrow(/lifetime/);
+    await at(T0, { ...e, STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL: "16m" }, async () => {
+      await expect(signIdentityJwtPayload({ sub: "u" }, "960s")).resolves.toBeString();
+      await expect(signIdentityJwtPayload({ sub: "u" }, "961s")).rejects.toThrow(/lifetime/);
+    });
+  });
+
+  it("rejects a cap below issued identity and OIDC lifetimes at startup", async () => {
+    const e = env([active("a", keys.a, T0 - GATE_MS)]);
+    await at(T0, { ...e, STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL: "10m" }, async () => {
+      await expect(validateIdentityJwtEnv()).rejects.toThrow(/900s/);
+    });
+    await at(T0, { ...e, STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL: "15m" }, async () => {
+      await validateIdentityJwtEnv();
+      expect(await signedKid()).toBe("a");
     });
   });
 

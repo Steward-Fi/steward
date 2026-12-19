@@ -5,7 +5,6 @@ import {
   getIdentityJwtIssuer,
   IDENTITY_JWKS_MAX_AGE_SECONDS,
   IdentityJwtConfigurationError,
-  isAsymmetricIdentityJwtConfigured,
 } from "@stwd/auth";
 import { getDb } from "@stwd/db";
 import { sql } from "drizzle-orm";
@@ -23,8 +22,14 @@ function isValidDiscoveryTenantId(value: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(value);
 }
 
-function discoveryMetadata(requestUrl: string, tenantId?: string) {
+async function discoveryMetadata(requestUrl: string, tenantId?: string) {
   const baseUrl = getIdentityDiscoveryBaseUrl(requestUrl);
+  // Keep the signer-readiness check (503 during cold start), but advertise
+  // staged and retiring algorithms too, only while their keys are published.
+  // Deliberately prefer the actual JWKS over OIDC's RS256 MUST: HS256-only
+  // deployments advertise [], and ES256-only rings do not advertise RS256.
+  await getIdentityJwtConfig(baseUrl);
+  const { keys } = await getIdentityJwks();
   const issuer = tenantId ? tenantIdentityIssuer(baseUrl, tenantId) : getIdentityJwtIssuer(baseUrl);
   const jwksUri = tenantId
     ? `${baseUrl}/tenants/${encodeURIComponent(tenantId)}/.well-known/jwks.json`
@@ -33,9 +38,7 @@ function discoveryMetadata(requestUrl: string, tenantId?: string) {
   return {
     issuer,
     jwks_uri: jwksUri,
-    id_token_signing_alg_values_supported: isAsymmetricIdentityJwtConfigured()
-      ? ["RS256", "ES256"]
-      : ["HS256"],
+    id_token_signing_alg_values_supported: [...new Set(keys.map((key) => key.alg))],
     authorization_endpoint: `${baseUrl}/auth/oidc/authorize`,
     token_endpoint: `${baseUrl}/auth/oidc/token`,
     response_types_supported: ["code", "id_token"],
@@ -103,11 +106,7 @@ identityDiscoveryRoutes.get("/.well-known/jwks.json", (c) => jwksResponse(c));
 identityDiscoveryRoutes.get("/.well-known/openid-configuration", async (c) => {
   c.header("Cache-Control", DISCOVERY_CACHE_CONTROL);
   try {
-    const config = await getIdentityJwtConfig(getIdentityDiscoveryBaseUrl(c.req.url));
-    return c.json({
-      ...discoveryMetadata(c.req.url),
-      id_token_signing_alg_values_supported: config ? [config.alg] : ["RS256", "ES256"],
-    });
+    return c.json(await discoveryMetadata(c.req.url));
   } catch (error) {
     if (error instanceof IdentityJwtConfigurationError) {
       return c.json({ ok: false, error: IDENTITY_DISCOVERY_UNAVAILABLE }, 503);
@@ -137,11 +136,7 @@ identityDiscoveryRoutes.get("/tenants/:tenantId/.well-known/openid-configuration
   }
   c.header("Cache-Control", DISCOVERY_CACHE_CONTROL);
   try {
-    const config = await getIdentityJwtConfig(getIdentityDiscoveryBaseUrl(c.req.url));
-    return c.json({
-      ...discoveryMetadata(c.req.url, tenantId),
-      id_token_signing_alg_values_supported: config ? [config.alg] : ["RS256", "ES256"],
-    });
+    return c.json(await discoveryMetadata(c.req.url, tenantId));
   } catch (error) {
     if (error instanceof IdentityJwtConfigurationError) {
       return c.json({ ok: false, error: IDENTITY_DISCOVERY_UNAVAILABLE }, 503);
