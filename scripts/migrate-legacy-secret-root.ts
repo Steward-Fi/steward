@@ -95,6 +95,7 @@ async function main() {
 
   try {
     // Before any read: under RLS the app role sees 0 secrets and would "pass".
+    // secrets is the only relation this script reads or writes (no audit).
     await assertOperatorDatabase(client, ["secrets"]);
     // Complete no-write preflight before the first mutation: a wrong password
     // or one corrupt row must never produce a partially migrated table.

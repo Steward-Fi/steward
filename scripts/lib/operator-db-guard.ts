@@ -6,9 +6,11 @@
  * success while rotating nothing. A probe count cannot tell that apart from an
  * empty database, so this checks the catalog instead. Each table must be
  * readable in full by the connected role: superuser or BYPASSRLS, RLS not
- * enabled (before activation), or table owner with the exact owner-only
+ * enabled (before activation), table owner without FORCE (owners bypass
+ * unforced RLS), or table owner with the exact owner-only
  * `steward_migration_maintenance` policy that scripts/postgres/rls-activate.sql
- * installs and verifies, and no restrictive policy narrowing it.
+ * installs and verifies, and no restrictive policy that applies to the role
+ * directly, through membership, or through PUBLIC.
  */
 import type { createDb } from "../../packages/db/src/client";
 import { hasPGLiteOverride } from "../../packages/db/src/client";
@@ -44,15 +46,17 @@ export async function assertOperatorDatabase(
   }
   const rows = await client<{ role: string; full: boolean | null }[]>`
     SELECT r.rolname AS role,
-      r.rolsuper OR r.rolbypassrls OR NOT c.relrowsecurity OR (
+      r.rolsuper OR r.rolbypassrls OR NOT c.relrowsecurity
+      OR (c.relowner = r.oid AND NOT c.relforcerowsecurity) OR (
         c.relowner = r.oid
         AND EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid
           AND p.polname = 'steward_migration_maintenance' AND p.polcmd = '*' AND p.polpermissive
           AND p.polroles = ARRAY[r.oid]::oid[]
           AND pg_get_expr(p.polqual, p.polrelid) = 'true'
           AND pg_get_expr(p.polwithcheck, p.polrelid) = 'true')
-        AND NOT EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid AND NOT p.polpermissive
-          AND (p.polroles @> ARRAY[r.oid]::oid[] OR p.polroles @> ARRAY[0]::oid[]))
+        AND NOT EXISTS (SELECT 1 FROM pg_policy p, unnest(p.polroles) AS pr(oid)
+          WHERE p.polrelid = c.oid AND NOT p.polpermissive
+          AND (pr.oid = 0 OR pg_has_role(r.oid, pr.oid, 'USAGE')))
       ) AS full
     FROM unnest(string_to_array(${tables.join(",")}, ',')) AS t(name)
     CROSS JOIN pg_roles r

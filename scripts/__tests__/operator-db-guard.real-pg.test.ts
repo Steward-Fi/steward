@@ -158,32 +158,101 @@ suite("operator DB guard on activated RLS (real PostgreSQL)", () => {
     });
   });
 
-  test("the owner needs the exact maintenance policy, or RLS still off (pre-activation)", async () => {
-    const dry = () => run("rotate-master-password", roles.migration, "--dry-run");
-    // A restrictive policy narrows the maintenance policy, so it is refused.
-    await admin.unsafe(
-      `create policy opguard_narrow on secrets as restrictive for select to ${roles.migration} using (false)`,
-    );
-    expect(dry().out).toContain("OPERATOR_DB_ROLE_REFUSED");
-    await admin.unsafe("drop policy opguard_narrow on secrets");
-    // Pre-activation shape: no maintenance policy. Refused while RLS is on...
-    await admin.unsafe("drop policy steward_migration_maintenance on secrets");
-    expect(dry().out).toContain("OPERATOR_DB_ROLE_REFUSED");
-    // ...and allowed once RLS is off on every table the script reads.
-    for (const table of [
-      "encrypted_keys",
-      "encrypted_chain_keys",
-      "agents",
-      "secrets",
-      "tenant_request_signing_keys",
-      "pending_proxy_requests",
-      "tenant_configs",
-      "webhook_configs",
-    ]) {
-      await admin.unsafe(`alter table ${table} disable row level security`);
+  // Catalog-shape cases. Each starts from, and restores, the activated shape,
+  // and asserts against the key root it reads first, so it runs alone (-t).
+  const RLS_TABLES = [
+    "encrypted_keys",
+    "encrypted_chain_keys",
+    "agents",
+    "secrets",
+    "tenant_request_signing_keys",
+    "pending_proxy_requests",
+    "tenant_configs",
+    "webhook_configs",
+  ];
+  async function dryRunAsMigrator() {
+    const key = (await roots()).keys;
+    const r = run("rotate-master-password", roles.migration, "--dry-run");
+    const counts = key === "B" ? "rotated=0 already=1" : "rotated=1 already=0";
+    return { ...r, keysLine: `encrypted_keys: ${counts} failed=0` };
+  }
+  async function migratorSeesSecrets() {
+    const c = createPostgresClient(login(roles.migration), iso?.options);
+    try {
+      const [{ n }] = await c`select count(*)::int as n from secrets`;
+      return n as number;
+    } finally {
+      await c.end();
     }
-    const { code, out } = dry();
-    expect(code).toBe(0);
-    expect(out).toContain("encrypted_keys: rotated=0 already=1 failed=0");
+  }
+  async function restoreActivated() {
+    for (const table of RLS_TABLES) {
+      await admin.unsafe(`alter table ${table} enable row level security`);
+      await admin.unsafe(`alter table ${table} force row level security`);
+    }
+    await admin
+      .unsafe(
+        `create policy steward_migration_maintenance on secrets for all to ${roles.migration} using (true) with check (true)`,
+      )
+      .catch(() => {});
+  }
+
+  test("a restrictive policy reaching the owner directly or through membership is refused", async () => {
+    const group = `${roles.migration}_grp`;
+    try {
+      expect(await migratorSeesSecrets()).toBe(2);
+      for (const [target, setup] of [
+        [roles.migration, []],
+        [
+          group,
+          [
+            `create role ${group} nologin`,
+            `grant ${group} to ${roles.migration} with inherit true`,
+          ],
+        ],
+        ["public", []],
+      ] as const) {
+        for (const statement of setup) await admin.unsafe(statement);
+        await admin.unsafe(
+          `create policy opguard_narrow on secrets as restrictive for select to ${target} using (false)`,
+        );
+        // The narrowing is real: the owner now reads 0 secrets.
+        expect(await migratorSeesSecrets()).toBe(0);
+        const { code, out } = await dryRunAsMigrator();
+        expect(code).toBe(1);
+        expect(out).toContain("OPERATOR_DB_ROLE_REFUSED");
+        await admin.unsafe("drop policy opguard_narrow on secrets");
+      }
+    } finally {
+      await admin.unsafe("drop policy if exists opguard_narrow on secrets");
+      await admin.unsafe(`drop role if exists ${group}`);
+    }
+  });
+
+  test("an owner without the maintenance policy passes only when RLS is unforced or off", async () => {
+    try {
+      // Pre-activation shape with RLS forced: owner reads 0, refused.
+      await admin.unsafe("drop policy steward_migration_maintenance on secrets");
+      expect(await migratorSeesSecrets()).toBe(0);
+      expect((await dryRunAsMigrator()).out).toContain("OPERATOR_DB_ROLE_REFUSED");
+      // RLS enabled but not forced: owners bypass it and read every row.
+      for (const table of RLS_TABLES)
+        await admin.unsafe(`alter table ${table} no force row level security`);
+      expect(await migratorSeesSecrets()).toBe(2);
+      const unforced = await dryRunAsMigrator();
+      expect(unforced.code).toBe(0);
+      expect(unforced.out).toContain(unforced.keysLine);
+      // RLS off (before activation), FORCE flag restored.
+      for (const table of RLS_TABLES) {
+        await admin.unsafe(`alter table ${table} force row level security`);
+        await admin.unsafe(`alter table ${table} disable row level security`);
+      }
+      const off = await dryRunAsMigrator();
+      expect(off.code).toBe(0);
+      expect(off.out).toContain(off.keysLine);
+    } finally {
+      await restoreActivated();
+    }
+    expect(await migratorSeesSecrets()).toBe(2);
   });
 });

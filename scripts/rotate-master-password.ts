@@ -102,7 +102,9 @@ export const ALL_TABLES: TableName[] = [
 const BATCH = 100;
 const ZERO_UUID = "00000000-0000-0000-0000-000000000000";
 const LOCK_KEY_SQL = sql`hashtext('steward_rotation')::bigint`;
-// Every relation the rotation reads, including the agents join.
+// Every relation the rotation reads, including the agents join. audit_events
+// is deliberately absent: the completion audit is written after the commit,
+// is not part of the rotated inventory, and has its own exit-2 path.
 const READ_RELATIONS = [
   "encrypted_keys",
   "encrypted_chain_keys",
