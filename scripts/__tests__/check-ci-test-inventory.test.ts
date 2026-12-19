@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import {
   assertCompleteCoverage,
   assertModuleMockCheck,
@@ -138,6 +138,23 @@ function expectUnguardedRejected(
 }
 
 describe("CI test inventory", () => {
+  test("the scripts runner lists exactly the files Bun discovers", () => {
+    const listed = Bun.spawnSync(["bash", "scripts/test-scripts-ci.sh", "--list"], {
+      cwd: join(import.meta.dir, "../.."),
+      timeout: 5000,
+      killSignal: "SIGKILL",
+    });
+    expect(listed.exitCode).toBe(0);
+    // https://bun.com/docs/test/discovery
+    const discovered = readdirSync(import.meta.dir, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile() && /[._](test|spec)\.([cm]?[jt]s|[jt]sx)$/.test(entry.name))
+      .map(
+        (entry) =>
+          `./scripts/__tests__/${relative(import.meta.dir, join(entry.parentPath, entry.name))}`,
+      );
+    expect(listed.stdout.toString().split("\0").filter(Boolean).sort()).toEqual(discovered.sort());
+  });
+
   test("the repository workflows cover every test-bearing workspace package", () => {
     expect(() => checkCiTestInventory()).not.toThrow();
   });
