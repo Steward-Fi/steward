@@ -4,6 +4,7 @@ import { ApiError, StewardApiClient } from "./api";
 import { validateAuditHmacEnv } from "./audit-hmac";
 import { describeSecret } from "./format";
 import { institutionalChecks } from "./institutional";
+import { checkRlsDeploymentConfig } from "./rls-config";
 
 export type DoctorCheck = {
   name: string;
@@ -113,6 +114,7 @@ export async function runDoctor(
       (env.STEWARD_AUDIT_SIGNING_KEY ?? "").includes("BEGIN PRIVATE KEY"),
     detail: "expects PKCS#8 PEM or raw 32-byte hex seed",
   });
+  checks.push(await checkRlsDeploymentConfig(env));
   if (options.strict) {
     checks.push({
       name: "strict:platform-scopes",
@@ -159,16 +161,27 @@ export async function runDoctor(
   } catch (error) {
     checks.push({ name: "api:/health", ok: !options.strict, detail: (error as Error).message });
   }
+  const probeToken = options.strict ? env.STEWARD_READY_PROBE_TOKEN : undefined;
   let readyResponse: ReadyResponse | null = null;
   let readyError: unknown;
   try {
     const requestedAt = Date.now();
-    const ready = await api.request<ReadyResponse>("GET", "/ready", undefined, { tenant: false });
+    const ready = await api.request<ReadyResponse>("GET", "/ready", undefined, {
+      tenant: false,
+      probeToken,
+    });
     const receivedAt = Date.now();
     readyResponse = ready;
     const readyChecks = ready.checks ?? {};
-    checks.push({ name: "api:/ready", ok: true, detail: JSON.stringify(ready) });
-    appendReadyChecks(checks, readyChecks, options.strict === true, requestedAt, receivedAt);
+    checks.push({ name: "api:/ready", ok: true, detail: readySummary(ready) });
+    appendReadyChecks(
+      checks,
+      readyChecks,
+      options.strict === true,
+      requestedAt,
+      receivedAt,
+      Boolean(probeToken),
+    );
   } catch (error) {
     readyError = error;
     readyResponse = readyResponseFromError(error);
@@ -177,9 +190,16 @@ export async function runDoctor(
       checks.push({
         name: "api:/ready",
         ok: !options.strict,
-        detail: JSON.stringify(readyResponse),
+        detail: readySummary(readyResponse),
       });
-      appendReadyChecks(checks, readyResponse.checks ?? {}, options.strict === true, now, now);
+      appendReadyChecks(
+        checks,
+        readyResponse.checks ?? {},
+        options.strict === true,
+        now,
+        now,
+        Boolean(probeToken),
+      );
     }
   }
   if (!readyResponse) {
@@ -190,6 +210,7 @@ export async function runDoctor(
       detail: error instanceof Error ? error.message : "readiness response unavailable",
     });
     for (const name of [
+      "ops:rls-deployment",
       "ops:migration-tip",
       "ops:redis-reachability",
       "ops:proxy-clock-skew",
@@ -245,13 +266,39 @@ export async function runDoctor(
   return { ok: checks.every((check) => check.ok), checks };
 }
 
+// Never echo the raw RLS diagnostic through the aggregate check.
+function readySummary(ready: ReadyResponse): string {
+  return JSON.stringify(ready, (key, value) =>
+    key === "rlsDeployment" ? { ok: value?.ok === true } : value,
+  );
+}
+
 function appendReadyChecks(
   checks: DoctorCheck[],
   readyChecks: Record<string, ReadyCheck>,
   strict: boolean,
   requestedAt: number,
   receivedAt: number,
+  sentProbeToken: boolean,
 ): void {
+  // Older servers omit the key on failure (the HTTP 503 still fails strict),
+  // and unenforced environments omit it even when healthy.
+  const rls = readyChecks.rlsDeployment;
+  if (rls !== undefined) {
+    const code = rls?.error;
+    checks.push({
+      name: "ops:rls-deployment",
+      ok: rls?.ok === true,
+      detail:
+        rls?.ok === true
+          ? "ok"
+          : sentProbeToken &&
+              typeof code === "string" &&
+              /^RLS_(?:READINESS|DEPLOYMENT)_[A-Z0-9_]{1,80}$/.test(code)
+            ? code
+            : "RLS deployment not ready",
+    });
+  }
   for (const [name, source] of [
     ["ops:migration-tip", readyChecks.migrations],
     ["ops:redis-reachability", readyChecks.redis],
