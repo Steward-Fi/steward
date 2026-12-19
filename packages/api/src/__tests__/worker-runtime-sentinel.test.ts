@@ -57,6 +57,7 @@ test("Worker RLS readiness is authority-keyed, retryable, and gates work", async
       expectedPlatformRole: "steward_platform",
       expectedBootstrapRole: "steward_bootstrap_owner",
       expectedMigrationRole: "steward_migrator",
+      migrationReadinessMode: "drizzle",
     });
     if (rejectOnce) {
       rejectOnce = false;

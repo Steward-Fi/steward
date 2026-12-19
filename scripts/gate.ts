@@ -210,6 +210,8 @@ const REPLAYED_SOURCES = [
   "packages/db/src/audit-chain.ts",
   "packages/api/src/services/audit.ts",
   "packages/db/drizzle/0141_audit_hmac_kid.sql",
+  "packages/db/src/rls-readiness.ts",
+  "packages/api/src/rls-readiness.ts",
   "bun.lock",
 ];
 

@@ -134,6 +134,20 @@ export {
   INTENTIONALLY_GLOBAL_TABLES,
   TENANT_COLUMN_BACKFILL_TABLES,
 } from "./rls-inventory";
+export {
+  __setRlsReadinessFaultForTests,
+  decideRlsReadiness,
+  RLS_READINESS_CODES,
+  type RlsReadinessCode,
+  type RlsReadinessDecision,
+  type RlsReadinessEnv,
+  RlsReadinessError,
+  type RlsReadinessFault,
+  type RlsRoleExpectations,
+  rlsPgliteRequested,
+  rlsReadinessEnforced,
+  rlsReadinessFault,
+} from "./rls-readiness";
 // PGLite exports live in the `@stwd/db/pglite` subpath so Cloudflare Worker
 // bundles can import `@stwd/db` without pulling node:fs/node:path dependencies.
 export * from "./schema";

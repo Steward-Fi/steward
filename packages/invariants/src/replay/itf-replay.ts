@@ -19,6 +19,8 @@
  *   routes (in-memory PGLite, memory challenge store)
  * - `safe_multisig_orchestrator.qnt` -> `/safe` routes (in-memory PGLite, injected RPC)
  * - `audit_hmac_rotation.qnt` -> `@stwd/db` audit writer + api `verifyAuditChain` (in-memory PGLite)
+ * - `rls_readiness.qnt` -> api `createRlsReadinessGate` + `@stwd/db` `decideRlsReadiness`
+ *   (injected deferred catalog check)
  *
  * State and verdict parity is asserted after EVERY transition.
  *
@@ -68,6 +70,11 @@ import {
 } from "./onchain-protected-signer-adapter";
 import { POLICY_MUTANTS, type PolicyMutant, replayPolicyApproval } from "./policy-approval-adapter";
 import { replayProgress, sanitizeErrorMessage } from "./replay-diagnostics";
+import {
+  RLS_READINESS_MUTANTS,
+  type RlsReadinessMutant,
+  replayRlsReadiness,
+} from "./rls-readiness-adapter";
 import { replaySafe, SAFE_MUTANTS, type SafeMutant } from "./safe-multisig-adapter";
 import { ATTEMPT_MUTANTS, type AttemptMutant, replaySpendAttempt } from "./spend-attempt-adapter";
 import {
@@ -99,7 +106,8 @@ export type ReplayMutant =
   | OidcMutant
   | SafeMutant
   | RotationMutant
-  | AuditHmacMutant;
+  | AuditHmacMutant
+  | RlsReadinessMutant;
 
 export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...POLICY_MUTANTS,
@@ -115,6 +123,7 @@ export const ALL_MUTANTS: readonly ReplayMutant[] = [
   ...REVOCATION_MUTANTS,
   ...ROTATION_MUTANTS,
   ...AUDIT_HMAC_MUTANTS,
+  ...RLS_READINESS_MUTANTS,
 ];
 
 export interface ReplaySummary {
@@ -131,7 +140,8 @@ export interface ReplaySummary {
     | "oidc_pkce_auth_code"
     | "safe_multisig_orchestrator"
     | "identity_key_rotation"
-    | "audit_hmac_rotation";
+    | "audit_hmac_rotation"
+    | "rls_readiness";
   readonly seed: string;
   readonly traces: number;
   readonly stepsReplayed: number;
@@ -420,6 +430,7 @@ interface TraceCorpus {
   readonly safe: readonly ItfTrace[];
   readonly rotation: readonly ItfTrace[];
   readonly auditHmac: readonly ItfTrace[];
+  readonly rlsReadiness: readonly ItfTrace[];
 }
 
 /**
@@ -664,6 +675,14 @@ export function generateCorpus(opts: ReplayOptions = {}): TraceCorpus {
         (t) => !/^\w+CounterexampleTest_/.test(t.source),
       ),
       ...generateMbtTraces({ spec: "audit_hmac_rotation.qnt", seed, traces: 40, maxSteps: 14 }),
+    ],
+    rlsReadiness: [
+      // Shared, retried, cap-bounded, refused and skipped witnesses (not the
+      // faulty counterexamples), then random schedules over every env.
+      ...generateTestWitnessTraces("rls_readiness.qnt").filter(
+        (t) => !/^\w+CounterexampleTest_/.test(t.source),
+      ),
+      ...generateMbtTraces({ spec: "rls_readiness.qnt", seed, traces: 60, maxSteps: 14 }),
     ],
     oidc: [
       // Every reachability and rejection witness, then random schedules.
@@ -1011,6 +1030,33 @@ export async function replayCorpus(
       protocol: "audit_hmac_rotation",
       seed,
       traces: corpus.auditHmac.length,
+      stepsReplayed: res.steps,
+      mutant,
+      outcomes: res.outcomes,
+    });
+  }
+  if (mutant === "none" || (RLS_READINESS_MUTANTS as readonly string[]).includes(mutant)) {
+    const res = await replayRlsReadiness(
+      corpus.rlsReadiness,
+      mutant as RlsReadinessMutant | "none",
+    );
+    if (mutant === "none")
+      assertCoverage("rls_readiness", res.outcomes, [
+        "request:started",
+        "request:joined",
+        "request:served",
+        "request:cap_exhausted",
+        "request:refused_pglite",
+        "request:skip_embedded",
+        "request:skip_env",
+        "complete:ready",
+        "complete:failed",
+        "repair",
+      ]);
+    summaries.push({
+      protocol: "rls_readiness",
+      seed,
+      traces: corpus.rlsReadiness.length,
       stepsReplayed: res.steps,
       mutant,
       outcomes: res.outcomes,
