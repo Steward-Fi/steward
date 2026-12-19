@@ -60,11 +60,13 @@ In-memory or Redis MFA challenges and import sessions are also encrypted with th
 4. If webhooks use dedicated roots, set the current `STEWARD_WEBHOOK_SECRET_ENCRYPTION_KEY` and `STEWARD_WEBHOOK_SECRET_KDF_SALT`. To rotate those too, set their `*_NEW` counterparts. If they fall back to master/KDF, no extra values are needed.
 5. Set `STEWARD_AUDIT_HMAC_KEY`. The script writes one completion audit event after the transaction commits; in production the audit chain requires this key. If it is absent the re-encryption still commits, but the script exits with a distinct non-zero status and prints that the audit record could not be written. That is not a rotation failure and must not trigger a database restore.
 6. Export roots from a protected, non-recorded environment. Prefer a secret-manager injection mechanism over interactive shell text.
+7. Point `DATABASE_URL` at the migration login (the `STEWARD_MIGRATION_DATABASE_ROLE` table owner, `MIGRATION_DATABASE_URL` / `STEWARD_MIGRATION_DATABASE_URL`), never the application or platform login. Under activated RLS those roles cannot see every row, so the script checks the catalog first and exits 1 with `OPERATOR_DB_ROLE_REFUSED` before any read or write. Before RLS activation, the database owner login also works.
 
 ### Exact procedure
 
 ```sh
-export DATABASE_URL='postgresql://...'
+# Migration (table owner) login. The script refuses the app and platform logins.
+export DATABASE_URL="$STEWARD_MIGRATION_DATABASE_URL"
 export STEWARD_AUDIT_HMAC_KEY="$AUDIT_HMAC_KEY_FROM_SECRET_MANAGER"
 export STEWARD_MASTER_PASSWORD="$OLD_MASTER_FROM_SECRET_MANAGER"
 export STEWARD_KDF_SALT="$OLD_KDF_SALT_FROM_SECRET_MANAGER"
@@ -99,7 +101,8 @@ Secrets written before KDF domain separation are encrypted under the legacy undo
 The master-password procedure above already performs this re-encryption as a side effect. Use this script only when you are NOT rotating the password or KDF salt. It walks every `secrets` row including soft-deleted versions, skips rows already under the domain root (idempotent), authenticates the complete inventory before any write, runs write mode in one transaction under an advisory lock, and aborts without rewriting any row that authenticates under neither root. The password and salt do not change; `STEWARD_KDF_SALT` must match the runtime value.
 
 ```sh
-export DATABASE_URL='postgresql://...'
+# Migration (table owner) login, as above. The app and platform logins are refused.
+export DATABASE_URL="$STEWARD_MIGRATION_DATABASE_URL"
 export STEWARD_MASTER_PASSWORD="$MASTER_FROM_SECRET_MANAGER"
 export STEWARD_KDF_SALT="$KDF_SALT_FROM_SECRET_MANAGER"
 

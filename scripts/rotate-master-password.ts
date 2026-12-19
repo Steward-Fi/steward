@@ -42,7 +42,8 @@
  *   STEWARD_KDF_SALT              OLD salt (optional, dev fallback otherwise)
  *   STEWARD_MASTER_PASSWORD_NEW   NEW password (required)
  *   STEWARD_KDF_SALT_NEW          NEW salt (required)
- *   DATABASE_URL                  required
+ *   DATABASE_URL                  required; the migration (table owner) login.
+ *                                 Roles that RLS hides rows from are refused.
  *
  * Flags:
  *   --dry-run            decrypt only, no writes (still verifies every row)
@@ -74,6 +75,7 @@ import {
 } from "../packages/db/src/index";
 import { type EncryptedKey, KeyStore, type KeyStoreDomain } from "../packages/vault/src/keystore";
 import type { KeystoreContext } from "../packages/vault/src/keystore-backend";
+import { assertOperatorDatabase } from "./lib/operator-db-guard";
 
 type Db = ReturnType<typeof createDb>["db"] | ReturnType<typeof getDb>;
 
@@ -100,6 +102,20 @@ export const ALL_TABLES: TableName[] = [
 const BATCH = 100;
 const ZERO_UUID = "00000000-0000-0000-0000-000000000000";
 const LOCK_KEY_SQL = sql`hashtext('steward_rotation')::bigint`;
+// Every relation the rotation reads, including the agents join. audit_events
+// is deliberately absent: the completion audit is written after the commit,
+// is not part of the rotated inventory, and has its own exit-2 path.
+const READ_RELATIONS = [
+  "encrypted_keys",
+  "encrypted_chain_keys",
+  "agents",
+  "secrets",
+  "accounts",
+  "tenant_request_signing_keys",
+  "pending_proxy_requests",
+  "tenant_configs",
+  "webhook_configs",
+] as const;
 
 export interface Args {
   dryRun: boolean;
@@ -955,6 +971,9 @@ async function main() {
   let committed = false;
 
   try {
+    // Before any read: a role that RLS hides rows from would "pass" every
+    // dry run with 0 rows and leave keys and secrets under the old root.
+    await assertOperatorDatabase(client, READ_RELATIONS);
     // Complete preflight happens before the first mutation. This prevents a bad
     // old password or one malformed inventory row from creating a mixed-key DB.
     const preflight: RotateResult[] = [];

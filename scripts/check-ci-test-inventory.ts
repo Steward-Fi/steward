@@ -100,6 +100,7 @@ export const REAL_PG_PROOFS: RealPgProofRegistry = {
     ROTATION_FILE,
     "packages/vault/src/__tests__/transaction-id-race.real-pg.test.ts",
     "packages/webhooks/src/__tests__/persistent-queue-real-pg.test.ts",
+    "scripts/__tests__/operator-db-guard.real-pg.test.ts",
   ],
   // Empty today. Kept so a new proof can land with a dedicated step before its
   // pass count is pinned, without weakening the guarded bucket.
