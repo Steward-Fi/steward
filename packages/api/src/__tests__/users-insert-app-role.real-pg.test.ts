@@ -244,7 +244,10 @@ describe("users INSERT through the activated app login", () => {
       .values({ id, name: id, ownerAddress, apiKeyHash: crypto.randomUUID() });
     const response = await siweResponse(account);
     expect(response.status).toBe(500);
-    expect(await response.json()).toEqual({ ok: false, error: "Failed to create tenant" });
+    expect((await response.json()) as { ok: boolean; error: string }).toEqual({
+      ok: false,
+      error: "Failed to create tenant",
+    });
     expect(
       await admin.client`select id from users where lower(wallet_address)=${address}`,
     ).toHaveLength(0);
@@ -273,7 +276,10 @@ describe("users INSERT through the activated app login", () => {
     const exactId = await seedNonDerivable(exactAddress);
     const response = await siweResponse(exact);
     expect(response.status).toBe(500);
-    expect(await response.json()).toEqual({ ok: false, error: "Failed to create tenant" });
+    expect((await response.json()) as { ok: boolean; error: string }).toEqual({
+      ok: false,
+      error: "Failed to create tenant",
+    });
     expect([...(await owners(exactAddress))]).toEqual([{ id: exactId }]);
     expect(
       await admin.client`select id from users where lower(wallet_address)=${exactAddress}`,
