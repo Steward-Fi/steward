@@ -8,7 +8,16 @@
  */
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,17 +25,33 @@ const SCRIPT = join(import.meta.dir, "..", "railway-deploy.sh");
 const source = readFileSync(SCRIPT, "utf8");
 
 function runBash(args: string[], env: NodeJS.ProcessEnv, input?: string) {
-  const result = spawnSync("/bin/bash", args, {
-    encoding: "utf8",
-    env,
-    input,
-    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
-    timeout: 20_000,
-    killSignal: "SIGKILL",
-  });
-  expect(result.error).toBeUndefined();
-  expect(result.signal).toBeNull();
-  return result;
+  // A descendant can inherit a pipe past Bash's exit. Capture to regular
+  // files so returning from spawnSync never depends on that descendant's EOF.
+  const dir = mkdtempSync(join(tmpdir(), "steward-deploy-output-"));
+  const stdout = join(dir, "stdout");
+  const stderr = join(dir, "stderr");
+  const handles: number[] = [];
+  try {
+    handles.push(openSync(stdout, "w"));
+    handles.push(openSync(stderr, "w"));
+    const result = spawnSync("/bin/bash", args, {
+      env,
+      input,
+      stdio: [input === undefined ? "ignore" : "pipe", handles[0], handles[1]],
+      timeout: 20_000,
+      killSignal: "SIGKILL",
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.signal).toBeNull();
+    return {
+      status: result.status,
+      stdout: readFileSync(stdout, "utf8"),
+      stderr: readFileSync(stderr, "utf8"),
+    };
+  } finally {
+    for (const handle of handles) closeSync(handle);
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 function redact(input: string): string {

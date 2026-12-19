@@ -35,6 +35,10 @@ suite("operator DB guard on activated RLS (real PostgreSQL)", () => {
   function run(script: string, role: string, ...args: string[]) {
     const proc = Bun.spawnSync(["bun", "run", `scripts/${script}.ts`, ...args], {
       cwd: new URL("../../", import.meta.url).pathname,
+      // Bun's test timer cannot interrupt a synchronous child waiting on Postgres.
+      stdin: "ignore",
+      timeout: 20_000,
+      killSignal: "SIGKILL",
       env: {
         PATH: process.env.PATH ?? "",
         HOME: process.env.HOME ?? "",
@@ -47,6 +51,9 @@ suite("operator DB guard on activated RLS (real PostgreSQL)", () => {
         STEWARD_KDF_SALT_NEW: B.salt,
       },
     });
+    expect(proc.exitedDueToTimeout ?? false).toBe(false);
+    expect(proc.signalCode ?? null).toBeNull();
+    expect(proc.exitCode).not.toBeNull();
     const out = `${proc.stdout}${proc.stderr}`;
     expect(out).not.toContain(login(role));
     return { code: proc.exitCode, out };

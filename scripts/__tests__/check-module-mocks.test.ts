@@ -66,6 +66,20 @@ function fixture(mockFactory: string, extra: Record<string, string> = {}): strin
   return root;
 }
 
+// A hung preload can block the nested runner before its own test timer starts.
+function expectMaskedPass(root: string, ...args: string[]): void {
+  const masked = Bun.spawnSync(["bun", "test", ...args], {
+    cwd: join(root, "packages/pkg"),
+    env: { ...process.env, NO_COLOR: "1" },
+    stdin: "ignore",
+    timeout: 20_000,
+    killSignal: "SIGKILL",
+  });
+  expect(masked.exitedDueToTimeout ?? false).toBe(false);
+  expect(masked.signalCode ?? null).toBeNull();
+  expect(masked.exitCode).toBe(0);
+}
+
 const COMPLETE = '() => ({ real: () => "mock", extra: () => "mock" })';
 const INCOMPLETE = '() => ({ real: () => "mock" })';
 // The capture-then-spread pattern used in the repository (see
@@ -85,8 +99,7 @@ describe("module mock export check", () => {
     const root = fixture(INCOMPLETE, {
       "packages/pkg/bunfig.toml": '[test]\npreload = "./test-preload.ts"\n',
     });
-    const masked = Bun.spawnSync(["bun", "test"], { cwd: join(root, "packages/pkg") });
-    expect(masked.exitCode).toBe(0);
+    expectMaskedPass(root);
     expect(await checkModuleMocks(root)).toHaveLength(1);
   });
 
@@ -114,8 +127,7 @@ describe("module mock export check", () => {
     });
     const testPath = join(root, file);
     writeFileSync(testPath, readFileSync(testPath, "utf8").replace("../dep", "@dep"));
-    const masked = Bun.spawnSync(["bun", "test"], { cwd: join(root, "packages/pkg") });
-    expect(masked.exitCode).toBe(0);
+    expectMaskedPass(root);
     const failures = await checkModuleMocks(root);
     expect(failures).toHaveLength(1);
     expect(failures[0].message).toContain(`mock.module("@dep") factory omits export 'extra'`);
@@ -186,11 +198,7 @@ describe("module mock export check", () => {
 
   test("the package runner masks an incomplete factory that the standalone run catches", async () => {
     const root = fixture(INCOMPLETE);
-    const masked = Bun.spawnSync(["bun", "test", "src/__tests__/subject.test.ts"], {
-      cwd: join(root, "packages/pkg"),
-      env: { ...process.env, NO_COLOR: "1" },
-    });
-    expect(masked.exitCode).toBe(0);
+    expectMaskedPass(root, "src/__tests__/subject.test.ts");
 
     const failures = await checkModuleMocks(root);
     expect(failures).toHaveLength(1);
@@ -226,6 +234,14 @@ describe("module mock export check", () => {
     expect(failure?.message).toContain("standalone run failed: error: boom-marker");
     expect(failure?.message).toEndWith("(exit 1)");
     expect(failure?.message).not.toContain("factory omits");
+  });
+
+  test("a stalled standalone run is killed and names the file", async () => {
+    const mocked = { file: "packages/pkg/src/stalled.test.ts", specifiers: ["../dep"] };
+    const failure = await runStandalone(fixture(COMPLETE), mocked, () => ["sleep", "60"], 100);
+    expect(failure?.message).toBe(
+      `${mocked.file}: standalone run failed: no output (signal SIGKILL)`,
+    );
   });
 
   test("a standalone run killed without output fails with its exit status", async () => {
