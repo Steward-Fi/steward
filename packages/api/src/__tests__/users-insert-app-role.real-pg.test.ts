@@ -255,6 +255,39 @@ describe("users INSERT through the activated app login", () => {
       { owner_address: ownerAddress },
     ]);
   });
+  test("a non-derivable legacy id fails closed only for an exact owner", async () => {
+    async function seedNonDerivable(ownerAddress: string) {
+      const derived = `t-${ownerAddress.slice(2, 10).toLowerCase()}`;
+      const tenantId = `${derived.slice(0, -1)}${derived.endsWith("0") ? "1" : "0"}`;
+      await admin.db
+        .insert(tenants)
+        .values({ id: tenantId, name: tenantId, ownerAddress, apiKeyHash: crypto.randomUUID() });
+      return tenantId;
+    }
+    const owners = (address: string) =>
+      admin.client`select id from tenants where lower(owner_address)=${address} order by id`;
+
+    // A lowercase owner collides on the owner index: clean 500, nothing written.
+    const exact = privateKeyToAccount(generatePrivateKey());
+    const exactAddress = exact.address.toLowerCase();
+    const exactId = await seedNonDerivable(exactAddress);
+    const response = await siweResponse(exact);
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ ok: false, error: "Failed to create tenant" });
+    expect([...(await owners(exactAddress))]).toEqual([{ id: exactId }]);
+    expect(
+      await admin.client`select id from users where lower(wallet_address)=${exactAddress}`,
+    ).toHaveLength(0);
+
+    // A checksummed owner misses the case-sensitive index: canonical is created beside it.
+    const mixed = checksummedAccount();
+    const mixedAddress = mixed.address.toLowerCase();
+    const mixedId = await seedNonDerivable(mixed.address);
+    const canonical = `eth:${mixedAddress}`;
+    expect((await siwe(mixed)).tenantId).toBe(canonical);
+    // "eth:" sorts before "t-" in every collation.
+    expect([...(await owners(mixedAddress))]).toEqual([{ id: canonical }, { id: mixedId }]);
+  });
   test("canonical wins when case-sensitive owner uniqueness permits both ids", async () => {
     const account = checksummedAccount();
     const legacy = await seedLegacyOwner(account.address);

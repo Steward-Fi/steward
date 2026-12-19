@@ -776,7 +776,7 @@ jobs:
         run: |
           set -eo pipefail
           NO_COLOR=1 bun test ./packages/api/src/__tests__/users-insert-app-role.real-pg.test.ts 2>&1 | tee "$RUNNER_TEMP/users-insert-app-role.log"
-          grep -Eq '^[[:space:]]*13 pass$' "$RUNNER_TEMP/users-insert-app-role.log"
+          grep -Eq '^[[:space:]]*14 pass$' "$RUNNER_TEMP/users-insert-app-role.log"
           ! grep -Eq '^[[:space:]]*[1-9][0-9]* skip$' "$RUNNER_TEMP/users-insert-app-role.log"
 
       - name: Pre-auth discovery and tenant CORS (restricted Postgres roles)
