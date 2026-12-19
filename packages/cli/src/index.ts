@@ -246,7 +246,8 @@ Auth:
   golden-path script uses (api-key auth bypasses the human-session MFA step-up).
   doctor --strict additionally verifies /audit/integrity and therefore requires
   an owner/admin Bearer session with recent MFA; tenant keys and agent tokens
-  intentionally fail that check.
+  intentionally fail that check. Set STEWARD_READY_PROBE_TOKEN for authorized
+  /ready diagnostics, including RLS failure codes, with doctor --strict.
   doctor --institutional checks production self-hosting invariants from the
   env (NODE_ENV=production, Postgres not PGlite, master key strength, explicit
   non-wildcard origins, pinned HS256/RS256 issuer+audience, Redis-backed rate

@@ -20,7 +20,7 @@ export async function checkRlsDeploymentConfig(
   try {
     policy = await load();
   } catch {
-    return fail("Cannot load the RLS policy; run doctor from a Steward checkout");
+    return fail("Cannot load the RLS policy; try `bun run build` in a Steward checkout");
   }
   const { rls, migrations, plugins } = policy;
   let decision: ReturnType<typeof rls.decideRlsReadiness>;
@@ -54,14 +54,11 @@ export async function checkRlsDeploymentConfig(
   try {
     const config = migrations.resolveStewardMigrationReadinessConfig(env);
     owned = config.mode === "steward-owned";
-    if (owned)
-      migrations.assertStewardOwnedPluginMigrationReadiness(
-        config,
-        plugins.resolveEnabledPlugins(env),
-      );
+    const enabledPlugins = plugins.resolveEnabledPlugins(env);
+    migrations.assertStewardOwnedPluginMigrationReadiness(config, enabledPlugins);
   } catch {
     return fail(
-      "Check STEWARD_MIGRATION_READINESS_MODE (drizzle or steward-owned), expected schema and plugin compatibility",
+      "Check STEWARD_MIGRATION_READINESS_MODE (drizzle or steward-owned), expected schema and STEWARD_PLUGINS compatibility",
     );
   }
   if (owned && (env.STEWARD_DB_MODE === "pglite" || !env.DATABASE_URL)) {

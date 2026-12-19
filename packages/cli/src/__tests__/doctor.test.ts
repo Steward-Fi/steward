@@ -36,6 +36,7 @@ const deployment = {
 const DOCTOR_ENV_KEYS = [
   ...Object.keys(deployment),
   "STEWARD_READY_PROBE_TOKEN",
+  "STEWARD_PLUGINS",
   "STEWARD_PGLITE_MEMORY",
   "STEWARD_DB_MODE",
   "DATABASE_URL",
@@ -322,14 +323,16 @@ describe("RLS deployment configuration", () => {
         throw new Error("catalog reached");
       },
     };
-    for (const role of ["_Admin$-9", "x".repeat(63), "x".repeat(64), "0app", "app.role", "a b"]) {
-      const env = { ...valid, STEWARD_APP_DATABASE_ROLE: role };
-      const decision = decideRlsReadiness(env, { pgliteOverride: false });
-      if (decision.kind !== "check") throw new Error("expected role checks");
-      const result = await checkRlsDeploymentConfig(env);
-      await expect(assertRlsDeploymentSafety(db, decision.roles)).rejects.toThrow(
-        result.ok ? "catalog reached" : "RLS_DEPLOYMENT_ROLE_EXPECTATION_INVALID",
-      );
+    for (const key of Object.keys(deployment).filter((k) => k.endsWith("_ROLE"))) {
+      for (const role of ["_Admin$-9", "x".repeat(63), "x".repeat(64), "0app", "app.role", "a b"]) {
+        const env = { ...valid, [key]: role };
+        const decision = decideRlsReadiness(env, { pgliteOverride: false });
+        if (decision.kind !== "check") throw new Error("expected role checks");
+        const result = await checkRlsDeploymentConfig(env);
+        await expect(assertRlsDeploymentSafety(db, decision.roles)).rejects.toThrow(
+          result.ok ? "catalog reached" : "RLS_DEPLOYMENT_ROLE_EXPECTATION_INVALID",
+        );
+      }
     }
     expect(
       (await checkRlsDeploymentConfig({ ...valid, STEWARD_APP_DATABASE_ROLE: " platform " })).ok,
@@ -342,6 +345,8 @@ describe("RLS deployment configuration", () => {
     });
     expect(unavailable.ok).toBe(false);
     expect(unavailable.detail).not.toContain("private sentinel");
+    expect(unavailable.detail).toContain("bun run build");
+    expect((await checkRlsDeploymentConfig({ ...valid, STEWARD_PLUGINS: "bogus" })).ok).toBe(false);
     const owned = { ...valid, STEWARD_MIGRATION_READINESS_MODE: "steward-owned" };
     expect((await checkRlsDeploymentConfig(owned)).ok).toBe(false);
     expect(
