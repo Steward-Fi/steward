@@ -18,13 +18,7 @@ import {
   validateIdentityJwtEnv,
   validateJwtSecretEnv,
 } from "@stwd/auth";
-import {
-  assertRlsDeploymentSafety,
-  closeDb,
-  getDb,
-  getMigrationExpectation,
-  hasPGLiteOverride,
-} from "@stwd/db";
+import { closeDb, getDb, getMigrationExpectation, hasPGLiteOverride } from "@stwd/db";
 import { shouldUsePGLite } from "@stwd/db/pglite";
 import { redactedThrownDiagnostics } from "@stwd/shared";
 import { composeApp, getComposedPluginMigrationSources } from "./compose";
@@ -41,6 +35,7 @@ import { readMigrationReadiness } from "./migration-readiness";
 import { resolveEnabledPlugins } from "./plugin-config";
 import { createReadinessHandler, type ReadinessCheck } from "./readiness";
 import { createRlsReadinessGate, decideRlsReadiness } from "./rls-readiness";
+import { createRlsDeploymentProbe } from "./rls-signals";
 import { assertAuthStoresAreSafe, getAuthStoreSources, initAuthStores } from "./routes/auth";
 import { startAccountWalletLifecycleRecoveryScheduler } from "./services/account-wallet-lifecycle";
 import { checkCapabilityRateLimitReadiness } from "./services/capability-rate-limit-readiness";
@@ -69,6 +64,7 @@ import { runStartupPhase } from "./startup-phase";
 
 const PORT = parseInt(process.env.PORT || "3200", 10);
 const startTime = Date.now();
+const probeRlsDeployment = createRlsDeploymentProbe();
 const migrationReadinessConfig = resolveStewardMigrationReadinessConfig();
 const enabledPlugins = resolveEnabledPlugins();
 assertStewardOwnedPluginMigrationReadiness(migrationReadinessConfig, enabledPlugins);
@@ -212,31 +208,17 @@ app.get(
             await readMigrationReadiness({ db, migrationsRan, pluginMigrationSources }),
           );
         }
-        if (process.env.NODE_ENV === "production") {
-          const expectedRole = process.env.STEWARD_APP_DATABASE_ROLE;
-          const expectedPlatformRole = process.env.STEWARD_PLATFORM_DATABASE_ROLE;
-          const expectedBootstrapRole = process.env.STEWARD_BOOTSTRAP_DATABASE_ROLE;
-          const expectedMigrationRole = process.env.STEWARD_MIGRATION_DATABASE_ROLE;
-          if (
-            !expectedRole ||
-            !expectedPlatformRole ||
-            !expectedBootstrapRole ||
-            !expectedMigrationRole
-          ) {
-            throw new Error("STEWARD database role expectations are required in production");
-          }
-          await assertRlsDeploymentSafety(db, {
-            expectedRole,
-            expectedPlatformRole,
-            expectedBootstrapRole,
-            expectedMigrationRole,
-            migrationReadinessMode: migrationReadinessConfig.mode,
-          });
-          checks.rlsDeployment = { ok: true };
-        }
       } catch {
         checks.database = { ok: false, error: "Database health check failed" };
       }
+      Object.assign(
+        checks,
+        await probeRlsDeployment(process.env, {
+          pgliteOverride: hasPGLiteOverride(),
+          db: getDb,
+          migrationReadinessMode: migrationReadinessConfig.mode,
+        }),
+      );
       return checks;
     },
     checkRedis: async () => {

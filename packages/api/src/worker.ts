@@ -60,9 +60,11 @@ import {
   type NeonTransactionDbHandle,
   withRequestDatabase,
 } from "@stwd/db";
+import { redactedThrownDiagnostics } from "@stwd/shared";
 import { runtimeEnvironmentValue, withRuntimeEnvironment } from "@stwd/shared/runtime-env";
 import { initRedis } from "./middleware/redis";
-import { createRlsReadinessGate } from "./rls-readiness";
+import { createRlsReadinessGate, decideRlsReadiness } from "./rls-readiness";
+import { rlsFailureCode } from "./rls-signals";
 
 export interface Env {
   DATABASE_URL: string;
@@ -643,6 +645,36 @@ async function getComposedApp() {
   return composedApp;
 }
 
+// Check configuration before the DB factory (which itself requires a URL),
+// then check the catalog inside request database scope. Never classify an
+// application, Redis or migration exception as an RLS failure.
+async function workerRlsFailure(env: Env, phase: "config" | "catalog"): Promise<string | null> {
+  try {
+    if (phase === "config") {
+      decideRlsReadiness(env as unknown as Record<string, string | undefined>, {
+        pgliteOverride: false,
+      });
+    } else {
+      await ensureWorkerRlsReady(env);
+    }
+    return null;
+  } catch (error) {
+    const code = rlsFailureCode(error);
+    console.error("[steward:workers] RLS readiness failed", redactedThrownDiagnostics({ code }));
+    return code;
+  }
+}
+
+function rlsUnavailable(code: string): Response {
+  return Response.json(
+    { error: "Service unavailable", code },
+    {
+      status: 503,
+      headers: { "Retry-After": "5", "Cache-Control": "no-store" },
+    },
+  );
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: unknown): Promise<Response> {
     return withWorkerRuntimeAuthority(env, async () => {
@@ -657,18 +689,20 @@ export default {
           typeof executionCtx?.waitUntil === "function"
             ? executionCtx.waitUntil.bind(executionCtx)
             : undefined;
+        const refusal = await workerRlsFailure(env, "config");
+        if (refusal) return rlsUnavailable(refusal);
         return withWorkerRequestDatabase(
           env,
           async () => {
+            const failure = await workerRlsFailure(env, "catalog");
+            if (failure) return rlsUnavailable(failure);
             // Redis authority is request-generation scoped. Rebind before every
             // invocation so rotated/removed bindings cannot inherit the first
             // isolate request's client through workerInit.
             assertWorkerRedisReady(await initRedis(env));
-            return runWorkerRlsGuardedTask(env, async () => {
-              await ensureWorkerInit(env);
-              const app = await getComposedApp();
-              return app.fetch(request, env, ctx as never);
-            });
+            await ensureWorkerInit(env);
+            const app = await getComposedApp();
+            return app.fetch(request, env, ctx as never);
           },
           waitUntil ? { waitUntil } : undefined,
         );
@@ -684,10 +718,15 @@ export default {
       return withWorkerJwtAuthority(env, () => {
         hydrateProcessEnv(env);
         validateWorkerSecurityEnv();
-        const scheduledWork = withWorkerRequestDatabase(env, async () => {
-          assertWorkerRedisReady(await initRedis(env));
-          await runWorkerRlsGuardedTask(env, () => ensureWorkerInit(env));
-        }).then(async () => {
+        const scheduledWork = (async () => {
+          if (await workerRlsFailure(env, "config")) return;
+          const ready = await withWorkerRequestDatabase(env, async () => {
+            if (await workerRlsFailure(env, "catalog")) return false;
+            assertWorkerRedisReady(await initRedis(env));
+            await ensureWorkerInit(env);
+            return true;
+          });
+          if (!ready) return;
           const sweepResults = await Promise.allSettled([
             withWorkerRequestDatabase(env, () => runWorkerProviderActionRecoverySweep(env)),
             withWorkerRequestDatabase(env, () => runWorkerUpstreamCredentialLeaseSweep(env)),
@@ -699,7 +738,7 @@ export default {
             (result): result is PromiseRejectedResult => result.status === "rejected",
           );
           if (failedSweep) throw failedSweep.reason;
-        });
+        })();
         ctx.waitUntil(scheduledWork);
       });
     });

@@ -5,10 +5,65 @@ import { assertProxyRlsReady } from "../startup-rls";
 describe("proxy RLS startup gate", () => {
   const db = { execute: async () => [] };
 
-  test("fails closed without both role expectations", async () => {
-    await expect(assertProxyRlsReady(db, { NODE_ENV: "production" })).rejects.toThrow(
-      "PROXY_RLS_DATABASE_ROLES_REQUIRED",
+  const pg = {
+    DATABASE_URL: "postgresql://proxy.invalid/db",
+    STEWARD_APP_DATABASE_ROLE: "steward_app",
+    STEWARD_BOOTSTRAP_DATABASE_ROLE: "steward_bootstrap_owner",
+    STEWARD_MIGRATION_DATABASE_ROLE: "steward_migrator",
+    STEWARD_PLATFORM_DATABASE_ROLE: "steward_platform",
+  };
+
+  test("enforces every environment except explicit development and test", async () => {
+    for (const NODE_ENV of ["development", "test", undefined, "", "staging", "production"]) {
+      const env = { ...pg, NODE_ENV };
+      let checked = false;
+      await assertProxyRlsReady(db, env, async () => {
+        checked = true;
+      });
+      const enforced = NODE_ENV !== "development" && NODE_ENV !== "test";
+      expect(checked).toBe(enforced);
+      if (enforced) {
+        await expect(
+          assertProxyRlsReady(db, { ...env, STEWARD_DB_MODE: "pglite" }, async () => {}),
+        ).rejects.toThrow("RLS_READINESS_PGLITE_WITHOUT_OVERRIDE");
+      }
+    }
+  });
+
+  test("passes steward-owned mode and rejects invalid modes", async () => {
+    await assertProxyRlsReady(
+      db,
+      {
+        ...pg,
+        STEWARD_MIGRATION_READINESS_MODE: " steward-owned ",
+        STEWARD_CORE_REPAIR_EXPECTED_SCHEMA: "public",
+      },
+      async (_, options) => {
+        expect(options.migrationReadinessMode).toBe("steward-owned");
+      },
     );
+    await expect(
+      assertProxyRlsReady(db, { ...pg, STEWARD_MIGRATION_READINESS_MODE: "unknown" }),
+    ).rejects.toThrow("must be drizzle or steward-owned");
+  });
+
+  test("times out a pending catalog check and refuses invalid budgets", async () => {
+    await expect(
+      assertProxyRlsReady(
+        db,
+        { ...pg, STEWARD_STARTUP_RLS_TIMEOUT_MS: "10" },
+        () => new Promise<never>(() => {}),
+      ),
+    ).rejects.toThrow("RLS_READINESS_TIMEOUT");
+    await expect(
+      assertProxyRlsReady(db, { ...pg, STEWARD_STARTUP_PHASE_TIMEOUT_MS: "0" }),
+    ).rejects.toThrow("Invalid RLS startup timeout");
+  });
+
+  test("fails closed without role expectations", async () => {
+    await expect(
+      assertProxyRlsReady(db, { NODE_ENV: "production", DATABASE_URL: pg.DATABASE_URL }),
+    ).rejects.toThrow("RLS_READINESS_ROLES_REQUIRED");
   });
 
   test("checks the exact app and platform roles before serving", async () => {
@@ -16,17 +71,15 @@ describe("proxy RLS startup gate", () => {
     await assertProxyRlsReady(
       db,
       {
+        ...pg,
         NODE_ENV: "production",
-        STEWARD_APP_DATABASE_ROLE: "steward_app",
-        STEWARD_BOOTSTRAP_DATABASE_ROLE: "steward_bootstrap_owner",
-        STEWARD_MIGRATION_DATABASE_ROLE: "steward_migrator",
-        STEWARD_PLATFORM_DATABASE_ROLE: "steward_platform",
       },
       async (_database, received) => {
         options = received;
       },
     );
     expect(options).toEqual({
+      migrationReadinessMode: "drizzle",
       expectedRole: "steward_app",
       expectedPlatformRole: "steward_platform",
       expectedBootstrapRole: "steward_bootstrap_owner",
