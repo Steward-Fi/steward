@@ -236,6 +236,14 @@ describe("module mock export check", () => {
     expect(failure?.message).not.toContain("factory omits");
   });
 
+  test("a stalled standalone run is killed and names the file", async () => {
+    const mocked = { file: "packages/pkg/src/stalled.test.ts", specifiers: ["../dep"] };
+    const failure = await runStandalone(fixture(COMPLETE), mocked, () => ["sleep", "60"], 100);
+    expect(failure?.message).toBe(
+      `${mocked.file}: standalone run failed: no output (signal SIGKILL)`,
+    );
+  });
+
   test("a standalone run killed without output fails with its exit status", async () => {
     const root = fixture(COMPLETE);
     const mocked = { file: "packages/pkg/src/__tests__/subject.test.ts", specifiers: ["../dep"] };

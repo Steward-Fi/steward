@@ -272,9 +272,13 @@ export async function runStandalone(
   rootDir: string,
   mocked: MockedFile,
   command: StandaloneCommand = bunTestCommand,
+  timeout = 300_000,
 ): Promise<StandaloneFailure | undefined> {
   const proc = Bun.spawn(command(mocked), {
     cwd: rootDir,
+    stdin: "ignore",
+    timeout,
+    killSignal: "SIGKILL",
     stdout: "pipe",
     stderr: "pipe",
     env: { ...process.env, NO_COLOR: "1" },

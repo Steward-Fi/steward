@@ -53,6 +53,7 @@ suite("operator DB guard on activated RLS (real PostgreSQL)", () => {
     });
     expect(proc.exitedDueToTimeout ?? false).toBe(false);
     expect(proc.signalCode ?? null).toBeNull();
+    expect(proc.exitCode).not.toBeNull();
     const out = `${proc.stdout}${proc.stderr}`;
     expect(out).not.toContain(login(role));
     return { code: proc.exitCode, out };
