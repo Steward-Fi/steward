@@ -204,6 +204,9 @@ services:
       STEWARD_PLATFORM_DATABASE_URL: "${STEWARD_PLATFORM_DATABASE_URL:?STEWARD_PLATFORM_DATABASE_URL must be set}"
       STEWARD_PLATFORM_DATABASE_ROLE: "${STEWARD_PLATFORM_DATABASE_ROLE:-steward_platform}"
       SKIP_MIGRATIONS: "true"
+      # Production SKIP_MIGRATIONS needs an explicit readiness mode or startup
+      # throws. The migrate jobs above use the ordinary Drizzle ledger.
+      STEWARD_MIGRATION_READINESS_MODE: drizzle
       STEWARD_MASTER_PASSWORD: "${STEWARD_MASTER_PASSWORD:?STEWARD_MASTER_PASSWORD is required}"
       STEWARD_JWT_SECRET: "${STEWARD_JWT_SECRET:?STEWARD_JWT_SECRET is required}"
       STEWARD_EMAIL_CODE_SECRET: "${STEWARD_EMAIL_CODE_SECRET:?STEWARD_EMAIL_CODE_SECRET is required}"
