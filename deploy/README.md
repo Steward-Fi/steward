@@ -1,14 +1,14 @@
-# Steward — Deployment Guide
+# Steward deployment guide
 
 Two processes, two ports:
-- **steward-api** — REST API + vault on `:3200`
-- **steward-proxy** — Credential injection gateway on `:8080`
+- **steward-api**: REST API + vault on `:3200`
+- **steward-proxy**: Credential injection gateway on `:8080`
 
 ---
 
 ## Quick Start: Docker Compose (Recommended)
 
-Includes Postgres 16 and Redis 7 — nothing else to install.
+Includes Postgres 16 and Redis 7: nothing else to install.
 
 ```bash
 # 1. Clone and enter the repo
@@ -47,9 +47,9 @@ printf 'X-Steward-Platform-Key: %s\n' "$PLATFORM_KEY" > "$AUTH_FILE"
 curl -s -X POST http://localhost:3200/platform/tenants \
   -H "Content-Type: application/json" \
   -H "@$AUTH_FILE" \
-  -d '{"id": "default", "name": "Default Tenant"}' | jq .
+  -d '{"id": "acme", "name": "Acme"}' | jq .
 
-# Save the returned apiKey — that is your tenant API key
+# Save the returned apiKey: that is your tenant API key
 ```
 
 ### Upgrade
@@ -136,10 +136,10 @@ NODE_ENV=production
 DATABASE_URL=postgresql://steward_app:password@your-db-host/steward?sslmode=verify-full
 SKIP_MIGRATIONS=1
 
-# Vault encryption — 32+ random bytes, hex-encoded
+# Vault encryption: 32+ random bytes, hex-encoded
 STEWARD_MASTER_PASSWORD=<run: openssl rand -hex 32>
 
-# Auth — canonical JWT signing secret, server-side only
+# Auth: canonical JWT signing secret, server-side only
 STEWARD_JWT_SECRET=<run: openssl rand -hex 32>
 STEWARD_PLATFORM_KEYS=<run: openssl rand -hex 32>
 
@@ -147,7 +147,7 @@ STEWARD_PLATFORM_KEYS=<run: openssl rand -hex 32>
 RPC_URL=https://mainnet.base.org
 CHAIN_ID=8453
 
-# Redis (optional — enables persistent rate limiting + spend tracking)
+# Redis (optional: enables persistent rate limiting + spend tracking)
 # REDIS_URL=redis://localhost:6379
 
 # Proxy
@@ -236,21 +236,21 @@ sudo nginx -t
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `STEWARD_MASTER_PASSWORD` | **Yes** | — | AES-256 vault encryption key. Use `openssl rand -hex 32`. Rotating this requires re-encrypting all vault entries. |
-| `DATABASE_URL` | **Yes** | — | Restricted app-role PostgreSQL URL. Production startup rejects owner/bypass credentials and an incomplete RLS catalog. |
-| `SKIP_MIGRATIONS` | **Yes in production** | — | Must be `1`; use the out-of-band core/bootstrap/plugin/activation sequence in `docs/security/database-rls-rollout.mdx`. |
-| `STEWARD_PLATFORM_KEYS` | **Yes** | — | Comma-separated platform admin keys. Used for `/platform/*` routes (cross-tenant admin). |
+| `STEWARD_MASTER_PASSWORD` | **Yes** | none | AES-256 vault encryption key. Use `openssl rand -hex 32`. Rotating this requires re-encrypting all vault entries. |
+| `DATABASE_URL` | **Yes** | none | Restricted app-role PostgreSQL URL. Production startup rejects owner/bypass credentials and an incomplete RLS catalog. |
+| `SKIP_MIGRATIONS` | **Yes in production** | none | Must be `1`; use the out-of-band core/bootstrap/plugin/activation sequence in `docs/security/database-rls-rollout.mdx`. |
+| `STEWARD_PLATFORM_KEYS` | **Yes** | none | Comma-separated platform admin keys. Used for `/platform/*` routes (cross-tenant admin). |
 | `PORT` | No | `3200` | API listen port. |
 | `STEWARD_BIND_HOST` | No | `127.0.0.1` | Set to `0.0.0.0` when behind a reverse proxy or in Docker. |
-| `STEWARD_JWT_SECRET` | **Yes** | — | Canonical JWT signing and verification secret. Use at least 32 random characters and keep it server-side. |
-| `STEWARD_SESSION_SECRET` | No | — | Deprecated compatibility fallback. Existing deployments should rename it to `STEWARD_JWT_SECRET`. |
-| `STEWARD_DEFAULT_TENANT_KEY` | No | — | Default tenant key for single-tenant deployments (no `X-Steward-Tenant` header needed). |
+| `STEWARD_JWT_SECRET` | **Yes** | none | Canonical JWT signing and verification secret. Use at least 32 random characters and keep it server-side. |
+| `STEWARD_SESSION_SECRET` | No | none | Deprecated compatibility fallback. Existing deployments should rename it to `STEWARD_JWT_SECRET`. |
+| `STEWARD_DEFAULT_TENANT_KEY` | No | none | Default tenant key for single-tenant deployments (no `X-Steward-Tenant` header needed). |
 | `AGENT_TOKEN_EXPIRY` | No | `24h` | Default expiry for agent-scoped JWTs. |
 | `RPC_URL` | No | `https://sepolia.base.org` | EVM RPC endpoint. |
 | `CHAIN_ID` | No | `84532` | Default chain ID (84532 = Base Sepolia, 8453 = Base mainnet). |
-| `REDIS_URL` | Production | — | Redis connection string for the production global limiter and spend tracking. Production fails closed without durable global rate-limit state unless the single-instance acknowledgement below is exact `true`; development uses bounded memory. |
-| `STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT` | No | — | Exact `true` permits a guaranteed single-instance production Bun service to use restart-resetting memory for the global limiter. Never use with multiple replicas; Workers ignore it. |
-| `RESEND_API_KEY` | No | — | Resend API key for magic link emails. Without it, tokens print to console (dev mode). |
+| `REDIS_URL` | Production | none | Redis connection string for the production global limiter and spend tracking. Production fails closed without durable global rate-limit state unless the single-instance acknowledgement below is exact `true`; development uses bounded memory. |
+| `STEWARD_ACKNOWLEDGE_SINGLE_INSTANCE_GLOBAL_RATE_LIMIT` | No | none | Exact `true` permits a guaranteed single-instance production Bun service to use restart-resetting memory for the global limiter. Never use with multiple replicas; Workers ignore it. |
+| `RESEND_API_KEY` | No | none | Resend API key for magic link emails. Without it, tokens print to console (dev mode). |
 | `EMAIL_FROM` | No | `login@localhost` in root Compose; code fallback `login@steward.fi` | From address for magic links. |
 | `APP_URL` | No | `http://localhost:3200` in root Compose; set a public URL for production/OAuth | Base URL for magic link callbacks. |
 | `PASSKEY_RP_NAME` | No | `Steward` | WebAuthn relying party display name. |
@@ -258,12 +258,12 @@ sudo nginx -t
 | `PASSKEY_ORIGIN` | No | `http://localhost:3200` in root Compose; code fallback `https://steward.fi` | Allowed WebAuthn origin. |
 | `STEWARD_PROXY_PORT` | No | `8080` | Port the proxy gateway listens on. |
 | `STEWARD_PROXY_URL` | No | `http://steward-proxy:8080` in root Compose | Proxy URL used inside the API container; host-side clients normally use `http://localhost:8080`. |
-| `STEWARD_PROXY_REQUEST_SIGNING_SECRET` / `_SECRETS` | **Yes for full API+proxy Compose** | — | Shared HMAC root for signed proxy requests. Generate with `openssl rand -hex 32`; keep distinct from JWT/audit/master secrets. |
-| `STEWARD_DB_MODE` | No | — | Set to `pglite` for embedded DB (no Postgres needed). For local dev only. |
+| `STEWARD_PROXY_REQUEST_SIGNING_SECRET` / `_SECRETS` | **Yes for full API+proxy Compose** | none | Shared HMAC root for signed proxy requests. Generate with `openssl rand -hex 32`; keep distinct from JWT/audit/master secrets. |
+| `STEWARD_DB_MODE` | No | none | Set to `pglite` for embedded DB (no Postgres needed). For local dev only. |
 | `POSTGRES_USER` | No | `steward` | Bundled Postgres bootstrap administrator; retained for existing-volume compatibility and never exposed to API/proxy. |
-| `POSTGRES_PASSWORD` | **Yes for bundled DB** | — | Bundled bootstrap administrator password. |
-| `STEWARD_DB_APP_PASSWORD` | **Yes for bundled DB** | — | Distinct restricted runtime-role password. |
-| `STEWARD_DB_MIGRATION_PASSWORD` | **Yes for bundled DB** | — | Distinct migration-role password. |
+| `POSTGRES_PASSWORD` | **Yes for bundled DB** | none | Bundled bootstrap administrator password. |
+| `STEWARD_DB_APP_PASSWORD` | **Yes for bundled DB** | none | Distinct restricted runtime-role password. |
+| `STEWARD_DB_MIGRATION_PASSWORD` | **Yes for bundled DB** | none | Distinct migration-role password. |
 | `POSTGRES_DB` | No | `steward` | Postgres database name (Docker Compose internal DB). |
 
 ---
@@ -337,8 +337,8 @@ journalctl -u steward -n 50 --no-pager
 Common causes: missing `STEWARD_MASTER_PASSWORD`, bad `DATABASE_URL`, port 3200 already in use.
 
 **`/ready` returns 503**
-- Migrations still running — wait 10–30s and retry
-- DB unreachable — check `DATABASE_URL` and postgres health
+- Migrations still running: wait 10 to 30s and retry
+- DB unreachable: check `DATABASE_URL` and postgres health
 - `STEWARD_MASTER_PASSWORD` not set
 
 **Proxy returns 403 on all requests**
@@ -351,5 +351,5 @@ Common causes: missing `STEWARD_MASTER_PASSWORD`, bad `DATABASE_URL`, port 3200 
 - Check `docker compose ps` and `docker network inspect steward-fi_backend`
 
 **High memory (>500MB)**
-- Likely a connection pool leak — restart and check for unclosed DB connections
+- Likely a connection pool leak: restart and check for unclosed DB connections
 - `docker compose restart steward-api`
