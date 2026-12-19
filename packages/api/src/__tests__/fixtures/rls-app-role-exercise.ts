@@ -54,6 +54,16 @@ try {
   assert(platformKey.length > 0, "STEWARD_PLATFORM_KEYS is required");
   assert(tenantId.length > 0, "STEWARD_RLS_TEST_TENANT is required");
 
+  // Exercise the app login's INSERT before platform authority provisions any user.
+  await requestJson(
+    `/platform/tenants/${tenantId}/members`,
+    {
+      method: "POST",
+      body: JSON.stringify({ email: `fresh-${suffix}@example.test`, role: "member" }),
+    },
+    201,
+  );
+
   const email = `rls-app-role-${suffix}@example.test`;
   const created = await requestJson(
     "/platform/users",

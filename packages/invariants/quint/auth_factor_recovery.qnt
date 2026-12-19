@@ -1,5 +1,6 @@
 // covered_files: packages/api/src/routes/auth.ts, packages/api/src/routes/user.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/email.ts, packages/auth/src/recovery-codes.ts, packages/api/src/routes/oidc-provider.ts
-// last_checked_sha: 57b48156a6
+// last_checked_sha: a053d3c165
+// drift_reviewed: auth.ts narrows user INSERTs and binds the signature-derived wallet tenant after verification; membership, proof, consumption and session claims are unchanged.
 // drift_reviewed: auth.ts uses IDENTITY_TOKEN_EXPIRY for identity issuance, still 15m; no session, factor or authorization code transition changes.
 // drift_reviewed: OIDC lifetime constants move to auth with unchanged values; no factor, recovery or claim changes.
 // drift_reviewed: shared revocation outages now return 503 before admitting a session. See DRIFT.md.

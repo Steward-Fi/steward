@@ -149,6 +149,7 @@ import {
   withTenantRlsTransaction,
   withTenantTransactionDatabase,
 } from "@stwd/db";
+import { insertAppUser } from "@stwd/db/users-app-insert";
 import {
   type ApiResponse,
   redactedThrownDiagnostics,
@@ -2881,11 +2882,11 @@ async function findOrCreateUserWithStatus(email: string): Promise<UserProvisionR
   const db = getDb();
   const [existing] = await db.select().from(users).where(eq(users.email, email));
   if (existing) return { user: existing, isNew: false };
-  const [inserted] = await db
-    .insert(users)
-    .values({ email, emailVerified: false })
-    .onConflictDoNothing({ target: users.email })
-    .returning();
+  const [inserted] = await insertAppUser(
+    db,
+    { email, emailVerified: false },
+    { onConflictEmail: true },
+  );
   if (inserted) return { user: inserted, isNew: true };
   const [winner] = await db.select().from(users).where(eq(users.email, email));
   if (!winner) throw new Error("Concurrent user provisioning did not produce a user");
@@ -2942,15 +2943,12 @@ async function findOrCreateWalletUserWithStatus(
   if (existing) return { user: existing, isNew: false };
 
   try {
-    const [created] = await db
-      .insert(users)
-      .values({
-        walletAddress,
-        walletChain,
-        email: null,
-        emailVerified: false,
-      })
-      .returning();
+    const [created] = await insertAppUser(db, {
+      walletAddress,
+      walletChain,
+      email: null,
+      emailVerified: false,
+    });
     return { user: created, isNew: true };
   } catch (error) {
     const [concurrent] = await db
@@ -2968,15 +2966,12 @@ async function findOrCreatePhoneUserWithStatus(phone: string): Promise<UserProvi
   const [existing] = await db.select().from(users).where(eq(users.walletAddress, phoneSubject));
   if (existing) return { user: existing, isNew: false };
 
-  const [created] = await db
-    .insert(users)
-    .values({
-      email: null,
-      emailVerified: false,
-      walletAddress: phoneSubject,
-      walletChain: "ethereum",
-    })
-    .returning();
+  const [created] = await insertAppUser(db, {
+    email: null,
+    emailVerified: false,
+    walletAddress: phoneSubject,
+    walletChain: "ethereum",
+  });
   return { user: created, isNew: true };
 }
 
@@ -3013,15 +3008,12 @@ async function findOrCreateExternalAccountUserWithStatus(input: {
         );
       if (raceWinner) return { user: raceWinner.user, isNew: false };
 
-      const [created] = await tx
-        .insert(users)
-        .values({
-          email: null,
-          emailVerified: false,
-          name: input.name,
-          image: input.image,
-        })
-        .returning();
+      const [created] = await insertAppUser(tx, {
+        email: null,
+        emailVerified: false,
+        name: input.name,
+        image: input.image,
+      });
       await tx.insert(accounts).values({
         userId: created.id,
         provider: input.provider,
@@ -3109,11 +3101,23 @@ type WalletTenantResult = {
   rawApiKey?: string;
 };
 
-async function findOrCreateWalletTenant(opts: {
+type VerifiedWalletTenant = {
   ownerAddress: string;
   tenantId: string;
   tenantName: string;
-}): Promise<WalletTenantResult> {
+};
+
+async function findOrCreateWalletTenant(opts: VerifiedWalletTenant): Promise<WalletTenantResult> {
+  // Both callers have verified the signature. Bind only the canonical tenant
+  // derived from that wallet, never a tenant hint from the request.
+  return withPreAuthTenant(opts.tenantId, "verified-wallet-tenant", () =>
+    findOrCreateBoundWalletTenant(opts),
+  );
+}
+
+async function findOrCreateBoundWalletTenant(
+  opts: VerifiedWalletTenant,
+): Promise<WalletTenantResult> {
   const db = getDb();
   const [existingTenant] = await db
     .select()
@@ -4313,15 +4317,12 @@ async function provisionOidcUser(opts: {
       }
       const jitTenant = await validateOidcJitTenant(tenantId);
       if (!jitTenant.ok) return jitTenant;
-      const [created] = await db
-        .insert(users)
-        .values({
-          email: null,
-          emailVerified: false,
-          name,
-          image: picture,
-        })
-        .returning();
+      const [created] = await insertAppUser(db, {
+        email: null,
+        emailVerified: false,
+        name,
+        image: picture,
+      });
       user = created;
       await db
         .insert(accounts)
@@ -4475,7 +4476,7 @@ async function provisionSamlUser(opts: {
       if (existingEmailUser) {
         user = existingEmailUser;
       } else {
-        const [created] = await db.insert(users).values({ email, emailVerified: true }).returning();
+        const [created] = await insertAppUser(db, { email, emailVerified: true });
         user = created;
         createdUser = true;
       }
@@ -9136,11 +9137,11 @@ auth.post("/passkey/register/options", async (c) => {
       let user = existing;
       let isNew = false;
       if (!user) {
-        const [inserted] = await tx
-          .insert(users)
-          .values({ email, emailVerified: false })
-          .onConflictDoNothing({ target: users.email })
-          .returning();
+        const [inserted] = await insertAppUser(
+          tx,
+          { email, emailVerified: false },
+          { onConflictEmail: true },
+        );
         if (inserted) {
           user = inserted;
           isNew = true;
@@ -10378,15 +10379,12 @@ auth.post("/guest", async (c) => {
 
   const guestExpiresAt = new Date(Date.now() + lifetimeMs);
   const db = getDb();
-  const [guest] = await db
-    .insert(users)
-    .values({
-      email: null,
-      emailVerified: false,
-      isGuest: true,
-      guestExpiresAt,
-    })
-    .returning();
+  const [guest] = await insertAppUser(db, {
+    email: null,
+    emailVerified: false,
+    isGuest: true,
+    guestExpiresAt,
+  });
 
   // Link the guest to the requesting tenant with the LIMITED "guest" role so the
   // session cannot satisfy requireTenantLevel(). onConflictDoNothing keeps this

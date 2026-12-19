@@ -57,6 +57,7 @@ import {
   withTenantAuditedTransactionOnDb,
 } from "@stwd/db";
 import { shouldUsePGLite } from "@stwd/db/pglite";
+import { insertAppUser } from "@stwd/db/users-app-insert";
 import {
   type AgentIdentity,
   type ApiResponse,
@@ -3613,15 +3614,12 @@ platform.post("/users/wallet/external-id/connect-or-create", async (c) => {
   let userId = existingByEmail?.id;
   let isNew = false;
   if (!userId) {
-    const [created] = await db
-      .insert(users)
-      .values({
-        email,
-        emailVerified: body.emailVerified ?? false,
-        name: body.name ?? null,
-        customMetadata: body.customMetadata ?? {},
-      })
-      .returning({ id: users.id });
+    const [created] = await insertAppUser(db, {
+      email,
+      emailVerified: body.emailVerified ?? false,
+      name: body.name ?? null,
+      customMetadata: body.customMetadata ?? {},
+    });
     userId = created.id;
     isNew = true;
   }
@@ -5529,10 +5527,7 @@ platform.post("/tenants/:id/members", async (c) => {
       let [user] = await tx.select().from(users).where(eq(users.email, email));
       const createdUser = !user;
       if (!user) {
-        const [newUser] = await tx
-          .insert(users)
-          .values({ email, emailVerified: false })
-          .returning();
+        const [newUser] = await insertAppUser(tx, { email, emailVerified: false });
         user = newUser;
       }
       const [existingMembership] = await tx

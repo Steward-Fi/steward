@@ -1,5 +1,6 @@
 // covered_files: packages/api/src/routes/oidc-provider.ts, packages/api/src/routes/auth.ts, packages/auth/src/challenge-store.ts, packages/auth/src/store-backends.ts
-// last_checked_sha: 57b48156a6
+// last_checked_sha: a053d3c165
+// drift_reviewed: auth.ts narrows user INSERTs and binds the signature-derived wallet tenant after verification; membership, proof, consumption and session claims are unchanged.
 // drift_reviewed: auth.ts uses IDENTITY_TOKEN_EXPIRY for identity issuance, still 15m; no session, factor or authorization code transition changes.
 // drift_reviewed: OIDC signing and expires_in use shared auth constants, still 900s; code TTL, PKCE and consumption are unchanged.
 // drift_reviewed: shared revocation outages now return 503 before admitting a session. See DRIFT.md.
