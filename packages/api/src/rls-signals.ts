@@ -8,6 +8,18 @@ export function rlsFailureCode(error: unknown): string {
   return errorCode?.startsWith("RLS_") ? errorCode : "RLS_READINESS_CHECK_FAILED";
 }
 
+/**
+ * Insert into a bounded map. Re-setting a retained key replaces it in place
+ * (as the newest entry); only a new key at capacity evicts the oldest entry.
+ */
+export function retainBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number): void {
+  if (!map.delete(key) && map.size >= capacity) {
+    const oldest = map.keys().next();
+    if (!oldest.done) map.delete(oldest.value);
+  }
+  map.set(key, value);
+}
+
 // Bound retained authority keys and cache only allowlisted failure codes,
 // never driver exceptions, database handles or request callbacks. Workers
 // already coalesce checks and retain success in their isolate gate.
@@ -15,12 +27,7 @@ export function createRlsCatalogCache(successMs: number, now = Date.now) {
   const settled = new Map<string, { expires: number; code: string | null }>();
   const pending = new Map<string, Promise<void>>();
   function remember(key: string, ttl: number, code: string | null) {
-    if (!ttl) return;
-    if (settled.size >= 8) {
-      const oldest = settled.keys().next().value;
-      if (oldest !== undefined) settled.delete(oldest);
-    }
-    settled.set(key, { expires: now() + ttl, code });
+    if (ttl) retainBounded(settled, key, { expires: now() + ttl, code }, 8);
   }
   return async (key: string, verify: () => Promise<void>) => {
     const hit = settled.get(key);
@@ -49,9 +56,10 @@ export function createRlsCatalogCache(successMs: number, now = Date.now) {
 }
 
 // This adapter sits behind the gate, so cached refusals still reject the
-// gate promise and leave the authority unchecked, not ready.
-export function createWorkerCatalogCheck() {
-  const check = createRlsCatalogCache(0);
+// gate promise and leave the authority unchecked, not ready. `now` is a
+// test seam for the failure TTL; production uses the real clock.
+export function createWorkerCatalogCheck(now = Date.now) {
+  const check = createRlsCatalogCache(0, now);
   return (env: RlsReadinessEnv): typeof assertRlsDeploymentSafety =>
     (db, roles) => {
       const key = rlsAuthorityKey(

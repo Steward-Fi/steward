@@ -1,11 +1,26 @@
 import {
   assertRlsDeploymentSafety,
   decideRlsReadiness,
+  MigrationReadinessConfigError,
+  type RlsReadinessCode,
   RlsReadinessError,
   resolveStewardMigrationReadinessConfig,
 } from "@stwd/db";
 
 type StartupDatabase = { execute(query: unknown): Promise<unknown> };
+
+// Name the rejected setting with a fixed code, never the resolver's message.
+const MIGRATION_CONFIG_CODES = {
+  mode_required: "RLS_READINESS_MIGRATION_CONFIG_MODE_REQUIRED",
+  mode_invalid: "RLS_READINESS_MIGRATION_CONFIG_MODE_INVALID",
+  schema_required: "RLS_READINESS_MIGRATION_CONFIG_SCHEMA_REQUIRED",
+} as const satisfies Record<MigrationReadinessConfigError["reason"], RlsReadinessCode>;
+
+export function migrationConfigFailureCode(error: unknown): RlsReadinessCode {
+  return error instanceof MigrationReadinessConfigError
+    ? MIGRATION_CONFIG_CODES[error.reason]
+    : "RLS_READINESS_MIGRATION_CONFIG_INVALID";
+}
 
 export async function assertProxyRlsReady(
   db: StartupDatabase,
@@ -15,8 +30,8 @@ export async function assertProxyRlsReady(
   let mode: ReturnType<typeof resolveStewardMigrationReadinessConfig>["mode"];
   try {
     ({ mode } = resolveStewardMigrationReadinessConfig(environment));
-  } catch {
-    throw new RlsReadinessError("RLS_READINESS_MIGRATION_CONFIG_INVALID");
+  } catch (error) {
+    throw new RlsReadinessError(migrationConfigFailureCode(error));
   }
   const decision = decideRlsReadiness(environment, { pgliteOverride: false });
   if (decision.kind === "skip") return;
