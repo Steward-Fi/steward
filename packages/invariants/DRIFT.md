@@ -2734,3 +2734,31 @@ checks the historical `t-` plus eight lowercase hex digits against the full
 owner address. Only canonical ids are created. Arbitrary `t-` ids, including
 Solana rows, have no supported derivation here. A `SECURITY DEFINER` owner
 resolver is parked pending supervisor sign-off.
+
+Unsupported legacy shapes fail closed in every env:
+
+- An Ethereum `t-` row whose id does not re-derive from its owner, and a
+  Solana `t-` row (owner `solana:<publicKey>`), now return 500 at SIWE or SIWS
+  login in unenforced envs too (PGlite, dev, pre-activation, migrator role).
+  The old owner-address SELECT reused them there. Under activated RLS they
+  already returned 500, because the unbound owner lookup saw no rows.
+- No duplicate tenant is created. The canonical insert conflicts on the
+  global owner index, then the `id AND owner` retry and the by-id lookup
+  find nothing, so `createBoundWalletTenant` throws and the route maps it to
+  500 before any user or membership write.
+- No generator for either shape exists in history: early SIWE always wrote
+  `t-` plus the first eight lowercase hex digits of the address, and Solana
+  always wrote `solana:<publicKey>`. Such rows would need the parked resolver
+  or an operator rekey.
+
+A canonical and historical pair resolves to canonical:
+
+- The global owner index is case-sensitive, so a lowercase canonical `eth:`
+  row and a checksummed historical `t-` row for the same wallet can coexist,
+  and such pairs could predate #1082. Login prefers the canonical id.
+- The historical tenant and its owner membership are left untouched. The
+  owner still reaches it through `/me/tenants/switch` (membership check plus
+  MFA step-up).
+- A login tenant hint cannot reach it, because `t-` is reserved and
+  `resolveAndValidateTenant` (`auth.ts`) rejects reserved ids other than the
+  caller's own personal tenant.
