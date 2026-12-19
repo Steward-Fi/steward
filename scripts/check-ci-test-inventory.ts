@@ -76,6 +76,7 @@ export const REAL_PG_PROOFS: RealPgProofRegistry = {
   guarded: [
     "packages/api/src/__tests__/audit-hmac-kid.real-pg.test.ts",
     "packages/api/src/__tests__/delegation-chains-race.real-pg.test.ts",
+    "packages/api/src/__tests__/users-insert-app-role.real-pg.test.ts",
     "packages/api/src/__tests__/discovery-cors.real-pg.test.ts",
     "packages/api/src/__tests__/protected-agent-deletion-guard.real-pg.test.ts",
     "packages/api/src/__tests__/protected-agent-lock-order.real-pg.test.ts",

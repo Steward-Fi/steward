@@ -60,7 +60,7 @@ const APP_PUBLIC_EXECUTABLE_FUNCTIONS = [
   PERSONAL_LIFECYCLE_LOCK_FUNCTION,
   "steward_reserved_tenant_kind(text)",
 ] as const;
-const APP_USERS_INSERT_COLUMNS = [
+export const APP_USERS_INSERT_COLUMNS = [
   "created_at",
   "custom_metadata",
   "email",

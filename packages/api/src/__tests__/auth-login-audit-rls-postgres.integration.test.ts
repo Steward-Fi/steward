@@ -89,10 +89,8 @@ describePostgres("auth login audit through the restricted production app role", 
     ]);
     await admin.unsafe(`ALTER ROLE ${appRole} PASSWORD '${appPassword}'`);
 
-    // Keep this proof focused on the login-audit boundary. First-time wallet
-    // provisioning has its own ACL acceptance; seed a valid existing wallet
-    // identity so the restricted app role exercises session finalization and
-    // the audit write rather than bootstrap authority.
+    // Seed an existing wallet to isolate session finalization and the audit write.
+    // users-insert-app-role.real-pg.test.ts covers first-time SIWE provisioning.
     const privateKey = generatePrivateKey();
     const account = privateKeyToAccount(privateKey);
     const address = account.address.toLowerCase();

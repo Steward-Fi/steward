@@ -1,5 +1,6 @@
 // covered_files: packages/api/src/routes/auth.ts, packages/api/src/routes/user.ts, packages/auth/src/session.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/jwt.ts, packages/auth/src/store-backends.ts
-// last_checked_sha: 57b48156a6
+// last_checked_sha: a053d3c165
+// drift_reviewed: auth.ts narrows user INSERTs and binds the signature-derived wallet tenant after verification; membership, proof, consumption and session claims are unchanged.
 // drift_reviewed: auth.ts uses IDENTITY_TOKEN_EXPIRY for identity issuance, still 15m; no session, factor or authorization code transition changes.
 // drift_reviewed: JWT lifetimes stay at 15m; only identity cap admission and rotation diagnostics change, not session or tenant-switch transitions.
 // drift_reviewed: shared revocation outages now return 503 before admitting a session. See DRIFT.md.
