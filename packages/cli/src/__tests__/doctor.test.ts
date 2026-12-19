@@ -4,7 +4,9 @@ import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ApiError, type StewardApiClient } from "../api";
+import { assertRlsDeploymentSafety } from "../../../db/src/rls-deployment-safety";
+import { decideRlsReadiness } from "../../../db/src/rls-readiness";
+import { ApiError, StewardApiClient } from "../api";
 import { auditKeyReused, otherSecretForms, validateAuditHmacEnv } from "../audit-hmac";
 import { runDoctor } from "../doctor";
 import { describeSecret } from "../format";
@@ -13,6 +15,7 @@ import {
   INSTITUTIONAL_ENV_KEYS,
   revocationRequiresRedisFor,
 } from "../institutional";
+import { checkRlsDeploymentConfig } from "../rls-config";
 
 // runDoctor deliberately lets the real process env override the .env file
 // ({ ...parseEnv(envPath), ...process.env }). These tests assert on exact
@@ -21,7 +24,19 @@ import {
 // step env — would override the fixture and break them. Scrub the
 // doctor-read vars for the duration of this file and restore them after so
 // sibling files in the same process see the original env.
+const deployment = {
+  STEWARD_APP_DATABASE_ROLE: "steward_app",
+  STEWARD_PLATFORM_DATABASE_ROLE: "platform",
+  STEWARD_BOOTSTRAP_DATABASE_ROLE: "bootstrap",
+  STEWARD_MIGRATION_DATABASE_ROLE: "migration",
+  SKIP_MIGRATIONS: "1",
+  STEWARD_MIGRATION_READINESS_MODE: "drizzle",
+};
 const DOCTOR_ENV_KEYS = [
+  ...Object.keys(deployment),
+  "STEWARD_READY_PROBE_TOKEN",
+  "STEWARD_PGLITE_MEMORY",
+  "STEWARD_DB_MODE",
   "DATABASE_URL",
   "STEWARD_MASTER_PASSWORD",
   "STEWARD_JWT_SECRET",
@@ -267,7 +282,133 @@ describe("provider-authority governed-route prerequisites (strict)", () => {
   });
 });
 
+describe("RLS deployment configuration", () => {
+  const valid = {
+    ...deployment,
+    DATABASE_URL: "postgres://localhost/steward",
+    NODE_ENV: "production",
+  };
+  for (const NODE_ENV of ["development", "test", undefined, "", "staging", "production"]) {
+    test(`matches Bun startup for NODE_ENV=${JSON.stringify(NODE_ENV)}`, async () => {
+      const env = { ...valid, NODE_ENV };
+      const skipped = NODE_ENV === "development" || NODE_ENV === "test";
+      expect((await checkRlsDeploymentConfig(env)).ok).toBe(true);
+      for (const patch of [
+        { STEWARD_DB_MODE: "pglite" },
+        { STEWARD_PGLITE_MEMORY: "true" },
+        { DATABASE_URL: " " },
+        ...Object.keys(deployment)
+          .filter((k) => k.endsWith("_ROLE"))
+          .map((k) => ({ [k]: " " })),
+      ]) {
+        const input = { ...env, ...patch };
+        const startup = () => decideRlsReadiness(input, { pgliteOverride: false });
+        if (skipped) expect(startup().kind).toBe("skip");
+        else expect(startup).toThrow();
+        expect((await checkRlsDeploymentConfig(input)).ok).toBe(skipped);
+      }
+      expect((await checkRlsDeploymentConfig({ ...env, SKIP_MIGRATIONS: "0" })).ok).toBe(skipped);
+      expect((await checkRlsDeploymentConfig({ ...env, SKIP_MIGRATIONS: "true" })).ok).toBe(true);
+      expect(
+        (await checkRlsDeploymentConfig({ ...env, STEWARD_MIGRATION_READINESS_MODE: "" })).ok,
+      ).toBe(NODE_ENV !== "production");
+    });
+  }
+
+  test("role syntax follows the catalog guard, without executing SQL", async () => {
+    const db = {
+      execute: async () => {
+        throw new Error("catalog reached");
+      },
+    };
+    for (const role of ["_Admin$-9", "x".repeat(63), "x".repeat(64), "0app", "app.role", "a b"]) {
+      const env = { ...valid, STEWARD_APP_DATABASE_ROLE: role };
+      const decision = decideRlsReadiness(env, { pgliteOverride: false });
+      if (decision.kind !== "check") throw new Error("expected role checks");
+      const result = await checkRlsDeploymentConfig(env);
+      await expect(assertRlsDeploymentSafety(db, decision.roles)).rejects.toThrow(
+        result.ok ? "catalog reached" : "RLS_DEPLOYMENT_ROLE_EXPECTATION_INVALID",
+      );
+    }
+    expect(
+      (await checkRlsDeploymentConfig({ ...valid, STEWARD_APP_DATABASE_ROLE: " platform " })).ok,
+    ).toBe(false);
+  });
+
+  test("fails closed for unavailable policy and invalid migration contracts", async () => {
+    const unavailable = await checkRlsDeploymentConfig(valid, async () => {
+      throw new Error("private sentinel");
+    });
+    expect(unavailable.ok).toBe(false);
+    expect(unavailable.detail).not.toContain("private sentinel");
+    const owned = { ...valid, STEWARD_MIGRATION_READINESS_MODE: "steward-owned" };
+    expect((await checkRlsDeploymentConfig(owned)).ok).toBe(false);
+    expect(
+      (await checkRlsDeploymentConfig({ ...owned, STEWARD_CORE_REPAIR_EXPECTED_SCHEMA: "public" }))
+        .ok,
+    ).toBe(true);
+    expect(
+      (await checkRlsDeploymentConfig({ ...valid, STEWARD_MIGRATION_READINESS_MODE: "unknown" }))
+        .ok,
+    ).toBe(false);
+  });
+});
+
 describe("operator-integrity diagnostics", () => {
+  test("only strict token-backed /ready probes report RLS codes, including on 503", async () => {
+    const code = "RLS_DEPLOYMENT_ROLE_EXPECTATION_INVALID";
+    const token = randomBytes(24).toString("hex");
+    for (const status of [200, 503]) {
+      for (const authorized of [false, true]) {
+        const sent: string[] = [];
+        const api = new StewardApiClient({
+          baseUrl: "https://api.example.test",
+          fetchImpl: (async (url, init) => {
+            if (new Headers(init?.headers).get("X-Steward-Probe-Token") === token)
+              sent.push(String(url));
+            if (!String(url).endsWith("/ready")) return Response.json({ ok: true });
+            return Response.json(
+              { checks: { rlsDeployment: { ok: false, error: code, detail: "private sentinel" } } },
+              { status },
+            );
+          }) as typeof fetch,
+        });
+        if (authorized) process.env.STEWARD_READY_PROBE_TOKEN = token;
+        try {
+          const result = await runDoctor({ strict: true, envPath: "/dev/null", api });
+          expect(sent).toEqual(authorized ? ["https://api.example.test/ready"] : []);
+          expect(result.checks.find((c) => c.name === "ops:rls-deployment")).toMatchObject({
+            ok: false,
+            detail: authorized ? code : "RLS deployment not ready",
+          });
+          expect(JSON.stringify(result)).not.toContain("private sentinel");
+          expect(JSON.stringify(result)).not.toContain(token);
+          if (!authorized) expect(JSON.stringify(result)).not.toContain(code);
+        } finally {
+          delete process.env.STEWARD_READY_PROBE_TOKEN;
+        }
+      }
+    }
+  });
+
+  test("public RLS verdicts need no error field and an older server may omit the check", async () => {
+    for (const ok of [true, false, undefined]) {
+      const api = stubApi();
+      const original = api.request.bind(api);
+      api.request = async <T>(method: string, path: string) => {
+        const response = await original<T>(method, path);
+        if (path === "/ready" && ok !== undefined) {
+          Object.assign((response as { checks: object }).checks, { rlsDeployment: { ok } });
+        }
+        return response;
+      };
+      const result = await runDoctor({ api, strict: true, envPath: "/dev/null" });
+      const check = result.checks.find((c) => c.name === "ops:rls-deployment");
+      expect(check?.ok).toBe(ok);
+      if (ok === false) expect(check?.detail).toBe("RLS deployment not ready");
+    }
+  });
+
   test("preserves structured readiness diagnostics from an HTTP 503", async () => {
     const api = {
       baseUrl: "http://stub.local",
@@ -291,6 +432,7 @@ describe("operator-integrity diagnostics", () => {
       },
     } as unknown as StewardApiClient;
     const result = await runDoctor({ strict: true, api });
+    expect(result.checks.find((check) => check.name === "api:/ready")?.ok).toBe(false);
     expect(result.checks.find((check) => check.name === "ops:migration-tip")?.ok).toBe(false);
     expect(result.checks.find((check) => check.name === "ops:redis-reachability")?.ok).toBe(true);
     expect(result.checks.find((check) => check.name === "ops:proxy-clock-skew")?.ok).toBe(true);
@@ -411,6 +553,7 @@ describe("steward doctor --institutional", () => {
 
   function goodEnv(): Record<string, string> {
     return {
+      ...deployment,
       NODE_ENV: "production",
       DATABASE_URL: "postgresql://steward_app:pw@postgres:5432/steward?sslmode=verify-full",
       STEWARD_MASTER_PASSWORD: strongSecret(),
@@ -499,6 +642,28 @@ describe("steward doctor --institutional", () => {
     env.STEWARD_REPLICA_COUNT = "1";
     const result = await run(env);
     expect(result.checks.filter((entry) => !entry.ok).map((entry) => entry.name)).toEqual([]);
+  });
+
+  test("PGlite flags with Postgres fail every production profile", async () => {
+    const flags: Record<string, string>[] = [
+      { STEWARD_DB_MODE: "pglite" },
+      { STEWARD_PGLITE_MEMORY: "true" },
+    ];
+    for (const flag of flags) {
+      const dir = mkdtempSync(join(tmpdir(), "steward-doctor-rls-"));
+      try {
+        const envPath = writeEnv(dir, { ...goodEnv(), ...flag });
+        for (const institutional of [true, false]) {
+          for (const strict of [true, false]) {
+            const result = await runDoctor({ envPath, institutional, strict, api: stubApi() });
+            expect(check(result, "rls:deployment-config").ok).toBe(false);
+            expect(result.ok).toBe(false);
+          }
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
   });
 
   test("requires NODE_ENV=production and rejects dev overrides", async () => {

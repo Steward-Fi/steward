@@ -128,10 +128,12 @@ export class StewardApiClient {
     method: string,
     path: string,
     body?: unknown,
-    options: { platform?: boolean; tenant?: boolean } = {},
+    options: { platform?: boolean; tenant?: boolean; probeToken?: string } = {},
   ): Promise<T> {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (path === "/ready" && options.probeToken)
+      headers["X-Steward-Probe-Token"] = options.probeToken;
     if (options.platform) {
       if (!this.platformKey) throw new Error("STEWARD_PLATFORM_KEY or --platform-key is required");
       headers["X-Steward-Platform-Key"] = this.platformKey;
@@ -163,6 +165,7 @@ export class StewardApiClient {
       throw new ApiError(
         redactSensitiveText(message, [
           this.token,
+          options.probeToken,
           this.platformKey,
           this.tenantKey,
           ...sensitiveBodyValues(body),
