@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { resolveEnabledPlugins, UnknownPluginError } from "../../../api/src/plugin-config";
 import { assertRlsDeploymentSafety } from "../../../db/src/rls-deployment-safety";
 import { decideRlsReadiness } from "../../../db/src/rls-readiness";
 import { ApiError, StewardApiClient } from "../api";
@@ -346,18 +347,42 @@ describe("RLS deployment configuration", () => {
     expect(unavailable.ok).toBe(false);
     expect(unavailable.detail).not.toContain("private sentinel");
     expect(unavailable.detail).toContain("bun run build");
-    expect((await checkRlsDeploymentConfig({ ...valid, STEWARD_PLUGINS: "bogus" })).ok).toBe(false);
+    const configFailure = {
+      name: "rls:deployment-config",
+      ok: false,
+      detail:
+        "Check STEWARD_MIGRATION_READINESS_MODE (drizzle or steward-owned) and, for steward-owned, STEWARD_CORE_REPAIR_EXPECTED_SCHEMA (public or steward)",
+    };
     const owned = { ...valid, STEWARD_MIGRATION_READINESS_MODE: "steward-owned" };
-    expect((await checkRlsDeploymentConfig(owned)).ok).toBe(false);
+    expect(await checkRlsDeploymentConfig(owned)).toEqual(configFailure);
     expect(
-      (await checkRlsDeploymentConfig({ ...owned, STEWARD_CORE_REPAIR_EXPECTED_SCHEMA: "public" }))
-        .ok,
-    ).toBe(true);
+      await checkRlsDeploymentConfig({ ...valid, STEWARD_MIGRATION_READINESS_MODE: "unknown" }),
+    ).toEqual(configFailure);
+    const withSchema = { ...owned, STEWARD_CORE_REPAIR_EXPECTED_SCHEMA: "public" };
+    expect((await checkRlsDeploymentConfig(withSchema)).ok).toBe(true);
     expect(
-      (await checkRlsDeploymentConfig({ ...valid, STEWARD_MIGRATION_READINESS_MODE: "unknown" }))
-        .ok,
-    ).toBe(false);
+      await checkRlsDeploymentConfig({ ...withSchema, STEWARD_PLUGINS: "capabilities" }),
+    ).toEqual({
+      name: "rls:deployment-config",
+      ok: false,
+      detail: "steward-owned migration readiness is incompatible with the enabled plugins",
+    });
   });
+
+  for (const NODE_ENV of ["development", "test", "production"]) {
+    test(`rejects unknown plugins like startup in ${NODE_ENV}`, async () => {
+      const env = { ...valid, NODE_ENV, STEWARD_PLUGINS: "trading,bogus" };
+      expect(decideRlsReadiness(env, { pgliteOverride: false }).kind).toBe(
+        NODE_ENV === "production" ? "check" : "skip",
+      );
+      expect(() => resolveEnabledPlugins(env)).toThrow(UnknownPluginError);
+      expect(await checkRlsDeploymentConfig(env)).toEqual({
+        name: "rls:deployment-config",
+        ok: false,
+        detail: "Check STEWARD_PLUGINS for unknown or invalid plugin names",
+      });
+    });
+  }
 });
 
 describe("operator-integrity diagnostics", () => {
