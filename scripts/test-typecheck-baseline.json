@@ -100,7 +100,6 @@
       "packages/api/src/__tests__/privy-completeness.integration.test.ts": 3,
       "packages/api/src/__tests__/production-profile-boundary-e2e.test.ts": 4,
       "packages/api/src/__tests__/production-profile-conformance.test.ts": 6,
-      "packages/api/src/__tests__/protected-agent-deletion-guard.real-pg.test.ts": 1,
       "packages/api/src/__tests__/protected-agent-lock-order.real-pg.test.ts": 3,
       "packages/api/src/__tests__/protected-agent-quorum-claim.real-pg.test.ts": 13,
       "packages/api/src/__tests__/protected-claim-owned-writers.test.ts": 2,
@@ -254,8 +253,8 @@
     "packages/sdk": {
       "packages/sdk/src/__tests__/agent-client-mock-server.ts": 2,
       "packages/sdk/src/__tests__/agent-client.test.ts": 10,
-      "packages/sdk/src/__tests__/auth-add-passkey.test.ts": 10,
-      "packages/sdk/src/__tests__/auth-email-otp.test.ts": 3,
+      "packages/sdk/src/__tests__/auth-add-passkey.test.ts": 9,
+      "packages/sdk/src/__tests__/auth-email-otp.test.ts": 2,
       "packages/sdk/src/__tests__/auth-oauth.test.ts": 5,
       "packages/sdk/src/__tests__/auth-refresh-proxy.test.ts": 1,
       "packages/sdk/src/__tests__/base-url.test.ts": 6,

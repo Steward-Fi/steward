@@ -81,10 +81,7 @@ async function verifyEmail(email: string, tenantId: string) {
   return request("/auth/email/code/verify", { email, tenantId, code });
 }
 
-async function siwe(
-  account: ReturnType<typeof privateKeyToAccount>,
-  expectedId = `eth:${account.address.toLowerCase()}`,
-) {
+async function siweResponse(account: ReturnType<typeof privateKeyToAccount>) {
   const { nonce } = (await (await request("/auth/nonce")).json()) as { nonce: string };
   const message = createSiweMessage({
     address: account.address,
@@ -96,7 +93,14 @@ async function siwe(
     statement: "Sign in to Steward",
   });
   const signature = await account.signMessage({ message });
-  const response = await request("/auth/verify", { message, signature });
+  return request("/auth/verify", { message, signature });
+}
+
+async function siwe(
+  account: ReturnType<typeof privateKeyToAccount>,
+  expectedId = `eth:${account.address.toLowerCase()}`,
+) {
+  const response = await siweResponse(account);
   expect(response.status).toBe(200);
   const { userId, tenant } = (await response.json()) as { userId: string; tenant: { id: string } };
   expect(userId).toBeTruthy();
@@ -110,6 +114,15 @@ function checksummedAccount() {
     account = privateKeyToAccount(generatePrivateKey());
   }
   return account;
+}
+
+/** Tenant ids the activated app login can see while bound to `tenantId`. */
+function visibleTenantIds(tenantId: string, ids: string[]) {
+  return client.begin(async (tx) => {
+    await tx`select set_config('steward.tenant_id',${tenantId},true)`;
+    const rows = await tx`select id from tenants where id in ${tx(ids)} order by id`;
+    return rows.map((row) => row.id as string);
+  });
 }
 
 async function seedLegacyOwner(ownerAddress: string) {
@@ -216,7 +229,70 @@ describe("users INSERT through the activated app login", () => {
     expect([
       ...(await admin.client`select owner_address, user_id, role from tenants t join user_tenants m on m.tenant_id=t.id where t.id=${legacy.tenantId}`),
     ]).toEqual([{ owner_address: other, user_id: legacy.userId, role: "owner" }]);
-    expect(await client`select id from tenants where id=${legacy.tenantId}`).toHaveLength(0);
+    // Bound to the signer's own tenant, RLS shows that row and hides the other owner's.
+    expect(await visibleTenantIds(result.tenantId, [result.tenantId, legacy.tenantId])).toEqual([
+      result.tenantId,
+    ]);
+  });
+  test("a canonical id owned by another address fails closed without writes", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    const address = account.address.toLowerCase();
+    const id = `eth:${address}`;
+    const ownerAddress = privateKeyToAccount(generatePrivateKey()).address.toLowerCase();
+    await admin.db
+      .insert(tenants)
+      .values({ id, name: id, ownerAddress, apiKeyHash: crypto.randomUUID() });
+    const response = await siweResponse(account);
+    expect(response.status).toBe(500);
+    expect((await response.json()) as { ok: boolean; error: string }).toEqual({
+      ok: false,
+      error: "Failed to create tenant",
+    });
+    expect(
+      await admin.client`select id from users where lower(wallet_address)=${address}`,
+    ).toHaveLength(0);
+    expect(await admin.client`select user_id from user_tenants where tenant_id=${id}`).toHaveLength(
+      0,
+    );
+    expect([...(await admin.client`select owner_address from tenants where id=${id}`)]).toEqual([
+      { owner_address: ownerAddress },
+    ]);
+  });
+  test("a non-derivable legacy id fails closed only for an exact owner", async () => {
+    async function seedNonDerivable(ownerAddress: string) {
+      const derived = `t-${ownerAddress.slice(2, 10).toLowerCase()}`;
+      const tenantId = `${derived.slice(0, -1)}${derived.endsWith("0") ? "1" : "0"}`;
+      await admin.db
+        .insert(tenants)
+        .values({ id: tenantId, name: tenantId, ownerAddress, apiKeyHash: crypto.randomUUID() });
+      return tenantId;
+    }
+    const owners = (address: string) =>
+      admin.client`select id from tenants where lower(owner_address)=${address} order by id`;
+
+    // A lowercase owner collides on the owner index: clean 500, nothing written.
+    const exact = privateKeyToAccount(generatePrivateKey());
+    const exactAddress = exact.address.toLowerCase();
+    const exactId = await seedNonDerivable(exactAddress);
+    const response = await siweResponse(exact);
+    expect(response.status).toBe(500);
+    expect((await response.json()) as { ok: boolean; error: string }).toEqual({
+      ok: false,
+      error: "Failed to create tenant",
+    });
+    expect([...(await owners(exactAddress))]).toEqual([{ id: exactId }]);
+    expect(
+      await admin.client`select id from users where lower(wallet_address)=${exactAddress}`,
+    ).toHaveLength(0);
+
+    // A checksummed owner misses the case-sensitive index: canonical is created beside it.
+    const mixed = checksummedAccount();
+    const mixedAddress = mixed.address.toLowerCase();
+    const mixedId = await seedNonDerivable(mixed.address);
+    const canonical = `eth:${mixedAddress}`;
+    expect((await siwe(mixed)).tenantId).toBe(canonical);
+    // "eth:" sorts before "t-" in every collation.
+    expect([...(await owners(mixedAddress))]).toEqual([{ id: canonical }, { id: mixedId }]);
   });
   test("canonical wins when case-sensitive owner uniqueness permits both ids", async () => {
     const account = checksummedAccount();
