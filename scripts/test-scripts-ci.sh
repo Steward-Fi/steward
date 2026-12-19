@@ -9,6 +9,12 @@ if (( ${#files[@]} == 0 )); then
   exit 1
 fi
 
+# Inventory checks must observe the same expansion the loop executes.
+if [[ ${1:-} == --list ]]; then
+  printf '%s\0' "${files[@]}"
+  exit 0
+fi
+
 failed=0
 for file in "${files[@]}"; do
   echo "::group::$file started $(date -u +%FT%TZ)"

@@ -244,6 +244,22 @@ describe("module mock export check", () => {
     );
   });
 
+  test("a grandchild holding output open cannot extend the standalone deadline", async () => {
+    const root = fixture(COMPLETE);
+    const mocked = { file: "stalled.test.ts", specifiers: [] };
+    const start = performance.now();
+    const failure = await runStandalone(
+      root,
+      mocked,
+      () => ["bash", "-c", "sleep 5 & echo started >&2; wait"],
+      500,
+    );
+    expect(performance.now() - start).toBeLessThan(3000);
+    expect(failure?.message).toBe(
+      "stalled.test.ts: standalone run failed: started (signal SIGKILL)",
+    );
+  });
+
   test("a standalone run killed without output fails with its exit status", async () => {
     const root = fixture(COMPLETE);
     const mocked = { file: "packages/pkg/src/__tests__/subject.test.ts", specifiers: ["../dep"] };
