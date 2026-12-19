@@ -10,6 +10,7 @@ import { ApiError, StewardApiClient } from "../api";
 import { auditKeyReused, otherSecretForms, validateAuditHmacEnv } from "../audit-hmac";
 import { runDoctor } from "../doctor";
 import { describeSecret } from "../format";
+import { runInit } from "../init";
 import {
   checkIdentityRotation,
   INSTITUTIONAL_ENV_KEYS,
@@ -642,6 +643,27 @@ describe("steward doctor --institutional", () => {
     env.STEWARD_REPLICA_COUNT = "1";
     const result = await run(env);
     expect(result.checks.filter((entry) => !entry.ok).map((entry) => entry.name)).toEqual([]);
+  });
+
+  test("init output and the institutional example pass the production RLS preflight", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "steward-doctor-init-"));
+    try {
+      const envPath = join(dir, ".env");
+      runInit({ envPath });
+      const base = await runDoctor({ envPath, api: stubApi() });
+      expect(check(base, "rls:deployment-config").ok).toBe(true);
+      const example = await runDoctor({
+        envPath: resolve(
+          import.meta.dir,
+          "../../../../deploy/institutional/.env.institutional.example",
+        ),
+        institutional: true,
+        api: stubApi(),
+      });
+      expect(check(example, "rls:deployment-config").ok).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("PGlite flags with Postgres fail every production profile", async () => {
