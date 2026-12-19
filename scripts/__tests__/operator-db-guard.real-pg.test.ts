@@ -1,4 +1,12 @@
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  test,
+} from "bun:test";
 import { isolatedRlsDatabase } from "../../packages/api/src/__tests__/isolated-rls-database";
 import { createPostgresClient } from "../../packages/db/src/client";
 import { type EncryptedKey, KeyStore } from "../../packages/vault/src/keystore";
@@ -81,29 +89,50 @@ suite("operator DB guard on activated RLS (real PostgreSQL)", () => {
     return out;
   }
 
+  // Fresh root-A ciphertext for every seeded row.
+  function rootA() {
+    const sign = new KeyStore(A.pw, A.salt);
+    return {
+      k: sign.encrypt(`0x${"11".repeat(32)}`, keyCtx),
+      ck: sign.encrypt(`0x${"22".repeat(32)}`, keyCtx),
+      secrets: [
+        ["domain", new KeyStore(A.pw, A.salt, "secret-vault").encrypt("d", secretCtx("domain"))],
+        ["legacy", sign.encrypt("l", secretCtx("legacy"))],
+      ] as const,
+      acc: sign.encrypt("oauth-token"),
+    };
+  }
+
   beforeAll(async () => {
     if (!iso) return;
     await iso.activate();
     admin = createPostgresClient(iso.isolatedUrl.href, iso.options);
-    const sign = new KeyStore(A.pw, A.salt);
-    const k = sign.encrypt(`0x${"11".repeat(32)}`, keyCtx);
-    const ck = sign.encrypt(`0x${"22".repeat(32)}`, keyCtx);
-    const dom = new KeyStore(A.pw, A.salt, "secret-vault").encrypt("d", secretCtx("domain"));
-    const leg = sign.encrypt("l", secretCtx("legacy"));
-    const acc = sign.encrypt("oauth-token");
+    const { k, ck, secrets, acc } = rootA();
     await admin.begin(async (tx) => {
       await tx`insert into tenants (id, name, api_key_hash) values (${tenant}, ${tenant}, ${tenant})`;
       await tx`insert into agents (id, tenant_id, name, wallet_address) values (${agent}, ${tenant}, ${agent}, ${`0x${"ab".repeat(20)}`})`;
       await tx`insert into encrypted_keys (agent_id, ciphertext, iv, tag, salt) values (${agent}, ${k.ciphertext}, ${k.iv}, ${k.tag}, ${k.salt})`;
       await tx`insert into encrypted_chain_keys (agent_id, chain_family, ciphertext, iv, tag, salt) values (${agent}, 'evm', ${ck.ciphertext}, ${ck.iv}, ${ck.tag}, ${ck.salt})`;
-      for (const [name, e] of [
-        ["domain", dom],
-        ["legacy", leg],
-      ] as const) {
+      for (const [name, e] of secrets) {
         await tx`insert into secrets (tenant_id, name, ciphertext, iv, auth_tag, salt, version) values (${tenant}, ${name}, ${e.ciphertext}, ${e.iv}, ${e.tag}, ${e.salt}, 1)`;
       }
       const [u] = await tx`insert into users (email) values ('opguard@example.com') returning id`;
       await tx`insert into accounts (user_id, provider, provider_account_id, access_token_encrypted, access_token_iv, access_token_tag, access_token_salt) values (${u.id}, 'github', ${tenant}, ${acc.ciphertext}, ${acc.iv}, ${acc.tag}, ${acc.salt})`;
+    });
+  });
+
+  // Every test starts from the root-A seed (legacy secret undomained), so no
+  // test depends on another having run first (bun test --randomize, -t).
+  beforeEach(async () => {
+    if (!iso) return;
+    const { k, ck, secrets, acc } = rootA();
+    await admin.begin(async (tx) => {
+      await tx`update encrypted_keys set ciphertext = ${k.ciphertext}, iv = ${k.iv}, tag = ${k.tag}, salt = ${k.salt} where agent_id = ${agent}`;
+      await tx`update encrypted_chain_keys set ciphertext = ${ck.ciphertext}, iv = ${ck.iv}, tag = ${ck.tag}, salt = ${ck.salt} where agent_id = ${agent}`;
+      for (const [name, e] of secrets) {
+        await tx`update secrets set ciphertext = ${e.ciphertext}, iv = ${e.iv}, auth_tag = ${e.tag}, salt = ${e.salt} where tenant_id = ${tenant} and name = ${name}`;
+      }
+      await tx`update accounts set access_token_encrypted = ${acc.ciphertext}, access_token_iv = ${acc.iv}, access_token_tag = ${acc.tag}, access_token_salt = ${acc.salt} where provider_account_id = ${tenant}`;
     });
   });
 
@@ -158,8 +187,7 @@ suite("operator DB guard on activated RLS (real PostgreSQL)", () => {
     });
   });
 
-  // Catalog-shape cases. Each starts from, and restores, the activated shape,
-  // and asserts against the key root it reads first, so it runs alone (-t).
+  // Catalog-shape cases. Each starts from, and restores, the activated shape.
   const RLS_TABLES = [
     "encrypted_keys",
     "encrypted_chain_keys",
@@ -171,10 +199,8 @@ suite("operator DB guard on activated RLS (real PostgreSQL)", () => {
     "webhook_configs",
   ];
   async function dryRunAsMigrator() {
-    const key = (await roots()).keys;
     const r = run("rotate-master-password", roles.migration, "--dry-run");
-    const counts = key === "B" ? "rotated=0 already=1" : "rotated=1 already=0";
-    return { ...r, keysLine: `encrypted_keys: ${counts} failed=0` };
+    return { ...r, keysLine: "encrypted_keys: rotated=1 already=0 failed=0" };
   }
   async function migratorSeesSecrets() {
     const c = createPostgresClient(login(roles.migration), iso?.options);
