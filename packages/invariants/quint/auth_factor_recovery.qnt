@@ -1,5 +1,6 @@
 // covered_files: packages/api/src/routes/auth.ts, packages/api/src/routes/user.ts, packages/auth/src/tenant-switch.ts, packages/auth/src/email.ts, packages/auth/src/recovery-codes.ts, packages/api/src/routes/oidc-provider.ts
-// last_checked_sha: a053d3c165
+// last_checked_sha: e928b8b8
+// drift_reviewed: auth.ts reuses a derived historical SIWE id only after signature and full owner verification; factor and recovery proofs are unchanged.
 // drift_reviewed: auth.ts narrows user INSERTs and binds the signature-derived wallet tenant after verification; membership, proof, consumption and session claims are unchanged.
 // drift_reviewed: auth.ts uses IDENTITY_TOKEN_EXPIRY for identity issuance, still 15m; no session, factor or authorization code transition changes.
 // drift_reviewed: OIDC lifetime constants move to auth with unchanged values; no factor, recovery or claim changes.

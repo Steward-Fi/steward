@@ -1,5 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createDb, tenantConfigs, tenants, withRequestDatabase } from "@stwd/db";
+import {
+  createDb,
+  tenantConfigs,
+  tenants,
+  users,
+  userTenants,
+  withRequestDatabase,
+} from "@stwd/db";
 import { withRuntimeEnvironment } from "@stwd/shared/runtime-env";
 import { Hono } from "hono";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -74,7 +81,10 @@ async function verifyEmail(email: string, tenantId: string) {
   return request("/auth/email/code/verify", { email, tenantId, code });
 }
 
-async function siwe(account: ReturnType<typeof privateKeyToAccount>) {
+async function siwe(
+  account: ReturnType<typeof privateKeyToAccount>,
+  expectedId = `eth:${account.address.toLowerCase()}`,
+) {
   const { nonce } = (await (await request("/auth/nonce")).json()) as { nonce: string };
   const message = createSiweMessage({
     address: account.address,
@@ -90,8 +100,28 @@ async function siwe(account: ReturnType<typeof privateKeyToAccount>) {
   expect(response.status).toBe(200);
   const { userId, tenant } = (await response.json()) as { userId: string; tenant: { id: string } };
   expect(userId).toBeTruthy();
-  expect(tenant.id).toBe(`eth:${account.address.toLowerCase()}`);
+  expect(tenant.id).toBe(expectedId);
   return { userId, tenantId: tenant.id };
+}
+
+function checksummedAccount() {
+  let account = privateKeyToAccount(generatePrivateKey());
+  while (account.address === account.address.toLowerCase()) {
+    account = privateKeyToAccount(generatePrivateKey());
+  }
+  return account;
+}
+
+async function seedLegacyOwner(ownerAddress: string) {
+  const walletAddress = ownerAddress.toLowerCase();
+  const tenantId = `t-${walletAddress.slice(2, 10)}`;
+  await admin.db
+    .insert(tenants)
+    .values({ id: tenantId, name: tenantId, ownerAddress, apiKeyHash: crypto.randomUUID() });
+  const userId = crypto.randomUUID();
+  await admin.db.insert(users).values({ id: userId, walletAddress, walletChain: "ethereum" });
+  await admin.db.insert(userTenants).values({ userId, tenantId, role: "owner" });
+  return { userId, tenantId };
 }
 
 describe("users INSERT through the activated app login", () => {
@@ -153,6 +183,50 @@ describe("users INSERT through the activated app login", () => {
     const account = privateKeyToAccount(generatePrivateKey());
     const first = await siwe(account);
     expect(await siwe(account)).toEqual(first);
+  });
+  test("historical SIWE owner signs in twice without duplicating tenant or user", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    const address = account.address.toLowerCase();
+    const legacy = await seedLegacyOwner(address);
+    expect(await siwe(account, legacy.tenantId)).toEqual(legacy);
+    expect(await siwe(account, legacy.tenantId)).toEqual(legacy);
+    expect(
+      await admin.client`select id from tenants where lower(owner_address)=${address}`,
+    ).toHaveLength(1);
+    expect(
+      await admin.client`select id from users where lower(wallet_address)=${address}`,
+    ).toHaveLength(1);
+  });
+  test("historical SIWE owner may be stored checksummed", async () => {
+    const account = checksummedAccount();
+    const legacy = await seedLegacyOwner(account.address);
+    expect(await siwe(account, legacy.tenantId)).toEqual(legacy);
+    expect(
+      await admin.client`select id from tenants where lower(owner_address)=${account.address.toLowerCase()}`,
+    ).toHaveLength(1);
+  });
+  test("a shared prefix never grants the other owner's legacy tenant", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    const address = account.address.toLowerCase();
+    const other = address.slice(0, -1) + (address.endsWith("0") ? "1" : "0");
+    const legacy = await seedLegacyOwner(other);
+    // The unique index covers the full owner, so this wallet can provision normally.
+    const result = await siwe(account);
+    expect(result.userId).not.toBe(legacy.userId);
+    expect([
+      ...(await admin.client`select owner_address, user_id, role from tenants t join user_tenants m on m.tenant_id=t.id where t.id=${legacy.tenantId}`),
+    ]).toEqual([{ owner_address: other, user_id: legacy.userId, role: "owner" }]);
+    expect(await client`select id from tenants where id=${legacy.tenantId}`).toHaveLength(0);
+  });
+  test("canonical wins when case-sensitive owner uniqueness permits both ids", async () => {
+    const account = checksummedAccount();
+    const legacy = await seedLegacyOwner(account.address);
+    const ownerAddress = account.address.toLowerCase();
+    const id = `eth:${ownerAddress}`;
+    await admin.db
+      .insert(tenants)
+      .values({ id, name: id, ownerAddress, apiKeyHash: crypto.randomUUID() });
+    expect(await siwe(account)).toEqual({ userId: legacy.userId, tenantId: id });
   });
   test("guest creation succeeds", async () => {
     expect((await request("/auth/guest", { tenantId: open })).status).toBe(200);

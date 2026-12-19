@@ -3108,25 +3108,48 @@ type VerifiedWalletTenant = {
 };
 
 async function findOrCreateWalletTenant(opts: VerifiedWalletTenant): Promise<WalletTenantResult> {
-  // Both callers have verified the signature. Bind only the canonical tenant
-  // derived from that wallet, never a tenant hint from the request.
+  // Only signature-derived ids enter these bindings, never a request tenant hint.
+  // The global owner index is case-sensitive: a checksummed historical owner
+  // can coexist with a lowercase canonical row. Prefer the canonical id.
+  const canonical = await withPreAuthTenant(opts.tenantId, "verified-wallet-tenant", async () => {
+    const [row] = await getDb().select().from(tenants).where(eq(tenants.id, opts.tenantId));
+    return row;
+  });
+  const ethereum = opts.tenantId === ethereumWalletTenantId(opts.ownerAddress);
+  if (canonical) {
+    const owner = ethereum ? canonical.ownerAddress?.toLowerCase() : canonical.ownerAddress;
+    if (owner !== opts.ownerAddress) {
+      throw new Error("Wallet tenant id is already reserved for a different owner");
+    }
+    return { tenant: canonical, isNewTenant: false };
+  }
+
+  if (ethereum) {
+    const legacyId = historicalSiweTenantId(opts.ownerAddress);
+    const legacy = await withPreAuthTenant(legacyId, "verified-wallet-tenant", async () => {
+      const [row] = await getDb().select().from(tenants).where(eq(tenants.id, legacyId));
+      // The short prefix is only a lookup key, not evidence of ownership.
+      if (
+        row?.ownerAddress?.toLowerCase() === opts.ownerAddress &&
+        row.id === historicalSiweTenantId(row.ownerAddress)
+      ) {
+        return row;
+      }
+    });
+    if (legacy) return { tenant: legacy, isNewTenant: false };
+  }
+
   return withPreAuthTenant(opts.tenantId, "verified-wallet-tenant", () =>
-    findOrCreateBoundWalletTenant(opts),
+    createBoundWalletTenant(opts),
   );
 }
 
-async function findOrCreateBoundWalletTenant(
-  opts: VerifiedWalletTenant,
-): Promise<WalletTenantResult> {
-  const db = getDb();
-  const [existingTenant] = await db
-    .select()
-    .from(tenants)
-    .where(eq(tenants.ownerAddress, opts.ownerAddress));
-  if (existingTenant) {
-    return { tenant: existingTenant, isNewTenant: false };
-  }
+function historicalSiweTenantId(address: string): string {
+  return `t-${address.slice(2, 10).toLowerCase()}`;
+}
 
+async function createBoundWalletTenant(opts: VerifiedWalletTenant): Promise<WalletTenantResult> {
+  const db = getDb();
   const apiKeyPair = generateApiKey();
   const [newTenant] = await db
     .insert(tenants)
@@ -3146,7 +3169,7 @@ async function findOrCreateBoundWalletTenant(
   const [retryTenant] = await db
     .select()
     .from(tenants)
-    .where(eq(tenants.ownerAddress, opts.ownerAddress));
+    .where(and(eq(tenants.id, opts.tenantId), eq(tenants.ownerAddress, opts.ownerAddress)));
   if (retryTenant) {
     return { tenant: retryTenant, isNewTenant: false };
   }
