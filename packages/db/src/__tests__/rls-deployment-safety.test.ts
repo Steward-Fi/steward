@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { redactedThrownDiagnostics } from "@stwd/shared";
 import { PgDialect } from "drizzle-orm/pg-core";
 import {
   assertRlsDeploymentSafety,
@@ -553,4 +555,15 @@ describe("RLS deployment safety gate", () => {
       assertRlsDeploymentSafety(database({ appMembershipDrift: true }), roles),
     ).rejects.toThrow("RLS_DEPLOYMENT_ROLE_UNSAFE");
   });
+});
+
+test("all deployment error sites use literal allowlisted diagnostic codes", () => {
+  const source = readFileSync(new URL("../rls-deployment-safety.ts", import.meta.url), "utf8");
+  const sites = source.match(/new RlsDeploymentError\(/g) ?? [];
+  const codes = [
+    ...source.matchAll(/new RlsDeploymentError\(\s*"(RLS_DEPLOYMENT_[A-Z_]+)"\s*,?\s*\)/g),
+  ];
+  expect(sites.length).toBeGreaterThan(0);
+  expect(codes).toHaveLength(sites.length);
+  for (const [, code] of codes) expect(redactedThrownDiagnostics({ code }).errorCode).toBe(code);
 });

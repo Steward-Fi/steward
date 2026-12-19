@@ -12,9 +12,14 @@ export async function assertProxyRlsReady(
   environment: NodeJS.ProcessEnv = process.env,
   assertSafety: typeof assertRlsDeploymentSafety = assertRlsDeploymentSafety,
 ): Promise<void> {
+  let mode: ReturnType<typeof resolveStewardMigrationReadinessConfig>["mode"];
+  try {
+    ({ mode } = resolveStewardMigrationReadinessConfig(environment));
+  } catch {
+    throw new RlsReadinessError("RLS_READINESS_MIGRATION_CONFIG_INVALID");
+  }
   const decision = decideRlsReadiness(environment, { pgliteOverride: false });
   if (decision.kind === "skip") return;
-  const { mode } = resolveStewardMigrationReadinessConfig(environment);
   // Mirror Bun's pre-listen RLS budget. The entrypoint exits on rejection;
   // timeout never permits a late catalog success to start the listener.
   const timeoutMs = Number(
@@ -23,7 +28,7 @@ export async function assertProxyRlsReady(
       30_000,
   );
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
-    throw new Error("Invalid RLS startup timeout");
+    throw new RlsReadinessError("RLS_READINESS_TIMEOUT_INVALID");
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {

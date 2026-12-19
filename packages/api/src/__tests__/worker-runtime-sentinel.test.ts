@@ -340,8 +340,10 @@ test("Worker HTTP mode fails closed unless non-production is explicit", async ()
 });
 
 test("cold Worker skips cron and returns typed fetch failures before serving", async () => {
+  let catalogCalls = 0;
   const hostileDb = {
     async execute() {
+      catalogCalls++;
       return [
         {
           current_user: "hostile_owner",
@@ -393,7 +395,7 @@ test("cold Worker skips cron and returns typed fetch failures before serving", a
     expect(logs.mock.calls).toEqual([
       [
         "[steward:workers] RLS readiness failed",
-        { errorClass: "object", errorCode: "RLS_DEPLOYMENT_ROLE_UNSAFE" },
+        { errorClass: "Error", errorCode: "RLS_DEPLOYMENT_ROLE_UNSAFE" },
       ],
     ]);
     expect(databases).toBe(1);
@@ -403,9 +405,13 @@ test("cold Worker skips cron and returns typed fetch failures before serving", a
       const response = await worker.fetch(new Request("https://worker.invalid/"), bindings, {});
       expect(response.status).toBe(503);
       expect(response.headers.get("Retry-After")).toBe("5");
-      expect(await response.text()).toBe(JSON.stringify({ error: "Service unavailable", code }));
+      const body = await response.text();
+      expect(body).toBe(JSON.stringify({ error: "Service unavailable", code: "RLS_NOT_READY" }));
+      expect(body).not.toContain("RLS_DEPLOYMENT_");
+      expect(logs.mock.calls.at(-1)?.[1]).toEqual({ errorClass: "Error", errorCode: code });
     };
     await checkResponse(env, "RLS_DEPLOYMENT_ROLE_UNSAFE");
+    expect(catalogCalls).toBe(1);
     await checkResponse({ ...env, DATABASE_URL: "" }, "RLS_READINESS_DATABASE_URL_REQUIRED");
     for (let i = 0; i < 8; i++) {
       const other = { ...env, DATABASE_URL: `postgresql://worker.invalid/${i}` };

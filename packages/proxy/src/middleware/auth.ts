@@ -9,6 +9,7 @@ import { assertTokenNotRevoked, RevocationUnavailableError, verifyToken } from "
 import {
   getDatabaseDriver,
   getDb,
+  hasPGLiteOverride,
   tenantContextFromAuthenticatedPrincipal,
   withTenantRlsTransaction,
   withTenantTransactionDatabase,
@@ -315,10 +316,7 @@ export async function authMiddleware(c: Context, next: Next) {
       method: "proxy-agent-jwt",
       subject: agentId,
     });
-    const driver =
-      process.env.STEWARD_DB_MODE === "pglite" || process.env.STEWARD_PGLITE_MEMORY === "true"
-        ? "pglite"
-        : getDatabaseDriver();
+    const driver = hasPGLiteOverride() ? "pglite" : getDatabaseDriver();
     await withTenantRlsTransaction(getDb() as never, driver, context, async (tx) =>
       withTenantTransactionDatabase(tx as never, { tenantId }, next),
     );

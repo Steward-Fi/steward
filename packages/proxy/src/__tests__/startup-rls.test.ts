@@ -42,9 +42,11 @@ describe("proxy RLS startup gate", () => {
         expect(options.migrationReadinessMode).toBe("steward-owned");
       },
     );
-    await expect(
-      assertProxyRlsReady(db, { ...pg, STEWARD_MIGRATION_READINESS_MODE: "unknown" }),
-    ).rejects.toThrow("must be drizzle or steward-owned");
+    for (const NODE_ENV of ["development", "test", "production"]) {
+      await expect(
+        assertProxyRlsReady(db, { ...pg, NODE_ENV, STEWARD_MIGRATION_READINESS_MODE: "unknown" }),
+      ).rejects.toThrow("RLS_READINESS_MIGRATION_CONFIG_INVALID");
+    }
   });
 
   test("times out a pending catalog check and refuses invalid budgets", async () => {
@@ -57,7 +59,7 @@ describe("proxy RLS startup gate", () => {
     ).rejects.toThrow("RLS_READINESS_TIMEOUT");
     await expect(
       assertProxyRlsReady(db, { ...pg, STEWARD_STARTUP_PHASE_TIMEOUT_MS: "0" }),
-    ).rejects.toThrow("Invalid RLS startup timeout");
+    ).rejects.toThrow("RLS_READINESS_TIMEOUT_INVALID");
   });
 
   test("fails closed without role expectations", async () => {

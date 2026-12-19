@@ -10,8 +10,9 @@ import {
   rlsReadinessEnforced,
 } from "@stwd/db";
 import { redactedThrownDiagnostics } from "@stwd/shared";
+import { assertProxyRlsReady } from "../../../proxy/src/startup-rls";
 import { createRlsReadinessGate, decideRlsReadiness } from "../rls-readiness";
-import { createRlsDeploymentProbe, rlsFailureCode } from "../rls-signals";
+import { createRlsCatalogCache, createRlsDeploymentProbe, rlsFailureCode } from "../rls-signals";
 import { __resetWorkerRlsReadinessForTests, ensureWorkerRlsReady } from "../worker";
 
 const ROLES = {
@@ -95,7 +96,7 @@ describe("RLS readiness env policy", () => {
     ],
   ];
 
-  test("Bun and Workers decide every env identically", async () => {
+  test("Bun, Workers and proxy decide every env identically", async () => {
     for (const [name, env, expected] of matrix) {
       const { rlsDeployment } = await createRlsDeploymentProbe()(env, {
         pgliteOverride: false,
@@ -103,6 +104,15 @@ describe("RLS readiness env policy", () => {
         assertReady: async () => {},
       });
       const ready = rlsDeployment ? (rlsDeployment.error ?? "check") : "skip:unenforced-env";
+      let proxy = "skip:unenforced-env";
+      try {
+        await assertProxyRlsReady({ execute: async () => [] }, env, async () => {
+          proxy = "check";
+        });
+      } catch (error) {
+        proxy = codeOf(error);
+      }
+      expect({ name, proxy }).toEqual({ name, proxy: expected });
       expect({ name, ready }).toEqual({ name, ready: expected });
       expect({ name, bun: bunVerdict(env) }).toEqual({ name, bun: expected });
       expect({ name, workers: await workerVerdict(env) }).toEqual({ name, workers: expected });
@@ -289,8 +299,9 @@ describe("Bun startup RLS refusal", () => {
   }, 75_000);
 });
 
-test("probe coalesces concurrent checks but never caches success or failure", async () => {
-  const probe = createRlsDeploymentProbe();
+test("probe coalesces checks, expires success after 5s and failure after 1s per authority", async () => {
+  let now = 0;
+  const probe = createRlsDeploymentProbe(() => now);
   let calls = 0;
   const request = {
     pgliteOverride: false,
@@ -300,11 +311,38 @@ test("probe coalesces concurrent checks but never caches success or failure", as
     },
   };
   await Promise.all([probe(PG, request), probe(PG, request)]);
+  now = 4999;
+  expect(await probe(PG, request)).toEqual({ rlsDeployment: { ok: true } });
   expect(calls).toBe(1);
+  now = 5000;
   expect(await probe(PG, request)).toEqual({
     rlsDeployment: { ok: false, error: "RLS_READINESS_CHECK_FAILED" },
   });
+  now = 5999;
+  expect(await probe({ ...PG, STEWARD_APP_DATABASE_ROLE: "other" }, request)).toEqual({
+    rlsDeployment: { ok: true },
+  });
+  expect((await probe(PG, request)).rlsDeployment?.ok).toBe(false);
+  expect(calls).toBe(3);
+  now = 6000;
   expect(await probe(PG, request)).toEqual({ rlsDeployment: { ok: true } });
+  expect(calls).toBe(4);
+});
+
+test("Worker catalog retries reject until failure expiry and never cache success", async () => {
+  let now = 0;
+  const check = createRlsCatalogCache(0, () => now);
+  let calls = 0;
+  const verify = async () => {
+    if (++calls === 1) throw new Error("private");
+  };
+  await expect(check("a", verify)).rejects.toThrow("RLS_READINESS_CHECK_FAILED");
+  now = 999;
+  await expect(check("a", verify)).rejects.toThrow("RLS_READINESS_CHECK_FAILED");
+  expect(calls).toBe(1);
+  now = 1000;
+  await check("a", verify);
+  await check("a", verify);
   expect(calls).toBe(3);
 });
 

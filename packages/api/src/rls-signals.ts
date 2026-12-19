@@ -8,10 +8,64 @@ export function rlsFailureCode(error: unknown): string {
   return errorCode?.startsWith("RLS_") ? errorCode : "RLS_READINESS_CHECK_FAILED";
 }
 
-// Public probes can overlap. Share the catalog walk only while in flight:
-// a sticky startup success must never hide subsequent deployment drift.
-export function createRlsDeploymentProbe() {
+// Bound retained authority keys and cache only allowlisted failure codes,
+// never driver exceptions, database handles or request callbacks. Workers
+// already coalesce checks and retain success in their isolate gate.
+export function createRlsCatalogCache(successMs: number, now = Date.now) {
+  const settled = new Map<string, { expires: number; code: string | null }>();
   const pending = new Map<string, Promise<void>>();
+  function remember(key: string, ttl: number, code: string | null) {
+    if (!ttl) return;
+    if (settled.size >= 8) {
+      const oldest = settled.keys().next().value;
+      if (oldest !== undefined) settled.delete(oldest);
+    }
+    settled.set(key, { expires: now() + ttl, code });
+  }
+  return async (key: string, verify: () => Promise<void>) => {
+    const hit = settled.get(key);
+    if (hit && now() < hit.expires) {
+      if (hit.code) throw Object.assign(new Error(hit.code), { code: hit.code });
+      return;
+    }
+    settled.delete(key);
+    let check = pending.get(key);
+    if (!check) {
+      check = Promise.resolve()
+        .then(verify)
+        .then(
+          () => remember(key, successMs, null),
+          (error: unknown) => {
+            const code = rlsFailureCode(error);
+            remember(key, 1_000, code);
+            throw Object.assign(new Error(code), { code });
+          },
+        )
+        .finally(() => pending.delete(key));
+      pending.set(key, check);
+    }
+    return check;
+  };
+}
+
+// This adapter sits behind the gate, so cached refusals still reject the
+// gate promise and leave the authority unchecked, not ready.
+export function createWorkerCatalogCheck() {
+  const check = createRlsCatalogCache(0);
+  return (env: RlsReadinessEnv): typeof assertRlsDeploymentSafety =>
+    (db, roles) => {
+      const key = rlsAuthorityKey(
+        env,
+        env.DATABASE_URL?.trim() ?? "",
+        roles,
+        roles.migrationReadinessMode ?? "drizzle",
+      );
+      return check(key, () => assertRlsDeploymentSafety(db, roles));
+    };
+}
+
+export function createRlsDeploymentProbe(now = Date.now) {
+  const check = createRlsCatalogCache(5_000, now);
   return async (
     env: RlsReadinessEnv,
     request: RlsReadinessRequest,
@@ -26,15 +80,8 @@ export function createRlsDeploymentProbe() {
         decision.roles,
         migrationReadinessMode,
       );
-      let check = pending.get(key);
-      if (!check) {
-        const verify = request.assertReady ?? assertRlsDeploymentSafety;
-        check = Promise.resolve()
-          .then(() => verify(request.db(), { ...decision.roles, migrationReadinessMode }))
-          .finally(() => pending.delete(key));
-        pending.set(key, check);
-      }
-      await check;
+      const verify = request.assertReady ?? assertRlsDeploymentSafety;
+      await check(key, () => verify(request.db(), { ...decision.roles, migrationReadinessMode }));
       return { rlsDeployment: { ok: true } };
     } catch (error) {
       return { rlsDeployment: { ok: false, error: rlsFailureCode(error) } };

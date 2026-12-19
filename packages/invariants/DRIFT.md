@@ -2684,14 +2684,22 @@ in-flight count per authority. Mutants through the test-only fault seam
 Scope and known gaps:
 - The catalog check itself is not modeled; `rls-deployment-safety.ts` keeps
   its own real-PG proofs.
-- Bun `/ready` and proxy startup use the same policy. Bun shares only
-  concurrent checks for the same authority: later probes recheck for drift.
+- Bun `/ready` and proxy startup use the same policy. Bun coalesces
+  concurrent checks by authority. A completed success expires after 5s,
+  a failure after 1s; the next probe at expiry rechecks for drift.
   Only token-authorized probes get error codes. Proxy `/health` stays a
   liveness check; the bounded startup gate precedes the listener and refuses
   PGlite flags in enforced environments before the tenant driver can run.
+  Proxy transactions use PGlite only with an installed database override;
+  `credential_proxy_capability.qnt` admission and dispatch are unchanged.
 - Workers now skip role validation and catalog checks at cold initialization
   as well as per request in explicit development/test. Migration and Redis
-  checks still apply. Failed gates return 503 or skip scheduled sweeps.
+  checks still apply. Failed gates return 503 (`RLS_NOT_READY`) or skip
+  scheduled sweeps. Specific codes stay in logs. The Worker catalog adapter
+  rethrows a cached failure for 1s per authority, never a success. The
+  modeled gate still evicts failed checks and retries on the next request;
+  the adapter may reject that retry without new I/O. TTLs are runtime-tested,
+  not part of the modeled catalog verdict.
 - Transport, diagnostic filtering, timeout and startup wiring are not model
   state. Runtime tests, not ITF replay, cover dropping the probe failure key,
   returning 500 instead of 503 and ignoring proxy PGlite refusal.
