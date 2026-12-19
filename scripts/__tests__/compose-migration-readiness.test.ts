@@ -14,7 +14,10 @@ import { resolveStewardMigrationReadinessConfig } from "../../packages/api/src/s
 
 const ROOT = join(import.meta.dir, "..", "..");
 
-type ComposeService = { environment?: Record<string, unknown> | string[] };
+type ComposeService = {
+  environment?: Record<string, unknown> | string[];
+  extends?: unknown;
+};
 
 function composeFiles(): string[] {
   const glob = new Bun.Glob("**/*compose*.{yml,yaml}");
@@ -45,22 +48,48 @@ function serviceEnvironment(service: ComposeService): Record<string, string> {
   return Object.fromEntries(entries.map(([key, value]) => [key, interpolate(value)]));
 }
 
-function productionSkipMigrationServices() {
+// Compose merges an extended service's environment under the child's. Resolve
+// same-file `extends: { service }` and refuse every other form, so a service
+// cannot hide its environment from this check.
+function effectiveEnvironment(
+  services: Record<string, ComposeService>,
+  name: string,
+  seen: string[] = [],
+): Record<string, string> {
+  const definition = services[name];
+  if (!definition) throw new Error(`unknown service ${name}`);
+  if (seen.includes(name)) throw new Error(`extends cycle at ${name}`);
+  const own = serviceEnvironment(definition);
+  if (definition.extends === undefined) return own;
+  const ext = definition.extends as { service?: unknown; file?: unknown } | string;
+  if (typeof ext !== "object" || ext === null || ext.file !== undefined) {
+    throw new Error(`${name}: unsupported extends form ${JSON.stringify(ext)}`);
+  }
+  if (typeof ext.service !== "string" || !services[ext.service]) {
+    throw new Error(`${name}: extends unknown service ${JSON.stringify(ext.service)}`);
+  }
+  return { ...effectiveEnvironment(services, ext.service, [...seen, name]), ...own };
+}
+
+function productionSkipMigrationServicesIn(file: string, services: Record<string, ComposeService>) {
   const found: { file: string; service: string; env: Record<string, string> }[] = [];
-  for (const file of composeFiles()) {
+  for (const service of Object.keys(services)) {
+    const env = effectiveEnvironment(services, service);
+    // The runtime image sets ENV NODE_ENV=production, so an unset value is production.
+    const production = (env.NODE_ENV ?? "production") === "production";
+    const skips = env.SKIP_MIGRATIONS === "1" || env.SKIP_MIGRATIONS === "true";
+    if (production && skips) found.push({ file, service, env: { NODE_ENV: "production", ...env } });
+  }
+  return found;
+}
+
+function productionSkipMigrationServices() {
+  return composeFiles().flatMap((file) => {
     const parsed = Bun.YAML.parse(readFileSync(join(ROOT, file), "utf8")) as {
       services?: Record<string, ComposeService>;
     };
-    for (const [service, definition] of Object.entries(parsed.services ?? {})) {
-      const env = serviceEnvironment(definition);
-      // The runtime image sets ENV NODE_ENV=production, so an unset value is production.
-      const production = (env.NODE_ENV ?? "production") === "production";
-      const skips = env.SKIP_MIGRATIONS === "1" || env.SKIP_MIGRATIONS === "true";
-      if (production && skips)
-        found.push({ file, service, env: { NODE_ENV: "production", ...env } });
-    }
-  }
-  return found;
+    return productionSkipMigrationServicesIn(file, parsed.services ?? {});
+  });
 }
 
 describe("Compose production migration readiness", () => {
@@ -70,6 +99,28 @@ describe("Compose production migration readiness", () => {
     expect(interpolate("${SECRET:?SECRET required}")).toBe("required-placeholder");
     expect(interpolate("${OPTIONAL}")).toBe("");
     expect(interpolate("a$$b")).toBe("a$b");
+  });
+
+  test("same-file extends is resolved and any other form fails loudly", () => {
+    const base = { environment: { NODE_ENV: "production", SKIP_MIGRATIONS: "true" } };
+    const [inherited] = productionSkipMigrationServicesIn("fixture.yml", {
+      base: { environment: { PORT: "1" } },
+      api: { extends: { service: "base" }, environment: base.environment },
+      child: { extends: { service: "api" } },
+    }).filter(({ service }) => service === "child");
+    expect(inherited?.env.SKIP_MIGRATIONS).toBe("true");
+    for (const extendsForm of [
+      { file: "other.yml", service: "base" },
+      { service: "missing" },
+      "base",
+    ]) {
+      expect(() =>
+        productionSkipMigrationServicesIn("fixture.yml", {
+          base,
+          api: { extends: extendsForm },
+        }),
+      ).toThrow(/extends/);
+    }
   });
 
   test("covers every shipped production API profile", () => {
