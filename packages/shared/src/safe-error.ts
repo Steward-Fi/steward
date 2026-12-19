@@ -47,6 +47,31 @@ const SAFE_ERROR_CODES = new Set([
   "ENOTFOUND",
   "ETIMEDOUT",
   "UND_ERR_CONNECT_TIMEOUT",
+  "RLS_DEPLOYMENT_ACL_DRIFT",
+  "RLS_DEPLOYMENT_APP_ACL_DRIFT",
+  "RLS_DEPLOYMENT_APP_DATABASE_ACL_DRIFT",
+  "RLS_DEPLOYMENT_DATABASE_ACL_DRIFT",
+  "RLS_DEPLOYMENT_FUNCTION_ACL_DRIFT",
+  "RLS_DEPLOYMENT_FUNCTION_DEFINITION_DRIFT",
+  "RLS_DEPLOYMENT_HELPER_DRIFT",
+  "RLS_DEPLOYMENT_MAINTENANCE_POLICY_DRIFT",
+  "RLS_DEPLOYMENT_NOT_ENABLED_AND_FORCED",
+  "RLS_DEPLOYMENT_PERSONAL_LIFECYCLE_LOCK_ACL_DRIFT",
+  "RLS_DEPLOYMENT_PERSONAL_LIFECYCLE_LOCK_DEFINITION_DRIFT",
+  "RLS_DEPLOYMENT_PLATFORM_ACL_DRIFT",
+  "RLS_DEPLOYMENT_POLICY_DEFINITION_DRIFT",
+  "RLS_DEPLOYMENT_RELATION_INVENTORY_DRIFT",
+  "RLS_DEPLOYMENT_ROLE_EXPECTATION_INVALID",
+  "RLS_DEPLOYMENT_ROLE_UNSAFE",
+  "RLS_DEPLOYMENT_UNKNOWN_EXECUTABLE_SECURITY_DEFINER",
+  "RLS_READINESS_CHECK_FAILED",
+  "RLS_READINESS_MIGRATION_CONFIG_INVALID",
+  "RLS_READINESS_TIMEOUT_INVALID",
+  "RLS_READINESS_TIMEOUT",
+  "RLS_READINESS_ROLES_REQUIRED",
+  "RLS_READINESS_DATABASE_URL_REQUIRED",
+  "RLS_READINESS_PGLITE_WITHOUT_OVERRIDE",
+  "RLS_READINESS_AUTHORITY_CACHE_EXHAUSTED",
 ]);
 
 /**
@@ -54,7 +79,7 @@ const SAFE_ERROR_CODES = new Set([
  * Both `instanceof` and property access are guarded because hostile proxies can
  * throw from either operation. Arbitrary error names and codes are never
  * returned: names and arbitrary machine-looking codes can contain secrets, so
- * codes are limited to a fixed allowlist of transport failures.
+ * codes are limited to a fixed allowlist of transport and RLS failures.
  */
 export function redactedThrownDiagnostics(value: unknown): RedactedThrownDiagnostics {
   let errorClass: string = typeof value;

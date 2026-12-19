@@ -110,6 +110,25 @@ describe("proxy auth middleware", () => {
     expect(body).toEqual({ ok: true, agentId: "agent-1", tenantId: "tenant-1" });
   });
 
+  test("the installed embedded override selects the driver without PGlite flags", async () => {
+    const driver = process.env.DATABASE_DRIVER;
+    const mode = process.env.STEWARD_DB_MODE;
+    try {
+      delete process.env.STEWARD_PGLITE_MEMORY;
+      delete process.env.STEWARD_DB_MODE;
+      process.env.DATABASE_DRIVER = "neon-http";
+      const token = await signAgentToken({ scopes: ["agent", PROXY_SCOPE] });
+      const res = await app().request("/", { headers: { authorization: `Bearer ${token}` } });
+      expect(res.status).toBe(200);
+    } finally {
+      process.env.STEWARD_PGLITE_MEMORY = "true";
+      if (mode === undefined) delete process.env.STEWARD_DB_MODE;
+      else process.env.STEWARD_DB_MODE = mode;
+      if (driver === undefined) delete process.env.DATABASE_DRIVER;
+      else process.env.DATABASE_DRIVER = driver;
+    }
+  });
+
   test("rejects legacy agent token without explicit api:proxy scope", async () => {
     const token = await signAgentToken({});
 

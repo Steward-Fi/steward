@@ -203,6 +203,46 @@ function mountReadiness(
   return app;
 }
 
+it("RLS drift returns 503 and preserves database health and probe redaction", async () => {
+  const { createRlsDeploymentProbe } = await import("../rls-signals");
+  const probe = createRlsDeploymentProbe();
+  const app = mountReadiness({
+    environment: () => ({
+      probeToken: "probe",
+      allowMemoryAuthStores: false,
+      requiresDurableAuthStores: true,
+    }),
+    checkDatabase: async () => ({
+      database: { ok: true },
+      ...(await probe(
+        {
+          NODE_ENV: "staging",
+          DATABASE_URL: "postgresql://example.invalid/db",
+          STEWARD_APP_DATABASE_ROLE: "app",
+          STEWARD_PLATFORM_DATABASE_ROLE: "platform",
+          STEWARD_BOOTSTRAP_DATABASE_ROLE: "bootstrap",
+          STEWARD_MIGRATION_DATABASE_ROLE: "migrate",
+        },
+        { pgliteOverride: false, db: () => ({ execute: async () => [] }) },
+      )),
+    }),
+  });
+  for (const verbose of [false, true]) {
+    const response = await app.request("/ready", {
+      headers: verbose ? { "x-steward-probe-token": "probe" } : {},
+    });
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as { checks: Record<string, unknown> };
+    expect(body).toMatchObject({
+      status: "not_ready",
+      checks: { database: { ok: true }, rlsDeployment: { ok: false } },
+    });
+    expect(body.checks.rlsDeployment).toEqual(
+      verbose ? { ok: false, error: "RLS_DEPLOYMENT_ROLE_UNSAFE" } : { ok: false },
+    );
+  }
+});
+
 describe("mounted Bun readiness auth-store boundary", () => {
   for (const storeName of Object.keys(durableSources)) {
     it(`returns exactly 503 when production ${storeName} storage is memory-backed`, async () => {

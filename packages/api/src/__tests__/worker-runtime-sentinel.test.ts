@@ -339,9 +339,11 @@ test("Worker HTTP mode fails closed unless non-production is explicit", async ()
   }
 });
 
-test("cold Worker cron rejects a hostile database role before starting sweeps", async () => {
+test("cold Worker skips cron and returns typed fetch failures before serving", async () => {
+  let catalogCalls = 0;
   const hostileDb = {
     async execute() {
+      catalogCalls++;
       return [
         {
           current_user: "hostile_owner",
@@ -368,6 +370,7 @@ test("cold Worker cron rejects a hostile database role before starting sweeps", 
     },
   );
   const initRedisSpy = spyOn(redisMiddleware, "initRedis").mockResolvedValue(true);
+  const logs = spyOn(console, "error").mockImplementation(() => {});
   let scheduledWork!: Promise<unknown>;
   const env = {
     DATABASE_URL: "postgresql://worker.invalid/steward?sslmode=verify-full",
@@ -388,10 +391,48 @@ test("cold Worker cron rejects a hostile database role before starting sweeps", 
         scheduledWork = promise;
       },
     });
-    await expect(scheduledWork).rejects.toThrow("RLS_DEPLOYMENT_ROLE_UNSAFE");
+    await scheduledWork;
+    expect(logs.mock.calls).toEqual([
+      [
+        "[steward:workers] RLS readiness failed",
+        { errorClass: "Error", errorCode: "RLS_DEPLOYMENT_ROLE_UNSAFE" },
+      ],
+    ]);
     expect(databases).toBe(1);
     expect(closes).toBe(1);
+
+    const checkResponse = async (bindings: typeof env, code: string) => {
+      const response = await worker.fetch(new Request("https://worker.invalid/"), bindings, {});
+      expect(response.status).toBe(503);
+      expect(response.headers.get("Retry-After")).toBe("5");
+      const body = await response.text();
+      expect(body).toBe(JSON.stringify({ error: "Service unavailable", code: "RLS_NOT_READY" }));
+      expect(body).not.toContain("RLS_DEPLOYMENT_");
+      expect(logs.mock.calls.at(-1)?.[1]).toEqual({ errorClass: "Error", errorCode: code });
+    };
+    await checkResponse(env, "RLS_DEPLOYMENT_ROLE_UNSAFE");
+    expect(catalogCalls).toBe(1);
+    await checkResponse({ ...env, DATABASE_URL: "" }, "RLS_READINESS_DATABASE_URL_REQUIRED");
+    for (let i = 0; i < 8; i++) {
+      const other = { ...env, DATABASE_URL: `postgresql://worker.invalid/${i}` };
+      await withWorkerRequestDatabase(other, () => ensureWorkerRlsReady(other, async () => {}));
+    }
+    await checkResponse(env, "RLS_READINESS_AUTHORITY_CACHE_EXHAUSTED");
+    expect(initRedisSpy).not.toHaveBeenCalled();
+    // Real cold init must reach the migration check without role bindings.
+    // The stub returns no migration ledger row, so it stops before auth init.
+    for (const NODE_ENV of ["development", "test"]) {
+      __setWorkerInitForTests(null);
+      await expect(
+        worker.fetch(
+          new Request("https://worker.invalid/"),
+          { ...env, NODE_ENV, STEWARD_APP_DATABASE_ROLE: "" },
+          {},
+        ),
+      ).rejects.toThrow("WORKER_MIGRATION_READINESS_FAILED");
+    }
   } finally {
+    logs.mockRestore();
     __setWorkerInitForTests(null);
     __resetWorkerRlsReadinessForTests();
     initRedisSpy.mockRestore();

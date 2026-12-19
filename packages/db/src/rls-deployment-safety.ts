@@ -5,6 +5,12 @@ import {
   EXPECTED_RLS_POLICY_DEFINITIONS,
 } from "./rls-policy-manifest.generated";
 
+class RlsDeploymentError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+  }
+}
+
 type SqlDatabase = { execute(query: unknown): Promise<unknown> };
 
 const APP_EXECUTABLE_FUNCTIONS = [
@@ -330,18 +336,18 @@ export async function assertRlsPolicySafety(
       policy.using_expression !== "true" ||
       policy.check_expression !== "true"
     ) {
-      throw new Error("RLS_DEPLOYMENT_MAINTENANCE_POLICY_DRIFT");
+      throw new RlsDeploymentError("RLS_DEPLOYMENT_MAINTENANCE_POLICY_DRIFT");
     }
   }
   // Before first activation the whole set may be absent, never partially installed.
   if (missing.size && (options.requireActivated !== false || missing.size !== expectedCount)) {
-    throw new Error("RLS_DEPLOYMENT_MAINTENANCE_POLICY_DRIFT");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_MAINTENANCE_POLICY_DRIFT");
   }
   const comparablePolicies = expectedPolicies
     .filter((policy) => policy.policy_name !== maintenance)
     .map(({ policy_group: _group, ...row }) => row);
   if (stable(ordinaryPolicies) !== stable(comparablePolicies)) {
-    throw new Error("RLS_DEPLOYMENT_POLICY_DEFINITION_DRIFT");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_POLICY_DEFINITION_DRIFT");
   }
 }
 
@@ -369,7 +375,7 @@ export async function assertRlsDeploymentSafety(
     !options.expectedMigrationRole ||
     !roleName.test(options.expectedMigrationRole)
   ) {
-    throw new Error("RLS_DEPLOYMENT_ROLE_EXPECTATION_INVALID");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_ROLE_EXPECTATION_INVALID");
   }
   const expectedRlsRelationNames = [
     ...new Set(EXPECTED_RLS_POLICY_DEFINITIONS.map((policy) => policy.relation_name)),
@@ -524,7 +530,7 @@ export async function assertRlsDeploymentSafety(
     role.app_membership_drift ||
     role.bootstrap_membership_drift
   ) {
-    throw new Error("RLS_DEPLOYMENT_ROLE_UNSAFE");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_ROLE_UNSAFE");
   }
 
   const databaseAclDrift = rowsOf<{ object_name: string }>(
@@ -542,7 +548,8 @@ export async function assertRlsDeploymentSafety(
          )
     `),
   );
-  if (databaseAclDrift.length > 0) throw new Error("RLS_DEPLOYMENT_DATABASE_ACL_DRIFT");
+  if (databaseAclDrift.length > 0)
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_DATABASE_ACL_DRIFT");
 
   const appDatabaseAndDefaultAcls = rowsOf<{ acl: string }>(
     await db.execute(sql`
@@ -576,7 +583,7 @@ export async function assertRlsDeploymentSafety(
     stable(appDatabaseAndDefaultAcls.map((row) => row.acl)) !==
     stable(expectedAppDatabaseAndDefaultAcls)
   ) {
-    throw new Error("RLS_DEPLOYMENT_APP_DATABASE_ACL_DRIFT");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_APP_DATABASE_ACL_DRIFT");
   }
 
   const relations = rowsOf<{
@@ -618,7 +625,7 @@ export async function assertRlsDeploymentSafety(
   );
   const comparableRelations = expectedRelations.map(({ policy_group: _group, ...row }) => row);
   if (stable(relationShape) !== stable(comparableRelations)) {
-    throw new Error("RLS_DEPLOYMENT_RELATION_INVENTORY_DRIFT");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_RELATION_INVENTORY_DRIFT");
   }
   const protectedRelations = new Set<string>(expectedRlsRelationNames);
   const activated = relations.every(
@@ -627,7 +634,7 @@ export async function assertRlsDeploymentSafety(
       (relation.relrowsecurity && relation.relforcerowsecurity),
   );
   if (!activated && options.requireActivated !== false) {
-    throw new Error("RLS_DEPLOYMENT_NOT_ENABLED_AND_FORCED");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_NOT_ENABLED_AND_FORCED");
   }
 
   // A fully activated catalog intentionally overrides `requireActivated: false`.
@@ -703,7 +710,7 @@ export async function assertRlsDeploymentSafety(
     platform_execute: definition.platformExecute,
   }));
   if (stable(functions) !== stable(expectedFunctions)) {
-    throw new Error("RLS_DEPLOYMENT_FUNCTION_DEFINITION_DRIFT");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_FUNCTION_DEFINITION_DRIFT");
   }
 
   const functionAcls = rowsOf<{
@@ -779,7 +786,7 @@ export async function assertRlsDeploymentSafety(
       Number(left.grantable) - Number(right.grantable),
   );
   if (stable(functionAcls) !== stable(expectedFunctionAcls)) {
-    throw new Error("RLS_DEPLOYMENT_FUNCTION_ACL_DRIFT");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_FUNCTION_ACL_DRIFT");
   }
 
   const [personalLifecycleLock] = rowsOf<{
@@ -827,7 +834,7 @@ export async function assertRlsDeploymentSafety(
         body_md5: EXPECTED_PERSONAL_LIFECYCLE_LOCK_DEFINITION.bodyMd5,
       })
   ) {
-    throw new Error("RLS_DEPLOYMENT_PERSONAL_LIFECYCLE_LOCK_DEFINITION_DRIFT");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_PERSONAL_LIFECYCLE_LOCK_DEFINITION_DRIFT");
   }
 
   const personalLifecycleLockAcls = rowsOf<{
@@ -853,7 +860,7 @@ export async function assertRlsDeploymentSafety(
     { grantee: options.expectedMigrationRole, privilege: "EXECUTE", grantable: false },
   ].sort((left, right) => left.grantee.localeCompare(right.grantee));
   if (stable(personalLifecycleLockAcls) !== stable(expectedPersonalLifecycleLockAcls)) {
-    throw new Error("RLS_DEPLOYMENT_PERSONAL_LIFECYCLE_LOCK_ACL_DRIFT");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_PERSONAL_LIFECYCLE_LOCK_ACL_DRIFT");
   }
 
   const appNamedAcls = rowsOf<{ acl: string }>(
@@ -948,7 +955,7 @@ export async function assertRlsDeploymentSafety(
     ...APP_PUBLIC_EXECUTABLE_FUNCTIONS.map((identity) => `function:${identity}:EXECUTE:false`),
   ].sort();
   if (stable(appNamedAcls.map((row) => row.acl)) !== stable(expectedAppNamedAcls)) {
-    throw new Error("RLS_DEPLOYMENT_APP_ACL_DRIFT");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_APP_ACL_DRIFT");
   }
 
   const unknownExecutableDefiners = rowsOf<{ identity: string }>(
@@ -966,7 +973,7 @@ export async function assertRlsDeploymentSafety(
     `),
   );
   if (unknownExecutableDefiners.length > 0) {
-    throw new Error("RLS_DEPLOYMENT_UNKNOWN_EXECUTABLE_SECURITY_DEFINER");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_UNKNOWN_EXECUTABLE_SECURITY_DEFINER");
   }
 
   const helperDrift = rowsOf<{ function_name: string }>(
@@ -997,7 +1004,7 @@ export async function assertRlsDeploymentSafety(
       ) <> 2
     `),
   );
-  if (helperDrift.length > 0) throw new Error("RLS_DEPLOYMENT_HELPER_DRIFT");
+  if (helperDrift.length > 0) throw new RlsDeploymentError("RLS_DEPLOYMENT_HELPER_DRIFT");
 
   const aclDrift = rowsOf<{ object_name: string }>(
     await db.execute(sql`
@@ -1038,7 +1045,7 @@ export async function assertRlsDeploymentSafety(
       ORDER BY object_name
     `),
   );
-  if (aclDrift.length > 0) throw new Error("RLS_DEPLOYMENT_ACL_DRIFT");
+  if (aclDrift.length > 0) throw new RlsDeploymentError("RLS_DEPLOYMENT_ACL_DRIFT");
 
   const platformDatabaseAndDefaultAclDrift = rowsOf<{ object_name: string }>(
     await db.execute(sql`
@@ -1063,7 +1070,7 @@ export async function assertRlsDeploymentSafety(
     `),
   );
   if (platformDatabaseAndDefaultAclDrift.length > 0) {
-    throw new Error("RLS_DEPLOYMENT_PLATFORM_ACL_DRIFT");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_PLATFORM_ACL_DRIFT");
   }
 
   const platformNamedAcls = rowsOf<{ acl: string }>(
@@ -1095,6 +1102,6 @@ export async function assertRlsDeploymentSafety(
     `),
   );
   if (stable(platformNamedAcls.map((row) => row.acl)) !== stable(EXPECTED_PLATFORM_NAMED_ACLS)) {
-    throw new Error("RLS_DEPLOYMENT_PLATFORM_ACL_DRIFT");
+    throw new RlsDeploymentError("RLS_DEPLOYMENT_PLATFORM_ACL_DRIFT");
   }
 }

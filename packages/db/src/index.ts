@@ -311,3 +311,8 @@ export function toTxRecord(transaction: Transaction): DbTxRecord {
     confirmedAt: transaction.confirmedAt ?? undefined,
   };
 }
+
+export {
+  resolveStewardMigrationReadinessConfig,
+  type StewardMigrationReadinessConfig,
+} from "./migration-readiness-config";

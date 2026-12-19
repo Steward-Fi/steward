@@ -3,8 +3,16 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { __setRlsReadinessFaultForTests, RlsReadinessError, rlsReadinessEnforced } from "@stwd/db";
+import {
+  __setRlsReadinessFaultForTests,
+  RLS_READINESS_CODES,
+  RlsReadinessError,
+  rlsReadinessEnforced,
+} from "@stwd/db";
+import { redactedThrownDiagnostics } from "@stwd/shared";
+import { assertProxyRlsReady } from "../../../proxy/src/startup-rls";
 import { createRlsReadinessGate, decideRlsReadiness } from "../rls-readiness";
+import { createRlsCatalogCache, createRlsDeploymentProbe, rlsFailureCode } from "../rls-signals";
 import { __resetWorkerRlsReadinessForTests, ensureWorkerRlsReady } from "../worker";
 
 const ROLES = {
@@ -88,8 +96,24 @@ describe("RLS readiness env policy", () => {
     ],
   ];
 
-  test("Bun and Workers decide every env identically", async () => {
+  test("Bun, Workers and proxy decide every env identically", async () => {
     for (const [name, env, expected] of matrix) {
+      const { rlsDeployment } = await createRlsDeploymentProbe()(env, {
+        pgliteOverride: false,
+        db: () => ({ execute: async () => [] }),
+        assertReady: async () => {},
+      });
+      const ready = rlsDeployment ? (rlsDeployment.error ?? "check") : "skip:unenforced-env";
+      let proxy = "skip:unenforced-env";
+      try {
+        await assertProxyRlsReady({ execute: async () => [] }, env, async () => {
+          proxy = "check";
+        });
+      } catch (error) {
+        proxy = codeOf(error);
+      }
+      expect({ name, proxy }).toEqual({ name, proxy: expected });
+      expect({ name, ready }).toEqual({ name, ready: expected });
       expect({ name, bun: bunVerdict(env) }).toEqual({ name, bun: expected });
       expect({ name, workers: await workerVerdict(env) }).toEqual({ name, workers: expected });
     }
@@ -235,6 +259,8 @@ describe("Bun startup RLS refusal", () => {
         encoding: "utf8",
         timeout: 60_000,
       });
+      expect(child.signal).toBeNull();
+      expect(child.error ?? null).toBeNull();
       return { exitCode: child.status, out: `${child.stdout}${child.stderr}` };
     } finally {
       rmSync(home, { recursive: true, force: true });
@@ -243,10 +269,10 @@ describe("Bun startup RLS refusal", () => {
 
   test("pglite mode with a Postgres URL refuses in an unset NODE_ENV", () => {
     const res = boot({ ...base, STEWARD_DB_MODE: "pglite" });
-    expect(res.exitCode).not.toBe(0);
+    expect(res.exitCode).toBe(1);
     expect(res.out).toContain("RLS_READINESS_PGLITE_WITHOUT_OVERRIDE");
     expect(res.out).not.toContain("skipping Postgres migrator");
-  }, 60_000);
+  }, 75_000);
 
   test("production without role expectations refuses before compose", () => {
     const res = boot({
@@ -256,10 +282,10 @@ describe("Bun startup RLS refusal", () => {
       STEWARD_MIGRATION_READINESS_MODE: "drizzle",
       STEWARD_APP_DATABASE_ROLE: "",
     });
-    expect(res.exitCode).not.toBe(0);
+    expect(res.exitCode).toBe(1);
     expect(res.out).toContain("RLS_READINESS_ROLES_REQUIRED");
     expect(res.out).not.toContain("phase=compose");
-  }, 60_000);
+  }, 75_000);
 
   test("the embedded override still skips the gate and the Postgres migrator", () => {
     const db = JSON.stringify(join(apiRoot, "../../db/src/index.ts"));
@@ -270,5 +296,75 @@ describe("Bun startup RLS refusal", () => {
     // The stub database then fails later; the readiness decision let it through.
     expect(res.out).toContain("PGLite mode detected");
     expect(res.out).not.toContain("RLS_READINESS_");
-  }, 60_000);
+  }, 75_000);
+});
+
+test("probe coalesces checks, expires success after 5s and failure after 1s per authority", async () => {
+  let now = 0;
+  const probe = createRlsDeploymentProbe(() => now);
+  let calls = 0;
+  const request = {
+    pgliteOverride: false,
+    db: () => ({ execute: async () => [] }),
+    assertReady: async () => {
+      if (++calls === 2) throw new Error("private URL and SQL");
+    },
+  };
+  await Promise.all([probe(PG, request), probe(PG, request)]);
+  now = 4999;
+  expect(await probe(PG, request)).toEqual({ rlsDeployment: { ok: true } });
+  expect(calls).toBe(1);
+  now = 5000;
+  expect(await probe(PG, request)).toEqual({
+    rlsDeployment: { ok: false, error: "RLS_READINESS_CHECK_FAILED" },
+  });
+  now = 5999;
+  expect(await probe({ ...PG, STEWARD_APP_DATABASE_ROLE: "other" }, request)).toEqual({
+    rlsDeployment: { ok: true },
+  });
+  expect((await probe(PG, request)).rlsDeployment?.ok).toBe(false);
+  expect(calls).toBe(3);
+  now = 6000;
+  expect(await probe(PG, request)).toEqual({ rlsDeployment: { ok: true } });
+  expect(calls).toBe(4);
+});
+
+test("Worker catalog retries reject until failure expiry and never cache success", async () => {
+  let now = 0;
+  const check = createRlsCatalogCache(0, () => now);
+  let calls = 0;
+  const verify = async () => {
+    if (++calls === 1) throw new Error("private");
+  };
+  await expect(check("a", verify)).rejects.toThrow("RLS_READINESS_CHECK_FAILED");
+  now = 999;
+  await expect(check("a", verify)).rejects.toThrow("RLS_READINESS_CHECK_FAILED");
+  expect(calls).toBe(1);
+  now = 1000;
+  await check("a", verify);
+  await check("a", verify);
+  expect(calls).toBe(3);
+});
+
+test("only fixed RLS codes survive diagnostics and public failure mapping", () => {
+  for (const code of RLS_READINESS_CODES) {
+    expect(redactedThrownDiagnostics(new RlsReadinessError(code))).toEqual({
+      errorClass: "Error",
+      errorCode: code,
+    });
+  }
+  for (const code of ["RLS_DEPLOYMENT_SECRET", "RLS_READINESS_SECRET"]) {
+    expect(redactedThrownDiagnostics({ code }).errorCode).toBeNull();
+  }
+  for (const value of [
+    { code: "ETIMEDOUT" },
+    {
+      get code() {
+        throw new Error("secret");
+      },
+    },
+    null,
+  ]) {
+    expect(rlsFailureCode(value)).toBe("RLS_READINESS_CHECK_FAILED");
+  }
 });

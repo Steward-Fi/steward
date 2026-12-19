@@ -1,6 +1,6 @@
 // covered_files: packages/api/src/rls-readiness.ts, packages/db/src/rls-readiness.ts
 // last_checked_sha: 013101e458
-// drift_reviewed: new spec for the extracted RLS readiness gate and env policy; pinned to the develop base, never a branch commit.
+// drift_reviewed: include the empty environment; proxy timeout and config codes add no gate transitions.
 // RLS deployment readiness gate shared by Bun startup and Workers. One env
 // policy decides skip, refuse, or check: the embedded PGlite override skips;
 // an explicit development or test NODE_ENV skips; otherwise PGlite env flags
@@ -13,7 +13,7 @@
 module rls_readiness {
   pure val auths = Set(1, 2, 3)
   pure val cap = 2
-  pure val envs = Set("production", "staging", "unset", "development", "test")
+  pure val envs = Set("production", "staging", "unset", "", "development", "test")
 
   type Event = { op: str, a: int, k: int, outcome: str, served: int }
   // Each flag turns one production rule off (faulty steps only).

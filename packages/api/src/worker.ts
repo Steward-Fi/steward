@@ -53,16 +53,18 @@ import {
   withJwtRuntimeAuthority,
 } from "@stwd/auth/jwt";
 import {
-  assertRlsDeploymentSafety,
+  type assertRlsDeploymentSafety,
   createDbForRequest,
   createNeonTransactionDbForRequest,
   getDb,
   type NeonTransactionDbHandle,
   withRequestDatabase,
 } from "@stwd/db";
+import { redactedThrownDiagnostics } from "@stwd/shared";
 import { runtimeEnvironmentValue, withRuntimeEnvironment } from "@stwd/shared/runtime-env";
 import { initRedis } from "./middleware/redis";
-import { createRlsReadinessGate } from "./rls-readiness";
+import { createRlsReadinessGate, decideRlsReadiness } from "./rls-readiness";
+import { createWorkerCatalogCheck } from "./rls-signals";
 
 export interface Env {
   DATABASE_URL: string;
@@ -436,7 +438,10 @@ export function hydrateProcessEnv(env: Env): void {
 let workerInit: Promise<void> | null = null;
 const workerRlsGate = createRlsReadinessGate({ maxAuthorities: 8 });
 
+let checkWorkerCatalog = createWorkerCatalogCheck();
+
 export function __resetWorkerRlsReadinessForTests(): void {
+  checkWorkerCatalog = createWorkerCatalogCheck();
   workerRlsGate.reset();
 }
 
@@ -447,20 +452,21 @@ export function __resetWorkerRlsReadinessForTests(): void {
  */
 export async function ensureWorkerRlsReady(
   env: Env,
-  assertReady: typeof assertRlsDeploymentSafety = assertRlsDeploymentSafety,
+  assertReady?: typeof assertRlsDeploymentSafety,
 ): Promise<void> {
-  await workerRlsGate.ensure(env as unknown as Record<string, string | undefined>, {
+  const bindings = env as unknown as Record<string, string | undefined>;
+  await workerRlsGate.ensure(bindings, {
     pgliteOverride: false,
     db: getDb,
     migrationReadinessMode: "drizzle",
-    assertReady,
+    assertReady: assertReady ?? checkWorkerCatalog(bindings),
   });
 }
 
 export async function runWorkerRlsGuardedTask<T>(
   env: Env,
   task: () => Promise<T>,
-  assertReady: typeof assertRlsDeploymentSafety = assertRlsDeploymentSafety,
+  assertReady?: typeof assertRlsDeploymentSafety,
 ): Promise<T> {
   await ensureWorkerRlsReady(env, assertReady);
   return task();
@@ -643,6 +649,36 @@ async function getComposedApp() {
   return composedApp;
 }
 
+// Check configuration before the DB factory (which itself requires a URL),
+// then check the catalog inside request database scope. Never classify an
+// application, Redis or migration exception as an RLS failure.
+async function workerRlsFailed(env: Env, phase: "config" | "catalog"): Promise<boolean> {
+  try {
+    if (phase === "config") {
+      decideRlsReadiness(env as unknown as Record<string, string | undefined>, {
+        pgliteOverride: false,
+      });
+    } else {
+      await ensureWorkerRlsReady(env);
+    }
+    return false;
+  } catch (error) {
+    const diagnostic = redactedThrownDiagnostics(error);
+    console.error("[steward:workers] RLS readiness failed", diagnostic);
+    return true;
+  }
+}
+
+function rlsUnavailable(): Response {
+  return Response.json(
+    { error: "Service unavailable", code: "RLS_NOT_READY" },
+    {
+      status: 503,
+      headers: { "Retry-After": "5", "Cache-Control": "no-store" },
+    },
+  );
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: unknown): Promise<Response> {
     return withWorkerRuntimeAuthority(env, async () => {
@@ -657,18 +693,18 @@ export default {
           typeof executionCtx?.waitUntil === "function"
             ? executionCtx.waitUntil.bind(executionCtx)
             : undefined;
+        if (await workerRlsFailed(env, "config")) return rlsUnavailable();
         return withWorkerRequestDatabase(
           env,
           async () => {
+            if (await workerRlsFailed(env, "catalog")) return rlsUnavailable();
             // Redis authority is request-generation scoped. Rebind before every
             // invocation so rotated/removed bindings cannot inherit the first
             // isolate request's client through workerInit.
             assertWorkerRedisReady(await initRedis(env));
-            return runWorkerRlsGuardedTask(env, async () => {
-              await ensureWorkerInit(env);
-              const app = await getComposedApp();
-              return app.fetch(request, env, ctx as never);
-            });
+            await ensureWorkerInit(env);
+            const app = await getComposedApp();
+            return app.fetch(request, env, ctx as never);
           },
           waitUntil ? { waitUntil } : undefined,
         );
@@ -684,10 +720,15 @@ export default {
       return withWorkerJwtAuthority(env, () => {
         hydrateProcessEnv(env);
         validateWorkerSecurityEnv();
-        const scheduledWork = withWorkerRequestDatabase(env, async () => {
-          assertWorkerRedisReady(await initRedis(env));
-          await runWorkerRlsGuardedTask(env, () => ensureWorkerInit(env));
-        }).then(async () => {
+        const scheduledWork = (async () => {
+          if (await workerRlsFailed(env, "config")) return;
+          const ready = await withWorkerRequestDatabase(env, async () => {
+            if (await workerRlsFailed(env, "catalog")) return false;
+            assertWorkerRedisReady(await initRedis(env));
+            await ensureWorkerInit(env);
+            return true;
+          });
+          if (!ready) return;
           const sweepResults = await Promise.allSettled([
             withWorkerRequestDatabase(env, () => runWorkerProviderActionRecoverySweep(env)),
             withWorkerRequestDatabase(env, () => runWorkerUpstreamCredentialLeaseSweep(env)),
@@ -699,7 +740,7 @@ export default {
             (result): result is PromiseRejectedResult => result.status === "rejected",
           );
           if (failedSweep) throw failedSweep.reason;
-        });
+        })();
         ctx.waitUntil(scheduledWork);
       });
     });

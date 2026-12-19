@@ -2657,7 +2657,7 @@ or `test` NODE_ENV skips; otherwise PGlite env flags without the override
 refuse (`RLS_READINESS_PGLITE_WITHOUT_OVERRIDE`), and everything else checks.
 Per key the gate is `unchecked`, `checking` or `ready`; a failed check returns
 to `unchecked` (retry) and a new key past the cap is the `cap_exhausted`
-refusal. Three authorities, cap 2, five env values (including unset and an
+refusal. Three authorities, cap 2, six env values (including empty, unset and an
 unknown `staging`).
 
 Invariants, each checked with `--invariant` at seed 0x5157, 300 samples and 20
@@ -2684,11 +2684,22 @@ in-flight count per authority. Mutants through the test-only fault seam
 Scope and known gaps:
 - The catalog check itself is not modeled; `rls-deployment-safety.ts` keeps
   its own real-PG proofs.
-- Bun `/ready` still runs the catalog check only for `NODE_ENV=production`
-  and drops `rlsDeployment` on failure; the proxy keeps its own env check
-  without a timeout or readiness mode; Workers still surface refusals as
-  untyped 500s. These are the B3b-1b follow-up (G1 `/ready`, G5, G7).
-- Other `STEWARD_DB_MODE` readers (advisory-lock and repeatable-read skips,
-  the tenant transaction driver) still read env. Bun and Workers now refuse
-  to start in an enforced env without the override, so they are unreachable
-  there; the proxy's driver choice is closed in B3b-1b.
+- Bun `/ready` and proxy startup use the same policy. Bun coalesces
+  concurrent checks by authority. A completed success expires after 5s,
+  a failure after 1s; the next probe at expiry rechecks for drift.
+  Only token-authorized probes get error codes. Proxy `/health` stays a
+  liveness check; the bounded startup gate precedes the listener and refuses
+  PGlite flags in enforced environments before the tenant driver can run.
+  Proxy transactions use PGlite only with an installed database override;
+  `credential_proxy_capability.qnt` admission and dispatch are unchanged.
+- Workers now skip role validation and catalog checks at cold initialization
+  as well as per request in explicit development/test. Migration and Redis
+  checks still apply. Failed gates return 503 (`RLS_NOT_READY`) or skip
+  scheduled sweeps. Specific codes stay in logs. The Worker catalog adapter
+  rethrows a cached failure for 1s per authority, never a success. The
+  modeled gate still evicts failed checks and retries on the next request;
+  the adapter may reject that retry without new I/O. TTLs are runtime-tested,
+  not part of the modeled catalog verdict.
+- Transport, diagnostic filtering, timeout and startup wiring are not model
+  state. Runtime tests, not ITF replay, cover dropping the probe failure key,
+  returning 500 instead of 503 and ignoring proxy PGlite refusal.
