@@ -793,6 +793,15 @@ describe("CI test inventory", () => {
     }, `.github/workflows/pr.yml job integration must run ${PM_FILE} in exactly one step (found 2)`);
   });
 
+  test("both scripts matrix jobs use the per-file watchdog", () => {
+    for (const workflow of [".github/workflows/ci.yml", ".github/workflows/pr.yml"]) {
+      const source = readFileSync(workflow, "utf8");
+      expect(source).toContain(
+        'elif [ "${{ matrix.package }}" = "scripts/__tests__" ]; then\n            bash scripts/test-scripts-ci.sh',
+      );
+    }
+  });
+
   test("trade-session CI preserves the package's PGLite timeout", () => {
     for (const workflow of [".github/workflows/ci.yml", ".github/workflows/pr.yml"]) {
       const source = readFileSync(workflow, "utf8");
