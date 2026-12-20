@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import {
   assertCompleteCoverage,
   assertModuleMockCheck,
@@ -146,12 +146,17 @@ describe("CI test inventory", () => {
     });
     expect(listed.exitCode).toBe(0);
     // https://bun.com/docs/test/discovery
+    // Bun discovery skips dot-directories and node_modules at any depth.
     const discovered = readdirSync(import.meta.dir, { recursive: true, withFileTypes: true })
       .filter((entry) => entry.isFile() && /[._](test|spec)\.([cm]?[jt]s|[jt]sx)$/.test(entry.name))
-      .map(
-        (entry) =>
-          `./scripts/__tests__/${relative(import.meta.dir, join(entry.parentPath, entry.name))}`,
-      );
+      .map((entry) => relative(import.meta.dir, join(entry.parentPath, entry.name)))
+      .filter((path) =>
+        path
+          .split(sep)
+          .slice(0, -1)
+          .every((segment) => !segment.startsWith(".") && segment !== "node_modules"),
+      )
+      .map((path) => `./scripts/__tests__/${path}`);
     expect(listed.stdout.toString().split("\0").filter(Boolean).sort()).toEqual(discovered.sort());
   });
 

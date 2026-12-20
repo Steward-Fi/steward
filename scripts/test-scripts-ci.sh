@@ -3,7 +3,12 @@
 # Keep a separate wall clock and an unambiguous log boundary for each file.
 set -euo pipefail
 shopt -s globstar nullglob
-files=(./scripts/__tests__/**/*{.test,.spec,_test,_spec}.{ts,tsx,js,jsx,mjs,cjs,mts,cts})
+matches=(./scripts/__tests__/**/*{.test,.spec,_test,_spec}.{ts,tsx,js,jsx,mjs,cjs,mts,cts})
+# Like Bun discovery: globstar already skips dot-directories, so also skip node_modules.
+files=()
+for file in "${matches[@]}"; do
+  [[ $file == */node_modules/* ]] || files+=("$file")
+done
 if (( ${#files[@]} == 0 )); then
   echo '::error::No scripts tests found'
   exit 1
