@@ -18,30 +18,33 @@ This is ideal for:
 ## Starting Local Mode
 
 ```bash
-# Persistent mode — data saved to ~/.steward/data/
-bun run packages/api/src/embedded.ts
+export NODE_ENV=development
+export STEWARD_ALLOW_DEV_SECRETS=true
 
-# In-memory mode — resets on restart
-STEWARD_PGLITE_MEMORY=true bun run packages/api/src/embedded.ts
+# Persistent mode: data saved to ~/.steward/data
+bun run start:local
+
+# In-memory mode: resets on restart
+STEWARD_PGLITE_MEMORY=true bun run start:local
 
 # Custom data directory
-STEWARD_PGLITE_PATH=/path/to/data bun run packages/api/src/embedded.ts
+STEWARD_PGLITE_PATH=/path/to/data bun run start:local
 ```
 
-On first start you'll see:
+`start:local` builds the workspace packages it needs, then runs
+`packages/api/src/embedded.ts`.
+
+<Warning>
+  Set `NODE_ENV=development`. Without it the server starts, but every route except `/health` and `/ready` returns `429`, because rate limiting expects Redis. `STEWARD_ALLOW_DEV_SECRETS=true` enables built-in keys for the audit log and email codes. Use it only on your own machine, or set `STEWARD_AUDIT_HMAC_KEY` and `STEWARD_EMAIL_CODE_SECRET` instead.
+</Warning>
+
+On first start you'll see one line per migration, then:
 
 ```
-╔══════════════════════════════════════════╗
-║     Steward — Local / Desktop Mode       ║
-╚══════════════════════════════════════════╝
-Data directory: /home/user/.steward/data
-
-[embedded] Initializing PGLite database...
-[pglite] Applied migration: 0001_initial_schema.sql
-[pglite] Applied migration: 0002_policies.sql
-[pglite] Database ready.
+[embedded] Database ready.
 [embedded] Starting API server...
-Steward API listening on http://127.0.0.1:3200
+...
+Steward API running on 127.0.0.1:3200
 ```
 
 Subsequent starts skip migrations that have already been applied.
@@ -52,34 +55,25 @@ Subsequent starts skip migrations that have already been applied.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `STEWARD_DB_MODE` | auto-detect | Set to `pglite` to force PGLite even if `DATABASE_URL` is set |
+| `NODE_ENV` | unset | Set to `development` (see above) |
+| `STEWARD_ALLOW_DEV_SECRETS` | unset | `true` enables built-in development keys |
 | `STEWARD_PGLITE_PATH` | `~/.steward/data` | Directory for persistent storage |
 | `STEWARD_PGLITE_MEMORY` | `false` | Set to `true` for in-memory (no persistence) |
-| `STEWARD_MASTER_PASSWORD` | auto-generated | Vault encryption key — auto-generated in local mode |
+| `STEWARD_MASTER_PASSWORD` | auto-generated | Vault encryption key. The generated value is saved in the data directory |
 | `PORT` | `3200` | API port |
 | `STEWARD_BIND_HOST` | `127.0.0.1` | Bind host — `127.0.0.1` in local mode for security |
 
 <Note>
-  In local mode, `STEWARD_MASTER_PASSWORD` is auto-generated if not provided. This is fine for development but means vault data encrypted with the generated key cannot be decrypted after restart unless you set a fixed password.
+  The generated password is saved as `.master-password` (mode 0600) in the data directory and reused on later starts. Back it up with the data. In-memory mode uses the same file.
 </Note>
 
 ---
 
-## Auto-Detection
+## Entry Point
 
-You can also use the regular API entry point — Steward auto-selects PGLite if:
-- `STEWARD_DB_MODE=pglite` is set, OR
-- `DATABASE_URL` is not set
-
-```bash
-# These are equivalent for local mode
-bun run packages/api/src/embedded.ts
-
-# or
-STEWARD_DB_MODE=pglite bun run packages/api/src/index.ts
-```
-
-The embedded entry point is preferred because it initializes PGLite before importing the API, ensuring the database is ready before the first request.
+Use `start:local` or `packages/api/src/embedded.ts`. Setting
+`STEWARD_DB_MODE=pglite` on `packages/api/src/index.ts` does not work: only the
+embedded entry point opens the PGLite database before the API starts.
 
 ---
 
@@ -87,48 +81,66 @@ The embedded entry point is preferred because it initializes PGLite before impor
 
 Local mode exposes the same REST API — point the SDK at `localhost:3200`:
 
+First give the server a platform key that may create tenants, then restart it:
+
+```bash
+export STEWARD_PLATFORM_KEYS=local-platform-key
+KEY_HASH="$(printf '%s' "$STEWARD_PLATFORM_KEYS" | sha256sum | cut -d' ' -f1)"
+export STEWARD_PLATFORM_KEY_SCOPES="{\"$KEY_HASH\":[\"platform:write\",\"platform:tenant:create\"]}"
+```
+
 ```typescript
 import { StewardClient } from "@stwd/sdk";
 
-const client = new StewardClient({
-  baseUrl: "http://localhost:3200",
-  apiKey: "local-dev-key",
-  tenantId: "my-app",
-});
-
-// Create a local tenant first
-await fetch("http://localhost:3200/platform/tenants", {
+// Create a tenant. The API key is returned once.
+const response = await fetch("http://localhost:3200/platform/tenants", {
   method: "POST",
   headers: {
     "Content-Type": "application/json",
-    "X-Steward-Platform-Key": process.env.STEWARD_PLATFORM_KEY!,
+    "X-Steward-Platform-Key": "local-platform-key",
   },
   body: JSON.stringify({ id: "my-app", name: "My App" }),
 });
+const { data: tenant } = await response.json();
 
-// Then use the SDK normally
+const client = new StewardClient({
+  baseUrl: "http://localhost:3200",
+  apiKey: tenant.apiKey,
+  tenantId: "my-app",
+});
+
+// Steward assigns the agent ID. Use agent.id in later calls.
 const agent = await client.createWallet("agent-1", "Local Agent");
-console.log(agent.walletAddress);
+console.log(agent.id, agent.walletAddress);
 ```
 
 ---
 
 ## Using with React Components
 
+In the browser, use the session token of a signed-in tenant owner or admin. The
+SDK refuses to start in a browser with a tenant API key, so keep that key on your
+server. See [Authentication](/auth/overview) for sign-in.
+
 ```tsx
 import { StewardProvider, WalletOverview } from "@stwd/react";
 import { StewardClient } from "@stwd/sdk";
+import { useMemo } from "react";
 import "@stwd/react/styles.css";
 
-const client = new StewardClient({
-  baseUrl: "http://localhost:3200",
-  apiKey: "local-dev-key",
-  tenantId: "my-app",
-});
+function App({ sessionToken }: { sessionToken: string }) {
+  const client = useMemo(
+    () =>
+      new StewardClient({
+        baseUrl: "http://localhost:3200",
+        bearerToken: sessionToken,
+        tenantId: "my-app",
+      }),
+    [sessionToken],
+  );
 
-function App() {
   return (
-    <StewardProvider client={client} agentId="agent-1">
+    <StewardProvider client={client} agentId="agt_...">
       <WalletOverview showQR />
     </StewardProvider>
   );
@@ -143,18 +155,19 @@ PGLite persists data as files in the data directory:
 
 ```
 ~/.steward/data/
+├── .master-password        (generated vault password)
 ├── PG_VERSION
-├── base/
-│   └── ... (Postgres data files)
-└── __steward_migrations   (migration tracking table)
+└── base/                   (Postgres data files)
 ```
+
+Applied migrations are tracked in the `__steward_migrations` table.
 
 To reset local data:
 ```bash
 rm -rf ~/.steward/data
 ```
 
-To back up local data:
+To back up local data, stop the server first:
 ```bash
 cp -r ~/.steward/data ~/.steward/data.bak
 ```
@@ -166,16 +179,22 @@ cp -r ~/.steward/data ~/.steward/data.bak
 For unit/integration tests, in-memory mode is fastest:
 
 ```typescript
-// test-setup.ts
+// test-setup.ts, run with NODE_ENV=test
 process.env.STEWARD_PGLITE_MEMORY = "true";
 process.env.STEWARD_DB_MODE = "pglite";
+process.env.DATABASE_URL = "pglite://embedded"; // placeholder, never connected to
 process.env.STEWARD_MASTER_PASSWORD = "test-password-32-characters-long!";
 
-// Import starts a fresh in-memory database every time
+const { createPGLiteDb, setPGLiteOverride } = await import("@stwd/db/pglite");
+const { db, client } = await createPGLiteDb("memory://");
+setPGLiteOverride(db, () => client.close());
+
+// Import the app only after the database is in place
 const { app } = await import("@stwd/api");
+const response = await app.request("/health");
 ```
 
-Each test run starts with a clean database — no cleanup needed.
+Each process starts with a clean database.
 
 ---
 
@@ -186,9 +205,9 @@ Each test run starts with a clean database — no cleanup needed.
 | Full SQL support | ✅ | ✅ |
 | Migrations | ✅ | ✅ |
 | Concurrent writes | Single-writer | Multi-writer |
-| Redis rate limits | ❌ (in-memory fallback) | ✅ |
+| Rate limits and token revocation | In memory, lost on restart | Redis |
+| Row-level security | ❌ (service-layer checks only) | ✅ |
 | Webhook delivery | ✅ | ✅ |
-| Performance | ~10ms queries | ~1ms queries |
 | Scale | Single process | Horizontal |
 
 PGLite is fully functional for development, testing, and light-usage desktop scenarios. For production multi-tenant deployments, use a real Postgres instance (Neon works great).

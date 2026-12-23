@@ -1,6 +1,6 @@
 # Root secret key rotation
 
-This runbook is for self-hosted Steward operators. It describes behavior present in the code at `81cfa1a`. It does not claim that rotation is online where the implementation has no keyring.
+This runbook is for self-hosted Steward operators. It describes the current code on `develop`. It does not claim that rotation is online where the implementation has no keyring.
 
 ## Rules before any rotation
 
@@ -9,6 +9,7 @@ This runbook is for self-hosted Steward operators. It describes behavior present
 3. Generate new values off-host where possible. Never put them in shell history, command arguments, logs, tickets, or this document.
 4. Run `steward doctor --strict` against the staged environment. Doctor reports presence and byte length, never secret content. A green doctor does not prove that encrypted rows decrypt.
 5. Keep all replicas on one configuration generation. Mixed roots fail closed unpredictably.
+6. Check that a new variable reaches the process. The Compose files in this repository pass an explicit list of variables, which does not include `STEWARD_AUDIT_HMAC_KEYS`, `STEWARD_AUDIT_HMAC_ACTIVE_KID`, `STEWARD_IDENTITY_JWT_KEYRING`, `STEWARD_IDENTITY_JWT_GATE_TTL` or `STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL`. Setting them in `.env` alone has no effect. Add them to the API service in a Compose override file, and add the audit variables to the proxy service too. Unset ones must be absent, because an empty audit variable is a configuration error.
 
 ## Capability matrix
 

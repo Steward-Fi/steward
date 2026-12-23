@@ -48,8 +48,8 @@ If any of these fails, the threat model below does not hold.
 2. **`STEWARD_JWT_SECRET` is kept secret.** Treated with the same
    care as the master password. Leak = arbitrary JWT forgery.
 3. **`STEWARD_KDF_SALT` is set to a unique per-deployment random value**
-   (operator action — the fallback default is documented as weak;
-   see `keystore.ts` lines 37–46).
+   (operator action). Production refuses to start without it. Other
+   environments fall back to a known constant (`keystore.ts`).
 4. **Postgres and Redis are not exposed publicly.** The default
    Compose topology binds them to the internal Docker network. If an
    operator exposes them, several guarantees degrade sharply.
@@ -105,14 +105,14 @@ problem is semantic, not authentication.
 
 **What Steward does NOT defend:**
 
-- **Policies that aren't configured.** If the operator did not set a
-  `spending-limit`, the LLM can drain up to the on-chain balance
-  within one transaction. The policy engine's "no policies ⇒
-  everything auto-approved" behavior (`engine.ts` line ~35) is
-  documented-as-dangerous but still permissive.
-- **Scopes granted too broadly.** An agent token with
-  "sign on any chain, for any address" is bounded only by the
-  policies attached to it. A missing policy ≠ an implicit deny.
+- **Policies that are too loose.** An agent with no policies is denied
+  (`PolicyEngine.evaluate` in `engine.ts`). If the operator sets no
+  `spending-limit`, that rule caps nothing and only the other
+  configured rules apply.
+- **Authority granted too broadly.** Policies restrict actions that are
+  already authorized. They do not grant authority, and an agent token
+  alone does not confer signing authority. Steward does not infer
+  limits the operator left out.
 - **Transactions inside policy bounds.** A $99 malicious withdrawal
   to a policy-allowed address passes. Policies constrain the
   envelope; they do not distinguish legitimate from illegitimate
@@ -178,8 +178,7 @@ modify, or exhaust resources belonging to another tenant.
 
 - Every tenant-scoped query filters on `tenantId` at the route
   handler level. The `Vault.signTransaction` method verifies that
-  the agent belongs to the claimed tenant (`vault.ts` lines
-  ~336–344) before doing anything else.
+  the agent belongs to the claimed tenant before it signs.
 - JWT claims carry a `tenantId`; the API's auth middleware refuses
   to service a JWT for a tenant the token isn't scoped to.
 - Rate limiting is per-tenant where applicable.
@@ -209,8 +208,9 @@ isolation appropriate to the operator's threat model.
 **Capability.** The attacker obtains a dump of Postgres rows
 (stolen backup, misconfigured S3 bucket, direct DB compromise
 without OS-level code execution on the API host). They see the
-`encrypted_chain_keys` table, the `vault_secrets` table, the
-`users`, `agents`, `policies`, `transactions`, `audit_log` tables.
+`encrypted_keys`, `encrypted_chain_keys` and `secrets` tables, and the
+`users`, `agents`, `policies`, `transactions`, `audit_events` and
+`proxy_audit_log` tables.
 
 **What Steward defends:**
 
@@ -226,9 +226,6 @@ without OS-level code execution on the API host). They see the
   applicable tenant/agent/chain/venue context. These bindings detect
   ciphertext copied into a different context; they are not stored
   per-tenant encryption keys.
-- Password hashes (for users who use email + password) are
-  stored hashed with the project's password hashing util (not
-  plaintext).
 
 **What Steward does NOT defend:**
 
@@ -236,12 +233,11 @@ without OS-level code execution on the API host). They see the
   names, transaction history, approval decisions, audit events —
   all plaintext by design (needed for querying). A DB breach
   leaks operational metadata even if it does not leak keys.
-- **The master password itself if the default `STEWARD_KDF_SALT`
-  is in use.** The default salt is `"steward-vault-v1"` (a known
-  constant). An attacker can precompute scrypt tables against
-  this salt for common passwords. This is why we warn loudly in
-  production when the env var is unset (`keystore.ts` line ~44)
-  and why operators MUST set `STEWARD_KDF_SALT`.
+- **The master password itself outside production.** Without
+  `STEWARD_KDF_SALT`, a non-production deployment uses the known salt
+  `"steward-vault-v1"`, so an attacker can precompute scrypt tables
+  for common passwords. Production refuses to start without the
+  variable.
 - **Weak master passwords.** Scrypt slows attacks by a large
   factor but does not stop them. A 12-character human-chosen
   password is crackable. Use ≥256 bits of random entropy.
@@ -311,7 +307,9 @@ data stores.
 
 - TLS everywhere. Use Caddy or Traefik for automatic certs.
 - For distributed Postgres (managed DB in another region),
-  use TLS on the DB connection string (`sslmode=require`).
+  use `sslmode=verify-full` on the DB connection string. Production
+  rejects `sslmode=require` by default because it does not authenticate
+  the server.
 
 ---
 
@@ -395,10 +393,8 @@ adversary defeats the entire architecture.
   and an operator-supplied PKCS#11 wrapping adapter are available, but the
   application still sees plaintext key material at sign time in local and KMS
   envelope modes. Steward does not claim native HSM signing.
-- **Default `STEWARD_KDF_SALT` is weak** if the operator doesn't
-  override it. Loud warning; should be an error in v2.
-- **Migrations run at startup with no leader lock.** Not safe for
-  multi-replica rolling deploys.
+- **The fallback `STEWARD_KDF_SALT` is weak.** It is used only
+  outside production. Production refuses to start without the variable.
 - **Audit evidence is not operator-proof.** The tenant-scoped HMAC chain,
   Ed25519 checkpoints, and offline verifier detect modification relative to the public key carried in the bundle. Operators must separately
   match that key to an out-of-band trusted signing key or fingerprint. An operator controlling all
@@ -408,9 +404,9 @@ adversary defeats the entire architecture.
   checkpoint existed no later than the TSA time. It does not make Steward
   tamper-proof or operator-proof, cover post-anchor events, or prove export
   completeness.
-- **No rate limiting on read endpoints.** Rate limits apply to
-  signing and auth; general read traffic is not rate-capped beyond
-  whatever the reverse proxy enforces.
+- **The global rate limit is per client.** It covers read and write
+  requests (100 per minute by default) and does not cap a tenant's total
+  load. `/health` and `/ready` are exempt.
 - **Cross-tenant user identity** means a single set of auth
   credentials grants access to every tenant the user is a member
   of. A compromised user account is broader than one tenant.

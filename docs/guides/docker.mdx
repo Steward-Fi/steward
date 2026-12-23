@@ -1,81 +1,110 @@
 ---
 title: "Docker Deployment"
-description: "Deploy Steward with Docker Compose — database, API, and proxy in one command."
+description: "Deploy the API, proxy, PostgreSQL and Redis with Docker Compose."
 ---
 
 # Docker Deployment
 
-Deploy Steward with Docker Compose for a production-ready setup with PostgreSQL, the Steward API, and the proxy gateway.
+Deploy Steward with the `docker-compose.yml` at the root of the repository. It runs the API, the proxy gateway, PostgreSQL 16 and Redis 7, and applies migrations and row-level security before the API starts.
 
-## Docker Compose
+## Services
 
-Create a `docker-compose.yml`:
+| Service | Address | Notes |
+|---------|---------|-------|
+| `steward-api` | `127.0.0.1:3200` | REST API and vault |
+| `steward-proxy` | `127.0.0.1:8080` | Credential injection gateway |
+| `postgres` | internal network only | PostgreSQL 16 |
+| `redis` | internal network only | Rate limits, spend counters, token revocation |
 
-```yaml
-version: "3.8"
+One-shot jobs run first, in order: core migrations, role creation, the remaining
+core migrations, plugin migrations, then RLS activation. `steward-api` starts
+only after `steward-rls-activate` succeeds. You do not run migrations by hand.
 
-services:
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: steward
-      POSTGRES_USER: steward
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-changeme}
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    ports:
-      - "5432:5432"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U steward"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
-  steward-api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    environment:
-      DATABASE_URL: postgres://steward:${DB_PASSWORD:-changeme}@postgres:5432/steward
-      STEWARD_MASTER_PASSWORD: ${STEWARD_MASTER_PASSWORD}
-      STEWARD_JWT_SECRET: ${STEWARD_JWT_SECRET}
-      PORT: "3200"
-      STEWARD_BIND_HOST: "0.0.0.0"
-      RPC_URL: ${RPC_URL:-https://mainnet.base.org}
-      CHAIN_ID: ${CHAIN_ID:-8453}
-      SOLANA_RPC_URL: ${SOLANA_RPC_URL:-https://api.mainnet-beta.solana.com}
-      STEWARD_PLATFORM_KEY: ${STEWARD_PLATFORM_KEY}
-    ports:
-      - "3200:3200"
-    depends_on:
-      postgres:
-        condition: service_healthy
-    restart: unless-stopped
-
-volumes:
-  pgdata:
-```
+Both published ports are bound to loopback. Put a TLS reverse proxy in front of
+anything you expose.
 
 ## Environment File
 
-Create a `.env` file:
+```bash
+git clone https://github.com/Steward-Fi/steward.git
+cd steward
+cp .env.example .env
+chmod 600 .env
+```
+
+Compose refuses to start until these are set. `STEWARD_KDF_SALT`,
+`STEWARD_ADMIN_DATABASE_URL` and `MIGRATION_DATABASE_URL` are not in
+`.env.example`, so add them. Use hex for database passwords because they are
+embedded in URLs.
 
 ```bash
-# Database
-DB_PASSWORD=your-strong-db-password
+# Database: one administrator and three restricted roles, each with its own password
+POSTGRES_PASSWORD=<openssl rand -hex 24>
+STEWARD_DB_APP_PASSWORD=<openssl rand -hex 24>
+STEWARD_DB_MIGRATION_PASSWORD=<openssl rand -hex 24>
+STEWARD_DB_PLATFORM_PASSWORD=<openssl rand -hex 24>
+STEWARD_BOOTSTRAP_SET_ROLE_PASSWORDS=true
 
-# Steward (REQUIRED)
-STEWARD_MASTER_PASSWORD=your-very-strong-master-password-32-chars-min
-STEWARD_JWT_SECRET=separate-jwt-signing-secret
+STEWARD_ADMIN_DATABASE_URL=postgresql://steward:<POSTGRES_PASSWORD>@postgres:5432/steward
+MIGRATION_DATABASE_URL=postgresql://steward_migrator:<STEWARD_DB_MIGRATION_PASSWORD>@postgres:5432/steward
+DATABASE_URL=postgresql://steward_app:<STEWARD_DB_APP_PASSWORD>@postgres:5432/steward
+STEWARD_PLATFORM_DATABASE_URL=postgresql://steward_platform:<STEWARD_DB_PLATFORM_PASSWORD>@postgres:5432/steward
 
-# Blockchain
-RPC_URL=https://mainnet.base.org
-CHAIN_ID=8453
-SOLANA_RPC_URL=https://api.mainnet-beta.solana.com
-
-# Platform admin (optional)
-STEWARD_PLATFORM_KEY=your-platform-admin-key
+# Secrets: generate each one separately with openssl rand -hex 32
+STEWARD_MASTER_PASSWORD=
+STEWARD_KDF_SALT=
+STEWARD_JWT_SECRET=
+STEWARD_EMAIL_CODE_SECRET=
+STEWARD_AUDIT_HMAC_KEY=
+STEWARD_PROXY_REQUEST_SIGNING_SECRET=
+STEWARD_EXECUTION_AUTH_SECRET=v1:<openssl rand -hex 32>
 ```
+
+The stack runs with `NODE_ENV=production`, so it also needs three explicit
+acknowledgements. Compose does not check these, but the API will not start
+without them:
+
+```bash
+STEWARD_ALLOW_INSECURE_DB=true      # Plaintext Postgres on the private Compose network
+STEWARD_ALLOW_INSECURE_REDIS=true   # Plaintext Redis on the private Compose network
+STEWARD_ACK_LOCAL_CUSTODY=true      # Keys are decrypted in API memory when signing
+```
+
+For an external database, leave out `STEWARD_ALLOW_INSECURE_DB` and use
+`sslmode=verify-full` in the database URLs.
+
+The Compose file sets `REDIS_URL` to the bundled Redis for the API and the proxy, so
+a value in `.env` has no effect. For an external Redis, override it on both services
+in `docker-compose.override.yml`, then leave out `STEWARD_ALLOW_INSECURE_REDIS`:
+
+```yaml
+services:
+  steward-api:
+    environment:
+      REDIS_URL: ${EXTERNAL_REDIS_URL:?set a rediss:// URL}
+  steward-proxy:
+    environment:
+      REDIS_URL: ${EXTERNAL_REDIS_URL:?set a rediss:// URL}
+```
+
+Read the
+[custody posture](https://github.com/Steward-Fi/steward/blob/develop/docs/security/custody-posture.md)
+before accepting local custody.
+
+`.env.example` sets `RPC_URL` and `CHAIN_ID` to Base Sepolia. Change both for mainnet.
+
+It also sets `PORT=3200`. Keep that value: the Compose file always forwards to port
+3200 inside the container.
+
+Compose passes a fixed list of variables to each container. A variable that is not
+in `docker-compose.yml`, such as `STEWARD_TRUSTED_PROXY_HOPS`,
+`EMAIL_AUTH_REDIRECT_BASE_URL`, `SIWE_RPC_<chainId>` or
+`STEWARD_SECRET_ROUTE_ALLOWED_HOSTS`, has no effect in `.env` alone. Add it under
+`environment` for the service in `docker-compose.override.yml`.
+
+To create tenants, also set `STEWARD_PLATFORM_KEYS` and
+`STEWARD_PLATFORM_KEY_SCOPES`. See
+[Creating Your First Tenant](/guides/self-hosting#creating-your-first-tenant).
 
 ## Start
 
@@ -85,96 +114,73 @@ docker compose up -d
 # Check logs
 docker compose logs -f steward-api
 
-# Verify health
+# Verify
 curl http://localhost:3200/health
+curl http://localhost:3200/ready
+curl http://localhost:8080/health
 ```
 
-## Database Migrations
-
-Run migrations after the first start:
-
-```bash
-docker compose exec steward-api bun run drizzle-kit push
-```
+If the API never starts, list the jobs with `docker compose ps -a` and read the
+logs of the first one that did not exit 0.
 
 ## Adding Agent Containers
 
-To run agent containers alongside Steward on the same Docker network:
+Agents reach external APIs through the proxy. This `docker-compose.override.yml`
+sketch shows the networks only. It puts agents on a network with no internet access:
 
 ```yaml
-# Add to docker-compose.yml
 services:
-  # ... existing services ...
+  steward-proxy:
+    networks:
+      - public
+      - backend
+      - agents
 
   my-agent:
     image: your-agent-image:latest
-    environment:
-      STEWARD_API_URL: http://steward-api:3200
-      STEWARD_AGENT_TOKEN: ${AGENT_TOKEN}
-      STEWARD_AGENT_ID: my-agent
-    depends_on:
-      - steward-api
     networks:
-      - default
-```
+      - agents
 
-## Network Isolation
-
-For maximum security, create a separate network where agent containers can only reach the Steward proxy:
-
-```yaml
 networks:
-  steward-internal:
-    driver: bridge
-  agents-isolated:
-    driver: bridge
-    internal: true  # No internet access
-
-services:
-  steward-api:
-    networks:
-      - steward-internal
-
-  steward-proxy:
-    networks:
-      - steward-internal
-      - agents-isolated  # Bridge between agents and Steward
-
-  my-agent:
-    networks:
-      - agents-isolated  # Can ONLY reach steward-proxy
+  agents:
+    internal: true
 ```
 
 <Note>
-  With network isolation, agents cannot make any network requests except to the Steward proxy. The proxy handles all outbound traffic, injecting credentials and enforcing policies.
+  On this network an agent can reach only the proxy and other containers on the same network. To let an agent call the Steward API directly, attach `steward-api` to the `agents` network too.
 </Note>
+
+To run agents in production, also add a TLS reverse proxy to the `agents` network.
+The Steward clients need an HTTPS address, and the proxy container serves plain HTTP.
+[Cloud Deployment](/guides/cloud-deployment#container-configuration) lists the
+variables each agent needs, including the signing secret and the tenant and agent IDs.
 
 ## Updating
 
+Back up first, then:
+
 ```bash
-# Pull latest
-git pull origin develop
-
-# Rebuild
-docker compose build steward-api
-
-# Restart with zero downtime
-docker compose up -d steward-api
+git pull
+docker compose build
+docker compose up -d
 ```
+
+The migration jobs run again before the API is replaced. Expect a short
+interruption, because this stack runs a single API container. To run a specific
+image, set `STEWARD_IMAGE_TAG`.
 
 ## Backup
 
 ```bash
-# Database backup
-docker compose exec postgres pg_dump -U steward steward > backup.sql
-
-# Restore
-cat backup.sql | docker compose exec -T postgres psql -U steward steward
+docker compose exec -T postgres pg_dump -U steward -d steward --format=custom > steward.dump
 ```
 
 <Warning>
-  Always back up your database before updates. The database contains encrypted keys — if lost, all agent wallets are inaccessible.
+  A database dump cannot be decrypted without the matching `STEWARD_MASTER_PASSWORD` and `STEWARD_KDF_SALT`. Store them separately from the dump. The dump contains tenant data in plaintext, so encrypt it.
 </Warning>
+
+Restoring also involves Redis state and RLS activation. Follow the
+[backup and restore runbook](https://github.com/Steward-Fi/steward/blob/develop/docs/runbooks/backup-restore.md).
 
 ## Related
 

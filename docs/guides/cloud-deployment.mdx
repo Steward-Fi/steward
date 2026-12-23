@@ -29,68 +29,116 @@ Each node runs self-hosted Steward in front of supported agent actions:
 
 Each node runs:
 - **Steward API** on port 3200 — agent CRUD, policy management, vault operations
-- **Steward Proxy** on port 8080 — API credential injection (when enabled)
+- **Steward Proxy** on port 8080: API credential injection
 - **Agent containers** — ElizaOS-based agents connecting to Steward
 
 ## How Provisioning Works
 
 When a new agent is created:
 
-1. **The cloud provisioner** calls `POST /agents` to create the agent in Steward
-2. **Wallet generated** — encrypted EVM + Solana keypairs
-3. **Policies applied** — default policy template for the agent tier
-4. **Agent token issued** — `POST /agents/:id/token` generates a scoped JWT
-5. **Container created** with only `STEWARD_PROXY_URL` and `STEWARD_AGENT_TOKEN`
-6. **Container starts** — agent boots, connects to its LLM via the proxy
+1. **The cloud provisioner** creates the agent. Steward assigns the ID (`agt_...`)
+2. **Wallet generated**: encrypted EVM and Solana keypairs
+3. **Policies applied**: an agent without policies cannot sign
+4. **Agent token issued**: a scoped JWT. The platform endpoint used below allows up to 7 days, `POST /agents/:agentId/token` up to 30
+5. **Container created** with the Steward URLs, the token, the tenant and agent IDs, and the request-signing secret
+6. **Container starts**: the agent boots and connects to its LLM via the proxy
+
+A tenant API key can create agents. Replacing policies and minting tokens needs an
+owner or admin session with recent MFA. An unattended provisioner can mint tokens
+with a platform key that has the `platform:write` and
+`platform:agent-token:create` scopes:
 
 ```typescript
-// Simplified provisioning flow
-const agent = await steward.createWallet(agentId, agentName, platformId);
-await steward.setPolicies(agentId, defaultPolicies);
-const token = await generateAgentToken(agentId);
+// The first argument is a label: letters, digits, "_", "-", "." and ":" only.
+// Steward assigns the real ID, so use agent.id from here on.
+const agent = await steward.createWallet("worker-42", agentName, platformId);
 
-// Container gets only these env vars:
+const response = await fetch(
+  `${STEWARD_URL}/platform/tenants/${tenantId}/agents/${agent.id}/token`,
+  {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Steward-Platform-Key": platformKey,
+    },
+    body: JSON.stringify({ scopes: ["agent", "api:proxy"], expiresIn: "24h" }),
+  },
+);
+const { data } = await response.json();
+
 const containerEnv = {
-  STEWARD_PROXY_URL: "http://172.18.0.1:8080",
-  STEWARD_AGENT_TOKEN: token,
+  NODE_ENV: "production",
+  STEWARD_API_URL: "https://steward.example.com",
+  STEWARD_PROXY_URL: "https://steward-proxy.example.com",
+  STEWARD_JWT: data.token,
+  STEWARD_TENANT_ID: tenantId,
+  STEWARD_AGENT_ID: agent.id,
+  STEWARD_PROXY_REQUEST_SIGNING_SECRET: signingSecret,
 };
 ```
 
-## Production Reference
-
-| Metric | Value |
-|--------|-------|
-| Tenants | multiple |
-| Agents | dozens |
-| Transactions | on-chain, Base mainnet |
-| Nodes | a horizontally scaled fleet |
-| Uptime | multi-day continuous |
+`STEWARD_ALLOW_API_KEY_ADMIN_MUTATIONS=true` lets the tenant API key replace
+policies and mint tokens. It makes that key equivalent to root for the tenant, so
+leave it unset unless you need it.
 
 ## Container Configuration
 
-Agents use the `@stwd/eliza-plugin` for Steward integration. The plugin is baked into the container image:
+`@stwd/eliza-plugin` reads the variables above. It uses the one token for both the
+API and the proxy. The signing secret must be one of the values in the proxy's
+`STEWARD_PROXY_REQUEST_SIGNING_SECRET`.
 
-```bash
-# Container environment
-STEWARD_API_URL=http://172.18.0.1:3200
-STEWARD_AGENT_TOKEN=stwd_jwt_...
-STEWARD_AGENT_ID=agent-name
+Without the plugin, pass the same values to `@stwd/proxy-client`, which reads no
+Steward variables itself:
+
+```typescript
+import { StewardProxyClient } from "@stwd/proxy-client";
+
+const proxy = new StewardProxyClient({
+  proxyUrl: process.env.STEWARD_PROXY_URL!,
+  token: process.env.STEWARD_JWT!,
+  tenantId: process.env.STEWARD_TENANT_ID!,
+  agentId: process.env.STEWARD_AGENT_ID!,
+  signingSecret: process.env.STEWARD_PROXY_REQUEST_SIGNING_SECRET!,
+});
 ```
 
-The `172.18.0.1` address is the Docker bridge gateway, allowing containers to reach Steward running on the host.
+Both URLs must be HTTPS. The plugin accepts `http://` only for loopback addresses,
+and the proxy client rejects it when `NODE_ENV=production`.
 
 ## Network Setup
 
-Steward binds to `0.0.0.0:3200` so Docker containers can reach it via the bridge network:
+Keep the API on loopback on each node:
 
 ```bash
-# On each node
-STEWARD_BIND_HOST=0.0.0.0
+STEWARD_BIND_HOST=127.0.0.1
 PORT=3200
 ```
 
+Run a TLS reverse proxy in front of it, with a certificate the containers trust, and
+make both hostnames resolve to it from inside the containers. For the credential
+proxy with Nginx:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name steward-proxy.example.com;
+
+    ssl_certificate /etc/letsencrypt/live/steward-proxy.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/steward-proxy.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $http_host;
+    }
+}
+```
+
+Keep the `Host` line. The request signature covers the host name, so a changed
+`Host` header fails with `401`. The [Self-Hosting Guide](/guides/self-hosting) has
+the matching block for the API.
+
 <Note>
-  The `STEWARD_BIND_HOST=0.0.0.0` setting is required in a containerized deployment. Without it, containers cannot reach Steward because it only listens on localhost.
+  A credential proxy started directly on the host listens on every interface, so block port 8080 with a firewall. The root Compose stack publishes both ports on `127.0.0.1` only.
 </Note>
 
 ## Deploying Your Own

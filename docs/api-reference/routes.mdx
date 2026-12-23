@@ -5,7 +5,11 @@ description: "Configure credential injection routes for the API proxy."
 
 # Routes API
 
-Routes tell the [Proxy Gateway](/concepts/proxy-gateway) how to inject credentials into outbound API requests. All endpoints are nested under `/secrets/routes` and require **tenant-level authentication**.
+Routes tell the [Proxy Gateway](/concepts/proxy-gateway) how to inject credentials into outbound API requests. All endpoints are nested under `/secrets/routes` and require an **owner or admin session**. Tenant API keys and agent tokens get `403`.
+
+By default the session also needs MFA from the last five minutes. The tenant's
+[MFA policy](/api-reference/tenant-config#mfa-policy) can change that window or turn
+the requirement off.
 
 ## Create Route
 
@@ -13,23 +17,28 @@ Routes tell the [Proxy Gateway](/concepts/proxy-gateway) how to inject credentia
 POST /secrets/routes
 ```
 
-**Auth:** Tenant API key
+**Auth:** Owner or admin session
 
 **Request Body:**
 
 ```typescript
 {
   secretId: string;       // ID of the secret to inject
-  hostPattern: string;    // Target host (e.g., "api.openai.com", "*.anthropic.com")
-  pathPattern?: string;   // Path glob (default: "/*")
-  method?: string;        // HTTP method filter (default: "*")
-  injectAs: string;       // "header" | "query" | "body"
-  injectKey: string;      // Header name, query param, or body field
+  agentId: string;        // Agent the route belongs to
+  hostPattern: string;    // Allowlisted target host (e.g., "api.openai.com")
+  pathPattern: string;    // Path glob (e.g., "/v1/*")
+  method: string;         // HTTP method (e.g., "POST")
+  injectAs: "header";     // Only header injection is supported
+  injectKey: string;      // Header name
   injectFormat?: string;  // Format string (default: "{value}")
   priority?: number;      // Higher = checked first (default: 0)
   enabled?: boolean;      // Toggle route (default: true)
 }
 ```
+
+Hosts outside the built-in allowlist must be added to
+`STEWARD_SECRET_ROUTE_ALLOWED_HOSTS`. The path `/*` and the method `*` are
+rejected unless the operator sets `STEWARD_ALLOW_BROAD_SECRET_ROUTES=true`.
 
 **Response (201):**
 
@@ -39,9 +48,10 @@ POST /secrets/routes
   "data": {
     "id": "route-uuid",
     "secretId": "secret-uuid",
+    "agentId": "agt_...",
     "hostPattern": "api.openai.com",
-    "pathPattern": "/*",
-    "method": "*",
+    "pathPattern": "/v1/*",
+    "method": "POST",
     "injectAs": "header",
     "injectKey": "Authorization",
     "injectFormat": "Bearer {value}",
@@ -57,12 +67,14 @@ POST /secrets/routes
 <CodeGroup>
 ```bash OpenAI
 curl -X POST http://localhost:3200/secrets/routes \
-  -H "X-Steward-Key: your-key" \
+  -H "Authorization: Bearer $SESSION_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "secretId": "openai-secret-id",
+    "agentId": "agt_...",
     "hostPattern": "api.openai.com",
-    "pathPattern": "/*",
+    "pathPattern": "/v1/*",
+    "method": "POST",
     "injectAs": "header",
     "injectKey": "Authorization",
     "injectFormat": "Bearer {value}"
@@ -71,28 +83,16 @@ curl -X POST http://localhost:3200/secrets/routes \
 
 ```bash Anthropic
 curl -X POST http://localhost:3200/secrets/routes \
-  -H "X-Steward-Key: your-key" \
+  -H "Authorization: Bearer $SESSION_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "secretId": "anthropic-secret-id",
+    "agentId": "agt_...",
     "hostPattern": "api.anthropic.com",
-    "pathPattern": "/*",
+    "pathPattern": "/v1/*",
+    "method": "POST",
     "injectAs": "header",
     "injectKey": "x-api-key",
-    "injectFormat": "{value}"
-  }'
-```
-
-```bash Query Param Auth
-curl -X POST http://localhost:3200/secrets/routes \
-  -H "X-Steward-Key: your-key" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "secretId": "legacy-secret-id",
-    "hostPattern": "api.legacy-service.com",
-    "pathPattern": "/*",
-    "injectAs": "query",
-    "injectKey": "apiKey",
     "injectFormat": "{value}"
   }'
 ```
@@ -106,7 +106,7 @@ curl -X POST http://localhost:3200/secrets/routes \
 GET /secrets/routes
 ```
 
-**Auth:** Tenant API key
+**Auth:** Owner or admin session
 
 **Response:**
 
@@ -117,8 +117,10 @@ GET /secrets/routes
     {
       "id": "route-uuid-1",
       "secretId": "secret-uuid",
+      "agentId": "agt_...",
       "hostPattern": "api.openai.com",
-      "pathPattern": "/*",
+      "pathPattern": "/v1/*",
+      "method": "POST",
       "injectAs": "header",
       "injectKey": "Authorization",
       "injectFormat": "Bearer {value}",
@@ -137,12 +139,13 @@ GET /secrets/routes
 PUT /secrets/routes/:id
 ```
 
-**Auth:** Tenant API key
+**Auth:** Owner or admin session
 
 **Request Body:** Any subset of the create fields (partial update):
 
 ```typescript
 {
+  agentId?: string;
   hostPattern?: string;
   pathPattern?: string;
   method?: string;
@@ -157,7 +160,7 @@ PUT /secrets/routes/:id
 ```bash
 # Disable a route
 curl -X PUT http://localhost:3200/secrets/routes/route-uuid \
-  -H "X-Steward-Key: your-key" \
+  -H "Authorization: Bearer $SESSION_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{ "enabled": false }'
 ```
@@ -170,7 +173,7 @@ curl -X PUT http://localhost:3200/secrets/routes/route-uuid \
 DELETE /secrets/routes/:id
 ```
 
-**Auth:** Tenant API key
+**Auth:** Owner or admin session
 
 **Response:**
 
@@ -200,11 +203,11 @@ A route matches when:
 { hostPattern: "api.example.com", pathPattern: "/v2/trading/*", priority: 10 }
 
 // Priority 0: Everything else gets read-only credentials
-{ hostPattern: "api.example.com", pathPattern: "/*", priority: 0 }
+{ hostPattern: "api.example.com", pathPattern: "/v2/*", priority: 0 }
 ```
 
 A request to `api.example.com/v2/trading/orders` matches the priority-10 route.
-A request to `api.example.com/v1/data` matches the priority-0 fallback.
+A request to `api.example.com/v2/data` matches the priority-0 fallback.
 
 ## Restricted inject headers
 
