@@ -9,9 +9,9 @@ Steward is designed to be self-hosted. This guide covers deploying Steward on yo
 
 ## Requirements
 
-- **Runtime:** [Bun](https://bun.sh) v1.0+
-- **Database:** PostgreSQL 15+ (or [Neon](https://neon.tech) for serverless)
-- **Node.js:** 18+ (for build tooling)
+- **Runtime:** [Bun](https://bun.sh) v1.3+ (the repo pins `bun@1.3.9`)
+- **Database:** PostgreSQL 16+ (the bundled Compose stack runs 16)
+- **Redis:** required in production, even with one replica, for token revocation
 - **OS:** Linux (Ubuntu 22.04+ recommended), macOS, or Windows WSL2
 
 ## Quick Start
@@ -22,22 +22,32 @@ Steward is designed to be self-hosted. This guide covers deploying Steward on yo
     git clone https://github.com/Steward-Fi/steward.git
     cd steward
     cp .env.example .env
-    # Edit .env with your values (see Environment Variables below)
+    # Edit .env first: the stack refuses to start until the required values are set
     docker compose up -d
     ```
 
-    See [Docker Deployment](/guides/docker) for the full `docker-compose.yml` and network isolation.
+    `.env.example` does not list every value the root `docker-compose.yml`
+    requires. See [Docker Deployment](/guides/docker) for the complete file.
   </Tab>
   <Tab title="Manual">
+    For development against your own PostgreSQL server:
+
     ```bash
     git clone https://github.com/Steward-Fi/steward.git
     cd steward
-    bun install
-    cp .env.example .env
-    # Edit .env, then:
-    cd packages/db && bun run drizzle-kit push
-    cd ../api && bun run dev
+    bun install --frozen-lockfile
+    bun run build
+
+    export DATABASE_URL=postgres://user:pass@localhost:5432/steward
+    export STEWARD_MASTER_PASSWORD="$(openssl rand -hex 32)"
+    export STEWARD_JWT_SECRET="$(openssl rand -hex 32)"
+    export STEWARD_AUDIT_HMAC_KEY="$(openssl rand -hex 32)"
+    bun run --cwd packages/api dev
     ```
+
+    `dev` sets `NODE_ENV=development` and applies pending migrations at startup.
+    Keep the generated values: a new master password cannot decrypt existing
+    keys. For production, follow [Database Setup](#database-setup).
   </Tab>
   <Tab title="Embedded (PGLite)">
     For local development without PostgreSQL:
@@ -45,11 +55,15 @@ Steward is designed to be self-hosted. This guide covers deploying Steward on yo
     ```bash
     git clone https://github.com/Steward-Fi/steward.git
     cd steward
-    bun install
-    STEWARD_EMBEDDED=true STEWARD_MASTER_PASSWORD=dev-password bun run packages/api/src/index.ts
+    bun install --frozen-lockfile
+    NODE_ENV=development \
+    STEWARD_AUDIT_HMAC_KEY="$(openssl rand -hex 32)" \
+      bun run start:local
     ```
 
-    Embedded mode uses [PGLite](https://pglite.dev) (an in-process Postgres) with data stored on disk. No third-party database needed.
+    Embedded mode uses [PGLite](https://pglite.dev) (an in-process Postgres) with
+    data stored on disk. It needs no database server and no Redis. See
+    [Local Mode](/guides/local-mode) for the settings.
 
     <Warning>
       Embedded mode is for **local development only**. Data is stored in a local directory and is not suitable for production. Use PostgreSQL for any deployment that handles real keys.
@@ -72,19 +86,21 @@ DATABASE_URL=postgres://user:pass@localhost:5432/steward
 
 ### API Server
 
-Generate a dedicated JWT signing secret and store the output in your secret
-manager or `.env` file:
+Generate each secret separately and store it in your secret manager:
 
 ```bash
 openssl rand -hex 32
 ```
 
 ```bash
-PORT=3200                                              # API port (default: 3200)
-STEWARD_BIND_HOST=0.0.0.0                              # Bind address
-STEWARD_JWT_SECRET=<paste-64-character-hex-output-here> # Canonical for new non-embedded production deployments
-STEWARD_PLATFORM_KEY=your-platform-admin-key           # For platform-level management
-STEWARD_EMBEDDED=false                                  # Set true for PGLite mode
+PORT=3200                          # API port (default: 3200)
+STEWARD_BIND_HOST=127.0.0.1        # Default. Use 0.0.0.0 only behind a proxy or firewall
+STEWARD_JWT_SECRET=<paste-64-character-hex-output-here>
+STEWARD_KDF_SALT=                  # Hex, at least 32 characters. Never change it on its own
+STEWARD_AUDIT_HMAC_KEY=            # Audit chain key, separate from the other secrets
+STEWARD_EMAIL_CODE_SECRET=         # Required for email sign-in
+STEWARD_PLATFORM_KEYS=             # Comma-separated keys for /platform/* and POST /tenants
+STEWARD_PLATFORM_KEY_SCOPES=       # JSON scope map. A key without scopes gets 403
 ```
 
 For new non-embedded production deployments, configure the canonical
@@ -93,14 +109,34 @@ separate from `STEWARD_MASTER_PASSWORD`. During migration, the runtime
 temporarily accepts a 32+ character `STEWARD_SESSION_SECRET` when the canonical
 variable is absent, but that name is deprecated and should be replaced with
 `STEWARD_JWT_SECRET`. Without either sufficiently long signing secret,
-non-embedded production fails closed. Derivation from the master password is
-available only in embedded/local mode.
+non-embedded production fails closed. The API derives a secret from the master
+password only in embedded/local mode.
+
+### Required in Production
+
+With `NODE_ENV=production` the API also needs the following. A missing value
+stops startup unless noted.
+
+| Variable | Value |
+|----------|-------|
+| `DATABASE_URL` | The restricted `steward_app` login, with `sslmode=verify-full` for a remote server |
+| `STEWARD_APP_DATABASE_ROLE` | `steward_app` |
+| `STEWARD_PLATFORM_DATABASE_ROLE` | `steward_platform` |
+| `STEWARD_BOOTSTRAP_DATABASE_ROLE` | `steward_bootstrap_owner` |
+| `STEWARD_MIGRATION_DATABASE_ROLE` | `steward_migrator` |
+| `STEWARD_PLATFORM_DATABASE_URL` | The `steward_platform` login. Not checked at startup, but platform-wide operations need it |
+| `SKIP_MIGRATIONS` | `true`. Production never migrates at startup |
+| `STEWARD_MIGRATION_READINESS_MODE` | `drizzle` |
+| `REDIS_URL` | A reachable Redis. Use `rediss://`, or set `STEWARD_ALLOW_INSECURE_REDIS=true` for a private network |
+| `STEWARD_KDF_SALT` | See above |
+| `STEWARD_ACK_LOCAL_CUSTODY` | `true` to accept local custody, or configure `STEWARD_KMS_PROVIDER`. See [custody posture](https://github.com/Steward-Fi/steward/blob/develop/docs/security/custody-posture.md) |
+| `STEWARD_AUDIT_HMAC_KEY` | The audit signing key. A keyring in `STEWARD_AUDIT_HMAC_KEYS` with `STEWARD_AUDIT_HMAC_ACTIVE_KID` also works, but the root Compose file requires the single key. Not checked at startup. Without a valid signing key, operations that must write an audit event fail |
 
 ### Blockchain
 
 ```bash
-RPC_URL=https://mainnet.base.org             # Default EVM chain RPC
-CHAIN_ID=8453                                # Default chain ID
+RPC_URL=https://mainnet.base.org             # Default EVM RPC (code default: https://sepolia.base.org)
+CHAIN_ID=8453                                # Default chain ID (set it together with RPC_URL)
 SOLANA_RPC_URL=https://api.mainnet-beta.solana.com
 ```
 
@@ -128,50 +164,98 @@ TWITTER_CLIENT_SECRET=xxxx
 
 ## Database Setup
 
-Run the Drizzle migrations to set up the database schema:
+In development the API applies pending migrations at startup. Do not use
+`drizzle-kit push`: it skips the migration ledger that readiness checks.
+
+Production runs migrations as a separate job, with four database roles and
+row-level security. For a new, empty database:
 
 ```bash
-cd packages/db
-bun run drizzle-kit push
+# 1. Apply all migrations as the database operator (superuser or equivalent).
+DATABASE_URL="$STEWARD_OPERATOR_DATABASE_URL" bun run --cwd packages/api migrate
 
-# Or generate and run migrations
-bun run drizzle-kit generate
-bun run drizzle-kit migrate
+# 2. Create the four roles, then install the operator-owned wrappers.
+psql "$STEWARD_OPERATOR_DATABASE_URL" \
+  -v steward_app_role=steward_app \
+  -v steward_migration_role=steward_migrator \
+  -v steward_bootstrap_role=steward_bootstrap_owner \
+  -v steward_platform_role=steward_platform \
+  -f scripts/postgres/rls-bootstrap.sql
+psql "$STEWARD_OPERATOR_DATABASE_URL" \
+  -f scripts/postgres/rls-upgrade-personal-lifecycle.sql
+
+# 3. Set passwords for steward_app, steward_migrator and steward_platform.
+
+# 4. Activate row-level security as the migration role.
+psql "$STEWARD_MIGRATION_DATABASE_URL" \
+  -v steward_migration_role=steward_migrator \
+  -f scripts/postgres/rls-activate.sql
 ```
+
+Set the same `STEWARD_PLUGINS`, `STEWARD_MASTER_PASSWORD` and
+`STEWARD_KDF_SALT` for the migrate job as for the API. For later releases, run
+step 1 with `STEWARD_MIGRATION_DATABASE_URL`, then repeat steps 2 and 4. Never
+give the operator or migration URL to the API. The
+[RLS rollout runbook](https://github.com/Steward-Fi/steward/blob/develop/docs/security/database-rls-rollout.mdx)
+covers the checks and rollback. The root Compose stack runs this sequence for you.
 
 ## Running the API
 
 ```bash
 # Development
-cd packages/api
-bun run dev
+bun run --cwd packages/api dev
 
-# Production
-bun run start
+# Production, after the migration job
+NODE_ENV=production bun run --cwd packages/api start
 ```
 
 Verify it's running:
 
 ```bash
 curl http://localhost:3200/health
-# {"ok":true,"timestamp":"2026-03-26T12:00:00Z"}
+# {"status":"ok","version":"0.3.0","uptime":12}
+
+curl http://localhost:3200/ready
+# 200 with "status":"ready", or 503 with the failing check
 ```
+
+`/health` only shows that the process is up. Use `/ready` to gate traffic: it
+covers the database, migrations, row-level security, Redis, the vault and the
+auth stores.
 
 ## Creating Your First Tenant
 
+Tenant creation needs a platform key with the `platform:write` and
+`platform:tenant:create` scopes. Scopes are keyed by the SHA-256 hash of the key:
+
 ```bash
-curl -X POST http://localhost:3200/tenants \
+PLATFORM_KEY="$(openssl rand -hex 32)"
+KEY_HASH="$(printf '%s' "$PLATFORM_KEY" | sha256sum | cut -d' ' -f1)"
+
+# Add both lines to the API environment, then restart:
+echo "STEWARD_PLATFORM_KEYS=$PLATFORM_KEY"
+echo "STEWARD_PLATFORM_KEY_SCOPES={\"$KEY_HASH\":[\"platform:write\",\"platform:tenant:create\"]}"
+```
+
+```bash
+curl -X POST http://localhost:3200/platform/tenants \
   -H "Content-Type: application/json" \
-  -d '{
-    "id": "my-org",
-    "name": "My Organization",
-    "apiKeyHash": "your-api-key"
-  }'
+  -H "X-Steward-Platform-Key: $PLATFORM_KEY" \
+  -d '{"id": "my-org", "name": "My Organization"}'
 ```
 
 <Note>
-  If you pass a non-hash string as `apiKeyHash`, Steward will SHA-256 hash it for you. The raw API key is returned once on creation.
+  The response contains the tenant API key once. Steward stores only its hash. IDs such as `default`, `system` and `platform` are reserved.
 </Note>
+
+The tenant API key can create agents. Managing secrets and routes needs an owner or
+admin session. By default the session also needs MFA from the last five minutes. The
+tenant's [MFA policy](/api-reference/tenant-config#mfa-policy) can change that window
+or turn the requirement off. For agent tokens, see
+[Cloud Deployment](/guides/cloud-deployment#how-provisioning-works). To add an owner by
+email, call `POST /platform/tenants/:id/members` with
+`{"email": "...", "role": "owner"}` and a platform key that also has
+`platform:tenant-member:write`.
 
 ## Production Deployment
 
@@ -185,6 +269,7 @@ After=network.target postgresql.service
 [Service]
 Type=simple
 User=steward
+Group=steward
 WorkingDirectory=/opt/steward
 ExecStart=/usr/local/bin/bun run packages/api/src/index.ts
 Restart=always
@@ -216,13 +301,21 @@ server {
 }
 ```
 
+With this single proxy in front, set `STEWARD_TRUSTED_PROXY_HOPS=1` so auth rate
+limits use the client address. Set it to the exact number of proxies that append
+to `X-Forwarded-For`. A higher number lets clients spoof their address.
+
 ## Production Checklist
 
-- [ ] Set a unique `STEWARD_MASTER_PASSWORD` (32+ chars, random)
-- [ ] Set a separate, high-entropy `STEWARD_JWT_SECRET` (32+ characters)
+- [ ] Set separate, random `STEWARD_MASTER_PASSWORD`, `STEWARD_KDF_SALT`, `STEWARD_JWT_SECRET` and `STEWARD_AUDIT_HMAC_KEY`
+- [ ] Back up the master password and KDF salt together, away from the database
+- [ ] Run migrations and RLS activation as a separate job, and keep those URLs out of the API
+- [ ] Provide Redis with persistence and `noeviction`
+- [ ] Choose a custody mode (`STEWARD_ACK_LOCAL_CUSTODY` or `STEWARD_KMS_PROVIDER`)
+- [ ] Wait for `/ready` to return 200 before sending traffic
 - [ ] Use TLS for all connections (API + database)
 - [ ] Restrict database access to the Steward server only
-- [ ] Set `STEWARD_PLATFORM_KEY` for admin operations
+- [ ] Set `STEWARD_PLATFORM_KEYS`, and give each key only the scopes it needs
 - [ ] Configure `PASSKEY_RP_ID` and `PASSKEY_ORIGIN` to match your domain
 - [ ] Set up email provider (Resend) for magic link auth
 - [ ] Run as non-root user

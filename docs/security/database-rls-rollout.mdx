@@ -12,12 +12,12 @@ until an operator completes every gate in this runbook and runs the atomic
 activation script. Application predicates remain the production boundary before
 that point.
 
-Later migrations are not uniform. Seven tables create their own policy and run
+Later migrations are not uniform. Eight tables create their own policy and run
 `ENABLE ROW LEVEL SECURITY`, without `FORCE`, in the migration that creates
 them: `trade_order_recoveries` (`0121`), `application_principals` and
 `application_proposals` (`0127`), `safe_accounts` and `safe_proposals`
-(`0128`), and `delegation_grants` and `delegation_budget_reservations`
-(`0129`). `ENABLE` already applies to non-owner roles such as the application
+(`0128`), `delegation_grants` and `delegation_budget_reservations`
+(`0129`), and `spend_attempts` (`0133`). `ENABLE` already applies to non-owner roles such as the application
 login. `FORCE` additionally binds the owning migration role. New migrations
 must follow the same rule: `ENABLE`, never `FORCE`.
 
@@ -34,7 +34,7 @@ every relation that has at least one policy definition in the generated
 manifest. It does not touch the relations that carry no policy.
 
 Migrations `0110` and `0111` are both in the journal on `develop`, which
-currently runs through `0129`, so the original landing-order restriction
+currently runs through `0141`, so the original landing-order restriction
 between those two series no longer applies. The aggregate tree must still pass
 the real-Postgres gate below for the exact release being activated.
 
@@ -359,7 +359,7 @@ snapshot, migration id, actor, time, and incident reason in the audit record.
 Note that `scripts/postgres/rls-rollback.sql` includes the same policy-inventory
 gate as activation before changing any flags, and then
 disables RLS on every RLS-enabled or forced table in `public` (including
-`retained_user_provider_evidence` from migration `0123` and the seven tables
+`retained_user_provider_evidence` from migration `0123` and the eight tables
 already enabled before activation), so it is broader than an exact inverse of
 `rls-activate.sql`. Run the stock script with the migration credential only if you intentionally
 want all `public` RLS disabled:
@@ -370,5 +370,5 @@ psql "${STEWARD_MIGRATION_DATABASE_URL:?migration URL required}" -f scripts/post
 ```
 
 If you instead need to preserve the pre-activation flags on `retained_user_provider_evidence`
-and the seven tables already enabled before activation, run a targeted
+and the eight tables already enabled before activation, run a targeted
 maintenance script that restores only the flags changed by activation.

@@ -505,9 +505,7 @@ Content-Type: application/json
 When used for vault operations, the API verifies that the requested `agentId`
 matches the token's `agentId` claim — an agent cannot sign transactions for a
 different agent using this token. The proxy additionally requires `scopes` to
-include `api:proxy`. Legacy tokens with no `scopes` array and `scope: "agent"`
-are accepted by the proxy with a deprecation warning for 1-2 release cycles,
-then will be rejected.
+include `api:proxy` and rejects older tokens with no `scopes` array.
 
 ---
 

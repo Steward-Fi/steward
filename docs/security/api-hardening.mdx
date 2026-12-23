@@ -39,11 +39,10 @@ Sensitive mutating routes can validate request freshness with:
 - `X-Steward-Request-Expires-At`: ISO-8601 time, Unix seconds, or Unix milliseconds.
 - `X-Steward-Request-Timestamp`: ISO-8601 time, Unix seconds, or Unix milliseconds.
 
-The middleware validates these headers on sensitive mutating routes and requires
-one by default in production. Set `STEWARD_REQUIRE_REQUEST_EXPIRY=true` to
-force the requirement outside production, or set
-`STEWARD_ALLOW_STALE_SENSITIVE_REQUESTS=true` only for controlled production
-exceptions.
+The middleware rejects a stale or malformed header on sensitive mutating routes
+whenever one is sent. It does not require one by default, in production or
+elsewhere. Set `STEWARD_REQUIRE_REQUEST_EXPIRY=true` to reject requests without
+one, after your clients send them.
 
 Defaults:
 
@@ -57,15 +56,17 @@ Sensitive mutating routes can be protected with an HMAC request signature:
 - Header: `X-Steward-Signature: v1=<hex hmac sha256>`.
 - Required freshness: signed requests must include either
   `X-Steward-Request-Timestamp` or `X-Steward-Request-Expires-At`.
-- Covered fields: method, path + query, `X-Steward-Tenant`,
-  request timestamp, request expiry, `Idempotency-Key`, and SHA-256 body hash.
+- Covered fields: method, path + query, `X-Steward-Tenant`, request timestamp,
+  request expiry, `Idempotency-Key`, and SHA-256 hashes of the body, the
+  credential headers, and the signer and key-quorum headers.
 - Sensitive route scope includes auth, user, tenant, platform, agent, vault,
   secret, trade, approval, intent, audit, webhook, policy, and condition-set
   mutation paths.
 
-By default, signatures are required in production and verified when present in
-development. Set `STEWARD_REQUIRE_AUTH_SIGNATURE=true` to require signatures
-outside production. Configure one or more comma-separated secrets with
+A signature that is sent is always verified, and an invalid one is rejected.
+Signatures are not required by default, in production or elsewhere. Set
+`STEWARD_REQUIRE_AUTH_SIGNATURE=true` to require them, after your clients sign
+requests. Configure one or more comma-separated secrets with
 `STEWARD_REQUEST_SIGNING_SECRETS`, or a single secret with
 `STEWARD_REQUEST_SIGNING_SECRET`. Tenant app-client secrets can also sign
 requests: when a request uses Basic auth plus `X-Steward-App-Id`, Steward
