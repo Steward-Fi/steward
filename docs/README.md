@@ -23,10 +23,8 @@ STEWARD_AGENT_TOKEN=stwd_jwt_...
 ```
 
 Proxy-bound agent tokens must be minted with the explicit `api:proxy` scope
-(`scopes: ["agent", "api:proxy"]`). Legacy tokens that only carry
-`scope: "agent"` are still accepted by the proxy with a deprecation warning for
-the next 1-2 release cycles, but new deployments should opt in when creating the
-token.
+(`scopes: ["agent", "api:proxy"]`). The proxy refuses tokens without it,
+including older tokens that only carry `scope: "agent"`.
 
 Supported transactions and API calls flow through Steward routes, where they are authenticated, policy-checked, logged, and metered before Vault signing or proxy credential injection happens.
 

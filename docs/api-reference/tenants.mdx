@@ -13,7 +13,7 @@ Tenants are the top-level isolation boundary in Steward. Each tenant has its own
 POST /tenants
 ```
 
-**Auth:** Varies (platform key for platform routes, or self-registration via SIWE)
+**Auth:** Platform key with the `platform:write` and `platform:tenant:create` scopes
 
 **Request Body:**
 
@@ -38,7 +38,6 @@ agent through the [Policies API](/api-reference/policies).
   "data": {
     "id": "my-org",
     "name": "My Organization",
-    "apiKeyHash": "a1b2c3d4...",
     "createdAt": "2026-03-26T12:00:00Z"
   }
 }

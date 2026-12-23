@@ -35,7 +35,7 @@ console.log(result);
 
 ### Step 2: Handle the Callback
 
-On your callback page (e.g. `/auth/callback`), read the URL params and verify:
+The link opens Steward's own callback by default (see [Callback URL](#callback-url)). To handle it in your app instead, configure the link to open your page, then read the URL params and verify:
 
 ```typescript
 // On your /auth/callback route
@@ -105,8 +105,11 @@ EMAIL_FROM=auth@myapp.com
 # Dedicated HMAC secret for email codes and polling credentials
 STEWARD_EMAIL_CODE_SECRET=<32+ random bytes>
 
-# Your app's public URL (used for magic link generation)
-APP_URL=https://myapp.com
+# Public URL of the Steward API (used for magic link generation)
+APP_URL=https://steward.myapp.com
+
+# Where Steward's callback sends the user after verifying the link
+EMAIL_AUTH_REDIRECT_BASE_URL=https://myapp.com
 ```
 
 <Note>
@@ -115,13 +118,24 @@ APP_URL=https://myapp.com
 
 ### Callback URL
 
-The magic link directs users to:
+By default the magic link opens the Steward API:
 
 ```
-{APP_URL}/auth/callback?token={token}&email={email}
+{APP_URL}/auth/callback/email?token={token}&email={email}&tenantId={tenantId}
 ```
 
-Make sure your app has a route at `/auth/callback` that handles this. If you need a different path, configure `EMAIL_CALLBACK_PATH` in your environment.
+Steward verifies the token and redirects to `EMAIL_AUTH_REDIRECT_BASE_URL`. Set
+that variable: its built-in default is a hosted site, not yours.
+
+To open a page in your own app instead, set both of these. The page must verify
+the token itself, for example with `<StewardEmailCallback>`:
+
+```bash
+EMAIL_MAGIC_LINK_BASE_URL=https://myapp.com
+EMAIL_MAGIC_LINK_CALLBACK_PATH=/auth/callback
+```
+
+A tenant can override both with its [email config](https://github.com/Steward-Fi/steward/blob/develop/docs/TENANT_EMAIL_CONFIG.md).
 
 ## API Endpoints
 

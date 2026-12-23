@@ -11,7 +11,9 @@ This requires a JSON-RPC endpoint for whichever chain the smart contract wallet 
 
 ## Default behavior
 
-Out of the box, Steward uses public RPC endpoints from `publicnode.com` for major chains:
+With `NODE_ENV=production` there is no default. Set `SIWE_RPC_<CHAIN_ID>` for every chain you support, or contract-wallet sign-in on that chain fails.
+
+Outside production, Steward falls back to public RPC endpoints from `publicnode.com`:
 
 | Chain | Chain ID | Default RPC |
 | --- | --- | --- |
@@ -24,9 +26,9 @@ Out of the box, Steward uses public RPC endpoints from `publicnode.com` for majo
 | Sepolia (testnet) | 11155111 | `https://ethereum-sepolia-rpc.publicnode.com` |
 | Base Sepolia (testnet) | 84532 | `https://base-sepolia-rpc.publicnode.com` |
 
-Public RPCs are rate-limited and prone to outages. **For production, override with private RPC endpoints.**
+A compromised public RPC could forge the signature check, which is why production does not use them.
 
-## Override per chain
+## Configure per chain
 
 Set environment variables of the form `SIWE_RPC_<CHAIN_ID>`:
 
@@ -47,7 +49,7 @@ SIWE_RPC_534352=https://scroll-rpc.example   # Scroll
 SIWE_RPC_324=https://zksync-rpc.example      # zkSync Era
 ```
 
-If a smart contract wallet attempts SIWE from a chain with no RPC configured (and no default fallback), the verify endpoint returns `401 Invalid signature`. The user should be informed to either switch to a supported chain or contact the operator to add the chain.
+If a smart contract wallet attempts SIWE from a chain with no RPC configured (and, outside production, no default fallback), the verify endpoint returns `401 Invalid signature`. The user should be informed to either switch to a supported chain or contact the operator to add the chain.
 
 ## EOA flow is unaffected
 
@@ -56,7 +58,7 @@ The verification path tries ECDSA recover first via the `siwe` library. EIP-1271
 ## Verification flow
 
 ```
-POST /v1/auth/verify
+POST /auth/verify
   → siwe.verify({ signature })           // ECDSA recover (EOA)
     ✓ success → mint JWT
     ✗ failure → fall through to EIP-1271
@@ -72,4 +74,4 @@ POST /v1/auth/verify
 
 - Only one signature path per request. We don't currently allow a multi-sig threshold check beyond what the contract itself enforces (Safe handles its own threshold internally; Steward only checks the final aggregated signature).
 - Counter-factual / not-yet-deployed Safes are NOT supported. The contract must exist on-chain with a working `isValidSignature` method at sign-in time.
-- ERC-6492 (counter-factual signatures) support is a future enhancement. Track in `docs/auth/AUTH_ROADMAP.md` if interested.
+- ERC-6492 (counter-factual signatures) support is a future enhancement.

@@ -30,7 +30,7 @@ harmless (union).
 fail-closed: an UNKNOWN name in `STEWARD_PLUGINS` (e.g. a typo `tradng`) THROWS
 at boot — the container refuses to start rather than silently shipping the wrong
 feature profile (`UnknownPluginError`, `plugin-config.ts`). known set is
-currently `{ trading }` (`KNOWN_PLUGIN_NAMES`).
+currently `{ trading, capabilities, wxmr }` (`KNOWN_PLUGIN_NAMES`).
 
 ### which service gets which
 
@@ -74,13 +74,16 @@ service where noted, e.g. each service its own DB).
 | `DATABASE_URL` | **[boot-fatal in prod]** | Restricted, non-owner `steward_app` connection. Migration/operator credentials are forbidden here. | `packages/api/src/index.ts`, `packages/db/src/rls-deployment-safety.ts` |
 | `STEWARD_APP_DATABASE_ROLE=steward_app` | **[boot-fatal in prod]** | Pins the exact restricted login expected on `DATABASE_URL`. | `packages/api/src/index.ts` |
 | `STEWARD_PLATFORM_DATABASE_URL` | required for destructive platform operations | Separate restricted platform-authority login; never reuse the app URL. | `packages/api/src/services/platform-authority-database.ts` |
-| `STEWARD_PLATFORM_DATABASE_ROLE=steward_platform` | required with platform URL | Pins the exact login used by the platform authority pool. | `packages/api/src/services/platform-authority-database.ts` |
+| `STEWARD_PLATFORM_DATABASE_ROLE=steward_platform` | **[boot-fatal in prod]** | Pins the exact login used by the platform authority pool, and is checked by the RLS readiness gate. | `packages/db/src/rls-readiness.ts` |
+| `STEWARD_BOOTSTRAP_DATABASE_ROLE=steward_bootstrap_owner` | **[boot-fatal in prod]** | Owner of the bootstrap functions, checked by the RLS readiness gate. Set the four role names on the proxy too. | `packages/db/src/rls-readiness.ts` |
+| `STEWARD_MIGRATION_DATABASE_ROLE=steward_migrator` | **[boot-fatal in prod]** | Owner of the application tables, checked by the RLS readiness gate. | `packages/db/src/rls-readiness.ts` |
+| `STEWARD_ACK_LOCAL_CUSTODY=true` | **[boot-fatal in prod]** without `STEWARD_KMS_PROVIDER` | Accepts local custody, where keys are decrypted in API memory at sign time. See `docs/security/custody-posture.md`. | `packages/api/src/services/vault-factory.ts` |
 | `SKIP_MIGRATIONS=true` | required | Production API containers start only after the external release gate applies core/plugins, reconciles bootstrap ownership, and activates RLS. | `packages/api/src/index.ts`, `packages/api/src/migrate.ts` |
 | `STEWARD_MIGRATION_READINESS_MODE=drizzle` | **[boot-fatal in prod]** | Required with production `SKIP_MIGRATIONS`; startup throws at module load without an explicit mode. | `packages/api/src/services/steward-release-readiness.ts` |
 | `STEWARD_JWT_SECRET` | **[boot-fatal in prod]** | canonical JWT signing secret. `validateJwtSecretEnv()` runs at module load in `index.ts`; in prod it THROWS if unset or `< 32` chars | `packages/auth/src/jwt.ts` (`getJwtSecret`), called from `packages/api/src/index.ts` |
 | `STEWARD_MASTER_PASSWORD` | **[boot-fatal / ready-gate]** | derives per-agent vault encryption keys. `/ready` reports `vault: not ok` if unset; vault key derivation throws when used | `packages/api/src/index.ts` (`/ready`), `packages/vault/src/keystore.ts` |
 | `STEWARD_KDF_SALT` | **[boot-fatal in prod]** | per-deploy KDF salt for vault key derivation. `keystore.ts` THROWS in production if unset (and requires ≥ 32 hex chars) | `packages/vault/src/keystore.ts` |
-| `STEWARD_AUDIT_HMAC_KEY` | **[boot-fatal in prod]** | HMAC key for the tamper-evident audit chain. in production the audit service THROWS if unset (or below the min entropy) | `packages/api/src/services/audit.ts` |
+| `STEWARD_AUDIT_HMAC_KEY` | **[functional]** | signing key for the tamper-evident audit chain. A keyring (`STEWARD_AUDIT_HMAC_KEYS` with `STEWARD_AUDIT_HMAC_ACTIVE_KID`) can replace it. The API boots and reports ready without a valid signing key, but operations that must write an audit event fail. | `packages/db/src/audit-hmac-keyring.ts` |
 | `APP_URL` | [functional] | base URL for magic-link callbacks; wrong value breaks email login links | `packages/api/src` (`APP_URL`) |
 | `RPC_URL` | [functional] | default EVM RPC for balance/tx; core wallet ops degrade without a real one | `.env.example`, `packages/api/src` (`RPC_URL`) |
 | `CHAIN_ID` | [functional] | default chain id (8453 Base mainnet / 84532 Base Sepolia) | `packages/api/src` (`CHAIN_ID`) |
@@ -262,7 +265,7 @@ curl -fsS https://<host>/ready | jq .
 ```
 
 `/ready` returns `{ status: "ready", checks: { migrations, database, vault,
-authStores } }` with HTTP 200 only when all checks pass. a 503 here means
+authStores, redis, rlsDeployment, ... } }` with HTTP 200 only when all required checks pass. a 503 here means
 a required env var is missing (most commonly `STEWARD_MASTER_PASSWORD` or a bad
 `DATABASE_URL`) — fix env and redeploy.
 
@@ -403,9 +406,8 @@ recommended-but-optional (proxy service):
 | `STEWARD_PROXY_MAX_IN_FLIGHT_PER_AGENT` / `_PER_TENANT` | in-flight concurrency caps (overflow → 429) | `packages/proxy/src/handlers/proxy.ts` |
 
 **leave UNSET in prod (break-glass / weakens security):**
-`STEWARD_PROXY_ALLOW_UNSIGNED_REQUESTS` (prod ignores it and still requires
-signatures, but do not set it), `STEWARD_PROXY_REQUIRE_REQUEST_SIGNATURE=false`
-(prod forces it on regardless), `STEWARD_ALLOW_PROXY_REDIS_SOFT_FAIL`,
+`STEWARD_PROXY_DEV_MODE` (allows unsigned requests outside production;
+`NODE_ENV=production` overrides it), `STEWARD_ALLOW_PROXY_REDIS_SOFT_FAIL`,
 `STEWARD_ALLOW_BROAD_SECRET_ROUTES`, `STEWARD_PGLITE_MEMORY`.
 
 ### 8.3 master-password co-location tradeoff (honest note)

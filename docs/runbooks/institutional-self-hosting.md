@@ -290,6 +290,11 @@ STEWARD_IDENTITY_JWT_MAX_TOKEN_TTL=15m
 STEWARD_IDENTITY_JWT_KEYRING='<single-line JSON array from the secret manager>'
 ```
 
+The institutional Compose file does not pass the keyring, gate or token-TTL
+variables to the API. Add them to `steward-api` in a Compose override file first,
+and remove `STEWARD_IDENTITY_JWT_PRIVATE_KEY` and `STEWARD_IDENTITY_JWT_KID` from
+the env file: startup rejects a keyring combined with either of them.
+
 Run `steward doctor --institutional` on each proposed snapshot. The
 `institutional:identity-keyring` check validates schema, keys, activation
 and retirement windows locally. A staged next key inside its gate warns;

@@ -141,7 +141,7 @@ Steward uses separate credentials for different audiences:
 | User/session JWT | `Authorization: Bearer <token>` | Authenticated user/session | Returned by passkey, email, OAuth, and SIWE flows. |
 | Platform key | `X-Steward-Platform-Key` | Cross-tenant `/platform/*` administration | Configured out of band in `STEWARD_PLATFORM_KEYS`. |
 
-Production deployments should set a JWT secret separate from `STEWARD_MASTER_PASSWORD`. The current code is being unified around JWT env naming; check the deployment guide before configuring production secrets.
+Production deployments should set a JWT secret separate from `STEWARD_MASTER_PASSWORD`. The variable is `STEWARD_JWT_SECRET`. `STEWARD_SESSION_SECRET` is a deprecated fallback.
 
 ## Related
 
